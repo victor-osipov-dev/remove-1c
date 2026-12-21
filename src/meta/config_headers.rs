@@ -1,0 +1,1396 @@
+﻿//! Structural decoders for CONFIG metadata headers.
+//!
+//! Real 1C CONFIG metadata files are V8 JSON-like records shaped as
+//! `{1, header, collection_count, collections...}` where `header` is a
+//! positional list (`header[0]` is the metadata class code, `header[1]` is the
+//! named descriptor or its container, further slots are class-specific).
+//! Historically the loader read those slots with raw `header[index]` lookups.
+//! This module centralizes the known header shapes, their minimum lengths and
+//! typed accessors so malformed or truncated headers produce descriptive
+//! [`HeaderError`] values instead of silently reading wrong slots or panicking.
+//!
+//! Only decoders that are actually used by the loader live here:
+//!
+//! * [`CatalogHeader`] — owners (h[12]), based-on (h[32]), hierarchy (h[37]),
+//!   input fields (h[42]);
+//! * [`DocumentHeader`] — based-on (h[22]), registers (h[24]), input fields
+//!   (h[29]);
+//! * [`SequenceHeader`] — class 14 (old) and class 6 (new 8.3) sequence
+//!   shapes, descriptor and content (h[6] / h[8]);
+//! * [`Class2Header`] — CONFIG class 2 template `[2,0,desc]` and functional
+//!   option `[2,desc,...]` shapes;
+//! * [`RoleRightsFile`] — role rights `.0` resource with typed right GUIDs.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::meta::loader::V8Value;
+use crate::meta::{InputFieldDef, MetadataRef, ObjectKind};
+
+/// Configuration-wide metadata descriptor index used to resolve GUID header
+/// references: `guid -> (class code, name, synonym)`. GUID keys are lowercase.
+pub type MetadataIndex = HashMap<String, (i64, String, String)>;
+
+/// Named metadata descriptor decoded from a CONFIG object/file header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedDesc {
+    pub guid: String,
+    pub name: String,
+    pub synonym: String,
+}
+
+/// Error returned by structural CONFIG header decoders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderError {
+    /// Top-level value is not a CONFIG metadata record `{1, ...}`.
+    NotMetadataRecord,
+    /// The header (`record[1]`) is missing or is not a list.
+    HeaderNotList,
+    /// The header has fewer slots than the decoder requires.
+    HeaderTooShort { expected: usize, actual: usize },
+    /// The header class code differs from the expected one.
+    WrongHeaderClass {
+        expected: i64,
+        actual: Option<i64>,
+    },
+    /// A required named descriptor could not be decoded from the header.
+    MissingDescriptor,
+    /// A known header field has an unexpected V8 shape.
+    UnexpectedFieldShape { field: &'static str },
+}
+
+impl fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeaderError::NotMetadataRecord => {
+                write!(f, "CONFIG metadata record must be a list starting with 1")
+            }
+            HeaderError::HeaderNotList => write!(f, "CONFIG metadata header must be a list"),
+            HeaderError::HeaderTooShort { expected, actual } => write!(
+                f,
+                "CONFIG metadata header too short: expected at least {} fields, got {}",
+                expected, actual
+            ),
+            HeaderError::WrongHeaderClass { expected, actual } => write!(
+                f,
+                "CONFIG metadata header class mismatch: expected {}, got {:?}",
+                expected, actual
+            ),
+            HeaderError::MissingDescriptor => {
+                write!(f, "CONFIG metadata header has no named descriptor")
+            }
+            HeaderError::UnexpectedFieldShape { field } => write!(
+                f,
+                "CONFIG metadata header field `{}` has unexpected shape",
+                field
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HeaderError {}
+
+pub(crate) fn value_token(value: &V8Value) -> Option<&str> {
+    match value {
+        V8Value::Atom(s) | V8Value::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_guid_token(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes().iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn parse_synonym(value: &V8Value) -> Option<String> {
+    let list = value.as_list()?;
+    if list.len() >= 3 {
+        let count = list[0].as_f64()?;
+        if count > 0.0 {
+            return list[2].as_str().map(str::to_string);
+        }
+    }
+    None
+}
+
+pub(crate) fn named_desc(value: &V8Value) -> Option<NamedDesc> {
+    // Two descriptor shapes occur in real bases:
+    //   {3,{1,0,<guid>},"Name",{1,"ru","Synonym"},...}   (demo/older)
+    //   {1,{0,0,<guid>},"Name",{1,"ru","Synonym"},"",0,0} (8.3 accounting)
+    // Both carry the GUID as the last item of a small id list.
+    let list = value.as_list()?;
+    if list.len() < 4 {
+        return None;
+    }
+    let id_list = list[1].as_list()?;
+    if id_list.len() < 3 {
+        return None;
+    }
+    let guid = value_token(id_list.last()?)?.to_string();
+    if !is_guid_token(&guid) {
+        return None;
+    }
+    let name = list[2].as_str()?.to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let synonym = parse_synonym(&list[3])
+        .or_else(|| list[3].as_str().map(str::to_string))
+        .unwrap_or_else(|| name.clone());
+    Some(NamedDesc {
+        guid,
+        name,
+        synonym,
+    })
+}
+
+pub(crate) fn find_named_desc(value: &V8Value) -> Option<NamedDesc> {
+    if let Some(desc) = named_desc(value) {
+        return Some(desc);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(desc) = find_named_desc(item) {
+                return Some(desc);
+            }
+        }
+    }
+    None
+}
+
+/// Recursively collect GUID atoms/strings from a decoded V8 value.
+pub(crate) fn collect_guid_tokens(value: &V8Value, out: &mut Vec<String>) {
+    match value {
+        V8Value::Atom(s) | V8Value::Str(s) => {
+            if is_guid_token(s) {
+                out.push(s.to_ascii_lowercase());
+            }
+        }
+        V8Value::List(items) => {
+            for item in items {
+                collect_guid_tokens(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect every named descriptor in a whole CONFIG record into a GUID map
+/// (`guid -> (name, synonym)`), used to resolve attribute references in
+/// «Поле ввода» payloads.
+pub(crate) fn collect_all_named_descs(
+    value: &V8Value,
+    out: &mut HashMap<String, (String, String)>,
+) {
+    if let Some(desc) = named_desc(value) {
+        out.entry(desc.guid.to_ascii_lowercase())
+            .or_insert((desc.name, desc.synonym));
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            collect_all_named_descs(item, out);
+        }
+    }
+}
+
+/// Borrowed view of a CONFIG metadata record and its positional header list.
+///
+/// The full record is kept because some header payloads (for example
+/// «Поле ввода») reference attribute descriptors stored in the record's
+/// collections.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectHeader<'a> {
+    value: &'a V8Value,
+    header: &'a [V8Value],
+}
+
+impl<'a> ObjectHeader<'a> {
+    /// Decode the record envelope `{1, header, ...}` and borrow the header.
+    pub fn decode(value: &'a V8Value) -> Result<Self, HeaderError> {
+        let top = value.as_list().ok_or(HeaderError::NotMetadataRecord)?;
+        if top.first().and_then(V8Value::as_f64) != Some(1.0) {
+            return Err(HeaderError::NotMetadataRecord);
+        }
+        let header = top
+            .get(1)
+            .ok_or(HeaderError::HeaderNotList)?
+            .as_list()
+            .ok_or(HeaderError::HeaderNotList)?;
+        if header.is_empty() {
+            return Err(HeaderError::HeaderTooShort {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        Ok(Self { value, header })
+    }
+
+    /// The full CONFIG record this header belongs to.
+    pub fn value(&self) -> &'a V8Value {
+        self.value
+    }
+
+    /// The raw positional header slots (`header[0]` is the class code).
+    pub fn fields(&self) -> &'a [V8Value] {
+        self.header
+    }
+
+    pub fn len(&self) -> usize {
+        self.header.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.header.is_empty()
+    }
+
+    pub fn field(&self, index: usize) -> Option<&'a V8Value> {
+        self.header.get(index)
+    }
+
+    /// Validate that the header has at least `expected` positional slots.
+    pub fn require_len(&self, expected: usize) -> Result<(), HeaderError> {
+        if self.header.len() < expected {
+            Err(HeaderError::HeaderTooShort {
+                expected,
+                actual: self.header.len(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Numeric metadata class code (`header[0]`), when integral.
+    pub fn header_code(&self) -> Option<i64> {
+        let n = self.header.first()?.as_f64()?;
+        if !n.is_finite() || n.fract() != 0.0 || n < i64::MIN as f64 || n > i64::MAX as f64 {
+            return None;
+        }
+        Some(n as i64)
+    }
+
+    /// First named descriptor found in `header[1..]` (the main descriptor is
+    /// direct in demo/older files and nested in 8.3 accounting files).
+    pub fn descriptor(&self) -> Option<NamedDesc> {
+        self.header.iter().skip(1).find_map(find_named_desc)
+    }
+
+    /// Boolean flag stored as a number (`0`/`1`, or denied rights flags).
+    pub fn bool_at(&self, index: usize) -> Option<bool> {
+        self.field(index)?.as_f64().map(|n| n != 0.0)
+    }
+
+    /// Resolve GUID tokens of header field `index` through the configuration
+    /// metadata index, keeping reference order and dropping unresolved and
+    /// duplicate entries.
+    pub fn refs_at(&self, index: usize, all_meta: &MetadataIndex) -> Vec<MetadataRef> {
+        let Some(field) = self.field(index) else {
+            return Vec::new();
+        };
+        let mut tokens = Vec::new();
+        collect_guid_tokens(field, &mut tokens);
+        let mut out: Vec<MetadataRef> = Vec::new();
+        for guid in tokens {
+            let Some((code, name, synonym)) = all_meta.get(&guid) else {
+                continue;
+            };
+            if out.iter().any(|r| r.guid == guid) {
+                continue;
+            }
+            out.push(MetadataRef {
+                guid,
+                kind_code: *code,
+                name: name.clone(),
+                synonym: synonym.clone(),
+            });
+        }
+        out
+    }
+
+    /// Lowercase GUID tokens found in header field `index`, in traversal order.
+    pub fn guid_tokens_at(&self, index: usize) -> Vec<String> {
+        let Some(field) = self.field(index) else {
+            return Vec::new();
+        };
+        let mut tokens = Vec::new();
+        collect_guid_tokens(field, &mut tokens);
+        tokens
+    }
+
+    /// GUID tokens of header field `index`, sorted and deduplicated (used by
+    /// content lists where order is not significant).
+    pub fn unique_sorted_guid_tokens_at(&self, index: usize) -> Vec<String> {
+        let mut tokens = self.guid_tokens_at(index);
+        tokens.sort();
+        tokens.dedup();
+        tokens
+    }
+
+    /// Decode «Поле ввода» fields stored in header field `field_index`.
+    /// Catalog field 42 / document field 29. Payload `-3` is the standard
+    /// «Наименование», `-2` is «Код» for catalogs and «Номер» for documents;
+    /// a GUID list references an attribute descriptor in the same record.
+    pub fn input_fields_at(&self, field_index: usize, kind: &ObjectKind) -> Vec<InputFieldDef> {
+        let Some(field) = self.field(field_index) else {
+            return Vec::new();
+        };
+        let Some(wrapper) = field.as_list() else {
+            return Vec::new();
+        };
+        let Some(inner) = wrapper.get(1).and_then(|v| v.as_list()) else {
+            return Vec::new();
+        };
+        let count = inner
+            .get(1)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut descs: HashMap<String, (String, String)> = HashMap::new();
+        collect_all_named_descs(self.value, &mut descs);
+        let mut out: Vec<InputFieldDef> = Vec::new();
+        for entry in inner.iter().skip(2).take(count) {
+            let Some(parts) = entry.as_list() else {
+                continue;
+            };
+            if parts.len() < 3 {
+                continue;
+            }
+            let payload = &parts[2];
+            // Numeric codes are wrapped in a one-element list (`{-3}`), while
+            // attribute references are `{0, <guid>}`; accept a bare number too.
+            let code = payload
+                .as_f64()
+                .or_else(|| payload.as_list().filter(|p| p.len() == 1)?.first()?.as_f64());
+            let def = if let Some(code) = code {
+                let name = match (kind, code as i64) {
+                    (_, -3) => "Наименование",
+                    (ObjectKind::Catalog, -2) => "Код",
+                    (ObjectKind::Document, -2) => "Номер",
+                    _ => continue,
+                };
+                InputFieldDef {
+                    name: name.to_string(),
+                    synonym: name.to_string(),
+                }
+            } else {
+                let mut tokens = Vec::new();
+                collect_guid_tokens(payload, &mut tokens);
+                let Some(guid) = tokens.last() else {
+                    continue;
+                };
+                let Some((name, synonym)) = descs.get(guid) else {
+                    continue;
+                };
+                InputFieldDef {
+                    name: name.clone(),
+                    synonym: synonym.clone(),
+                }
+            };
+            if !out.iter().any(|f| f.name == def.name) {
+                out.push(def);
+            }
+        }
+        out
+    }
+}
+
+/// Typed catalog header (CONFIG class 54/56/57 family) with the header slots
+/// observed on real configurations.
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogHeader<'a> {
+    header: ObjectHeader<'a>,
+}
+
+impl<'a> CatalogHeader<'a> {
+    pub const OWNERS_INDEX: usize = 12;
+    pub const BASED_ON_INDEX: usize = 32;
+    pub const HIERARCHICAL_INDEX: usize = 37;
+    pub const INPUT_FIELDS_INDEX: usize = 42;
+    /// Catalog headers are decoded through the «Поле ввода» slot (h[42]).
+    pub const MIN_FIELDS: usize = 43;
+
+    /// Decode and validate a catalog metadata record.
+    pub fn decode(value: &'a V8Value) -> Result<Self, HeaderError> {
+        let header = ObjectHeader::decode(value)?;
+        Self::from_object_header(header)
+    }
+
+    /// Validate an already decoded header as a catalog header.
+    pub fn from_object_header(header: ObjectHeader<'a>) -> Result<Self, HeaderError> {
+        header.require_len(Self::MIN_FIELDS)?;
+        Ok(Self { header })
+    }
+
+    pub fn raw(&self) -> ObjectHeader<'a> {
+        self.header
+    }
+
+    pub fn header_code(&self) -> Option<i64> {
+        self.header.header_code()
+    }
+
+    pub fn descriptor(&self) -> Option<NamedDesc> {
+        self.header.descriptor()
+    }
+
+    /// «Владельцы» (h[12]).
+    pub fn owners(&self, all_meta: &MetadataIndex) -> Vec<MetadataRef> {
+        self.header.refs_at(Self::OWNERS_INDEX, all_meta)
+    }
+
+    /// «Ввод на основании» (h[32]).
+    pub fn based_on(&self, all_meta: &MetadataIndex) -> Vec<MetadataRef> {
+        self.header.refs_at(Self::BASED_ON_INDEX, all_meta)
+    }
+
+    /// «Иерархия» (h[37]).
+    pub fn hierarchical(&self) -> Option<bool> {
+        self.header.bool_at(Self::HIERARCHICAL_INDEX)
+    }
+
+    /// «Поле ввода» (h[42]).
+    pub fn input_fields(&self) -> Vec<InputFieldDef> {
+        self.header
+            .input_fields_at(Self::INPUT_FIELDS_INDEX, &ObjectKind::Catalog)
+    }
+}
+
+/// Typed document header (CONFIG class 38/40 family) with the header slots
+/// observed on real configurations.
+#[derive(Debug, Clone, Copy)]
+pub struct DocumentHeader<'a> {
+    header: ObjectHeader<'a>,
+}
+
+impl<'a> DocumentHeader<'a> {
+    pub const BASED_ON_INDEX: usize = 22;
+    pub const REGISTERS_INDEX: usize = 24;
+    pub const INPUT_FIELDS_INDEX: usize = 29;
+    /// Document headers are decoded through the «Поле ввода» slot (h[29]).
+    pub const MIN_FIELDS: usize = 30;
+
+    /// Decode and validate a document metadata record.
+    pub fn decode(value: &'a V8Value) -> Result<Self, HeaderError> {
+        let header = ObjectHeader::decode(value)?;
+        Self::from_object_header(header)
+    }
+
+    /// Validate an already decoded header as a document header.
+    pub fn from_object_header(header: ObjectHeader<'a>) -> Result<Self, HeaderError> {
+        header.require_len(Self::MIN_FIELDS)?;
+        Ok(Self { header })
+    }
+
+    pub fn raw(&self) -> ObjectHeader<'a> {
+        self.header
+    }
+
+    pub fn header_code(&self) -> Option<i64> {
+        self.header.header_code()
+    }
+
+    pub fn descriptor(&self) -> Option<NamedDesc> {
+        self.header.descriptor()
+    }
+
+    /// «Ввод на основании» (h[22]).
+    pub fn based_on(&self, all_meta: &MetadataIndex) -> Vec<MetadataRef> {
+        self.header.refs_at(Self::BASED_ON_INDEX, all_meta)
+    }
+
+    /// «Движения»: registers the document can write to (h[24]).
+    pub fn registers(&self, all_meta: &MetadataIndex) -> Vec<MetadataRef> {
+        self.header.refs_at(Self::REGISTERS_INDEX, all_meta)
+    }
+
+    /// «Поле ввода» (h[29]).
+    pub fn input_fields(&self) -> Vec<InputFieldDef> {
+        self.header
+            .input_fields_at(Self::INPUT_FIELDS_INDEX, &ObjectKind::Document)
+    }
+}
+
+/// Typed sequence header: CONFIG class 14 (old shape)
+/// `[14, guid x4, {2, desc, type}, content, ...]` and class 6 (new 8.3 shape)
+/// `[6, guid x6, {0, desc}, {0, content}, {0, register}, ...]`.
+#[derive(Debug, Clone)]
+pub struct SequenceHeader<'a> {
+    header: ObjectHeader<'a>,
+    desc: NamedDesc,
+    content_index: usize,
+    class_code: i64,
+}
+
+impl<'a> SequenceHeader<'a> {
+    pub const CLASS_CODE: i64 = 14;
+    /// New format (UATPro 2.2 / BP 3.0 metadata files) sequence class code.
+    pub const NEW_CLASS_CODE: i64 = 6;
+    /// Field h[5] is the sequence type descriptor `{2, desc, {Pattern,...}}`;
+    /// a plain class 14 constant has a different shape here.
+    pub const TYPE_INDEX: usize = 5;
+    /// Field h[6] lists the documents whose records belong to the sequence.
+    pub const CONTENT_INDEX: usize = 6;
+    pub const MIN_FIELDS: usize = 7;
+    /// New shape descriptor container index and content index.
+    pub const NEW_DESC_INDEX: usize = 7;
+    pub const NEW_CONTENT_INDEX: usize = 8;
+    pub const NEW_MIN_FIELDS: usize = 9;
+
+    /// Recognize and decode a sequence metadata record.
+    pub fn decode(value: &'a V8Value) -> Result<Self, HeaderError> {
+        let header = ObjectHeader::decode(value)?;
+        let actual = header.header_code();
+        if actual == Some(Self::NEW_CLASS_CODE) {
+            return Self::decode_new(header);
+        }
+        if actual != Some(Self::CLASS_CODE) {
+            return Err(HeaderError::WrongHeaderClass {
+                expected: Self::CLASS_CODE,
+                actual,
+            });
+        }
+        header.require_len(Self::MIN_FIELDS)?;
+        let type_field = header
+            .field(Self::TYPE_INDEX)
+            .and_then(V8Value::as_list)
+            .ok_or(HeaderError::UnexpectedFieldShape {
+                field: "sequence type",
+            })?;
+        // The new-format FilterCriterion also uses class 14:
+        // `{1,[14, guid x4, {2, desc, {Pattern, {"#", ...}...}}, content...], ...}`
+        // with extra top-level collections and reference-typed pattern list.
+        // A legacy sequence has a boolean `{Pattern,{B}}` type and two
+        // top-level slots `{1, header, 0}`.
+        let top_len = header.value().as_list().map(|t| t.len()).unwrap_or(0);
+        let pattern_is_ref = type_field
+            .get(2)
+            .and_then(V8Value::as_list)
+            .and_then(|pattern| pattern.get(1))
+            .and_then(V8Value::as_list)
+            .and_then(|ty| ty.first())
+            .and_then(value_token)
+            == Some("#");
+        if top_len >= 5 || pattern_is_ref {
+            return Err(HeaderError::UnexpectedFieldShape {
+                field: "sequence type",
+            });
+        }
+        let desc = header
+            .descriptor()
+            .or_else(|| find_named_desc(header.value()))
+            .ok_or(HeaderError::MissingDescriptor)?;
+        Ok(Self {
+            header,
+            desc,
+            content_index: Self::CONTENT_INDEX,
+            class_code: Self::CLASS_CODE,
+        })
+    }
+
+    fn decode_new(header: ObjectHeader<'a>) -> Result<Self, HeaderError> {
+        header.require_len(Self::NEW_MIN_FIELDS)?;
+        let desc = header
+            .field(Self::NEW_DESC_INDEX)
+            .and_then(find_named_desc)
+            .or_else(|| header.descriptor())
+            .or_else(|| find_named_desc(header.value()))
+            .ok_or(HeaderError::MissingDescriptor)?;
+        if header
+            .field(Self::NEW_CONTENT_INDEX)
+            .and_then(V8Value::as_list)
+            .is_none()
+        {
+            return Err(HeaderError::UnexpectedFieldShape {
+                field: "sequence content",
+            });
+        }
+        Ok(Self {
+            header,
+            desc,
+            content_index: Self::NEW_CONTENT_INDEX,
+            class_code: Self::NEW_CLASS_CODE,
+        })
+    }
+
+    pub fn raw(&self) -> ObjectHeader<'a> {
+        self.header
+    }
+
+    /// Raw CONFIG class code this sequence was stored with (14 or 6).
+    pub fn kind_code(&self) -> i64 {
+        self.class_code
+    }
+
+    pub fn descriptor(&self) -> &NamedDesc {
+        &self.desc
+    }
+
+    pub fn guid(&self) -> &str {
+        &self.desc.guid
+    }
+
+    pub fn name(&self) -> &str {
+        &self.desc.name
+    }
+
+    pub fn synonym(&self) -> &str {
+        &self.desc.synonym
+    }
+
+    /// Lowercase GUID tokens of the content field, sorted and deduplicated.
+    pub fn content_guids(&self) -> Vec<String> {
+        self.header
+            .unique_sorted_guid_tokens_at(self.content_index)
+    }
+}
+
+/// CONFIG class 2 comes in two distinct real shapes sharing the same raw class
+/// code: a template `[2, 0, desc]` and a functional option `[2, desc, ...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Class2Header {
+    Template(NamedDesc),
+    FunctionalOption(NamedDesc),
+}
+
+impl Class2Header {
+    pub const CLASS_CODE: i64 = 2;
+
+    /// Decode a class 2 record. Returns `None` when the value is not a class 2
+    /// metadata record or matches neither known class 2 shape (for example a
+    /// form/help-like payload that happens to carry header code 2).
+    pub fn decode(value: &V8Value) -> Option<Self> {
+        let top = value.as_list()?;
+        if top.first()?.as_f64() != Some(1.0) {
+            return None;
+        }
+        let header = top.get(1)?.as_list()?;
+        if header.first()?.as_f64() != Some(2.0) {
+            return None;
+        }
+        if header.get(1)?.as_f64() == Some(0.0) {
+            return named_desc(header.get(2)?).map(Class2Header::Template);
+        }
+        if let Some(desc) = header.get(1)?.as_list() {
+            if desc.is_empty() {
+                return None;
+            }
+            return named_desc(header.get(1)?).map(Class2Header::FunctionalOption);
+        }
+        None
+    }
+
+    pub fn desc(&self) -> &NamedDesc {
+        match self {
+            Class2Header::Template(desc) | Class2Header::FunctionalOption(desc) => desc,
+        }
+    }
+
+    pub fn is_template(&self) -> bool {
+        matches!(self, Class2Header::Template(_))
+    }
+
+    pub fn is_functional_option(&self) -> bool {
+        matches!(self, Class2Header::FunctionalOption(_))
+    }
+}
+
+/// Typed lower-case right GUID from a role rights file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RightGuid(pub String);
+
+impl RightGuid {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for RightGuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for RightGuid {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for RightGuid {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// One object entry in a role rights file: the object GUID and the right GUIDs
+/// explicitly granted (value `1`) to the role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRightsEntry {
+    pub object_guid: String,
+    pub granted_rights: Vec<RightGuid>,
+}
+
+/// Decoded CONFIG `<role_guid>.0` role rights file:
+/// `[version, [count, [[1, object_guid, 0, 0], [0, group_guid, 1,
+/// right_guid, value, ...]], ...], ...]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleRightsFile {
+    pub entries: Vec<RoleRightsEntry>,
+}
+
+impl RoleRightsFile {
+    /// Tolerant parser: malformed/truncated entries are skipped, never panic.
+    pub fn parse(value: &V8Value) -> Self {
+        let Some(top) = value.as_list() else {
+            return Self::default();
+        };
+        if top.len() < 2 {
+            return Self::default();
+        }
+        let Some(block) = top[1].as_list() else {
+            return Self::default();
+        };
+        let count = block
+            .first()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        let mut entries = Vec::new();
+        for item in block.iter().skip(1).take(count) {
+            let Some(pair) = item.as_list() else {
+                continue;
+            };
+            if pair.len() < 2 {
+                continue;
+            }
+            let Some(obj_hdr) = pair[0].as_list() else {
+                continue;
+            };
+            let Some(obj_guid) = obj_hdr.get(1).and_then(value_token) else {
+                continue;
+            };
+            if !is_guid_token(obj_guid) {
+                continue;
+            }
+            let Some(rights_block) = pair[1].as_list() else {
+                continue;
+            };
+            let mut granted: Vec<RightGuid> = Vec::new();
+            let mut i = 3usize;
+            while i + 1 < rights_block.len() {
+                let Some(right_guid) = value_token(&rights_block[i]) else {
+                    i += 1;
+                    continue;
+                };
+                if !is_guid_token(right_guid) {
+                    i += 1;
+                    continue;
+                }
+                if rights_block[i + 1].as_f64() == Some(1.0) {
+                    let guid = right_guid.to_ascii_lowercase();
+                    if !granted.iter().any(|g| g.as_str() == guid) {
+                        granted.push(RightGuid::new(guid));
+                    }
+                }
+                i += 2;
+            }
+            if !granted.is_empty() {
+                entries.push(RoleRightsEntry {
+                    object_guid: obj_guid.to_ascii_lowercase(),
+                    granted_rights: granted,
+                });
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn entries(&self) -> &[RoleRightsEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Parse a role rights `.0` payload into a typed [`RoleRightsFile`].
+pub fn parse_role_rights(value: &V8Value) -> RoleRightsFile {
+    RoleRightsFile::parse(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::loader::parse_v8_json;
+
+    fn parse(text: &str) -> V8Value {
+        parse_v8_json(text).unwrap()
+    }
+
+    /// Accounting 8.3 descriptor shape with a nested id list.
+    fn desc_v8(guid: &str, name: &str, syn: &str) -> String {
+        format!(
+            r#"{{2,{{1,0,{guid}}},"{name}",{{1,"ru","{syn}"}},"",0,0,00000000-0000-0000-0000-000000000000}}"#
+        )
+    }
+
+    /// Demo/older descriptor shape with tag 3 and id list `{1,0,guid}`.
+    fn old_desc_v8(guid: &str, name: &str, syn: &str) -> String {
+        format!(r#"{{3,{{1,0,{guid}}},"{name}",{{1,"ru","{syn}"}},""}}"#)
+    }
+
+    fn ref_payload_guid(guid: &str) -> String {
+        format!(r##"{{"#",157fa490-4ce9-11d4-9415-008048da11f9,{{1,{guid}}}}}"##)
+    }
+
+    fn ref_list(guids: &[&str]) -> String {
+        let refs = guids
+            .iter()
+            .map(|g| ref_payload_guid(g))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{0,{},{}}}"#, guids.len(), refs)
+    }
+
+    fn input_field(code: i64) -> String {
+        format!(
+            r##"{{"#",60ea359f-3a6e-48bb-8e71-d2a457572918,{{{code}}}}}"##
+        )
+    }
+
+    fn input_field_ref(guid: &str) -> String {
+        format!(
+            r##"{{"#",60ea359f-3a6e-48bb-8e71-d2a457572918,{{0,{guid}}}}}"##
+        )
+    }
+
+    fn input_fields_wrapper(items: &[String]) -> String {
+        format!(
+            r#"{{1,{{0,{},{}}}}}"#,
+            items.len(),
+            items.join(",")
+        )
+    }
+
+    #[test]
+    fn decodes_catalog_header_golden_fixture() {
+        let cat_guid = "10000000-0000-0000-0000-000000000001";
+        let owner_guid = "10000000-0000-0000-0000-000000000002";
+        let base_guid = "10000000-0000-0000-0000-000000000003";
+        let attr_guid = "10000000-0000-0000-0000-000000000008";
+        let attr_desc = desc_v8(attr_guid, "Артикул", "Артикул товара");
+
+        let mut header = vec!["0".to_string(); CatalogHeader::MIN_FIELDS];
+        header[0] = "56".into();
+        header[1] = desc_v8(cat_guid, "СправочникТест", "Справочник тест");
+        // Duplicate owner + unresolved GUID must be dropped/kept in order.
+        header[CatalogHeader::OWNERS_INDEX] = ref_list(&[owner_guid, owner_guid]);
+        header[CatalogHeader::BASED_ON_INDEX] = ref_list(&[base_guid]);
+        header[CatalogHeader::HIERARCHICAL_INDEX] = "1".into();
+        header[CatalogHeader::INPUT_FIELDS_INDEX] = input_fields_wrapper(&[
+            input_field(-3),
+            input_field(-2),
+            input_field_ref(attr_guid),
+        ]);
+        let value = parse(&format!(
+            r#"{{1,{{{}}},0,{attr_desc}}}"#,
+            header.join(",")
+        ));
+
+        let decoded = CatalogHeader::decode(&value).expect("catalog header");
+        assert_eq!(decoded.header_code(), Some(56));
+        assert_eq!(decoded.raw().len(), 43);
+        assert_eq!(
+            decoded.descriptor().unwrap(),
+            NamedDesc {
+                guid: cat_guid.into(),
+                name: "СправочникТест".into(),
+                synonym: "Справочник тест".into(),
+            }
+        );
+
+        let meta: MetadataIndex = HashMap::from([
+            (
+                owner_guid.to_string(),
+                (56, "ВладелецТест".to_string(), "Владелец тест".to_string()),
+            ),
+            (
+                base_guid.to_string(),
+                (56, "ОснованиеТест".to_string(), "Основание тест".to_string()),
+            ),
+        ]);
+        assert_eq!(
+            decoded.owners(&meta),
+            vec![MetadataRef {
+                guid: owner_guid.into(),
+                kind_code: 56,
+                name: "ВладелецТест".into(),
+                synonym: "Владелец тест".into(),
+            }]
+        );
+        assert_eq!(
+            decoded.based_on(&meta),
+            vec![MetadataRef {
+                guid: base_guid.into(),
+                kind_code: 56,
+                name: "ОснованиеТест".into(),
+                synonym: "Основание тест".into(),
+            }]
+        );
+        assert_eq!(decoded.hierarchical(), Some(true));
+        assert_eq!(
+            decoded.input_fields(),
+            vec![
+                InputFieldDef {
+                    name: "Наименование".into(),
+                    synonym: "Наименование".into(),
+                },
+                InputFieldDef {
+                    name: "Код".into(),
+                    synonym: "Код".into(),
+                },
+                InputFieldDef {
+                    name: "Артикул".into(),
+                    synonym: "Артикул товара".into(),
+                },
+            ]
+        );
+
+        // `{0, ...}` payloads and an all-zero flag decode to false/empty.
+        let mut bare = vec!["0".to_string(); CatalogHeader::MIN_FIELDS];
+        bare[0] = "56".into();
+        bare[1] = old_desc_v8(cat_guid, "СтарыйСправочник", "Старый справочник");
+        bare[CatalogHeader::HIERARCHICAL_INDEX] = "0".into();
+        let bare_value = parse(&format!(r#"{{1,{{{}}},0}}"#, bare.join(",")));
+        let bare = CatalogHeader::decode(&bare_value).expect("catalog header");
+        assert_eq!(bare.hierarchical(), Some(false));
+        assert!(bare.owners(&meta).is_empty());
+        assert!(bare.based_on(&meta).is_empty());
+        assert!(bare.input_fields().is_empty());
+        assert_eq!(bare.descriptor().unwrap().name, "СтарыйСправочник");
+    }
+
+    #[test]
+    fn decodes_document_header_golden_fixture() {
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let base_guid = "10000000-0000-0000-0000-000000000003";
+        let reg_guid = "10000000-0000-0000-0000-000000000005";
+        let attr_guid = "10000000-0000-0000-0000-000000000008";
+        let attr_desc = desc_v8(attr_guid, "Контрагент", "Контрагент документа");
+
+        let mut header = vec!["0".to_string(); DocumentHeader::MIN_FIELDS];
+        header[0] = "40".into();
+        header[1] = desc_v8(doc_guid, "ДокументТест", "Документ тест");
+        header[DocumentHeader::BASED_ON_INDEX] = ref_list(&[base_guid]);
+        header[DocumentHeader::REGISTERS_INDEX] = ref_list(&[reg_guid]);
+        header[DocumentHeader::INPUT_FIELDS_INDEX] = input_fields_wrapper(&[
+            input_field(-3),
+            input_field(-2),
+            input_field_ref(attr_guid),
+        ]);
+        let value = parse(&format!(
+            r#"{{1,{{{}}},0,{attr_desc}}}"#,
+            header.join(",")
+        ));
+
+        let decoded = DocumentHeader::decode(&value).expect("document header");
+        assert_eq!(decoded.header_code(), Some(40));
+        assert_eq!(decoded.raw().len(), 30);
+        assert_eq!(decoded.descriptor().unwrap().name, "ДокументТест");
+
+        let meta: MetadataIndex = HashMap::from([
+            (
+                base_guid.to_string(),
+                (56, "ОснованиеТест".to_string(), "Основание тест".to_string()),
+            ),
+            (
+                reg_guid.to_string(),
+                (28, "РегистрТест".to_string(), "Регистр тест".to_string()),
+            ),
+        ]);
+        assert_eq!(decoded.based_on(&meta).len(), 1);
+        assert_eq!(decoded.based_on(&meta)[0].name, "ОснованиеТест");
+        assert_eq!(
+            decoded.registers(&meta),
+            vec![MetadataRef {
+                guid: reg_guid.into(),
+                kind_code: 28,
+                name: "РегистрТест".into(),
+                synonym: "Регистр тест".into(),
+            }]
+        );
+        assert_eq!(
+            decoded.input_fields(),
+            vec![
+                InputFieldDef {
+                    name: "Наименование".into(),
+                    synonym: "Наименование".into(),
+                },
+                InputFieldDef {
+                    name: "Номер".into(),
+                    synonym: "Номер".into(),
+                },
+                InputFieldDef {
+                    name: "Контрагент".into(),
+                    synonym: "Контрагент документа".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_sequence_header_golden_fixture_and_rejects_other_class14_shapes() {
+        let seq_guid = "10000000-0000-0000-0000-000000000009";
+        let doc_a = "10000000-0000-0000-0000-00000000000a";
+        let doc_b = "10000000-0000-0000-0000-00000000000b";
+        let group_atom = "40000000-0000-0000-0000-000000000001";
+        let seq_header = format!(
+            r#"{{14,{group_atom},{group_atom},{group_atom},{group_atom},{{2,{},{{Pattern,{{B}}}}}},{{0,2,{},{}}},0}}"#,
+            desc_v8(seq_guid, "ПоследовательностьТест", "Последовательность тест"),
+            ref_payload_guid(doc_b),
+            ref_payload_guid(doc_a),
+        );
+        let value = parse(&format!(r#"{{1,{seq_header},0}}"#));
+
+        let decoded = SequenceHeader::decode(&value).expect("sequence header");
+        assert_eq!(decoded.guid(), seq_guid);
+        assert_eq!(decoded.name(), "ПоследовательностьТест");
+        assert_eq!(decoded.synonym(), "Последовательность тест");
+        assert_eq!(
+            decoded.descriptor(),
+            &NamedDesc {
+                guid: seq_guid.into(),
+                name: "ПоследовательностьТест".into(),
+                synonym: "Последовательность тест".into(),
+            }
+        );
+        // Content field h[6] is sorted and deduplicated. Like the previous
+        // positional extractor it gathers every GUID token, including the
+        // reference type atom 157fa490-... in each payload.
+        assert_eq!(
+            decoded.content_guids(),
+            vec![
+                doc_a.to_string(),
+                doc_b.to_string(),
+                "157fa490-4ce9-11d4-9415-008048da11f9".to_string(),
+            ]
+        );
+
+        // Older/demo descriptor shape inside the same sequence header.
+        let old_header = format!(
+            r#"{{14,{group_atom},{group_atom},{group_atom},{group_atom},{{2,{},{{Pattern,{{B}}}}}},{{0,1,{}}},0}}"#,
+            old_desc_v8(seq_guid, "ПоследовательностьСтарая", "Старая"),
+            ref_payload_guid(doc_a),
+        );
+        let old_value = parse(&format!(r#"{{1,{old_header},0}}"#));
+        let old = SequenceHeader::decode(&old_value).expect("old sequence header");
+        assert_eq!(old.synonym(), "Старая");
+        assert_eq!(
+            old.content_guids(),
+            vec![
+                doc_a.to_string(),
+                "157fa490-4ce9-11d4-9415-008048da11f9".to_string(),
+            ]
+        );
+
+        // Class 14 with a non-sequence shape (a constant-like header) is rejected.
+        let mut const_header = vec!["0".to_string(); SequenceHeader::MIN_FIELDS];
+        const_header[0] = "14".into();
+        const_header[1] = desc_v8(seq_guid, "Константа", "Константа");
+        let const_value = parse(&format!(r#"{{1,{{{}}},0}}"#, const_header.join(",")));
+        assert_eq!(
+            SequenceHeader::decode(&const_value).unwrap_err(),
+            HeaderError::UnexpectedFieldShape {
+                field: "sequence type"
+            }
+        );
+
+        // Wrong class code is reported.
+        let wrong = parse(r#"{1,{21,0,0,0,0,{2},{0}},0}"#);
+        assert!(matches!(
+            SequenceHeader::decode(&wrong),
+            Err(HeaderError::WrongHeaderClass { expected: 14, .. })
+        ));
+
+        // Sequence without a descriptor is reported.
+        let no_desc = format!(
+            r#"{{1,{{14,{group_atom},{group_atom},{group_atom},{group_atom},{{2,0,{{Pattern,{{B}}}}}},{{0,0}}}},0}}"#
+        );
+        let no_desc_value = parse(&no_desc);
+        assert_eq!(
+            SequenceHeader::decode(&no_desc_value).unwrap_err(),
+            HeaderError::MissingDescriptor
+        );
+    }
+
+    #[test]
+    fn decodes_new_class6_sequence_and_rejects_new_filter_criterion_class14() {
+        let seq_guid = "10000000-0000-0000-0000-000000000019";
+        let doc_a = "10000000-0000-0000-0000-00000000001a";
+        let doc_b = "10000000-0000-0000-0000-00000000001b";
+        let reg_guid = "10000000-0000-0000-0000-00000000001c";
+        let group_atom = "40000000-0000-0000-0000-000000000001";
+        // New 8.3 layout seen in UATPro/BP:
+        // {1,[6, guid x6, {0, desc}, {0,N,content...}, {0,1,{...}},0,1],1,{tag,...}}
+        let seq_desc = desc_v8(seq_guid, "ПоследовательностьНовая", "Новая последовательность");
+        let content_a = ref_payload_guid(doc_a);
+        let content_b = ref_payload_guid(doc_b);
+        let reg_payload = ref_payload_guid(reg_guid);
+        let new_header = format!(
+            "{{6,{g},{g},{g},{g},{g},{g},{{0,{seq_desc}}},{{0,2,{content_a},{content_b}}},{{0,1,{reg_payload}}},0,1}}",
+            g = group_atom,
+        );
+        let value = parse(&format!(
+            "{{1,{new_header},1,{{437488c0-35e2-11d6-a3c7-0050bae0a776,0}}}}"
+        ));
+        let decoded = SequenceHeader::decode(&value).expect("new class 6 sequence");
+        assert_eq!(decoded.kind_code(), 6);
+        assert_eq!(decoded.guid(), seq_guid);
+        assert_eq!(decoded.name(), "ПоследовательностьНовая");
+        assert_eq!(
+            decoded.content_guids(),
+            vec![
+                doc_a.to_string(),
+                doc_b.to_string(),
+                "157fa490-4ce9-11d4-9415-008048da11f9".to_string(),
+            ]
+        );
+
+        // A role-shaped class 6 file (too short / no sequence content) is
+        // not a sequence.
+        let role_desc = desc_v8(seq_guid, "Роль", "Роль");
+        let role = parse(&format!("{{1,{{6,{role_desc}}},0}}"));
+        assert!(SequenceHeader::decode(&role).is_err());
+
+        // New-format FilterCriterion also uses class 14 with top-level
+        // collections and a reference-typed pattern list; reject it.
+        let filter_desc = desc_v8(seq_guid, "СвязанныеДокументы", "Связанные документы");
+        let filter_content = ref_payload_guid(doc_a);
+        let filter_text = r##"{1,{14,G,G,G,G,{2,DESC,{Pattern,{"#",11111111-1111-1111-1111-111111111111}}},{0,1,CONTENT}},0,0,{0},{0}}"##
+            .replace("G", group_atom)
+            .replace("DESC", &filter_desc)
+            .replace("CONTENT", &filter_content);
+        let filter = parse(&filter_text);
+        assert!(matches!(
+            SequenceHeader::decode(&filter),
+            Err(HeaderError::UnexpectedFieldShape { .. })
+        ));
+    }
+
+    #[test]
+    fn decodes_class2_template_and_functional_option_headers() {
+        let template_guid = "bbbbbbbb-0000-0000-0000-000000000002";
+        let option_guid = "cccccccc-0000-0000-0000-000000000003";
+        let template = parse(&format!(
+            r#"{{1,{{2,0,{}}},0}}"#,
+            desc_v8(template_guid, "ПФ_MXL_ПлатежноеТребование", "Платежное требование")
+        ));
+        let option = parse(&format!(
+            r##"{{1,{{2,{},"parent",{{0,1,{{"#",3ea29ea5-66f6-4e3b-8595-d8940db766a2,{{0,{{"#",157fa490-4ce9-11d4-9415-008048da11f9,{{1,aaaaaaaa-0000-0000-0000-000000000001}}}}}}}}}},1}},0}}"##,
+            desc_v8(
+                option_guid,
+                "ИспользоватьПлатежныеТребования",
+                "Использовать платежные требования"
+            )
+        ));
+
+        let template_header = Class2Header::decode(&template).expect("template");
+        assert!(template_header.is_template());
+        assert!(!template_header.is_functional_option());
+        assert_eq!(
+            template_header.desc(),
+            &NamedDesc {
+                guid: template_guid.into(),
+                name: "ПФ_MXL_ПлатежноеТребование".into(),
+                synonym: "Платежное требование".into(),
+            }
+        );
+
+        let option_header = Class2Header::decode(&option).expect("functional option");
+        assert!(option_header.is_functional_option());
+        assert!(!option_header.is_template());
+        assert_eq!(
+            option_header.desc(),
+            &NamedDesc {
+                guid: option_guid.into(),
+                name: "ИспользоватьПлатежныеТребования".into(),
+                synonym: "Использовать платежные требования".into(),
+            }
+        );
+
+        // Malformed / other-class payloads are not misclassified.
+        assert!(Class2Header::decode(&parse("{}")).is_none());
+        assert!(Class2Header::decode(&parse("{2,{2,0}}")).is_none());
+        assert!(Class2Header::decode(&parse("{1,{3,0,{}}}")).is_none());
+        assert!(Class2Header::decode(&parse("{1,{2,0}}")).is_none());
+        assert!(Class2Header::decode(&parse("{1,{2,{}}}")).is_none());
+        assert!(Class2Header::decode(&parse("{1,{2,0,{}}}")).is_none());
+    }
+
+    #[test]
+    fn parses_role_rights_golden_fixture_with_typed_entries() {
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let right_read = "20000000-0000-0000-0000-000000000001";
+        let right_denied = "20000000-0000-0000-0000-000000000002";
+        let right_update = "20000000-0000-0000-0000-000000000003";
+        let rights_group = "30000000-0000-0000-0000-000000000001";
+        // Uppercase GUIDs in the payload must be stored lower-case, and a
+        // duplicate granted right must be collapsed.
+        let value = parse(&format!(
+            r#"{{10,{{1,{{{{1,{doc_guid},0,0}},{{0,{rights_group},1,{right_read},1,{right_denied},-1,{right_update},1,{right_read},1}}}}}},{{0}},4294967295,1,0,4294967295}}"#
+        ));
+
+        let file = parse_role_rights(&value);
+        assert_eq!(file, RoleRightsFile::parse(&value));
+        assert!(!file.is_empty());
+        assert_eq!(
+            file.entries(),
+            &[RoleRightsEntry {
+                object_guid: doc_guid.into(),
+                granted_rights: vec![RightGuid::new(right_read), RightGuid::new(right_update)],
+            }]
+        );
+        assert_eq!(file.entries()[0].granted_rights[0].as_str(), right_read);
+        assert_eq!(file.entries()[0].granted_rights[0].to_string(), right_read);
+
+        // Entry with no granted right is omitted.
+        let none_granted = parse(&format!(
+            r#"{{10,{{1,{{{{1,{doc_guid},0,0}},{{0,{rights_group},1,{right_read},-1}}}}}},{{0}},4294967295}}"#
+        ));
+        assert!(RoleRightsFile::parse(&none_granted).is_empty());
+    }
+
+    #[test]
+    fn malformed_and_truncated_headers_return_errors_without_panicking() {
+        let empty = parse("{}");
+        assert_eq!(
+            CatalogHeader::decode(&empty).unwrap_err(),
+            HeaderError::NotMetadataRecord
+        );
+        assert_eq!(
+            DocumentHeader::decode(&empty).unwrap_err(),
+            HeaderError::NotMetadataRecord
+        );
+        assert_eq!(
+            SequenceHeader::decode(&empty).unwrap_err(),
+            HeaderError::NotMetadataRecord
+        );
+
+        let no_header = parse("{1}");
+        assert_eq!(
+            CatalogHeader::decode(&no_header).unwrap_err(),
+            HeaderError::HeaderNotList
+        );
+        let header_not_list = parse("{1,0,0}");
+        assert_eq!(
+            CatalogHeader::decode(&header_not_list).unwrap_err(),
+            HeaderError::HeaderNotList
+        );
+
+        let empty_header = parse("{1,{},0}");
+        assert_eq!(
+            CatalogHeader::decode(&empty_header).unwrap_err(),
+            HeaderError::HeaderTooShort {
+                expected: 1,
+                actual: 0
+            }
+        );
+
+        let short_catalog = parse("{1,{56,0},0}");
+        assert_eq!(
+            CatalogHeader::decode(&short_catalog).unwrap_err(),
+            HeaderError::HeaderTooShort {
+                expected: CatalogHeader::MIN_FIELDS,
+                actual: 2
+            }
+        );
+        assert_eq!(
+            DocumentHeader::decode(&short_catalog).unwrap_err(),
+            HeaderError::HeaderTooShort {
+                expected: DocumentHeader::MIN_FIELDS,
+                actual: 2
+            }
+        );
+        let short_doc = parse("{1,{40,0,0,0,0,0,0,0,0,0},0}");
+        assert_eq!(
+            DocumentHeader::decode(&short_doc).unwrap_err(),
+            HeaderError::HeaderTooShort {
+                expected: DocumentHeader::MIN_FIELDS,
+                actual: 10
+            }
+        );
+        let short_seq = parse("{1,{14,0,0,0,0},0}");
+        assert_eq!(
+            SequenceHeader::decode(&short_seq).unwrap_err(),
+            HeaderError::HeaderTooShort {
+                expected: SequenceHeader::MIN_FIELDS,
+                actual: 5
+            }
+        );
+
+        // A full-length header with damaged field shapes still decodes and
+        // yields empty/None accessors without panicking.
+        let mut damaged = vec!["{}".to_string(); CatalogHeader::MIN_FIELDS];
+        damaged[0] = "56".into();
+        damaged[1] = "\"not-a-desc\"".into();
+        damaged[CatalogHeader::OWNERS_INDEX] = "0".into();
+        damaged[CatalogHeader::BASED_ON_INDEX] = "true".into();
+        damaged[CatalogHeader::HIERARCHICAL_INDEX] = "\"yes\"".into();
+        damaged[CatalogHeader::INPUT_FIELDS_INDEX] = "{1,0}".into();
+        let damaged = parse(&format!(r#"{{1,{{{}}},0}}"#, damaged.join(",")));
+        let header = CatalogHeader::decode(&damaged).expect("shape is valid");
+        assert!(header.descriptor().is_none());
+        assert!(header.owners(&MetadataIndex::new()).is_empty());
+        assert!(header.based_on(&MetadataIndex::new()).is_empty());
+        assert_eq!(header.hierarchical(), None);
+        assert!(header.input_fields().is_empty());
+
+        // Every malformed role rights payload is tolerated.
+        for text in [
+            "{}",
+            "{10}",
+            "{10,{}}",
+            "{10,{1,0}}",
+            "{10,{1,{1,0}}}",
+            "{10,{1,{{1,00000000-0000-0000-0000-000000000001}}}}",
+            "{10,{1,{{1,00000000-0000-0000-0000-000000000001},0}}}",
+            "{10,{1,{{1,00000000-0000-0000-0000-000000000001},{0,30000000-0000-0000-0000-000000000001,1}}}}",
+            "{10,{2,{{1,00000000-0000-0000-0000-000000000001}},0}}",
+            "{1,0,0}",
+        ] {
+            let value = parse(text);
+            assert!(RoleRightsFile::parse(&value).is_empty(), "text: {text}");
+        }
+        let missing_value = parse(
+            "{10,{1,{{1,00000000-0000-0000-0000-000000000001},{0,30000000-0000-0000-0000-000000000001,1,20000000-0000-0000-0000-000000000001}}}}",
+        );
+        assert!(RoleRightsFile::parse(&missing_value).is_empty());
+
+        // Class 2 decoder never panics on malformed nested data.
+        for text in [
+            "{}",
+            "{1}",
+            "{1,0,0}",
+            "{1,{2},0}",
+            "{1,{2,0},0}",
+            "{1,{2,{}},0}",
+            "{1,{2,0,0,0},0}",
+            "{1,{2,{1,2,3}},0}",
+        ] {
+            assert!(Class2Header::decode(&parse(text)).is_none(), "text: {text}");
+        }
+    }
+}

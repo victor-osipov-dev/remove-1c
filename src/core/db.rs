@@ -1,0 +1,1543 @@
+//! In-memory runtime database: catalogs, documents, tabular sections, posting,
+//! registers and snapshot transactions.
+//!
+//! This is the engine the GUI, headless API and the 1C language interpreter will
+//! share. A future persistence adapter mirrors it into `1Cv8.1CD` tables through
+//! [`crate::storage::Cd1File`].
+
+use super::value::{Ref, Value};
+use super::eventlog::{EventLevel, EventLog};
+use super::raw_store::{RawTable, RawTableStore};
+use crate::meta::rights::{Right, RightsManager};
+use crate::meta::{Configuration, ObjectKind, TypeDef};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbError {
+    ObjectNotFound(String),
+    NotACatalog(String),
+    NotADocument(String),
+    NotARegister(String),
+    DuplicateKey(String),
+    AttributeNotFound(String),
+    NotPosted(String),
+    Transaction(String),
+    Storage(String),
+    /// The document object module cancelled the write (`ПередЗаписью` set `Отказ`).
+    WriteCancelled(String),
+    /// The document object module cancelled posting (`ОбработкаПроведения` set `Отказ`).
+    PostingCancelled(String),
+    /// The document object module failed (message includes the handler name).
+    Module(String),
+    /// Unknown or disabled user (or an empty user name).
+    AuthenticationFailed(String),
+    /// The current user has no right to perform the operation.
+    PermissionDenied {
+        user: String,
+        object: String,
+        right: String,
+    },
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::ObjectNotFound(s) => write!(f, "object not found: {}", s),
+            DbError::NotACatalog(s) => write!(f, "not a catalog: {}", s),
+            DbError::NotADocument(s) => write!(f, "not a document: {}", s),
+            DbError::NotARegister(s) => write!(f, "not a register: {}", s),
+            DbError::DuplicateKey(s) => write!(f, "duplicate key: {}", s),
+            DbError::AttributeNotFound(s) => write!(f, "attribute not found: {}", s),
+            DbError::NotPosted(s) => write!(f, "document is not posted: {}", s),
+            DbError::Transaction(s) => write!(f, "transaction failed: {}", s),
+            DbError::Storage(s) => write!(f, "storage error: {}", s),
+            DbError::WriteCancelled(s) => write!(f, "document write cancelled by module: {}", s),
+            DbError::PostingCancelled(s) => {
+                write!(f, "document posting cancelled by module: {}", s)
+            }
+            DbError::Module(s) => write!(f, "document module error: {}", s),
+            DbError::AuthenticationFailed(s) => write!(f, "authentication failed: {}", s),
+            DbError::PermissionDenied {
+                user,
+                object,
+                right,
+            } => write!(
+                f,
+                "user '{}' has no right {} on '{}'",
+                user, right, object
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogItem {
+    pub code: String,
+    pub description: String,
+    pub attrs: BTreeMap<String, Value>,
+    pub marked: bool,
+    /// Tabular section rows keyed by tabular section name.
+    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl CatalogItem {
+    pub fn tabular_rows(&self, section: &str) -> &[TabularRow] {
+        self.tabular.get(section).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    pub fn tabular_rows_mut(&mut self, section: &str) -> &mut Vec<TabularRow> {
+        self.tabular.entry(section.to_string()).or_default()
+    }
+}
+
+pub type TabularRow = BTreeMap<String, Value>;
+
+#[derive(Debug, Clone, Default)]
+pub struct DocumentObject {
+    pub number: String,
+    pub date: String,
+    pub posted: bool,
+    pub written: bool,
+    pub marked: bool,
+    pub attrs: BTreeMap<String, Value>,
+    /// Tabular section rows keyed by tabular section name.
+    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl DocumentObject {
+    pub fn tabular_rows(&self, section: &str) -> &[TabularRow] {
+        self.tabular.get(section).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    pub fn tabular_rows_mut(&mut self, section: &str) -> &mut Vec<TabularRow> {
+        self.tabular.entry(section.to_string()).or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Movement {
+    /// Registrar reference ("Заказы.00000001").
+    pub registrar: Ref,
+    /// Register dimensions (non-numeric attributes by metadata).
+    pub dims: BTreeMap<String, Value>,
+    /// Register resources (numeric attributes by metadata).
+    pub resources: BTreeMap<String, f64>,
+}
+
+/// Record of an information register. Periodic registers store `period`
+/// (the standard `Период` field); non-periodic records leave it `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InformationRecord {
+    pub period: Option<String>,
+    pub dims: BTreeMap<String, Value>,
+    pub resources: BTreeMap<String, Value>,
+}
+
+/// Data-driven posting rule: a document tabular section writes register
+/// movements. Field names map register attribute -> document tabular attribute.
+#[derive(Debug, Clone)]
+pub struct PostingRule {
+    pub document: String,
+    pub tabular_section: String,
+    pub register: String,
+    pub dim_map: Vec<(String, String)>,
+    pub resource_map: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Db {
+    pub config: Configuration,
+    pub catalogs: BTreeMap<String, Vec<CatalogItem>>,
+    pub documents: BTreeMap<String, Vec<DocumentObject>>,
+    pub registers: BTreeMap<String, Vec<Movement>>,
+    /// Records of information registers (`РегистрыСведений`).
+    pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
+    /// Values of constants (`Константы`). A non-periodic constant has a single
+    /// value; the map is keyed by the constant name.
+    pub constants: BTreeMap<String, Value>,
+    /// Values of enumerations (`Перечисления`) in `EnumOrder` order. Each
+    /// value is stored as `Value::Ref` to the enumeration object.
+    pub enumerations: BTreeMap<String, Vec<Value>>,
+    pub posting_rules: Vec<PostingRule>,
+    /// Journal of data events (writes, postings, deletions).
+    pub event_log: EventLog,
+    /// Roles, users and effective-rights checks of the infobase.
+    pub rights: RightsManager,
+    /// User and timestamp stamped into new event log entries.
+    session_user: String,
+    session_date: String,
+    /// Object module source (1C built-in language) per document type.
+    /// Attached programmatically via [`Db::set_document_module`]; the real
+    /// `CONFIG` module extraction is a later slice.
+    pub(crate) document_modules: BTreeMap<String, String>,
+    /// Re-entrancy guard: greater than zero while an object module handler
+    /// runs, so a `Записать()` inside a handler does not run modules again.
+    module_depth: usize,
+    pub(crate) next_catalog_code: BTreeMap<String, u64>,
+    pub(crate) next_document_number: BTreeMap<String, u64>,
+    /// Generic rows of modeled but not yet specially handled objects
+    /// (document journals, business processes, tasks), keyed by object name.
+    pub object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    /// Managed form extensions loaded from `.fext` files; applied whenever a
+    /// form model is built for a matching object/form.
+    pub form_extensions: Vec<crate::forms::managed::FormExtension>,
+    /// Typed raw tables of the source `.dt` dump: every schema table with rows,
+    /// including object kinds that are not modeled yet (accounting registers,
+    /// charts of accounts, sequences, service/change-log tables, ...).
+    ///
+    /// Shared behind `Arc` so cloning `Db` (snapshots for transactions and
+    /// document-module rollback) is cheap; mutation via [`Db::raw_tables_mut`]
+    /// is copy-on-write.
+    pub raw_tables: Arc<RawTableStore>,
+}
+
+impl Db {
+    pub fn new(config: Configuration) -> Db {
+        let rights = RightsManager::from_configuration(&config);
+        let mut db = Db {
+            config,
+            catalogs: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            registers: BTreeMap::new(),
+            information_registers: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            enumerations: BTreeMap::new(),
+            posting_rules: Vec::new(),
+            event_log: EventLog::new(1000),
+            rights,
+            session_user: String::new(),
+            session_date: String::new(),
+            document_modules: BTreeMap::new(),
+            module_depth: 0,
+            next_catalog_code: BTreeMap::new(),
+            next_document_number: BTreeMap::new(),
+            object_rows: BTreeMap::new(),
+            form_extensions: Vec::new(),
+            raw_tables: Arc::new(RawTableStore::default()),
+        };
+        for o in &db.config.objects {
+            match o.kind {
+                ObjectKind::Catalog => {
+                    db.catalogs.insert(o.name.clone(), Vec::new());
+                    db.next_catalog_code.insert(o.name.clone(), 1);
+                }
+                ObjectKind::Document => {
+                    db.documents.insert(o.name.clone(), Vec::new());
+                    db.next_document_number.insert(o.name.clone(), 1);
+                }
+                ObjectKind::AccumulationRegister => {
+                    db.registers.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::InformationRegister => {
+                    db.information_registers.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::Constant => {
+                    db.constants
+                        .entry(o.name.clone())
+                        .or_insert(Value::Undefined);
+                }
+                ObjectKind::Enumeration => {
+                    db.enumerations.insert(o.name.clone(), Vec::new());
+                }
+                _ => {}
+            }
+        }
+        db.sync_document_modules_from_config();
+        db
+    }
+
+    /// Attach the object modules declared by `self.config` to the runtime:
+    /// every document with a non-empty module gets it registered for
+    /// [`Db::save_document`]/[`Db::post_document`], modules of documents that
+    /// were removed or whose module was cleared are dropped.
+    ///
+    /// Applying a configuration calls this after the new metadata is
+    /// installed, so modules authored in the designer model and stored in
+    /// `CONFIG` execute without a separate `set_document_module` call.
+    pub fn sync_document_modules_from_config(&mut self) {
+        self.document_modules = self
+            .config
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Document && !o.module.trim().is_empty())
+            .map(|o| (o.name.clone(), o.module.clone()))
+            .collect();
+    }
+
+    /// Set the user and timestamp stamped into event log entries.
+    pub fn set_session_context(&mut self, user: impl Into<String>, date: impl Into<String>) {
+        self.session_user = user.into();
+        self.session_date = date.into();
+    }
+
+    pub fn session_user(&self) -> &str {
+        &self.session_user
+    }
+
+    pub fn session_date(&self) -> &str {
+        &self.session_date
+    }
+
+    // ---- Rights and authentication ----------------------------------------
+
+    /// Roles and users of the infobase.
+    pub fn rights(&self) -> &RightsManager {
+        &self.rights
+    }
+
+    pub fn rights_mut(&mut self) -> &mut RightsManager {
+        &mut self.rights
+    }
+
+    /// Current session user, or `None` when nobody is logged in.
+    pub fn current_user(&self) -> Option<&str> {
+        if self.session_user.is_empty() {
+            None
+        } else {
+            Some(self.session_user.as_str())
+        }
+    }
+
+    /// Log in as `user`. When the rights model has no registered users
+    /// (demo/real configurations without modeled users) any non-empty name is
+    /// accepted for backward compatibility. Otherwise the user must exist and
+    /// not be disabled; the canonical user name becomes the session user.
+    pub fn authenticate(&mut self, user: &str) -> Result<String, DbError> {
+        let name = user.trim();
+        if name.is_empty() {
+            return Err(DbError::AuthenticationFailed(
+                "empty user name".to_string(),
+            ));
+        }
+        if !self.rights.has_users() {
+            self.session_user = name.to_string();
+            return Ok(self.session_user.clone());
+        }
+        let canonical = self
+            .rights
+            .authenticate(name)
+            .map(|u| u.name.clone())
+            .ok_or_else(|| DbError::AuthenticationFailed(name.to_string()))?;
+        self.session_user = canonical.clone();
+        Ok(canonical)
+    }
+
+    pub fn logout(&mut self) {
+        self.session_user.clear();
+    }
+
+    /// `true` when the session user may perform `right` on `object`.
+    ///
+    /// Without registered users all operations are allowed (backward
+    /// compatibility with demo/test/real bases).
+    pub fn has_right(&self, object: &str, right: Right) -> bool {
+        if !self.rights.has_users() {
+            return true;
+        }
+        match self.current_user() {
+            Some(user) => self.rights.has_right(user, object, right),
+            None => false,
+        }
+    }
+
+    /// Fails with [`DbError::PermissionDenied`] when the session user has no
+    /// `right` on `object`. Without registered users this always succeeds.
+    pub fn check_right(&self, object: &str, right: Right) -> Result<(), DbError> {
+        if !self.rights.has_users() {
+            return Ok(());
+        }
+        if self.has_right(object, right) {
+            return Ok(());
+        }
+        Err(DbError::PermissionDenied {
+            user: self
+                .current_user()
+                .unwrap_or("<anonymous>")
+                .to_string(),
+            object: object.to_string(),
+            right: right.as_str().to_string(),
+        })
+    }
+
+    fn log(
+        &mut self,
+        level: EventLevel,
+        event: &str,
+        metadata: &str,
+        data: &str,
+        comment: &str,
+    ) {
+        let user = self.session_user.clone();
+        let date = self.session_date.clone();
+        self.event_log
+            .write(date, level, event, user, metadata, data, comment, 0);
+    }
+
+    /// Set the next auto-generated catalog code counter (used by the
+    /// persistence loader to continue numbering after loaded items).
+    pub(crate) fn set_next_catalog_code(&mut self, catalog: &str, next: u64) {
+        self.next_catalog_code.insert(catalog.to_string(), next);
+    }
+
+    /// Set the next auto-generated document number counter (used by the
+    /// persistence loader to continue numbering after loaded documents).
+    pub(crate) fn set_next_document_number(&mut self, doc_type: &str, next: u64) {
+        self.next_document_number.insert(doc_type.to_string(), next);
+    }
+
+    // ---- Document object modules -----------------------------------------
+
+    /// Attach an object module (1C built-in language source) to a document
+    /// type. The module is executed on [`Db::save_document`] and
+    /// [`Db::post_document`] (see there for the supported handlers).
+    ///
+    /// The real demo infobase has no modules in `CONFIG`, so this slice stores
+    /// modules programmatically; extracting them from `CONFIG` is a later
+    /// slice. An empty/whitespace-only source is treated as "no module".
+    pub fn set_document_module(&mut self, doc_type: &str, source: &str) {
+        self.document_modules
+            .insert(doc_type.to_string(), source.to_string());
+    }
+
+    /// Object module source attached to a document type, if any.
+    pub fn document_module(&self, doc_type: &str) -> Option<&str> {
+        self.document_modules.get(doc_type).map(|s| s.as_str())
+    }
+
+    /// Finds a common module (общий модуль) by name, case-insensitively.
+    pub fn common_module(&self, name: &str) -> Option<&crate::meta::CommonModule> {
+        self.config.common_module(name)
+    }
+
+    /// BSL source of a common module, if the module exists and its resource
+    /// was decoded.
+    pub fn common_module_source(&self, name: &str) -> Option<&str> {
+        self.config
+            .common_module(name)
+            .map(|m| m.module.as_str())
+    }
+
+    /// BSL source of an object's manager module (empty when absent).
+    pub fn manager_module(&self, object: &str) -> &str {
+        self.config.manager_module(object)
+    }
+
+    /// BSL source of a register's record set module (empty when absent).
+    pub fn record_set_module(&self, object: &str) -> &str {
+        self.config.record_set_module(object)
+    }
+
+    /// Remove a previously attached document object module.
+    pub fn clear_document_module(&mut self, doc_type: &str) {
+        self.document_modules.remove(doc_type);
+    }
+
+    // ---- Managed form extensions -----------------------------------------
+
+    /// Registers a parsed form extension (applied when matching forms are built).
+    /// Duplicate registrations are ignored.
+    pub fn add_form_extension(&mut self, extension: crate::forms::managed::FormExtension) -> bool {
+        if self.form_extensions.contains(&extension) {
+            return false;
+        }
+        self.form_extensions.push(extension);
+        true
+    }
+
+    /// Loads form extensions from a `.fext` file or every `*.fext` file in a
+    /// directory (sorted by path). Returns how many extensions were loaded.
+    pub fn load_form_extensions(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let mut files = Vec::new();
+        if path.is_dir() {
+            let entries = std::fs::read_dir(path)
+                .map_err(|e| format!("read extension dir {}: {}", path.display(), e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let file = entry.path();
+                if file.is_file()
+                    && file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("fext"))
+                        .unwrap_or(false)
+                {
+                    files.push(file);
+                }
+            }
+            files.sort();
+        } else {
+            files.push(path.to_path_buf());
+        }
+        let mut loaded = 0;
+        for file in files {
+            let extension = crate::forms::managed::FormExtension::load_from_file(&file)
+                .map_err(|e| format!("load {}: {}", file.display(), e))?;
+            if self.add_form_extension(extension) {
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Applies all loaded form extensions whose target matches `model`, in
+    /// registration order. Failed extensions leave the model unchanged.
+    pub fn apply_form_extensions(
+        &self,
+        model: &mut crate::forms::FormModel,
+    ) -> Vec<Result<crate::forms::managed::ExtensionReport, crate::forms::managed::FormExtensionError>>
+    {
+        let mut out = Vec::new();
+        for extension in &self.form_extensions {
+            if extension.targets(model) {
+                out.push(extension.apply(model));
+            }
+        }
+        out
+    }
+
+    /// True when a non-empty module is attached and no handler is already
+    /// running (re-entrant writes from a handler do not re-run the module).
+    fn module_attached(&self, doc_type: &str) -> bool {
+        self.module_depth == 0
+            && self
+                .document_modules
+                .get(doc_type)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    /// Run one object module event, if a module is attached. Db changes made
+    /// by the module are committed by the language layer on success.
+    fn run_module_event(
+        &mut self,
+        doc_type: &str,
+        doc: &DocumentObject,
+        event: crate::lang::DocumentEvent,
+    ) -> Result<Option<crate::lang::DocumentEventOutcome>, DbError> {
+        if !self.module_attached(doc_type) {
+            return Ok(None);
+        }
+        let source = self
+            .document_modules
+            .get(doc_type)
+            .cloned()
+            .unwrap_or_default();
+        self.module_depth += 1;
+        let result = crate::lang::run_document_event(self, doc_type, doc, &source, event);
+        self.module_depth -= 1;
+        match result {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(e) => Err(DbError::Module(format!("{}: {}", event.handler_name(), e))),
+        }
+    }
+
+    /// Restore a pre-write snapshot (the write/posting acts as one
+    /// transaction: a cancelled or failed handler leaves the Db unchanged).
+    fn restore_snapshot(&mut self, snapshot: &Option<Db>) {
+        if let Some(snap) = snapshot {
+            *self = snap.clone();
+        }
+    }
+
+    fn check_kind(&self, name: &str, kind: ObjectKind) -> Result<(), DbError> {
+        match self.config.object(name) {
+            None => Err(DbError::ObjectNotFound(name.into())),
+            Some(o) if o.kind == kind => Ok(()),
+            Some(_) => Err(match kind {
+                ObjectKind::Catalog => DbError::NotACatalog(name.into()),
+                ObjectKind::Document => DbError::NotADocument(name.into()),
+                _ => DbError::NotARegister(name.into()),
+            }),
+        }
+    }
+
+    // ---- Catalogs ---------------------------------------------------------
+
+    /// Add a catalog item. An empty `code` auto-generates the next 9-digit code.
+    pub fn create_catalog_item(
+        &mut self,
+        catalog: &str,
+        code: &str,
+        description: &str,
+    ) -> Result<Ref, DbError> {
+        self.check_kind(catalog, ObjectKind::Catalog)?;
+        self.check_right(catalog, Right::Insert)?;
+        let code = if code.is_empty() {
+            let n = *self.next_catalog_code.get(catalog).unwrap_or(&1);
+            self.next_catalog_code.insert(catalog.to_string(), n + 1);
+            format!("{:09}", n)
+        } else {
+            code.to_string()
+        };
+        let items = self.catalogs.get_mut(catalog).unwrap();
+        if items.iter().any(|i| i.code == code) {
+            return Err(DbError::DuplicateKey(code));
+        }
+        items.push(CatalogItem {
+            code: code.clone(),
+            description: description.to_string(),
+            attrs: BTreeMap::new(),
+            marked: false,
+            tabular: BTreeMap::new(),
+        });
+        let reference = Ref::new(catalog, &code);
+        self.log(
+            EventLevel::Information,
+            "Данные.Добавление",
+            catalog,
+            &code,
+            description,
+        );
+        Ok(reference)
+    }
+
+    /// Append a fully built catalog item from a loader. Unlike
+    /// [`Db::create_catalog_item`] it performs no linear duplicate scan (the
+    /// loader deduplicates in its own set), so loading a real catalog with
+    /// tens of thousands of rows is O(n) instead of O(n^2); it still checks
+    /// the catalog kind/rights and logs the same event.
+    pub(crate) fn push_loaded_catalog_item(
+        &mut self,
+        catalog: &str,
+        item: CatalogItem,
+    ) -> Result<Ref, DbError> {
+        self.check_kind(catalog, ObjectKind::Catalog)?;
+        self.check_right(catalog, Right::Insert)?;
+        let Some(items) = self.catalogs.get_mut(catalog) else {
+            return Err(DbError::NotACatalog(catalog.to_string()));
+        };
+        let code = item.code.clone();
+        let description = item.description.clone();
+        items.push(item);
+        let reference = Ref::new(catalog, &code);
+        self.log(
+            EventLevel::Information,
+            "Данные.Добавление",
+            catalog,
+            &code,
+            &description,
+        );
+        Ok(reference)
+    }
+
+    pub fn catalog_items(&self, catalog: &str) -> &[CatalogItem] {
+        self.catalogs.get(catalog).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn catalog_item(&self, catalog: &str, code: &str) -> Option<&CatalogItem> {
+        self.catalogs.get(catalog)?.iter().find(|i| i.code == code)
+    }
+
+    pub fn catalog_item_mut(&mut self, catalog: &str, code: &str) -> Option<&mut CatalogItem> {
+        self.catalogs.get_mut(catalog)?.iter_mut().find(|i| i.code == code)
+    }
+
+    /// Delete a catalog item by code (marks nothing; removes the row).
+    pub fn delete_catalog_item(&mut self, catalog: &str, code: &str) -> Result<(), DbError> {
+        self.check_kind(catalog, ObjectKind::Catalog)?;
+        self.check_right(catalog, Right::Delete)?;
+        let items = self.catalogs.get_mut(catalog).unwrap();
+        let before = items.len();
+        items.retain(|i| i.code != code);
+        if items.len() == before {
+            return Err(DbError::ObjectNotFound(format!("{}.{}", catalog, code)));
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.Удаление",
+            catalog,
+            code,
+            "",
+        );
+        Ok(())
+    }
+
+    // ---- Documents --------------------------------------------------------
+
+    /// Create a blank document with an auto number reserved at save time.
+    pub fn new_document(&self, doc_type: &str) -> Result<DocumentObject, DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        Ok(DocumentObject {
+            number: String::new(),
+            date: crate::app::now_date(),
+            ..Default::default()
+        })
+    }
+
+    /// Write (insert or update) a document. Empty number gets the next
+    /// 8-digit number. Returns the assigned number.
+    ///
+    /// When an object module is attached ([`Db::set_document_module`]) the
+    /// handlers run around persistence:
+    /// * `ПередЗаписью(Отказ)` / `BeforeWrite(Cancel)` before the write; if it
+    ///   sets `Отказ = Истина` the write is cancelled and
+    ///   [`DbError::WriteCancelled`] is returned;
+    /// * `ПриЗаписи()` / `OnWrite()` after the object is persisted. In 1C 8.3
+    ///   it has no `Отказ` parameter and cannot cancel the write; changes it
+    ///   makes to `ЭтотОбъект` are not written back (the object is already
+    ///   stored, modeled after 1C).
+    ///
+    /// A cancelled or failed handler leaves the database unchanged (the write
+    /// is transactional), including the auto-number counter.
+    pub fn save_document(
+        &mut self,
+        doc_type: &str,
+        mut doc: DocumentObject,
+    ) -> Result<String, DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        let exists = !doc.number.is_empty()
+            && self
+                .documents
+                .get(doc_type)
+                .map(|docs| docs.iter().any(|d| d.number == doc.number))
+                .unwrap_or(false);
+        self.check_right(
+            doc_type,
+            if exists {
+                Right::Update
+            } else {
+                Right::Insert
+            },
+        )?;
+        let snapshot = if self.module_attached(doc_type) {
+            Some(self.clone())
+        } else {
+            None
+        };
+        // Key of an existing record; a module may renumber the document.
+        let previous_number = doc.number.clone();
+        if let Some(o) = self.config.object(doc_type) {
+            let len = o.number_length.max(1) as usize;
+            if doc.number.is_empty() {
+                let n = *self.next_document_number.get(doc_type).unwrap_or(&1);
+                self.next_document_number.insert(doc_type.to_string(), n + 1);
+                doc.number = format!("{:0width$}", n, width = len);
+            }
+        }
+        match self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::BeforeWrite) {
+            Ok(Some(outcome)) => {
+                if outcome.cancel {
+                    let label = format!("{}.{}", doc_type, doc.number);
+                    self.restore_snapshot(&snapshot);
+                    return Err(DbError::WriteCancelled(label));
+                }
+                doc = outcome.document;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.restore_snapshot(&snapshot);
+                return Err(e);
+            }
+        }
+        doc.written = true;
+        let docs = self.documents.get_mut(doc_type).unwrap();
+        let number = doc.number.clone();
+        // ПередЗаписью may renumber an existing document: drop the old row so
+        // the object is not duplicated under both numbers.
+        if !previous_number.is_empty() && previous_number != number {
+            docs.retain(|d| d.number != previous_number);
+        }
+        match docs.iter_mut().find(|d| d.number == number) {
+            Some(existing) => *existing = doc.clone(),
+            None => docs.push(doc.clone()),
+        }
+        if let Err(e) = self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::OnWrite) {
+            self.restore_snapshot(&snapshot);
+            return Err(e);
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            doc_type,
+            &number,
+            "",
+        );
+        Ok(number)
+    }
+
+    /// Store a document restored from a dump without running object modules.
+    ///
+    /// A dump already contains the stored state of the document; executing
+    /// `ПередЗаписью`/`ПриЗаписи`/`ОбработкаПроведения` handlers for every
+    /// loaded row is neither what 1C does when restoring data nor practical on
+    /// real configurations (BP has hundreds of objects with modules, and a
+    /// single handler run takes seconds in the interpreter). Loader keys are
+    /// unique, so no duplicate scan is needed either.
+    pub(crate) fn push_loaded_document(
+        &mut self,
+        doc_type: &str,
+        doc: DocumentObject,
+    ) -> Result<(), DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        self.check_right(doc_type, Right::Insert)?;
+        let Some(docs) = self.documents.get_mut(doc_type) else {
+            return Err(DbError::ObjectNotFound(doc_type.to_string()));
+        };
+        let number = doc.number.clone();
+        docs.push(doc);
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            doc_type,
+            &number,
+            "",
+        );
+        Ok(())
+    }
+
+    pub fn documents(&self, doc_type: &str) -> &[DocumentObject] {
+        self.documents.get(doc_type).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn document(&self, doc_type: &str, number: &str) -> Option<&DocumentObject> {
+        self.documents.get(doc_type)?.iter().find(|d| d.number == number)
+    }
+
+    pub fn document_mut(&mut self, doc_type: &str, number: &str) -> Option<&mut DocumentObject> {
+        self.documents.get_mut(doc_type)?.iter_mut().find(|d| d.number == number)
+    }
+
+    pub fn add_posting_rule(&mut self, rule: PostingRule) {
+        self.posting_rules.push(rule);
+    }
+
+    /// Post a saved document: mark it posted and write register movements
+    /// according to the configured posting rules.
+    ///
+    /// When an object module is attached, `ОбработкаПроведения(Отказ)` /
+    /// `Posting(Cancel)` runs before the document is marked posted and before
+    /// the movements are generated; changes it makes to `ЭтотОбъект` are
+    /// saved and the posting rules see the modified tabular sections. If it
+    /// sets `Отказ = Истина`, [`DbError::PostingCancelled`] is returned, the
+    /// document stays unposted, no movements are written and the database is
+    /// left unchanged.
+    pub fn post_document(&mut self, doc_type: &str, number: &str) -> Result<(), DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        self.check_right(doc_type, Right::Post)?;
+        let mut doc = match self.document(doc_type, number) {
+            Some(d) => d.clone(),
+            None => return Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
+        };
+        if !doc.written {
+            return Err(DbError::NotPosted(format!("{}.{}", doc_type, number)));
+        }
+        let snapshot = if self.module_attached(doc_type) {
+            Some(self.clone())
+        } else {
+            None
+        };
+        match self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::Posting) {
+            Ok(Some(outcome)) => {
+                if outcome.cancel {
+                    self.restore_snapshot(&snapshot);
+                    return Err(DbError::PostingCancelled(format!(
+                        "{}.{}",
+                        doc_type, number
+                    )));
+                }
+                let mut modified = outcome.document;
+                // Номер identifies the registrar during posting: renumbering
+                // in ОбработкаПроведения is ignored (modeled).
+                modified.number = doc.number.clone();
+                // Проведен is managed by the posting itself, not by the handler.
+                modified.posted = doc.posted;
+                doc = modified;
+                if let Some(stored) = self.document_mut(doc_type, number) {
+                    *stored = doc.clone();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.restore_snapshot(&snapshot);
+                return Err(e);
+            }
+        }
+        let registrar = Ref::new(doc_type, number);
+        // Clear previous movements of this registrar (re-posting is idempotent).
+        for movements in self.registers.values_mut() {
+            movements.retain(|m| m.registrar != registrar);
+        }
+        for rule in self.posting_rules.clone() {
+            if rule.document != doc_type {
+                continue;
+            }
+            let Some(register_meta) = self.config.object(&rule.register) else {
+                continue;
+            };
+            let rows = doc.tabular_rows(&rule.tabular_section);
+            let target = self.registers.entry(rule.register.clone()).or_default();
+            for row in rows {
+                let mut dims = BTreeMap::new();
+                for (reg_attr, doc_attr) in &rule.dim_map {
+                    let v = row.get(doc_attr).cloned().unwrap_or(Value::Undefined);
+                    dims.insert(reg_attr.clone(), v);
+                }
+                let mut resources = BTreeMap::new();
+                for (reg_attr, doc_attr) in &rule.resource_map {
+                    let v = row.get(doc_attr).and_then(|v| v.as_number()).unwrap_or(0.0);
+                    resources.insert(reg_attr.clone(), v);
+                }
+                // Only register attributes defined in metadata are kept.
+                dims.retain(|k, _| register_meta.attribute(k).is_some());
+                resources.retain(|k, _| register_meta.attribute(k).is_some());
+                target.push(Movement {
+                    registrar: registrar.clone(),
+                    dims,
+                    resources,
+                });
+            }
+        }
+        if let Some(d) = self.document_mut(doc_type, number) {
+            d.posted = true;
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.Проведение",
+            doc_type,
+            number,
+            "",
+        );
+        Ok(())
+    }
+
+    /// Unpost: mark unposted and remove its register movements.
+    pub fn unpost_document(&mut self, doc_type: &str, number: &str) -> Result<(), DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        self.check_right(doc_type, Right::Post)?;
+        let registrar = Ref::new(doc_type, number);
+        for movements in self.registers.values_mut() {
+            movements.retain(|m| m.registrar != registrar);
+        }
+        match self.document_mut(doc_type, number) {
+            Some(d) => {
+                d.posted = false;
+            }
+            None => return Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.ОтменаПроведения",
+            doc_type,
+            number,
+            "",
+        );
+        Ok(())
+    }
+
+    // ---- Registers --------------------------------------------------------
+
+    pub fn register_movements(&self, register: &str) -> &[Movement] {
+        self.registers.get(register).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    // ---- Information registers -------------------------------------------
+
+    /// Records of an information register (empty when none were written).
+    pub fn information_records(&self, register: &str) -> &[InformationRecord] {
+        self.information_registers
+            .get(register)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Write an information register record. For periodic registers the
+    /// period is part of the key; a record with the same period and dimension
+    /// values replaces the existing one. Non-periodic registers ignore the
+    /// supplied period and key records by dimensions. Returns
+    /// [`DbError::ObjectNotFound`] / [`DbError::NotARegister`] when the object
+    /// is missing or is not an information register.
+    pub fn write_information_record(
+        &mut self,
+        register: &str,
+        mut record: InformationRecord,
+    ) -> Result<(), DbError> {
+        let meta = match self.config.object(register) {
+            Some(m) => m.clone(),
+            None => return Err(DbError::ObjectNotFound(register.into())),
+        };
+        if meta.kind != ObjectKind::InformationRegister {
+            return Err(DbError::NotARegister(register.into()));
+        }
+        if !meta.periodic {
+            record.period = None;
+        }
+        let exists = self
+            .information_registers
+            .get(register)
+            .map(|list| {
+                list.iter()
+                    .any(|r| r.period == record.period && r.dims == record.dims)
+            })
+            .unwrap_or(false);
+        self.check_right(
+            register,
+            if exists {
+                Right::Update
+            } else {
+                Right::Insert
+            },
+        )?;
+        let data = record.period.clone().unwrap_or_default();
+        let list = self
+            .information_registers
+            .entry(register.to_string())
+            .or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.period == record.period && r.dims == record.dims)
+        {
+            *existing = record;
+        } else {
+            list.push(record);
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            register,
+            &data,
+            "Информационный регистр",
+        );
+        Ok(())
+    }
+
+    /// Balance of an accumulation register grouped by its dimension values.
+    /// Returns rows keyed by "dim1|dim2|..." in metadata attribute order, with
+    /// the summed resources in the same order as the metadata attributes.
+    pub fn register_balance(&self, register: &str) -> Result<Vec<(Vec<Value>, f64)>, DbError> {
+        let meta = match self.config.object(register) {
+            Some(m) => m,
+            None => return Err(DbError::ObjectNotFound(register.into())),
+        };
+        let dims: Vec<String> = meta
+            .attributes
+            .iter()
+            .filter(|a| !matches!(a.ty, TypeDef::Number { .. }))
+            .map(|a| a.name.clone())
+            .collect();
+        let resources: Vec<String> = meta
+            .attributes
+            .iter()
+            .filter(|a| matches!(a.ty, TypeDef::Number { .. }))
+            .map(|a| a.name.clone())
+            .collect();
+        let mut acc: BTreeMap<Vec<String>, (Vec<Value>, Vec<f64>)> = BTreeMap::new();
+        for m in self.register_movements(register) {
+            let key: Vec<String> = dims
+                .iter()
+                .map(|d| m.dims.get(d).map(|v| v.to_1c_string()).unwrap_or_default())
+                .collect();
+            let values: Vec<Value> = dims
+                .iter()
+                .map(|d| m.dims.get(d).cloned().unwrap_or(Value::Undefined))
+                .collect();
+            let entry = acc.entry(key).or_insert_with(|| (values, vec![0.0; resources.len()]));
+            for (i, r) in resources.iter().enumerate() {
+                *entry.1.get_mut(i).unwrap() += m.resources.get(r).copied().unwrap_or(0.0);
+            }
+        }
+        Ok(acc
+            .into_values()
+            .map(|(vals, sums)| (vals, sums.into_iter().sum()))
+            .collect())
+    }
+
+    // ---- Raw `.dt` tables -------------------------------------------------
+
+    /// Raw tables loaded from a `.dt` dump (empty until one is loaded or
+    /// attached).
+    pub fn raw_tables(&self) -> &RawTableStore {
+        &self.raw_tables
+    }
+
+    /// Mutable access to the raw tables; clones the shared store first when
+    /// other `Db` clones still reference it (copy-on-write).
+    pub fn raw_tables_mut(&mut self) -> &mut RawTableStore {
+        Arc::make_mut(&mut self.raw_tables)
+    }
+
+    /// Attach a raw table store (replaces any previous one).
+    pub fn set_raw_tables(&mut self, tables: RawTableStore) {
+        self.raw_tables = Arc::new(tables);
+    }
+
+    /// One raw table by full name (`Reference53`, `Document56_VT57`) or by the
+    /// short schema name of a sub-table (`VT57`).
+    pub fn raw_table(&self, name: &str) -> Option<&RawTable> {
+        self.raw_tables.table(name)
+    }
+
+    /// Metadata object -> raw table/field mapping by object name
+    /// (case-insensitive; filled from `.dt` params by the loaders).
+    pub fn object_table(&self, name: &str) -> Option<&crate::meta::ObjectTableMapping> {
+        self.config.object_table(name)
+    }
+
+    /// Raw table backing a metadata object (through its
+    /// [`ObjectTableMapping`](crate::meta::ObjectTableMapping)).
+    pub fn raw_table_for_object(&self, name: &str) -> Option<&RawTable> {
+        let mapping = self.config.object_table(name)?;
+        self.raw_table(&mapping.table)
+    }
+
+    // ---- Transactions -----------------------------------------------------
+
+    /// Run `f` against a snapshot of the database; commit by replacing `self`,
+    /// roll back by dropping the snapshot on error.
+    pub fn transaction<R, E>(
+        &mut self,
+        f: impl FnOnce(&mut Db) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<DbError>,
+    {
+        let mut working = self.clone();
+        match f(&mut working) {
+            Ok(r) => {
+                *self = working;
+                Ok(r)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::demo::demo_configuration;
+
+    fn demo_db() -> Db {
+        let mut db = Db::new(demo_configuration());
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db
+    }
+
+    #[test]
+    fn catalog_auto_code() {
+        let mut db = Db::new(demo_configuration());
+        let r1 = db.create_catalog_item("Номенклатура", "", "Демо-товар").unwrap();
+        assert_eq!(r1.key, "000000001");
+        let r2 = db.create_catalog_item("Номенклатура", "", "ДТест-товар").unwrap();
+        assert_eq!(r2.key, "000000002");
+        assert_eq!(db.catalog_items("Номенклатура").len(), 2);
+        assert_eq!(db.catalog_item("Номенклатура", "000000001").unwrap().description, "Демо-товар");
+    }
+
+    #[test]
+    fn document_numbering_posting_and_balances() {
+        let mut db = demo_db();
+        let nom = db.create_catalog_item("Номенклатура", "", "Демо-товар").unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.date = "15.12.2026 13:19:13".into();
+        let mut row = TabularRow::new();
+        row.insert("Номенклатура".into(), Value::Ref(nom.clone()));
+        row.insert("Цена".into(), Value::Number(100.0));
+        row.insert("Количество".into(), Value::Number(2.0));
+        doc.tabular_rows_mut("Товары").push(row);
+        let number = db.save_document("Заказы", doc).unwrap();
+        assert_eq!(number, "00000001");
+        assert_eq!(db.documents("Заказы").len(), 1);
+
+        db.post_document("Заказы", &number).unwrap();
+        assert!(db.document("Заказы", &number).unwrap().posted);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+        let bal = db.register_balance("ОстаткиТоваров").unwrap();
+        assert_eq!(bal.len(), 1);
+        assert_eq!(bal[0].1, 2.0);
+        assert_eq!(bal[0].0[0].to_1c_string(), "000000001");
+
+        // Re-posting must not duplicate movements.
+        db.post_document("Заказы", &number).unwrap();
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+
+        db.unpost_document("Заказы", &number).unwrap();
+        assert!(!db.document("Заказы", &number).unwrap().posted);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 0);
+    }
+
+    #[test]
+    fn transaction_rolls_back_on_error() {
+        let mut db = Db::new(demo_configuration());
+        let res: Result<(), DbError> = db.transaction(|tx| {
+            tx.create_catalog_item("Номенклатура", "", "A")?;
+            Err(DbError::Transaction("boom".into()))
+        });
+        assert!(res.is_err());
+        assert_eq!(db.catalog_items("Номенклатура").len(), 0);
+
+        let res: Result<Ref, DbError> = db.transaction(|tx| tx.create_catalog_item("Номенклатура", "", "B"));
+        assert!(res.is_ok());
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+    }
+
+    fn add_demo_information_register(db: &mut Db) {
+        if db.config.object("КурсыВалют").is_none() {
+            db.config
+                .objects
+                .push(crate::meta::demo::demo_information_register());
+            db.information_registers
+                .insert("КурсыВалют".into(), Vec::new());
+        }
+    }
+
+    fn db_with_users() -> Db {
+        use crate::meta::rights::{Role, User};
+        let mut db = demo_db();
+        add_demo_information_register(&mut db);
+        let mut manager = RightsManager::new();
+
+        let mut reader = Role::new("Читатель");
+        reader.grant_object("Номенклатура", Right::Read);
+        reader.grant_object("Заказы", Right::Read);
+        reader.grant_object("КурсыВалют", Right::Read);
+        manager.add_role(reader).unwrap();
+
+        let mut clerk = Role::new("Клерк");
+        clerk.grant_object("Номенклатура", Right::Read);
+        clerk.grant_object("Номенклатура", Right::Insert);
+        clerk.grant_object("Заказы", Right::Read);
+        clerk.grant_object("Заказы", Right::Insert);
+        clerk.grant_object("Заказы", Right::Update);
+        clerk.grant_object("Заказы", Right::Post);
+        clerk.grant_object("КурсыВалют", Right::Read);
+        clerk.grant_object("КурсыВалют", Right::Insert);
+        manager.add_role(clerk).unwrap();
+
+        let mut admin = Role::new("Администратор");
+        admin.grant(Right::Administration);
+        manager.add_role(admin).unwrap();
+
+        manager
+            .add_user(User::new("Читатель").with_role("Читатель"))
+            .unwrap();
+        manager
+            .add_user(User::new("Клерк").with_role("Клерк"))
+            .unwrap();
+        manager
+            .add_user(User::new("Уволенный").with_role("Клерк").disabled())
+            .unwrap();
+        manager
+            .add_user(User::new("Админ").with_role("Администратор"))
+            .unwrap();
+        db.rights = manager;
+        db
+    }
+
+    fn info_record(period: &str) -> InformationRecord {
+        let mut dims = BTreeMap::new();
+        dims.insert("Валюта".into(), Value::String("USD".into()));
+        let mut resources = BTreeMap::new();
+        resources.insert("Курс".into(), Value::Number(75.0));
+        InformationRecord {
+            period: Some(period.into()),
+            dims,
+            resources,
+        }
+    }
+
+    #[test]
+    fn without_users_all_operations_are_allowed() {
+        use crate::meta::rights::User;
+        let mut db = demo_db();
+        add_demo_information_register(&mut db);
+        assert!(!db.rights().has_users());
+        assert_eq!(db.current_user(), None);
+        assert!(db.has_right("Номенклатура", Right::Delete));
+        assert!(db.check_right("Что угодно", Right::Administration).is_ok());
+
+        // Legacy login accepts any non-empty name.
+        assert_eq!(db.authenticate("  Гость  ").unwrap(), "Гость");
+        assert_eq!(db.current_user(), Some("Гость"));
+        assert_eq!(db.authenticate("").unwrap_err(), DbError::AuthenticationFailed("empty user name".into()));
+        db.logout();
+        assert_eq!(db.current_user(), None);
+        // Operations still work without a session user.
+        let reference = db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        assert_eq!(reference.key, "000000001");
+        db.delete_catalog_item("Номенклатура", "000000001").unwrap();
+        let number = db.save_document("Заказы", db.new_document("Заказы").unwrap()).unwrap();
+        db.post_document("Заказы", &number).unwrap();
+        db.unpost_document("Заказы", &number).unwrap();
+        db.write_information_record("КурсыВалют", info_record("20260101")).unwrap();
+        let mut record = info_record("20260101");
+        record.resources.insert("Курс".into(), Value::Number(80.0));
+        db.write_information_record("КурсыВалют", record).unwrap();
+        assert!(db.rights().authenticate("Гость").is_none());
+        let mut manager = RightsManager::new();
+        manager.add_user(User::new("X")).unwrap();
+        db.rights = manager;
+        assert!(db.authenticate("X").is_ok());
+    }
+
+    #[test]
+    fn authentication_rejects_unknown_and_disabled_users() {
+        let mut db = db_with_users();
+        assert!(db.rights().has_users());
+        assert!(matches!(
+            db.authenticate("Нет такого"),
+            Err(DbError::AuthenticationFailed(_))
+        ));
+        assert!(matches!(
+            db.authenticate("уволенный"),
+            Err(DbError::AuthenticationFailed(_))
+        ));
+        assert!(matches!(
+            db.authenticate("   "),
+            Err(DbError::AuthenticationFailed(_))
+        ));
+        assert_eq!(db.current_user(), None);
+
+        // Case-insensitive login stores the canonical user name.
+        assert_eq!(db.authenticate("клерк").unwrap(), "Клерк");
+        assert_eq!(db.current_user(), Some("Клерк"));
+        db.logout();
+        assert_eq!(db.current_user(), None);
+
+        // A failed login does not change the current user.
+        db.authenticate("Админ").unwrap();
+        assert!(db.authenticate("уволенный").is_err());
+        assert_eq!(db.current_user(), Some("Админ"));
+    }
+
+    #[test]
+    fn checks_rights_on_db_operations() {
+        let mut db = db_with_users();
+
+        // Without login every operation is denied before any mutation.
+        assert_eq!(
+            db.create_catalog_item("Номенклатура", "", "Товар").unwrap_err(),
+            DbError::PermissionDenied {
+                user: "<anonymous>".into(),
+                object: "Номенклатура".into(),
+                right: "Insert".into()
+            }
+        );
+        assert!(db.catalog_items("Номенклатура").is_empty());
+        let banner = db
+            .check_right("Номенклатура", Right::Read)
+            .unwrap_err()
+            .to_string();
+        assert!(banner.contains("<anonymous>"), "{}", banner);
+        assert!(banner.contains("Read"), "{}", banner);
+
+        // Reader: read-only role.
+        db.authenticate("Читатель").unwrap();
+        assert!(db.has_right("Номенклатура", Right::Read));
+        assert!(!db.has_right("Номенклатура", Right::Insert));
+        let err = db.create_catalog_item("Номенклатура", "", "Товар").unwrap_err();
+        assert_eq!(
+            err,
+            DbError::PermissionDenied {
+                user: "Читатель".into(),
+                object: "Номенклатура".into(),
+                right: "Insert".into()
+            }
+        );
+        assert!(err.to_string().contains("has no right Insert"), "{}", err);
+        assert!(matches!(
+            db.save_document("Заказы", db.new_document("Заказы").unwrap()),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Insert"
+        ));
+        assert!(matches!(
+            db.write_information_record("КурсыВалют", info_record("20260101")),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Insert"
+        ));
+        // Failed inserts did not consume auto-number counters.
+        assert_eq!(db.catalog_items("Номенклатура").len(), 0);
+        assert_eq!(db.documents("Заказы").len(), 0);
+        assert!(db.information_records("КурсыВалют").is_empty());
+
+        // Admin seeds one item, one document and one information record.
+        db.logout();
+        db.authenticate("Админ").unwrap();
+        let reference = db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        assert_eq!(reference.key, "000000001");
+        let number = db
+            .save_document("Заказы", db.new_document("Заказы").unwrap())
+            .unwrap();
+        assert_eq!(number, "00000001");
+        db.write_information_record("КурсыВалют", info_record("20260101")).unwrap();
+
+        // Reader cannot update/delete/post existing data.
+        db.logout();
+        db.authenticate("Читатель").unwrap();
+        assert!(matches!(
+            db.delete_catalog_item("Номенклатура", "000000001"),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Delete"
+        ));
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.number = number.clone();
+        assert!(matches!(
+            db.save_document("Заказы", doc),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Update"
+        ));
+        assert!(matches!(
+            db.post_document("Заказы", &number),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Post"
+        ));
+        assert!(matches!(
+            db.unpost_document("Заказы", &number),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Post"
+        ));
+        assert!(matches!(
+            db.write_information_record("КурсыВалют", info_record("20260101")),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Update"
+        ));
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+        assert!(!db.document("Заказы", &number).unwrap().posted);
+        assert!(db.document("Заказы", &number).is_some());
+
+        // Clerk: Insert on catalog, Insert/Update/Post on documents, Insert on
+        // information register, but no Update on catalog, no Delete, no Update
+        // on information register.
+        db.logout();
+        db.authenticate("клерк").unwrap();
+        assert_eq!(db.current_user(), Some("Клерк"));
+        let item = db.create_catalog_item("Номенклатура", "", "Второй").unwrap();
+        assert_eq!(item.key, "000000002");
+        assert!(!db.has_right("Номенклатура", Right::Update));
+        assert!(!db.has_right("Номенклатура", Right::Delete));
+        assert!(matches!(
+            db.delete_catalog_item("Номенклатура", "000000002"),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Delete"
+        ));
+        let mut doc = db.new_document("Заказы").unwrap();
+        let new_number = db.save_document("Заказы", doc.clone()).unwrap();
+        doc.number = new_number.clone();
+        // Updating an existing document needs Update (clerk has it).
+        db.save_document("Заказы", doc).unwrap();
+        db.post_document("Заказы", &new_number).unwrap();
+        assert!(db.document("Заказы", &new_number).unwrap().posted);
+        db.unpost_document("Заказы", &new_number).unwrap();
+        assert!(!db.document("Заказы", &new_number).unwrap().posted);
+
+        // Clerk may insert a new information record ...
+        let mut fresh = info_record("20260102");
+        fresh.resources.insert("Курс".into(), Value::Number(76.0));
+        db.write_information_record("КурсыВалют", fresh).unwrap();
+        // ... but updating an existing one requires Update.
+        assert!(matches!(
+            db.write_information_record("КурсыВалют", info_record("20260101")),
+            Err(DbError::PermissionDenied { right, .. }) if right == "Update"
+        ));
+
+        // Admin can do everything.
+        db.logout();
+        db.authenticate("Админ").unwrap();
+        assert!(db.has_right("Номенклатура", Right::Delete));
+        assert!(db.has_right("КурсыВалют", Right::Update));
+        db.delete_catalog_item("Номенклатура", "000000002").unwrap();
+        assert!(db.catalog_item("Номенклатура", "000000002").is_none());
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.number = new_number.clone();
+        db.save_document("Заказы", doc).unwrap();
+        db.post_document("Заказы", &new_number).unwrap();
+        db.unpost_document("Заказы", &new_number).unwrap();
+        db.write_information_record("КурсыВалют", info_record("20260101")).unwrap();
+    }
+
+    #[test]
+    fn rights_survive_transaction_rollback_and_commit() {
+        let mut db = db_with_users();
+        db.authenticate("Админ").unwrap();
+        let before = db.rights.clone();
+        let res: Result<(), DbError> = db.transaction(|tx| {
+            tx.create_catalog_item("Номенклатура", "", "A")?;
+            Err(DbError::Transaction("boom".into()))
+        });
+        assert!(res.is_err());
+        assert_eq!(db.rights, before);
+        assert_eq!(db.current_user(), Some("Админ"));
+        db.transaction(|tx| -> Result<(), DbError> {
+            tx.create_catalog_item("Номенклатура", "", "B")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+    }
+
+    fn sample_raw_store() -> RawTableStore {
+        use crate::core::raw_store::{RawTable, RawValue};
+        let mut store = RawTableStore::new();
+        store.insert(RawTable {
+            name: "Reference53".into(),
+            schema_name: "Reference53".into(),
+            kind: "N".into(),
+            owner: String::new(),
+            fields: vec!["ID".into(), "Code".into()],
+            field_types: vec![
+                vec!["R->Reference53".into()],
+                vec!["S".into()],
+            ],
+            rows: vec![vec![
+                RawValue::Guid([1; 16]),
+                RawValue::String("001".into()),
+            ]],
+            prefixes: Vec::new(),
+        });
+        store
+    }
+
+    #[test]
+    fn raw_tables_are_shared_by_clone_and_survive_transactions() {
+        let mut db = demo_db();
+        assert!(db.raw_tables().is_empty());
+        assert!(db.raw_table("Reference53").is_none());
+        db.set_raw_tables(sample_raw_store());
+        assert_eq!(db.raw_tables().len(), 1);
+        assert_eq!(db.raw_table("Reference53").unwrap().row_count(), 1);
+
+        // Cloning Db (transaction/module snapshots) shares the store.
+        let clone = db.clone();
+        assert!(Arc::ptr_eq(&db.raw_tables, &clone.raw_tables));
+
+        // Successful transaction keeps the raw tables.
+        db.transaction(|tx| -> Result<(), DbError> {
+            tx.create_catalog_item("Номенклатура", "", "A")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.raw_table("Reference53").unwrap().row_count(), 1);
+
+        // Rolled-back transaction keeps the raw tables even if it mutated
+        // them (copy-on-write) and restores the original store.
+        let res: Result<(), DbError> = db.transaction(|tx| {
+            tx.raw_tables_mut().clear();
+            assert!(tx.raw_tables().is_empty());
+            Err(DbError::Transaction("rollback".into()))
+        });
+        assert!(res.is_err());
+        assert_eq!(db.raw_table("Reference53").unwrap().row_count(), 1);
+
+        // Committed mutation through raw_tables_mut copies on write: the old
+        // clone still sees the original table.
+        let before = db.clone();
+        assert!(Arc::ptr_eq(&db.raw_tables, &before.raw_tables));
+        db.transaction(|tx| -> Result<(), DbError> {
+            tx.raw_tables_mut().insert(RawTable {
+                name: "AccumRg1".into(),
+                schema_name: "AccumRg1".into(),
+                kind: "N".into(),
+                owner: String::new(),
+                fields: vec!["ID".into()],
+                field_types: vec![vec!["R->AccumRg1".into()]],
+                rows: vec![vec![crate::core::raw_store::RawValue::Guid([2; 16])]],
+                prefixes: Vec::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.raw_tables().len(), 2);
+        assert_eq!(before.raw_tables().len(), 1);
+        assert_eq!(before.raw_table("Reference53").unwrap().row_count(), 1);
+        assert!(before.raw_table("AccumRg1").is_none());
+    }
+}

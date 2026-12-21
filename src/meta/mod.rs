@@ -1,0 +1,458 @@
+//! Configuration metadata model.
+//!
+//! This is the logical schema of an infobase configuration: metadata objects
+//! (catalogs, documents, registers, reports...), their attributes, tabular
+//! sections, forms and modules. `core`, `forms` and `lang` operate on this model;
+//! eventually it will be produced by parsing the configuration stored in
+//! `CONFIG` of a `1Cv8.1CD` (or a `.cf` file). Until then `demo_configuration()`
+//! provides the modeled schema of the demo infobase.
+
+pub mod config_edit;
+pub mod config_headers;
+pub mod demo;
+pub mod form_layout;
+pub mod loader;
+pub mod v8text;
+pub mod forms;
+pub mod rights;
+pub mod extension;
+pub mod external;
+
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectKind {
+    Catalog,
+    Document,
+    DocumentJournal,
+    BusinessProcess,
+    Task,
+    Enumeration,
+    AccumulationRegister,
+    InformationRegister,
+    Report,
+    DataProcessor,
+    Constant,
+    ChartOfAccounts,
+    ChartOfCharacteristicTypes,
+    ChartOfCalculationTypes,
+    AccountingRegister,
+    CalculationRegister,
+    ExchangePlan,
+    FilterCriterion,
+    Sequence,
+    ExternalDataSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeDef {
+    String { length: u32 },
+    Number { length: u32, precision: u32 },
+    Date,
+    Boolean,
+    Ref { object: String },
+    Any,
+}
+
+impl TypeDef {
+    pub fn default_value(&self) -> crate::core::Value {
+        use crate::core::Value;
+        match self {
+            TypeDef::String { .. } => Value::String(String::new()),
+            TypeDef::Number { .. } => Value::Number(0.0),
+            TypeDef::Date => Value::Date(String::new()),
+            TypeDef::Boolean => Value::Bool(false),
+            TypeDef::Ref { .. } => Value::Undefined,
+            TypeDef::Any => Value::Undefined,
+        }
+    }
+}
+
+/// Role of a register attribute. `Attribute` means "not specified" and
+/// registers with only such attributes are classified by type (non-numeric
+/// = dimension, numeric = resource) as a modeled fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeRole {
+    Attribute,
+    Dimension,
+    Resource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attribute {
+    pub name: String,
+    pub synonym: String,
+    pub ty: TypeDef,
+    pub required: bool,
+    pub role: AttributeRole,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabularSection {
+    pub name: String,
+    pub synonym: String,
+    pub attributes: Vec<Attribute>,
+}
+
+impl TabularSection {
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    List,
+    Item,
+    Choice,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormMeta {
+    pub name: String,
+    pub kind: FormKind,
+    /// Form module source (BSL) when present, empty otherwise.
+    pub module: String,
+    /// Parsed layout (elements, event bindings, module) when available.
+    pub layout: Option<crate::meta::form_layout::FormLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetadataObject {
+    pub name: String,
+    pub synonym: String,
+    pub kind: ObjectKind,
+    pub attributes: Vec<Attribute>,
+    pub tabular_sections: Vec<TabularSection>,
+    pub forms: Vec<FormMeta>,
+    /// Source text of the object module (1C built-in language). Empty if none.
+    pub module: String,
+    /// Documents only: posting is allowed.
+    pub posting: bool,
+    /// Document numbering: length of the numeric part.
+    pub number_length: u32,
+    pub number_auto: bool,
+    /// Information registers only: the register is periodic and exposes the
+    /// standard `Период` field.
+    pub periodic: bool,
+}
+
+impl MetadataObject {
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+    pub fn tabular_section(&self, name: &str) -> Option<&TabularSection> {
+        self.tabular_sections.iter().find(|t| t.name == name)
+    }
+    pub fn form(&self, kind: FormKind) -> Option<&FormMeta> {
+        self.forms.iter().find(|f| f.kind == kind)
+    }
+}
+
+/// Reference to another metadata object found inside a subsystem or a
+/// command interface (`{"#",type_guid,{1,guid}}`). `kind_code` is the raw
+/// metadata class code decoded from the referenced object's file (0 when the
+/// target is not a metadata file, e.g. a platform/interface identifier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataRef {
+    pub guid: String,
+    pub kind_code: i64,
+    pub name: String,
+    pub synonym: String,
+}
+
+/// A command embedded in an object's metadata (e.g. the catalog command
+/// «КомандаОткрытияФормыСчетов» decoded from the object's CONFIG file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaCommand {
+    pub name: String,
+    pub synonym: String,
+}
+
+/// A template (макет) referenced by an object, resolved from its own metadata
+/// file (e.g. «ПФ_MXL_ПлатежноеТребование»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaTemplate {
+    pub name: String,
+    pub synonym: String,
+}
+
+/// A field listed on the object editor's «Поле ввода» page (input-by-string
+/// fields such as standard «Наименование»/«Код» or an attribute).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputFieldDef {
+    pub name: String,
+    pub synonym: String,
+}
+
+/// Rights granted to one role on an object (decoded from the role's CONFIG
+/// `<role_guid>.0` file; `granted_rights` are right GUIDs with value 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRights {
+    pub role_guid: String,
+    pub role_name: String,
+    pub granted_rights: Vec<String>,
+}
+
+/// Object-specific metadata decoded from CONFIG beyond the core
+/// [`MetadataObject`] snapshot: commands, templates, functional options,
+/// catalog owners/hierarchy/input fields, based-on links, document movements,
+/// registrars, document journals and exchange plans.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectExtras {
+    pub commands: Vec<MetaCommand>,
+    pub templates: Vec<MetaTemplate>,
+    pub functional_options: Vec<MetadataRef>,
+    /// Catalog «Владельцы»: owner catalogs decoded from the object file.
+    pub owners: Vec<MetadataRef>,
+    /// «Ввод на основании»: objects that can be created on the basis of this
+    /// one (catalog header field 32, document header field 22).
+    pub based_on: Vec<MetadataRef>,
+    /// «Поле ввода»: input-by-string fields (catalog field 42, document 29).
+    pub input_fields: Vec<InputFieldDef>,
+    /// Catalog «Иерархия»: `Some(true/false)` for real catalogs decoded from
+    /// the object file; `None` when unknown (demo/modeled objects).
+    pub hierarchical: Option<bool>,
+    /// Document «Движения»: registers the document can write to (field 24).
+    pub registers: Vec<MetadataRef>,
+    /// Accumulation register «Регистраторы»: documents whose movement list
+    /// includes this register (reverse index of `registers`).
+    pub registrars: Vec<MetadataRef>,
+    /// Document «Журналы»: document journals whose content includes it.
+    pub journals: Vec<MetadataRef>,
+    /// «Обмен данными»: exchange plans whose content includes the object.
+    pub exchange_plans: Vec<MetadataRef>,
+    /// Document «Последовательности»: sequences whose content includes it.
+    pub sequences: Vec<MetadataRef>,
+    /// «Права»: roles with granted rights on the object.
+    pub rights: Vec<RoleRights>,
+    /// BSL source of the object manager module (Модуль менеджера / для
+    /// констант — модуль менеджера значения), decoded from the CONFIG
+    /// resource (`<guid>.2`/`<guid>.3` depending on the object kind, `.0`
+    /// for enumerations/constants). Empty when absent.
+    pub manager_module: String,
+    /// BSL source of the record set module (Модуль набора записей) for
+    /// registers, decoded from the `<guid>.1` CONFIG resource. Empty when
+    /// absent or not applicable.
+    pub record_set_module: String,
+}
+
+/// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subsystem {
+    pub guid: String,
+    pub name: String,
+    pub synonym: String,
+    /// Parent subsystem name (`None` for a top-level subsystem).
+    pub parent: Option<String>,
+    /// Direct child subsystem names in metadata order.
+    pub children: Vec<String>,
+    /// GUIDs of the direct child subsystems in the same order as `children`.
+    /// Names may repeat across the configuration, so traversing the subsystem
+    /// tree must follow these GUIDs.
+    pub child_guids: Vec<String>,
+    /// Subsystem content resolved to metadata names (form layouts and object
+    /// references stay in metadata order; unresolvable platform references are
+    /// dropped).
+    pub content: Vec<MetadataRef>,
+    /// Included in the configuration's section panel (decoded from the root
+    /// configuration `.a` interface resource when available).
+    pub in_panel: bool,
+    /// Position in the section panel order (`usize::MAX` when hidden).
+    pub panel_order: usize,
+}
+
+/// Common module (общий модуль, CONFIG metadata class 12): metadata
+/// (name/synonym), its BSL source from the `<guid>.0` CONFIG resource and the
+/// context flags decoded from the metadata header.
+///
+/// The header stores eight trailing fields after the named descriptor. The
+/// interpreted mapping (documented as modeled where the format is not
+/// officially specified) is:
+/// * `[1]` — server, `[7]` — server call (`ВызовСервера`),
+/// * `[2]` — external connection,
+/// * `[3]` — privileged,
+/// * `[4]` — global,
+/// * `[5]` — client (managed application),
+/// * `[0]` — client ordinary application/full client support (kept out of
+///   the basic flags because its exact meaning is not confirmed),
+/// * `[6]` — return values reuse mode: `0` none, `1` during the call,
+///   `2` during the session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommonModule {
+    pub name: String,
+    pub synonym: String,
+    /// BSL source of the module (empty when the CONFIG resource was not
+    /// found or could not be decoded).
+    pub module: String,
+    /// Module is available in server context (`Сервер`).
+    pub server: bool,
+    /// Module can be called from the client via server call (`ВызовСервера`).
+    pub server_call: bool,
+    /// Module is available in external connection context (`ВнешнееСоединение`).
+    pub external_connection: bool,
+    /// Module executes with privileged mode (`Привилегированный`).
+    pub privileged: bool,
+    /// Module is available in the global context (`Глобальный`).
+    pub global: bool,
+    /// Module contains client routines (`Клиент`).
+    pub client: bool,
+    /// Return values reuse mode: `0` — off, `1` — during the call,
+    /// `2` — during the session.
+    pub return_values_reuse: u8,
+}
+
+/// One tabular section mapped to its raw sub-table (`Document56_VT57`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabularTableMapping {
+    /// Tabular section name from metadata (e.g. `Товары`).
+    pub section: String,
+    /// Raw table name in `RawTableStore` (`Document56_VT57`).
+    pub table: String,
+    /// Row-number field (`LineNo57`).
+    pub line_no_field: Option<String>,
+    /// Field referencing the owner (`ID` when the sub-table stores it).
+    pub parent_field: Option<String>,
+    /// Tabular section attribute name -> raw field (`Fld59`).
+    pub fields: BTreeMap<String, String>,
+}
+
+/// Metadata object -> raw data table/field mapping (from `.dt` params:
+/// `*.si` name mappings, `DBNames`, `DBSchema` and CONFIG attribute GUIDs).
+/// Filled by the `.dt` loaders (`load_dt_plans`, `load_configuration_from_dt`);
+/// empty for modeled/demo and `.cf` configurations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectTableMapping {
+    /// Metadata object name (e.g. `Хозрасчетный`).
+    pub object: String,
+    pub kind: ObjectKind,
+    /// Raw table in `RawTableStore` (e.g. `Reference53`, `AccRg30289`).
+    pub table: String,
+    /// Standard fields present in the schema.
+    pub id_field: Option<String>,
+    pub code_field: Option<String>,
+    pub description_field: Option<String>,
+    pub marked_field: Option<String>,
+    pub number_field: Option<String>,
+    pub date_field: Option<String>,
+    pub posted_field: Option<String>,
+    pub period_field: Option<String>,
+    pub recorder_field: Option<String>,
+    pub active_field: Option<String>,
+    /// Attribute/dimension/resource name -> raw field (`Fld123` or standard).
+    pub fields: BTreeMap<String, String>,
+    /// Tabular sections mapped to raw sub-tables.
+    pub tabular: Vec<TabularTableMapping>,
+    /// Change-log table (`ReferenceChngR...`, `InfoRgChngR...`) when present.
+    pub change_table: Option<String>,
+}
+
+impl ObjectTableMapping {
+    /// Mapping of a tabular section by name (case-insensitive).
+    pub fn tabular_section(&self, name: &str) -> Option<&TabularTableMapping> {
+        self.tabular
+            .iter()
+            .find(|t| t.section.eq_ignore_ascii_case(name))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Configuration {
+    pub name: String,
+    pub synonym: String,
+    pub version: String,
+    pub objects: Vec<MetadataObject>,
+    /// Metadata object -> raw table/field mappings loaded from a `.dt` dump's
+    /// params (`DBNames`, `*.si`, `DBSchema`). Empty for demo/modeled and
+    /// `.cf` configurations.
+    pub object_tables: Vec<ObjectTableMapping>,
+    /// Names of the top-level subsystems shown in the section panel, in panel
+    /// order. Empty for modeled/demo configurations without subsystem metadata.
+    pub subsystems: Vec<String>,
+    /// Full subsystem metadata decoded from the configuration.
+    pub subsystem_defs: Vec<Subsystem>,
+    /// Every CONFIG metadata descriptor indexed by GUID while loading
+    /// (objects, common modules, roles, forms, commands, pictures, ...).
+    /// Empty for modeled/demo configurations.
+    pub metadata_refs: Vec<MetadataRef>,
+    /// Object-specific metadata decoded from CONFIG (commands, templates,
+    /// functional options) keyed by object name. Empty for modeled/demo
+    /// configurations.
+    pub object_extras: HashMap<String, ObjectExtras>,
+    /// Common modules (class 12) with their BSL sources. Empty for
+    /// modeled/demo configurations.
+    pub common_modules: Vec<CommonModule>,
+}
+
+impl Configuration {
+    pub fn object(&self, name: &str) -> Option<&MetadataObject> {
+        self.objects.iter().find(|o| o.name == name)
+    }
+    /// Object -> raw table/field mapping by metadata object name
+    /// (case-insensitive, as in 1C). Object names are not unique across
+    /// kinds (e.g. a chart of calculation types and a calculation register
+    /// can share a name); use [`Self::object_table_of_kind`] when the kind is
+    /// known (e.g. from a 1C query prefix).
+    pub fn object_table(&self, name: &str) -> Option<&ObjectTableMapping> {
+        let want = name.to_lowercase();
+        self.object_tables
+            .iter()
+            .find(|m| m.object.to_lowercase() == want)
+    }
+    /// Object -> raw table/field mapping for an exact metadata object kind
+    /// and name (case-insensitive name).
+    pub fn object_table_of_kind(
+        &self,
+        name: &str,
+        kind: &ObjectKind,
+    ) -> Option<&ObjectTableMapping> {
+        let want = name.to_lowercase();
+        self.object_tables
+            .iter()
+            .find(|m| &m.kind == kind && m.object.to_lowercase() == want)
+    }
+    /// Finds a common module by name (case-insensitive, as in 1C).
+    pub fn common_module(&self, name: &str) -> Option<&CommonModule> {
+        let want = name.to_lowercase();
+        self.common_modules
+            .iter()
+            .find(|m| m.name.to_lowercase() == want)
+    }
+    /// Object extras by metadata object name (exact key, then case-insensitive
+    /// fallback).
+    pub fn object_extras_for(&self, name: &str) -> Option<&ObjectExtras> {
+        self.object_extras.get(name).or_else(|| {
+            let want = name.to_lowercase();
+            self.object_extras
+                .iter()
+                .find(|(k, _)| k.to_lowercase() == want)
+                .map(|(_, v)| v)
+        })
+    }
+    /// BSL source of the object's manager module (empty when absent).
+    pub fn manager_module(&self, name: &str) -> &str {
+        self.object_extras_for(name)
+            .map(|e| e.manager_module.as_str())
+            .unwrap_or("")
+    }
+    /// BSL source of the register's record set module (empty when absent).
+    pub fn record_set_module(&self, name: &str) -> &str {
+        self.object_extras_for(name)
+            .map(|e| e.record_set_module.as_str())
+            .unwrap_or("")
+    }
+    pub fn objects_of_kind<'a>(
+        &'a self,
+        kind: &'a ObjectKind,
+    ) -> impl Iterator<Item = &'a MetadataObject> + 'a {
+        self.objects.iter().filter(move |o| &o.kind == kind)
+    }
+    pub fn names_by_kind(&self, kind: ObjectKind) -> HashMap<String, usize> {
+        self.objects
+            .iter()
+            .filter(|o| o.kind == kind)
+            .enumerate()
+            .map(|(i, o)| (o.name.clone(), i))
+            .collect()
+    }
+}

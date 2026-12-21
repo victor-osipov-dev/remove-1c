@@ -1,0 +1,3953 @@
+//! Logical form runtime bound to `core::Db` (no pixels, no egui).
+//!
+//! `ItemForm` edits a single catalog item or document (with tabular sections)
+//! and `ListForm` displays/filters a catalog or document list. Dirty-close
+//! behaviour models the measured 1C prompt: Да (save), Нет (discard), Отмена.
+//!
+//! `ItemForm` also runs server form module events (`ПриСозданииНаСервере`,
+//! `ПриЧтенииНаСервере`, `ПередЗаписьюНаСервере`, `ПриЗаписиНаСервере`,
+//! `ПослеЗаписиНаСервере`, `ПриОткрытии`) and user command procedures
+//! (`Команда<Имя>`) through [`crate::lang::Interp`]. Initialization/read
+//! events run read-only; write events run inside a `core::Db` transaction so
+//! `Отказ` or a module error rolls back both the database and the form.
+
+use super::{default_forms, ElementKind, FormModel};
+use crate::core::{CatalogItem, Db, DbError, DocumentObject, Ref, TabularRow, Value};
+use crate::lang::{FormEvent, FormEventInput, FormEventOutcome, Interp};
+use crate::meta::rights::Right;
+use crate::meta::ObjectKind;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormError {
+    Db(DbError),
+    BadField(String),
+    BadTable(String),
+    BadRow(String),
+    NoRecord,
+    /// Form module handler failed (parse/runtime error).
+    Module(String),
+    /// Form module handler set `Отказ = Истина`.
+    Cancelled(String),
+}
+
+impl fmt::Display for FormError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FormError::Db(e) => write!(f, "{}", e),
+            FormError::BadField(s) => write!(f, "bad field: {}", s),
+            FormError::BadTable(s) => write!(f, "bad table section: {}", s),
+            FormError::BadRow(s) => write!(f, "bad table row: {}", s),
+            FormError::NoRecord => write!(f, "no current record"),
+            FormError::Module(s) => write!(f, "form module error: {}", s),
+            FormError::Cancelled(s) => write!(f, "form operation cancelled by {}", s),
+        }
+    }
+}
+
+impl std::error::Error for FormError {}
+
+impl From<DbError> for FormError {
+    fn from(e: DbError) -> Self {
+        FormError::Db(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    Save,
+    Discard,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FormSnapshot {
+    number: String,
+    date: String,
+    posted: bool,
+    marked: bool,
+    fields: BTreeMap<String, Value>,
+    tables: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl FormSnapshot {
+    fn capture(form: &ItemForm) -> Self {
+        FormSnapshot {
+            number: form.number.clone(),
+            date: form.date.clone(),
+            posted: form.posted,
+            marked: form.marked,
+            fields: form.fields.clone(),
+            tables: form.tables.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemForm {
+    pub model: FormModel,
+    pub is_new: bool,
+    pub object: String,
+    /// Document number or catalog code (assigned by `Db` on first write).
+    pub number: String,
+    pub date: String,
+    pub posted: bool,
+    pub fields: BTreeMap<String, Value>,
+    pub tables: BTreeMap<String, Vec<TabularRow>>,
+    pub dirty: bool,
+    pub closed: bool,
+    pub close_prompt: bool,
+    original_key: Option<String>,
+    marked: bool,
+    /// Metadata columns/defaults per tabular section (for `add_table_row`/`set_cell`).
+    table_columns: BTreeMap<String, Vec<String>>,
+    column_defaults: BTreeMap<String, BTreeMap<String, Value>>,
+    snapshot: FormSnapshot,
+}
+
+fn names_eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+fn require_kind(db: &Db, name: &str, kind: ObjectKind) -> Result<(), FormError> {
+    let obj = db
+        .config
+        .object(name)
+        .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(name.to_string())))?;
+    if obj.kind != kind {
+        return Err(FormError::Db(match kind {
+            ObjectKind::Catalog => DbError::NotACatalog(name.to_string()),
+            ObjectKind::Document => DbError::NotADocument(name.to_string()),
+            _ => DbError::ObjectNotFound(name.to_string()),
+        }));
+    }
+    Ok(())
+}
+
+/// Item form model for an object.
+///
+/// A form configured on the metadata object is preferred; when the object has
+/// no item form at all, the auto-generated default form from
+/// [`default_forms`] is used, so an object without forms can still be opened
+/// and edited.
+fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
+    let obj = db
+        .config
+        .object(name)
+        .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(name.to_string())))?;
+    if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+        return Err(FormError::BadField(name.to_string()));
+    }
+    let mut model = default_forms::item_form(obj);
+    let _ = db.apply_form_extensions(&mut model);
+    Ok(model)
+}
+
+/// Default values for the object's own metadata attributes (excluding special
+/// form attributes like Номер/Дата/Код).
+fn default_fields(db: &Db, object: &str) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    if let Some(obj) = db.config.object(object) {
+        for a in &obj.attributes {
+            fields.insert(a.name.clone(), a.ty.default_value());
+        }
+    }
+    fields
+}
+
+type TableSchema = (
+    BTreeMap<String, Vec<TabularRow>>,
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, BTreeMap<String, Value>>,
+);
+
+fn build_table_schema(db: &Db, object: &str) -> TableSchema {
+    let mut tables = BTreeMap::new();
+    let mut columns = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
+    if let Some(obj) = db.config.object(object) {
+        for ts in &obj.tabular_sections {
+            tables.insert(ts.name.clone(), Vec::new());
+            let mut cols = Vec::new();
+            let mut defs = BTreeMap::new();
+            for a in &ts.attributes {
+                cols.push(a.name.clone());
+                defs.insert(a.name.clone(), a.ty.default_value());
+            }
+            columns.insert(ts.name.clone(), cols);
+            defaults.insert(ts.name.clone(), defs);
+        }
+    }
+    (tables, columns, defaults)
+}
+
+impl ItemForm {
+    /// Create a new document item form (date defaults to now, number assigned
+    /// on first `write`).
+    pub fn new_document(db: &Db, doc_type: &str) -> Result<ItemForm, FormError> {
+        require_kind(db, doc_type, ObjectKind::Document)?;
+        db.check_right(doc_type, Right::Insert)?;
+        let doc = db.new_document(doc_type)?;
+        let model = build_model(db, doc_type)?;
+        let object = model.object.clone();
+        let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        let mut form = ItemForm {
+            model,
+            is_new: true,
+            object,
+            number: doc.number,
+            date: doc.date,
+            posted: doc.posted,
+            fields: default_fields(db, doc_type),
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: None,
+            marked: false,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        form.run_initial_events(db)?;
+        Ok(form)
+    }
+
+    /// Open an existing document item form.
+    pub fn open_document(db: &Db, doc_type: &str, number: &str) -> Result<ItemForm, FormError> {
+        require_kind(db, doc_type, ObjectKind::Document)?;
+        db.check_right(doc_type, Right::Read)?;
+        let doc = db
+            .document(doc_type, number)
+            .cloned()
+            .ok_or(FormError::NoRecord)?;
+        let model = build_model(db, doc_type)?;
+        let object = model.object.clone();
+        let (mut tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        for (section, rows) in doc.tabular {
+            tables.insert(section, rows);
+        }
+        let mut fields = default_fields(db, doc_type);
+        for (k, v) in doc.attrs {
+            fields.insert(k, v);
+        }
+        let mut form = ItemForm {
+            model,
+            is_new: false,
+            object,
+            number: doc.number.clone(),
+            date: doc.date,
+            posted: doc.posted,
+            fields,
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: Some(doc.number),
+            marked: doc.marked,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        form.run_initial_events(db)?;
+        Ok(form)
+    }
+
+    /// Create a new catalog item form (code assigned on first `write`).
+    pub fn new_catalog(db: &Db, catalog: &str) -> Result<ItemForm, FormError> {
+        require_kind(db, catalog, ObjectKind::Catalog)?;
+        db.check_right(catalog, Right::Insert)?;
+        let model = build_model(db, catalog)?;
+        let object = model.object.clone();
+        let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        let fields = default_fields(db, catalog);
+        let mut form = ItemForm {
+            model,
+            is_new: true,
+            object,
+            number: String::new(),
+            date: String::new(),
+            posted: false,
+            fields,
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: None,
+            marked: false,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        form.run_initial_events(db)?;
+        Ok(form)
+    }
+
+    /// Open an existing catalog item form.
+    pub fn open_catalog(
+        db: &Db,
+        catalog: &str,
+        code: &str,
+    ) -> Result<ItemForm, FormError> {
+        require_kind(db, catalog, ObjectKind::Catalog)?;
+        db.check_right(catalog, Right::Read)?;
+        let item = db
+            .catalog_item(catalog, code)
+            .cloned()
+            .ok_or(FormError::NoRecord)?;
+        let model = build_model(db, catalog)?;
+        let object = model.object.clone();
+        let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        let mut fields = default_fields(db, catalog);
+        for (k, v) in item.attrs {
+            fields.insert(k, v);
+        }
+        fields.insert(
+            "Наименование".to_string(),
+            Value::String(item.description.clone()),
+        );
+        let mut form = ItemForm {
+            model,
+            is_new: false,
+            object,
+            number: item.code.clone(),
+            date: String::new(),
+            posted: false,
+            fields,
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: Some(item.code),
+            marked: item.marked,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        form.run_initial_events(db)?;
+        Ok(form)
+    }
+
+    /// Update a field. Documents handle "Номер"/"Дата" specially; other fields
+    /// go into `fields`. Dirty is set only when the value actually changes.
+    pub fn set_field(&mut self, name: &str, value: Value) -> Result<(), FormError> {
+        let is_doc = self.model.object_kind == ObjectKind::Document;
+        if is_doc && name == "Номер" {
+            let s = match value {
+                Value::String(s) => s,
+                _ => return Err(FormError::BadField(name.to_string())),
+            };
+            if self.number != s {
+                self.number = s;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if is_doc && name == "Дата" {
+            let s = match value {
+                Value::String(s) | Value::Date(s) => s,
+                _ => return Err(FormError::BadField(name.to_string())),
+            };
+            if self.date != s {
+                self.date = s;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if name == "Наименование" || self.model.attribute(name).is_some() {
+            let old = self
+                .fields
+                .get(name)
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            if old != value {
+                self.fields.insert(name.to_string(), value);
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        Err(FormError::BadField(name.to_string()))
+    }
+
+    /// Append a row to a tabular section with metadata default values (the
+    /// synthetic "N" column is not stored).
+    pub fn add_table_row(&mut self, section: &str) -> Result<usize, FormError> {
+        let cols = self
+            .table_columns
+            .get(section)
+            .cloned()
+            .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+        let defaults = self.column_defaults.get(section);
+        let mut row = TabularRow::new();
+        for col in cols {
+            let value = defaults
+                .and_then(|m| m.get(&col))
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            row.insert(col, value);
+        }
+        let rows = self.tables.entry(section.to_string()).or_default();
+        rows.push(row);
+        self.dirty = true;
+        Ok(rows.len() - 1)
+    }
+
+    pub fn remove_table_row(&mut self, section: &str, row: usize) -> Result<(), FormError> {
+        let rows = self
+            .tables
+            .get_mut(section)
+            .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+        if row >= rows.len() {
+            return Err(FormError::BadRow(format!("{}[{}]", section, row)));
+        }
+        rows.remove(row);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_cell(
+        &mut self,
+        section: &str,
+        row: usize,
+        col: &str,
+        value: Value,
+    ) -> Result<(), FormError> {
+        let cols = self
+            .table_columns
+            .get(section)
+            .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+        if !cols.iter().any(|c| c == col) {
+            return Err(FormError::BadField(col.to_string()));
+        }
+        let changed = {
+            let rows = self
+                .tables
+                .get_mut(section)
+                .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+            let row_data = rows
+                .get_mut(row)
+                .ok_or_else(|| FormError::BadRow(format!("{}[{}]", section, row)))?;
+            let old = row_data.get(col).cloned().unwrap_or(Value::Undefined);
+            if old != value {
+                row_data.insert(col.to_string(), value);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn table_rows(&self, section: &str) -> &[TabularRow] {
+        self.tables
+            .get(section)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn title(&self) -> String {
+        let mut t = match self.model.object_kind {
+            ObjectKind::Catalog => {
+                if self.is_new {
+                    format!("{} (создание)", self.object)
+                } else {
+                    format!("{} {}", self.object, self.number)
+                }
+            }
+            _ => {
+                if self.is_new {
+                    format!("{} (создание)", self.object)
+                } else {
+                    format!("{} {} от {}", self.object, self.number, self.date)
+                }
+            }
+        };
+        if self.dirty {
+            t.push_str(" *");
+        }
+        t
+    }
+
+    /// Attach a 1C form module and run its server initialization events
+    /// (`ПриСозданииНаСервере`, `ПриЧтенииНаСервере` for an existing item,
+    /// `ПриОткрытии`) in read-only mode.
+    pub fn attach_module(&mut self, db: &Db, source: &str) -> Result<(), FormError> {
+        self.model.attach_module(source).map_err(FormError::Module)?;
+        self.run_initial_events(db)
+    }
+
+    fn run_initial_events(&mut self, db: &Db) -> Result<(), FormError> {
+        if self.model.module.trim().is_empty() && self.model.events.is_empty() {
+            return Ok(());
+        }
+        let mut events = vec![FormEvent::CreateAtServer];
+        if !self.is_new {
+            events.push(FormEvent::ReadAtServer);
+        }
+        events.push(FormEvent::OnOpen);
+        let mut ran_any = false;
+        for event in events {
+            if self.model.event_handler(event).is_none() {
+                continue;
+            }
+            ran_any = true;
+            let input = self.event_input();
+            let outcome = Interp::run_form_event(db, input.clone(), &self.model.module, event)
+                .map_err(|e| FormError::Module(e.to_string()))?;
+            if outcome.cancel {
+                return Err(FormError::Cancelled(event.handler_name().to_string()));
+            }
+            self.apply_event_outcome(&input, outcome);
+        }
+        if ran_any {
+            self.snapshot = FormSnapshot::capture(self);
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Build the module input from the current form state: owner object
+    /// (document/catalog) plus form attributes and special variables.
+    fn event_input(&self) -> FormEventInput {
+        let mut variables = BTreeMap::new();
+        for (k, v) in &self.fields {
+            variables.insert(k.to_lowercase(), v.clone());
+        }
+        let (document, catalog) = match self.model.object_kind {
+            ObjectKind::Document => {
+                variables.insert("номер".into(), Value::String(self.number.clone()));
+                variables.insert("дата".into(), Value::Date(self.date.clone()));
+                variables.insert("проведен".into(), Value::Bool(self.posted));
+                variables.insert("пометкаудаления".into(), Value::Bool(self.marked));
+                (
+                    Some(DocumentObject {
+                        number: self.number.clone(),
+                        date: self.date.clone(),
+                        posted: self.posted,
+                        written: !self.is_new,
+                        marked: self.marked,
+                        attrs: self.fields.clone(),
+                        tabular: self.tables.clone(),
+                    }),
+                    None,
+                )
+            }
+            ObjectKind::Catalog => {
+                let description = self
+                    .fields
+                    .get("Наименование")
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                let mut attrs = self.fields.clone();
+                attrs.remove("Наименование");
+                attrs.remove("Код");
+                variables.insert("код".into(), Value::String(self.number.clone()));
+                variables.insert(
+                    "наименование".into(),
+                    Value::String(description.clone()),
+                );
+                variables.insert("пометкаудаления".into(), Value::Bool(self.marked));
+                (
+                    None,
+                    Some(CatalogItem {
+                        code: self.number.clone(),
+                        description,
+                        attrs,
+                        marked: self.marked,
+                        tabular: Default::default(),
+                    }),
+                )
+            }
+            _ => (None, None),
+        };
+        FormEventInput {
+            object_kind: self.model.object_kind.clone(),
+            object_name: self.object.clone(),
+            document,
+            catalog,
+            variables,
+        }
+    }
+
+    /// Merge a module handler result back into the form: owner object
+    /// changes first, then changed direct variables (`Комментарий = ...`,
+    /// `Наименование = ...`, ...).
+    fn apply_event_outcome(&mut self, input: &FormEventInput, outcome: FormEventOutcome) {
+        match self.model.object_kind {
+            ObjectKind::Document => {
+                if let Some(doc) = outcome.document {
+                    self.number = doc.number;
+                    self.date = doc.date;
+                    self.posted = doc.posted;
+                    self.marked = doc.marked;
+                    self.fields = doc.attrs;
+                    self.tables = doc.tabular;
+                }
+            }
+            ObjectKind::Catalog => {
+                if let Some(item) = outcome.catalog {
+                    self.number = item.code;
+                    self.marked = item.marked;
+                    self.fields = item.attrs;
+                    self.fields
+                        .insert("Наименование".into(), Value::String(item.description));
+                }
+            }
+            _ => {}
+        }
+        for (key, value) in outcome.variables {
+            if input.variables.get(&key) == Some(&value) {
+                continue;
+            }
+            if matches!(
+                key.as_str(),
+                "объект" | "этотобъект" | "thisobject" | "object"
+            ) {
+                continue;
+            }
+            match self.model.object_kind {
+                ObjectKind::Document => match key.as_str() {
+                    "номер" => self.number = value.to_1c_string(),
+                    "дата" => {
+                        self.date = match value {
+                            Value::Date(s) | Value::String(s) => s,
+                            other => other.to_1c_string(),
+                        }
+                    }
+                    "проведен" => self.posted = value.truthy(),
+                    "пометкаудаления" => self.marked = value.truthy(),
+                    _ => self.set_field_by_lower_key(&key, value),
+                },
+                ObjectKind::Catalog => match key.as_str() {
+                    "код" => self.number = value.to_1c_string(),
+                    "наименование" => {
+                        self.fields
+                            .insert("Наименование".into(), Value::String(value.to_1c_string()));
+                    }
+                    "пометкаудаления" => self.marked = value.truthy(),
+                    _ => self.set_field_by_lower_key(&key, value),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn set_field_by_lower_key(&mut self, key: &str, value: Value) {
+        let lower = key.to_lowercase();
+        let canonical = self
+            .fields
+            .keys()
+            .find(|k| k.to_lowercase() == lower)
+            .cloned()
+            .or_else(|| {
+                self.model
+                    .attributes
+                    .iter()
+                    .find(|a| a.name.to_lowercase() == lower)
+                    .map(|a| a.name.clone())
+            })
+            .or_else(|| {
+                if lower == "наименование" {
+                    Some("Наименование".to_string())
+                } else {
+                    None
+                }
+            });
+        if let Some(name) = canonical {
+            self.fields.insert(name, value);
+        }
+    }
+
+    fn recompute_dirty(&mut self) {
+        let snap = &self.snapshot;
+        self.dirty = self.number != snap.number
+            || self.date != snap.date
+            || self.posted != snap.posted
+            || self.marked != snap.marked
+            || self.fields != snap.fields
+            || self.tables != snap.tables;
+    }
+
+    fn run_write_event(&mut self, db: &mut Db, event: FormEvent) -> Result<(), FormError> {
+        if self.model.event_handler(event).is_none() {
+            return Ok(());
+        }
+        let input = self.event_input();
+        let outcome = Interp::run_form_event_mut(db, input.clone(), &self.model.module, event)
+            .map_err(|e| FormError::Module(e.to_string()))?;
+        if outcome.cancel {
+            return Err(FormError::Cancelled(event.handler_name().to_string()));
+        }
+        self.apply_event_outcome(&input, outcome);
+        Ok(())
+    }
+
+    /// Save (insert or update) the record in `Db`.
+    ///
+    /// Server events run in 1C order: `ПередЗаписьюНаСервере`, record write,
+    /// `ПриЗаписиНаСервере` (all inside one transactional working copy of
+    /// `db`), then after commit `ПослеЗаписиНаСервере`. A module error or
+    /// `Отказ` rolls the database transaction back and restores the form.
+    pub fn write(&mut self, db: &mut Db) -> Result<(), FormError> {
+        let before = self.clone();
+        let result = db.transaction(|tx| -> Result<(), FormError> {
+            self.run_write_event(tx, FormEvent::BeforeWriteAtServer)?;
+            self.write_record(tx)?;
+            self.run_write_event(tx, FormEvent::OnWriteAtServer)?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            *self = before;
+            return Err(e);
+        }
+        if self.model.event_handler(FormEvent::AfterWriteAtServer).is_some() {
+            let input = self.event_input();
+            let outcome = Interp::run_form_event_mut(
+                db,
+                input.clone(),
+                &self.model.module,
+                FormEvent::AfterWriteAtServer,
+            )
+            .map_err(|e| FormError::Module(e.to_string()))?;
+            if outcome.cancel {
+                return Err(FormError::Cancelled(
+                    FormEvent::AfterWriteAtServer.handler_name().to_string(),
+                ));
+            }
+            self.apply_event_outcome(&input, outcome);
+        }
+        self.is_new = false;
+        self.dirty = false;
+        self.original_key = Some(self.number.clone());
+        self.snapshot = FormSnapshot::capture(self);
+        Ok(())
+    }
+
+    /// Persist the record itself (without form server events).
+    fn write_record(&mut self, db: &mut Db) -> Result<(), FormError> {
+        if self.model.object_kind == ObjectKind::Catalog {
+            let description = self
+                .fields
+                .get("Наименование")
+                .map(|v| v.to_1c_string())
+                .unwrap_or_default();
+            let mut attrs = self.fields.clone();
+            attrs.remove("Наименование");
+            attrs.remove("Код");
+            let key = self
+                .original_key
+                .clone()
+                .unwrap_or_else(|| self.number.clone());
+            let code = if !key.is_empty() && db.catalog_item(&self.object, &key).is_some() {
+                db.check_right(&self.object, Right::Update)?;
+                if let Some(item) = db.catalog_item_mut(&self.object, &key) {
+                    item.description = description;
+                    item.attrs = attrs;
+                }
+                key
+            } else {
+                let r = db.create_catalog_item(&self.object, "", &description)?;
+                if let Some(item) = db.catalog_item_mut(&self.object, &r.key) {
+                    item.attrs = attrs;
+                }
+                r.key
+            };
+            self.number = code;
+        } else {
+            let doc = DocumentObject {
+                number: self.number.clone(),
+                date: self.date.clone(),
+                posted: self.posted,
+                written: true,
+                marked: self.marked,
+                attrs: self.fields.clone(),
+                tabular: self.tables.clone(),
+            };
+            let number = db.save_document(&self.object, doc)?;
+            self.number = number;
+        }
+        self.is_new = false;
+        Ok(())
+    }
+
+    /// Write and post a document (re-posting is allowed).
+    pub fn post(&mut self, db: &mut Db) -> Result<(), FormError> {
+        if self.model.object_kind != ObjectKind::Document {
+            return Err(FormError::BadField("Провести".to_string()));
+        }
+        self.write(db)?;
+        db.post_document(&self.object, &self.number)?;
+        self.posted = true;
+        self.dirty = false;
+        self.snapshot = FormSnapshot::capture(self);
+        Ok(())
+    }
+
+    pub fn post_and_close(&mut self, db: &mut Db) -> Result<(), FormError> {
+        self.post(db)?;
+        self.closed = true;
+        self.close_prompt = false;
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.close_prompt = false;
+    }
+
+    /// Returns true if a dirty-close prompt is needed. If clean, closes
+    /// immediately and returns false.
+    pub fn request_close(&mut self) -> bool {
+        if self.dirty {
+            self.close_prompt = true;
+            true
+        } else {
+            self.closed = true;
+            self.close_prompt = false;
+            false
+        }
+    }
+
+    pub fn resolve_close(
+        &mut self,
+        decision: CloseDecision,
+        db: &mut Db,
+    ) -> Result<(), FormError> {
+        match decision {
+            CloseDecision::Save => {
+                self.write(db)?;
+                self.closed = true;
+                self.close_prompt = false;
+            }
+            CloseDecision::Discard => {
+                let snap = self.snapshot.clone();
+                self.number = snap.number;
+                self.date = snap.date;
+                self.posted = snap.posted;
+                self.marked = snap.marked;
+                self.fields = snap.fields;
+                self.tables = snap.tables;
+                self.dirty = false;
+                self.closed = true;
+                self.close_prompt = false;
+            }
+            CloseDecision::Cancel => {
+                self.close_prompt = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a user form command handler procedure attached by the module.
+    fn run_command_procedure(
+        &mut self,
+        procedure: &str,
+        db: &mut Db,
+    ) -> Result<(), FormError> {
+        let input = self.event_input();
+        let outcome = Interp::run_form_procedure(
+            db,
+            input.clone(),
+            &self.model.module,
+            procedure,
+        )
+        .map_err(|e| FormError::Module(e.to_string()))?;
+        if outcome.cancel {
+            return Err(FormError::Cancelled(procedure.to_string()));
+        }
+        self.apply_event_outcome(&input, outcome);
+        self.recompute_dirty();
+        Ok(())
+    }
+
+    pub fn apply_command(&mut self, action: &str, db: &mut Db) -> Result<(), FormError> {
+        // A user command handler from the form module overrides built-ins.
+        if let Some(procedure) = self.model.command_handler(action).map(str::to_string) {
+            return self.run_command_procedure(&procedure, db);
+        }
+        let key = action.trim().to_lowercase();
+        match key.as_str() {
+            "post_close" | "postandclose" => self.post_and_close(db),
+            "write" | "save" => self.write(db),
+            "post" => self.post(db),
+            "write_close" | "writeandclose" => {
+                self.write(db)?;
+                self.close();
+                Ok(())
+            }
+            "close" => {
+                self.close();
+                Ok(())
+            }
+            "unpost" => {
+                if self.model.object_kind != ObjectKind::Document {
+                    return Err(FormError::BadField("Провести".to_string()));
+                }
+                if self.number.is_empty() {
+                    return Ok(());
+                }
+                db.unpost_document(&self.object, &self.number)?;
+                self.posted = false;
+                self.dirty = false;
+                self.snapshot = FormSnapshot::capture(self);
+                Ok(())
+            }
+            "refresh" => {
+                self.dirty = false;
+                Ok(())
+            }
+            "edit" | "открыть" => Ok(()),
+            _ => {
+                // A button name/title passed instead of the declared action.
+                if let Some(cmd) = self.model.command(action) {
+                    let cmd_action = cmd.action.clone();
+                    if !names_eq_ci(&cmd_action, action) {
+                        if let Some(procedure) = self
+                            .model
+                            .command_handler(&cmd_action)
+                            .map(str::to_string)
+                        {
+                            return self.run_command_procedure(&procedure, db);
+                        }
+                        return self.apply_command(&cmd_action, db);
+                    }
+                }
+                Err(FormError::BadField(action.to_string()))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListRow {
+    pub key: String,
+    pub date: String,
+    pub posted: bool,
+    pub description: String,
+    pub marked: bool,
+    /// Displayed column values by metadata name (used by filters/search/sort).
+    pub values: BTreeMap<String, Value>,
+}
+
+/// Comparison used by [`ListForm::add_filter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    NotEq,
+    Contains,
+}
+
+/// One list filter: `field <cmp> value`. Filters are combined with AND.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListFilter {
+    pub field: String,
+    pub value: Value,
+    pub cmp: CompareOp,
+}
+
+/// List sort order: a column and a direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListSort {
+    pub field: String,
+    pub ascending: bool,
+}
+
+/// Memoized result of [`ListForm::filtered_rows`] / [`ListForm::filtered_indices`].
+///
+/// `ListForm` keeps its inputs in public fields (`search`, `filter`, `filters`,
+/// `sort`, `rows`) that callers may mutate directly, so the cache stores the
+/// exact input values plus a content fingerprint of `rows` (and of the display
+/// columns when search is active) and recomputes whenever any of them changes.
+#[derive(Debug, Default)]
+struct FilterCache {
+    key: Option<FilterKey>,
+    indices: Arc<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FilterKey {
+    search: String,
+    filter: String,
+    filters: Vec<ListFilter>,
+    sort: Option<ListSort>,
+    rows_len: usize,
+    /// Content fingerprint of all rows (only used when a filter/search/sort is
+    /// active; the unfiltered, unsorted view depends only on `rows_len`).
+    rows_hash: u64,
+    /// Fingerprint of the displayed columns (only used when search is active).
+    columns_hash: u64,
+}
+
+impl Clone for ListForm {
+    fn clone(&self) -> Self {
+        ListForm {
+            model: self.model.clone(),
+            object: self.object.clone(),
+            object_kind: self.object_kind.clone(),
+            rows: self.rows.clone(),
+            selected: self.selected,
+            filter: self.filter.clone(),
+            filters: self.filters.clone(),
+            search: self.search.clone(),
+            sort: self.sort.clone(),
+            cache: Mutex::new(FilterCache::default()),
+        }
+    }
+}
+
+impl fmt::Debug for ListForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListForm")
+            .field("model", &self.model)
+            .field("object", &self.object)
+            .field("object_kind", &self.object_kind)
+            .field("rows", &self.rows)
+            .field("selected", &self.selected)
+            .field("filter", &self.filter)
+            .field("filters", &self.filters)
+            .field("search", &self.search)
+            .field("sort", &self.sort)
+            .finish()
+    }
+}
+
+pub struct ListForm {
+    pub model: FormModel,
+    pub object: String,
+    pub object_kind: ObjectKind,
+    pub rows: Vec<ListRow>,
+    /// Index into `rows` (original, unsorted order), so selection stays stable
+    /// across filtering and sorting.
+    pub selected: Option<usize>,
+    /// Legacy quick filter text (kept for the enterprise shell).
+    pub filter: String,
+    /// Structured filters, applied before search and sort.
+    pub filters: Vec<ListFilter>,
+    /// Global search text, matched against all displayed columns.
+    pub search: String,
+    pub sort: Option<ListSort>,
+    cache: Mutex<FilterCache>,
+}
+
+impl ListForm {
+    pub fn open(db: &Db, object_name: &str) -> Result<ListForm, FormError> {
+        let obj = db
+            .config
+            .object(object_name)
+            .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
+        if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            return Err(FormError::BadField(object_name.to_string()));
+        }
+        db.check_right(object_name, Right::Read)?;
+        // Configured list form first; a generated default form otherwise.
+        let mut model = default_forms::list_form(obj);
+        let _ = db.apply_form_extensions(&mut model);
+        let mut form = ListForm {
+            object: model.object.clone(),
+            object_kind: model.object_kind.clone(),
+            model,
+            rows: Vec::new(),
+            selected: None,
+            filter: String::new(),
+            filters: Vec::new(),
+            search: String::new(),
+            sort: None,
+            cache: Mutex::new(FilterCache::default()),
+        };
+        form.run_initial_events(db)?;
+        form.refresh(db);
+        Ok(form)
+    }
+
+    fn module_input(&self) -> FormEventInput {
+        let (document, catalog) = match self.object_kind {
+            ObjectKind::Document => (
+                Some(DocumentObject {
+                    number: String::new(),
+                    date: String::new(),
+                    posted: false,
+                    written: false,
+                    marked: false,
+                    attrs: BTreeMap::new(),
+                    tabular: BTreeMap::new(),
+                }),
+                None,
+            ),
+            ObjectKind::Catalog => (
+                None,
+                Some(CatalogItem {
+                    code: String::new(),
+                    description: String::new(),
+                    attrs: BTreeMap::new(),
+                    marked: false,
+                    tabular: BTreeMap::new(),
+                }),
+            ),
+            _ => (None, None),
+        };
+        FormEventInput {
+            object_kind: self.object_kind.clone(),
+            object_name: self.object.clone(),
+            document,
+            catalog,
+            variables: BTreeMap::new(),
+        }
+    }
+
+    fn run_initial_events(&mut self, db: &Db) -> Result<(), FormError> {
+        if self.model.module.trim().is_empty() || self.model.events.is_empty() {
+            return Ok(());
+        }
+        for event in [FormEvent::CreateAtServer, FormEvent::OnOpen] {
+            if self.model.event_handler(event).is_none() {
+                continue;
+            }
+            let input = self.module_input();
+            let outcome = Interp::run_form_event(db, input, &self.model.module, event)
+                .map_err(|e| FormError::Module(e.to_string()))?;
+            if outcome.cancel {
+                return Err(FormError::Cancelled(event.handler_name().to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a list form command: a module command handler first, then the
+    /// built-in list actions (`refresh`, `post`, `delete`, `close`).
+    pub fn apply_command(&mut self, action: &str, db: &mut Db) -> Result<(), FormError> {
+        if let Some(procedure) = self.model.command_handler(action).map(str::to_string) {
+            let input = self.module_input();
+            let outcome = Interp::run_form_procedure(db, input, &self.model.module, &procedure)
+                .map_err(|e| FormError::Module(e.to_string()))?;
+            if outcome.cancel {
+                return Err(FormError::Cancelled(procedure));
+            }
+            self.refresh(db);
+            return Ok(());
+        }
+        match action.trim().to_lowercase().as_str() {
+            "refresh" | "обновить" => {
+                self.refresh(db);
+                Ok(())
+            }
+            "post" | "провести" => self.post_selected(db),
+            "delete" | "удалить" => self.delete_selected(db),
+            "close" | "закрыть" => Ok(()),
+            _ => {
+                if let Some(cmd) = self.model.command(action) {
+                    let cmd_action = cmd.action.clone();
+                    if !names_eq_ci(&cmd_action, action) {
+                        return self.apply_command(&cmd_action, db);
+                    }
+                }
+                Err(FormError::BadField(action.to_string()))
+            }
+        }
+    }
+
+    pub fn refresh(&mut self, db: &Db) {
+        self.rows.clear();
+        match self.object_kind {
+            ObjectKind::Catalog => {
+                for item in db.catalog_items(&self.object) {
+                    let mut values = item.attrs.clone();
+                    values.insert("Код".into(), Value::String(item.code.clone()));
+                    values.insert(
+                        "Наименование".into(),
+                        Value::String(item.description.clone()),
+                    );
+                    values.insert("ПометкаУдаления".into(), Value::Bool(item.marked));
+                    self.rows.push(ListRow {
+                        key: item.code.clone(),
+                        date: String::new(),
+                        posted: false,
+                        description: item.description.clone(),
+                        marked: item.marked,
+                        values,
+                    });
+                }
+            }
+            ObjectKind::Document => {
+                for doc in db.documents(&self.object) {
+                    let description = doc
+                        .attrs
+                        .get("Комментарий")
+                        .map(|v| v.to_1c_string())
+                        .unwrap_or_default();
+                    let mut values = doc.attrs.clone();
+                    values.insert("Номер".into(), Value::String(doc.number.clone()));
+                    values.insert("Дата".into(), Value::Date(doc.date.clone()));
+                    values.insert("Проведен".into(), Value::Bool(doc.posted));
+                    values.insert("ПометкаУдаления".into(), Value::Bool(doc.marked));
+                    values.insert("Комментарий".into(), Value::String(description.clone()));
+                    self.rows.push(ListRow {
+                        key: doc.number.clone(),
+                        date: doc.date.clone(),
+                        posted: doc.posted,
+                        description,
+                        marked: doc.marked,
+                        values,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Some(idx) = self.selected {
+            if idx >= self.rows.len() {
+                self.selected = None;
+            }
+        }
+    }
+
+    /// Add a structured filter (Eq / NotEq / Contains). Filters are ANDed.
+    pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
+        self.filters.push(ListFilter {
+            field: field.to_string(),
+            value,
+            cmp,
+        });
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.filters.clear();
+    }
+
+    pub fn filters(&self) -> &[ListFilter] {
+        &self.filters
+    }
+
+    /// Sort by a column; `ascending = false` for descending order.
+    pub fn set_sort(&mut self, field: &str, ascending: bool) {
+        self.sort = Some(ListSort {
+            field: field.to_string(),
+            ascending,
+        });
+    }
+
+    pub fn clear_sort(&mut self) {
+        self.sort = None;
+    }
+
+    /// Global search text; matched case-insensitively against every displayed
+    /// column of the list form.
+    pub fn set_search(&mut self, text: &str) {
+        self.search = text.to_string();
+    }
+
+    fn lock_cache(&self) -> MutexGuard<'_, FilterCache> {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the view is the identity view: every row in original order.
+    fn is_identity_view(&self) -> bool {
+        self.filter.trim().is_empty()
+            && self.filters.is_empty()
+            && self.search.trim().is_empty()
+            && self.sort.is_none()
+    }
+
+    fn columns_fingerprint(&self) -> u64 {
+        let mut hash = HASH_SEED;
+        for column in self.display_columns() {
+            hash_bytes(&mut hash, column.as_bytes());
+        }
+        hash
+    }
+
+    fn rows_fingerprint(&self) -> u64 {
+        let mut hash = HASH_SEED;
+        hash_u64(&mut hash, self.rows.len() as u64);
+        for row in &self.rows {
+            hash_bytes(&mut hash, row.key.as_bytes());
+            hash_bytes(&mut hash, row.date.as_bytes());
+            hash_bytes(&mut hash, row.description.as_bytes());
+            hash_u64(&mut hash, row.posted as u64);
+            hash_u64(&mut hash, row.marked as u64);
+            hash_u64(&mut hash, row.values.len() as u64);
+            for (name, value) in &row.values {
+                hash_bytes(&mut hash, name.as_bytes());
+                hash_value(&mut hash, value);
+            }
+        }
+        hash
+    }
+
+    /// Row indices in display order: filters first, then search, then sort.
+    /// Indices point into [`ListForm::rows`], so selection by index/key is
+    /// stable regardless of the current view.
+    ///
+    /// The result is cached: repeated calls with unchanged inputs (including
+    /// direct mutations of `search`, `filter`, `filters`, `sort`, `rows` or
+    /// `model.elements`) reuse the cached index vector.
+    pub fn filtered_rows(&self) -> Vec<usize> {
+        (*self.filtered_indices()).clone()
+    }
+
+    /// Shared row indices in display order (same result as [`Self::filtered_rows`])
+    /// without cloning the index vector on every call; intended for per-frame
+    /// UI rendering.
+    pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
+        let identity = self.is_identity_view();
+        let rows_len = self.rows.len();
+
+        // Fast path: parameters match the cached entry and row content is
+        // unchanged (or irrelevant for the identity view).
+        {
+            let cache = self.lock_cache();
+            if let Some(key) = &cache.key {
+                if key.rows_len == rows_len
+                    && key.search == self.search
+                    && key.filter == self.filter
+                    && key.filters == self.filters
+                    && key.sort == self.sort
+                {
+                    if identity {
+                        return Arc::clone(&cache.indices);
+                    }
+                    let rows_hash = self.rows_fingerprint();
+                    let columns_hash = if self.search.trim().is_empty() {
+                        0
+                    } else {
+                        self.columns_fingerprint()
+                    };
+                    if key.rows_hash == rows_hash && key.columns_hash == columns_hash {
+                        return Arc::clone(&cache.indices);
+                    }
+                }
+            }
+        }
+
+        let key = FilterKey {
+            search: self.search.clone(),
+            filter: self.filter.clone(),
+            filters: self.filters.clone(),
+            sort: self.sort.clone(),
+            rows_len,
+            rows_hash: if identity { 0 } else { self.rows_fingerprint() },
+            columns_hash: if identity || self.search.trim().is_empty() {
+                0
+            } else {
+                self.columns_fingerprint()
+            },
+        };
+        let indices = Arc::new(if identity {
+            (0..rows_len).collect::<Vec<usize>>()
+        } else {
+            self.compute_filtered_indices()
+        });
+        let mut cache = self.lock_cache();
+        cache.key = Some(key);
+        cache.indices = Arc::clone(&indices);
+        indices
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
+        let quick = self.filter.trim().to_lowercase();
+        let needle = self.search.trim().to_lowercase();
+        let columns: Vec<String> = if needle.is_empty() {
+            Vec::new()
+        } else {
+            self.display_columns()
+                .iter()
+                .map(|column| column.to_lowercase())
+                .collect()
+        };
+        let filters: Vec<PreparedFilter<'_>> = self
+            .filters
+            .iter()
+            .map(|filter| PreparedFilter {
+                field_lower: filter.field.to_lowercase(),
+                value: &filter.value,
+                value_lower: filter.value.to_1c_string().to_lowercase(),
+                cmp: filter.cmp,
+            })
+            .collect();
+        let mut indices: Vec<usize> = Vec::with_capacity(self.rows.len());
+        for (i, row) in self.rows.iter().enumerate() {
+            if row_matches_prepared(row, &quick, &filters, &needle, &columns) {
+                indices.push(i);
+            }
+        }
+        if let Some(sort) = &self.sort {
+            // Resolve the sort column once per row instead of recomputing it
+            // inside every comparison. `sort_by` is stable: equal keys keep
+            // their original order.
+            let field_lower = sort.field.to_lowercase();
+            let keys: Vec<Option<Value>> = self
+                .rows
+                .iter()
+                .map(|row| column_value_lower(row, &field_lower))
+                .collect();
+            indices.sort_by(|&a, &b| {
+                let ord = compare_options(keys[a].as_ref(), keys[b].as_ref());
+                if sort.ascending {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+        indices
+    }
+
+    /// Rows in display order (after filters, search and sort).
+    pub fn visible_rows(&self) -> Vec<&ListRow> {
+        self.filtered_indices()
+            .iter()
+            .map(|&i| &self.rows[i])
+            .collect()
+    }
+
+    /// Column data paths of the list table (deduplicated), or the standard
+    /// identity columns when the model has no table.
+    fn display_columns(&self) -> Vec<String> {
+        let mut columns: Vec<String> = Vec::new();
+        for element in &self.model.elements {
+            if element.kind != ElementKind::Table {
+                continue;
+            }
+            for child in &element.children {
+                if !columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&child.data_path))
+                {
+                    columns.push(child.data_path.clone());
+                }
+            }
+        }
+        if columns.is_empty() {
+            columns = ["Код", "Наименование", "Дата", "Номер", "Проведен", "Комментарий"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+        columns
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        self.selected = if idx < self.rows.len() {
+            Some(idx)
+        } else {
+            None
+        };
+    }
+
+    /// Select a row by its original key (code/number), independent of the
+    /// current filter/search/sort view.
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        match self.rows.iter().position(|r| r.key == key) {
+            Some(idx) => {
+                self.selected = Some(idx);
+                true
+            }
+            None => {
+                self.selected = None;
+                false
+            }
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&ListRow> {
+        self.selected.and_then(|idx| self.rows.get(idx))
+    }
+
+    pub fn selected_key(&self) -> Option<&str> {
+        self.selected_row().map(|r| r.key.as_str())
+    }
+
+    pub fn create(&mut self, db: &Db) -> Result<ItemForm, FormError> {
+        match self.object_kind {
+            ObjectKind::Catalog => ItemForm::new_catalog(db, &self.object),
+            ObjectKind::Document => ItemForm::new_document(db, &self.object),
+            _ => Err(FormError::BadField(self.object.clone())),
+        }
+    }
+
+    pub fn open_selected(&mut self, db: &Db) -> Result<ItemForm, FormError> {
+        let idx = self.selected.ok_or(FormError::NoRecord)?;
+        let key = self
+            .rows
+            .get(idx)
+            .ok_or(FormError::NoRecord)?
+            .key
+            .clone();
+        match self.object_kind {
+            ObjectKind::Catalog => ItemForm::open_catalog(db, &self.object, &key),
+            ObjectKind::Document => ItemForm::open_document(db, &self.object, &key),
+            _ => Err(FormError::BadField(self.object.clone())),
+        }
+    }
+
+    pub fn post_selected(&mut self, db: &mut Db) -> Result<(), FormError> {
+        let idx = self.selected.ok_or(FormError::NoRecord)?;
+        if self.object_kind != ObjectKind::Document {
+            return Err(FormError::BadField(self.object.clone()));
+        }
+        let key = self
+            .rows
+            .get(idx)
+            .ok_or(FormError::NoRecord)?
+            .key
+            .clone();
+        db.post_document(&self.object, &key)?;
+        self.refresh(db);
+        Ok(())
+    }
+
+    /// Catalogs: physically delete the item. Documents: modeled as marking the
+    /// document deleted (`marked = true`), as 1C normally marks rather than
+    /// physically removes documents.
+    pub fn delete_selected(&mut self, db: &mut Db) -> Result<(), FormError> {
+        let idx = self.selected.ok_or(FormError::NoRecord)?;
+        let key = self
+            .rows
+            .get(idx)
+            .ok_or(FormError::NoRecord)?
+            .key
+            .clone();
+        match self.object_kind {
+            ObjectKind::Catalog => {
+                db.delete_catalog_item(&self.object, &key)?;
+            }
+            ObjectKind::Document => {
+                db.check_right(&self.object, Right::Delete)?;
+                let doc = db
+                    .document_mut(&self.object, &key)
+                    .ok_or(FormError::NoRecord)?;
+                doc.marked = true;
+            }
+            _ => return Err(FormError::BadField(self.object.clone())),
+        }
+        self.selected = None;
+        self.refresh(db);
+        Ok(())
+    }
+}
+
+/// Read-only list form of an accumulation or information register, bound to
+/// [`Db`].
+///
+/// Rows are the register movements (accumulation register) or records
+/// (information register) stored in the database. The form reuses the
+/// [`ListForm`] filter/search/sort/selection machinery; it exposes no write,
+/// post or delete actions.
+#[derive(Debug, Clone)]
+pub struct RegisterListForm {
+    pub list: ListForm,
+}
+
+impl RegisterListForm {
+    /// Open the register list form. Returns
+    /// [`DbError::ObjectNotFound`](crate::core::DbError::ObjectNotFound) for an
+    /// unknown object and [`DbError::NotARegister`](crate::core::DbError::NotARegister)
+    /// when the object is not an accumulation or information register.
+    pub fn open(db: &Db, register_name: &str) -> Result<RegisterListForm, FormError> {
+        let obj = db
+            .config
+            .object(register_name)
+            .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(register_name.to_string())))?;
+        if !matches!(
+            obj.kind,
+            ObjectKind::AccumulationRegister | ObjectKind::InformationRegister
+        ) {
+            return Err(FormError::Db(DbError::NotARegister(
+                register_name.to_string(),
+            )));
+        }
+        db.check_right(register_name, Right::Read)?;
+        let mut model = default_forms::register_list_form(obj);
+        let _ = db.apply_form_extensions(&mut model);
+        let mut form = RegisterListForm {
+            list: ListForm {
+                object: model.object.clone(),
+                object_kind: model.object_kind.clone(),
+                model,
+                rows: Vec::new(),
+                selected: None,
+                filter: String::new(),
+                filters: Vec::new(),
+                search: String::new(),
+                sort: None,
+                cache: Mutex::new(FilterCache::default()),
+            },
+        };
+        form.refresh(db);
+        Ok(form)
+    }
+
+    pub fn title(&self) -> &str {
+        &self.list.model.title
+    }
+
+    /// Rebuild rows from the current database contents.
+    ///
+    /// Accumulation register rows carry `Период` (the registrar document
+    /// date), `Регистратор`, dimensions and resources. Information register
+    /// rows carry `Период` only when the register is periodic, then dimensions
+    /// and resources.
+    pub fn refresh(&mut self, db: &Db) {
+        self.list.rows.clear();
+        match self.list.object_kind {
+            ObjectKind::AccumulationRegister => {
+                for (idx, movement) in db.register_movements(&self.list.object).iter().enumerate()
+                {
+                    let period = db
+                        .document(&movement.registrar.object, &movement.registrar.key)
+                        .map(|doc| doc.date.clone())
+                        .unwrap_or_default();
+                    let mut values = BTreeMap::new();
+                    values.insert("Период".into(), Value::Date(period.clone()));
+                    values.insert(
+                        "Регистратор".into(),
+                        Value::Ref(movement.registrar.clone()),
+                    );
+                    for (name, value) in &movement.dims {
+                        values.insert(name.clone(), value.clone());
+                    }
+                    for (name, value) in &movement.resources {
+                        values.insert(name.clone(), Value::Number(*value));
+                    }
+                    self.list.rows.push(ListRow {
+                        key: format!("{}#{}", movement.registrar, idx),
+                        date: period,
+                        posted: true,
+                        description: movement.registrar.to_string(),
+                        marked: false,
+                        values,
+                    });
+                }
+            }
+            ObjectKind::InformationRegister => {
+                let periodic = db
+                    .config
+                    .object(&self.list.object)
+                    .map(|obj| obj.periodic)
+                    .unwrap_or(false);
+                for (idx, record) in db.information_records(&self.list.object).iter().enumerate() {
+                    let period = record.period.clone().unwrap_or_default();
+                    let mut values = BTreeMap::new();
+                    if periodic {
+                        values.insert("Период".into(), Value::Date(period.clone()));
+                    }
+                    for (name, value) in &record.dims {
+                        values.insert(name.clone(), value.clone());
+                    }
+                    for (name, value) in &record.resources {
+                        values.insert(name.clone(), value.clone());
+                    }
+                    self.list.rows.push(ListRow {
+                        key: format!("{}#{}", self.list.object, idx),
+                        date: period,
+                        posted: false,
+                        description: String::new(),
+                        marked: false,
+                        values,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Some(idx) = self.list.selected {
+            if idx >= self.list.rows.len() {
+                self.list.selected = None;
+            }
+        }
+    }
+
+    pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
+        self.list.add_filter(field, value, cmp);
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.list.clear_filters();
+    }
+
+    pub fn filters(&self) -> &[ListFilter] {
+        self.list.filters()
+    }
+
+    pub fn set_sort(&mut self, field: &str, ascending: bool) {
+        self.list.set_sort(field, ascending);
+    }
+
+    pub fn clear_sort(&mut self) {
+        self.list.clear_sort();
+    }
+
+    pub fn set_search(&mut self, text: &str) {
+        self.list.set_search(text);
+    }
+
+    pub fn filtered_rows(&self) -> Vec<usize> {
+        self.list.filtered_rows()
+    }
+
+    /// Shared cached row indices (see [`ListForm::filtered_indices`]).
+    pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
+        self.list.filtered_indices()
+    }
+
+    pub fn visible_rows(&self) -> Vec<&ListRow> {
+        self.list.visible_rows()
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        self.list.select(idx);
+    }
+
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        self.list.select_by_key(key)
+    }
+
+    pub fn selected_row(&self) -> Option<&ListRow> {
+        self.list.selected_row()
+    }
+
+    pub fn selected_key(&self) -> Option<&str> {
+        self.list.selected_key()
+    }
+}
+
+/// Value of a list column by metadata name (case-insensitive), with the field
+/// name already lowercased. Standard identity columns are always available;
+/// other names come from the row's attribute map.
+fn column_value_lower(row: &ListRow, lower: &str) -> Option<Value> {
+    let standard = match lower {
+        "код" | "code" | "key" | "номер" | "number" => Some(Value::String(row.key.clone())),
+        "наименование" | "description" | "комментарий" | "comment" => {
+            Some(Value::String(row.description.clone()))
+        }
+        "дата" | "date" => Some(Value::Date(row.date.clone())),
+        "проведен" | "posted" => Some(Value::Bool(row.posted)),
+        "пометкаудаления" | "deletionmark" | "marked" => Some(Value::Bool(row.marked)),
+        _ => None,
+    };
+    standard.or_else(|| {
+        row.values
+            .iter()
+            .find(|(name, _)| name.to_lowercase() == lower)
+            .map(|(_, value)| value.clone())
+    })
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => (x - y).abs() < f64::EPSILON,
+        _ => a.to_1c_string().to_lowercase() == b.to_1c_string().to_lowercase(),
+    }
+}
+
+/// A structured filter with its case-folded field/value prepared once per
+/// filtering pass instead of once per row.
+struct PreparedFilter<'a> {
+    field_lower: String,
+    value: &'a Value,
+    value_lower: String,
+    cmp: CompareOp,
+}
+
+fn filter_matches_prepared(row: &ListRow, filter: &PreparedFilter<'_>) -> bool {
+    let Some(actual) = column_value_lower(row, &filter.field_lower) else {
+        return false;
+    };
+    match filter.cmp {
+        CompareOp::Eq => values_equal(&actual, filter.value),
+        CompareOp::NotEq => !values_equal(&actual, filter.value),
+        CompareOp::Contains => actual
+            .to_1c_string()
+            .to_lowercase()
+            .contains(&filter.value_lower),
+    }
+}
+
+fn row_matches_prepared(
+    row: &ListRow,
+    quick: &str,
+    filters: &[PreparedFilter<'_>],
+    needle: &str,
+    columns_lower: &[String],
+) -> bool {
+    // Legacy quick filter: substring across key/date/description.
+    if !quick.is_empty()
+        && !(row.key.to_lowercase().contains(quick)
+            || row.date.to_lowercase().contains(quick)
+            || row.description.to_lowercase().contains(quick))
+    {
+        return false;
+    }
+    if !filters.is_empty() && !filters.iter().all(|f| filter_matches_prepared(row, f)) {
+        return false;
+    }
+    if needle.is_empty() {
+        return true;
+    }
+    columns_lower.iter().any(|column| {
+        column_value_lower(row, column)
+            .map(|v| v.to_1c_string().to_lowercase().contains(needle))
+            .unwrap_or(false)
+    })
+}
+
+fn compare_options(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => compare_values(x, y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn hash_u64(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    *hash ^= *hash >> 32;
+}
+
+#[inline]
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    hash_u64(hash, bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        hash_u64(hash, u64::from_le_bytes(word));
+    }
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut word = [0u8; 8];
+        word[..remainder.len()].copy_from_slice(remainder);
+        hash_u64(hash, u64::from_le_bytes(word));
+    }
+}
+
+fn hash_value(hash: &mut u64, value: &Value) {
+    match value {
+        Value::Undefined => hash_u64(hash, 0),
+        Value::Null => hash_u64(hash, 1),
+        Value::Bool(b) => hash_u64(hash, 2 + *b as u64),
+        Value::Number(n) => {
+            hash_u64(hash, 4);
+            hash_u64(hash, n.to_bits());
+        }
+        Value::String(s) => {
+            hash_u64(hash, 5);
+            hash_bytes(hash, s.as_bytes());
+        }
+        Value::Date(s) => {
+            hash_u64(hash, 6);
+            hash_bytes(hash, s.as_bytes());
+        }
+        Value::Ref(r) => {
+            hash_u64(hash, 7);
+            hash_bytes(hash, r.object.as_bytes());
+            hash_bytes(hash, r.key.as_bytes());
+        }
+        Value::Array(items) => {
+            hash_u64(hash, 8);
+            hash_u64(hash, items.len() as u64);
+            for item in items {
+                hash_value(hash, item);
+            }
+        }
+        Value::Structure(map) => {
+            hash_u64(hash, 9);
+            hash_u64(hash, map.len() as u64);
+            for (key, item) in map {
+                hash_bytes(hash, key.as_bytes());
+                hash_value(hash, item);
+            }
+        }
+        Value::Map(pairs) => {
+            hash_u64(hash, 10);
+            hash_u64(hash, pairs.len() as u64);
+            for (key, item) in pairs {
+                hash_value(hash, key);
+                hash_value(hash, item);
+            }
+        }
+        Value::Query(id) => hash_u64(hash, 11 + *id as u64 * 32),
+        Value::QueryResult(id) => hash_u64(hash, 12 + *id as u64 * 32),
+        Value::QuerySelection(id) => hash_u64(hash, 13 + *id as u64 * 32),
+        Value::CatalogsRoot => hash_u64(hash, 14),
+        Value::DocumentsRoot => hash_u64(hash, 15),
+        Value::CatalogManager(name) => {
+            hash_u64(hash, 16);
+            hash_bytes(hash, name.as_bytes());
+        }
+        Value::DocumentManager(name) => {
+            hash_u64(hash, 17);
+            hash_bytes(hash, name.as_bytes());
+        }
+        Value::CatalogObject(id) => hash_u64(hash, 18 + *id as u64 * 32),
+        Value::DocumentObject(id) => hash_u64(hash, 19 + *id as u64 * 32),
+        Value::TabularSection(id) => hash_u64(hash, 20 + *id as u64 * 32),
+        Value::TabularRow(id) => hash_u64(hash, 21 + *id as u64 * 32),
+        Value::ValueTable(id) => hash_u64(hash, 22 + *id as u64 * 32),
+        Value::ValueTableColumns(id) => hash_u64(hash, 23 + *id as u64 * 32),
+        Value::ValueTableRow(id) => hash_u64(hash, 24 + *id as u64 * 32),
+    }
+}
+
+fn compare_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Date(x), Value::Date(y)) => date_sort_key(x).cmp(&date_sort_key(y)),
+        _ => {
+            let xs = a.to_1c_string();
+            let ys = b.to_1c_string();
+            match (parse_number(&xs), parse_number(&ys)) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                _ => xs.to_lowercase().cmp(&ys.to_lowercase()),
+            }
+        }
+    }
+}
+
+fn parse_number(s: &str) -> Option<f64> {
+    s.trim().replace(',', ".").parse::<f64>().ok()
+}
+
+/// `DD.MM.YYYY H:MM:SS` -> sortable `YYYYMMDDHHMMSS` (other text unchanged).
+fn date_sort_key(s: &str) -> String {
+    let s = s.trim();
+    let (date, time) = s.split_once(' ').unwrap_or((s, ""));
+    let mut parts = date.split('.');
+    let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) else {
+        return s.to_string();
+    };
+    let (Ok(day), Ok(month), Ok(year)) = (
+        day.parse::<u32>(),
+        month.parse::<u32>(),
+        year.parse::<u32>(),
+    ) else {
+        return s.to_string();
+    };
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minute = time_parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let second = time_parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}",
+        year, month, day, hour, minute, second
+    )
+}
+
+/// Форма выбора: a list form used as a picker. The caller filters/searches the
+/// list and confirms the selected row, receiving its reference.
+#[derive(Debug, Clone)]
+pub struct ChoiceForm {
+    pub list: ListForm,
+}
+
+impl ChoiceForm {
+    /// Open the choice form of a catalog/document. Rows and columns come from
+    /// the object's list form; the form model is the (configured or default)
+    /// choice form.
+    pub fn open(db: &Db, object_name: &str) -> Result<ChoiceForm, FormError> {
+        let obj = db
+            .config
+            .object(object_name)
+            .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
+        db.check_right(object_name, Right::Read)?;
+        let mut list = ListForm::open(db, object_name)?;
+        let mut model = default_forms::choice_form(obj);
+        let _ = db.apply_form_extensions(&mut model);
+        list.model = model;
+        Ok(ChoiceForm { list })
+    }
+
+    pub fn refresh(&mut self, db: &Db) {
+        self.list.refresh(db);
+    }
+
+    pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
+        self.list.add_filter(field, value, cmp);
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.list.clear_filters();
+    }
+
+    pub fn filters(&self) -> &[ListFilter] {
+        self.list.filters()
+    }
+
+    pub fn set_sort(&mut self, field: &str, ascending: bool) {
+        self.list.set_sort(field, ascending);
+    }
+
+    pub fn clear_sort(&mut self) {
+        self.list.clear_sort();
+    }
+
+    pub fn set_search(&mut self, text: &str) {
+        self.list.set_search(text);
+    }
+
+    pub fn visible_rows(&self) -> Vec<&ListRow> {
+        self.list.visible_rows()
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        self.list.select(idx);
+    }
+
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        self.list.select_by_key(key)
+    }
+
+    pub fn selected_row(&self) -> Option<&ListRow> {
+        self.list.selected_row()
+    }
+
+    /// Selected row as a `СправочникСсылка` / `ДокументСсылка`.
+    pub fn selected_ref(&self) -> Option<Ref> {
+        self.selected_row()
+            .map(|row| Ref::new(&self.list.object, &row.key))
+    }
+
+    pub fn selected_value(&self) -> Option<Value> {
+        self.selected_ref().map(Value::Ref)
+    }
+
+    /// Confirm the choice. `NoRecord` when nothing is selected.
+    pub fn choose(&self) -> Result<Ref, FormError> {
+        self.selected_ref().ok_or(FormError::NoRecord)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::PostingRule;
+    use crate::forms::FormCommand;
+    use crate::meta::demo::demo_configuration;
+
+    fn demo_db() -> Db {
+        let mut db = Db::new(demo_configuration());
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db
+    }
+
+    #[test]
+    fn form_extensions_loaded_from_file_apply_to_built_item_form() {
+        use crate::forms::managed::FormExtension;
+        let dir =
+            std::env::temp_dir().join(format!("remove1c_fext_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let extension = FormExtension::new("Расш", "Номенклатура")
+            .with_title("Номенклатура (расширено)");
+        extension.save_to_file(dir.join("01_extension.fext")).unwrap();
+        std::fs::write(dir.join("readme.txt"), "ignored").unwrap();
+
+        let mut db = demo_db();
+        assert_eq!(db.load_form_extensions(&dir).unwrap(), 1);
+        assert_eq!(db.form_extensions.len(), 1);
+        assert_eq!(db.load_form_extensions(&dir).unwrap(), 0);
+        assert_eq!(db.form_extensions.len(), 1);
+        let form = ItemForm::new_catalog(&db, "Номенклатура").expect("new catalog form");
+        assert_eq!(form.model.title, "Номенклатура (расширено)");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let bad =
+            std::env::temp_dir().join(format!("remove1c_bad_fext_{}.fext", std::process::id()));
+        std::fs::write(&bad, "{2}").unwrap();
+        assert!(Db::new(demo_configuration())
+            .load_form_extensions(&bad)
+            .is_err());
+        let _ = std::fs::remove_file(&bad);
+    }
+
+    fn fill_document(form: &mut ItemForm, nom: &crate::core::Ref) {
+        form.set_field("Комментарий", Value::String("Первый".into()))
+            .unwrap();
+        let row = form.add_table_row("Товары").unwrap();
+        form.set_cell("Товары", row, "Номенклатура", Value::Ref(nom.clone()))
+            .unwrap();
+        form.set_cell("Товары", row, "Цена", Value::Number(100.0))
+            .unwrap();
+        form.set_cell("Товары", row, "Количество", Value::Number(2.0))
+            .unwrap();
+        form.set_cell("Товары", row, "Скидка", Value::Number(10.0))
+            .unwrap();
+        form.set_cell("Товары", row, "Сумма", Value::Number(180.0))
+            .unwrap();
+    }
+
+    #[test]
+    fn new_document_initializes_model_and_title() {
+        let db = demo_db();
+        let form = ItemForm::new_document(&db, "Заказы").unwrap();
+        assert!(form.is_new);
+        assert!(!form.dirty);
+        assert!(!form.posted);
+        assert!(!form.closed);
+        assert!(form.number.is_empty());
+        assert!(!form.date.is_empty());
+        assert_eq!(form.model.object, "Заказы");
+        assert_eq!(form.title(), "Заказы (создание)");
+        assert!(form.tables.contains_key("Товары"));
+        assert!(form.table_rows("Товары").is_empty());
+    }
+
+    #[test]
+    fn set_field_marks_dirty_only_on_change() {
+        let mut form = ItemForm::new_document(&demo_db(), "Заказы").unwrap();
+        // Default attribute value is an empty string: setting it changes nothing.
+        form.set_field("Комментарий", Value::String(String::new()))
+            .unwrap();
+        assert!(!form.dirty);
+
+        form.set_field("Комментарий", Value::String("Привет".into()))
+            .unwrap();
+        assert!(form.dirty);
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Привет".into()))
+        );
+
+        form.dirty = false;
+        form.set_field("Комментарий", Value::String("Привет".into()))
+            .unwrap();
+        assert!(!form.dirty);
+
+        form.set_field("Комментарий", Value::String("Другой".into()))
+            .unwrap();
+        assert!(form.dirty);
+
+        form.dirty = false;
+        form.set_field("Номер", Value::String("77".into())).unwrap();
+        assert_eq!(form.number, "77");
+        assert!(form.dirty);
+
+        form.dirty = false;
+        form.set_field("Дата", Value::Date("16.12.2026 10:00:00".into()))
+            .unwrap();
+        assert_eq!(form.date, "16.12.2026 10:00:00");
+        assert!(form.dirty);
+
+        assert!(matches!(
+            form.set_field("НетТакого", Value::Number(1.0)),
+            Err(FormError::BadField(_))
+        ));
+    }
+
+    #[test]
+    fn table_rows_cells_and_removal() {
+        let mut form = ItemForm::new_document(&demo_db(), "Заказы").unwrap();
+        let r0 = form.add_table_row("Товары").unwrap();
+        assert_eq!(r0, 0);
+        assert!(form.dirty);
+        let rows = form.table_rows("Товары");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("Номенклатура"), Some(&Value::Undefined));
+        assert_eq!(rows[0].get("Цена"), Some(&Value::Number(0.0)));
+        assert!(!rows[0].contains_key("N"));
+
+        form.set_cell("Товары", 0, "Цена", Value::Number(100.0))
+            .unwrap();
+        form.set_cell("Товары", 0, "Количество", Value::Number(2.0))
+            .unwrap();
+        assert_eq!(
+            form.table_rows("Товары")[0].get("Количество"),
+            Some(&Value::Number(2.0))
+        );
+        assert!(matches!(
+            form.set_cell("Товары", 0, "НетКолонки", Value::Number(1.0)),
+            Err(FormError::BadField(_))
+        ));
+        assert!(matches!(
+            form.set_cell("НетТаблицы", 0, "Цена", Value::Number(1.0)),
+            Err(FormError::BadTable(_))
+        ));
+        assert!(matches!(
+            form.set_cell("Товары", 5, "Цена", Value::Number(1.0)),
+            Err(FormError::BadRow(_))
+        ));
+
+        let r1 = form.add_table_row("Товары").unwrap();
+        assert_eq!(r1, 1);
+        form.remove_table_row("Товары", 0).unwrap();
+        assert_eq!(form.table_rows("Товары").len(), 1);
+        assert!(matches!(
+            form.remove_table_row("Товары", 9),
+            Err(FormError::BadRow(_))
+        ));
+    }
+
+    #[test]
+    fn write_reopen_and_posting() {
+        let mut db = demo_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        fill_document(&mut form, &nom);
+        assert_eq!(form.title(), "Заказы (создание) *");
+
+        form.write(&mut db).unwrap();
+        assert_eq!(form.number, "00000001");
+        assert!(!form.dirty);
+        assert!(!form.is_new);
+        assert_eq!(form.title(), "Заказы 00000001 от 15.12.2026 13:19:13");
+        assert_eq!(db.documents("Заказы").len(), 1);
+
+        let mut reopened = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        assert!(!reopened.is_new);
+        assert!(!reopened.dirty);
+        assert_eq!(
+            reopened.fields.get("Комментарий"),
+            Some(&Value::String("Первый".into()))
+        );
+        assert_eq!(reopened.table_rows("Товары").len(), 1);
+        let row = &reopened.table_rows("Товары")[0];
+        assert_eq!(row.get("Номенклатура"), Some(&Value::Ref(nom.clone())));
+        assert_eq!(row.get("Цена"), Some(&Value::Number(100.0)));
+        assert_eq!(row.get("Скидка"), Some(&Value::Number(10.0)));
+
+        reopened.post(&mut db).unwrap();
+        assert!(reopened.posted);
+        assert!(!reopened.dirty);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+        let bal = db.register_balance("ОстаткиТоваров").unwrap();
+        assert_eq!(bal.len(), 1);
+        assert_eq!(bal[0].1, 2.0);
+        assert_eq!(bal[0].0[0].to_string(), "Номенклатура.000000001");
+        assert!(db.document("Заказы", "00000001").unwrap().posted);
+    }
+
+    #[test]
+    fn close_prompt_cancel_discard_save() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        form.set_field("Комментарий", Value::String("Исходный".into()))
+            .unwrap();
+        form.write(&mut db).unwrap();
+
+        let mut existing = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        assert!(!existing.request_close());
+        assert!(existing.closed);
+
+        let mut existing = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        existing
+            .set_field("Комментарий", Value::String("Изменённый".into()))
+            .unwrap();
+        assert!(existing.request_close());
+        assert!(existing.close_prompt);
+        assert!(!existing.closed);
+
+        existing.resolve_close(CloseDecision::Cancel, &mut db).unwrap();
+        assert!(!existing.close_prompt);
+        assert!(!existing.closed);
+        assert!(existing.dirty);
+        assert_eq!(
+            existing.fields.get("Комментарий"),
+            Some(&Value::String("Изменённый".into()))
+        );
+
+        assert!(existing.request_close());
+        existing
+            .resolve_close(CloseDecision::Discard, &mut db)
+            .unwrap();
+        assert!(existing.closed);
+        assert!(!existing.close_prompt);
+        assert!(!existing.dirty);
+        assert_eq!(
+            existing.fields.get("Комментарий"),
+            Some(&Value::String("Исходный".into()))
+        );
+
+        let mut existing = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        existing
+            .set_field("Комментарий", Value::String("Сохранённый".into()))
+            .unwrap();
+        assert!(existing.request_close());
+        existing.resolve_close(CloseDecision::Save, &mut db).unwrap();
+        assert!(existing.closed);
+        assert!(!existing.dirty);
+        assert_eq!(
+            db.document("Заказы", "00000001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("Сохранённый".into()))
+        );
+
+        // New form discard resets to the initial new state.
+        let mut fresh = ItemForm::new_document(&db, "Заказы").unwrap();
+        fresh.add_table_row("Товары").unwrap();
+        fresh.set_field("Комментарий", Value::String("X".into())).unwrap();
+        assert!(fresh.request_close());
+        fresh.resolve_close(CloseDecision::Discard, &mut db).unwrap();
+        assert!(fresh.closed);
+        assert!(!fresh.dirty);
+        assert_eq!(fresh.number, "");
+        assert!(fresh.table_rows("Товары").is_empty());
+    }
+
+    #[test]
+    fn catalog_new_open_write_auto_code() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        assert_eq!(form.title(), "Номенклатура (создание)");
+        form.set_field("Наименование", Value::String("Товар А".into()))
+            .unwrap();
+        form.set_field("Цена", Value::Number(50.0)).unwrap();
+        assert_eq!(form.title(), "Номенклатура (создание) *");
+        form.write(&mut db).unwrap();
+        assert_eq!(form.number, "000000001");
+        assert!(!form.is_new);
+        assert!(!form.dirty);
+        assert_eq!(form.title(), "Номенклатура 000000001");
+        let item = db.catalog_item("Номенклатура", "000000001").unwrap();
+        assert_eq!(item.description, "Товар А");
+        assert_eq!(item.attrs.get("Цена"), Some(&Value::Number(50.0)));
+
+        let mut opened = ItemForm::open_catalog(&db, "Номенклатура", "000000001").unwrap();
+        assert_eq!(opened.title(), "Номенклатура 000000001");
+        assert_eq!(
+            opened.fields.get("Наименование"),
+            Some(&Value::String("Товар А".into()))
+        );
+        assert_eq!(opened.fields.get("Цена"), Some(&Value::Number(50.0)));
+        opened
+            .set_field("Наименование", Value::String("Товар Б".into()))
+            .unwrap();
+        opened.write(&mut db).unwrap();
+        assert_eq!(
+            db.catalog_item("Номенклатура", "000000001")
+                .unwrap()
+                .description,
+            "Товар Б"
+        );
+
+        let mut second = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        second
+            .set_field("Наименование", Value::String("Товар В".into()))
+            .unwrap();
+        second.write(&mut db).unwrap();
+        assert_eq!(second.number, "000000002");
+    }
+
+    #[test]
+    fn list_form_rows_filter_select_and_actions() {
+        let mut db = demo_db();
+        let mut c1 = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        c1.set_field("Наименование", Value::String("Демо-товар".into()))
+            .unwrap();
+        c1.write(&mut db).unwrap();
+        let nom = crate::core::Ref::new("Номенклатура", &c1.number);
+
+        let mut c2 = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        c2.set_field("Наименование", Value::String("Другой товар".into()))
+            .unwrap();
+        c2.write(&mut db).unwrap();
+
+        let mut doc = ItemForm::new_document(&db, "Заказы").unwrap();
+        doc.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        fill_document(&mut doc, &nom);
+        doc.write(&mut db).unwrap();
+
+        // Catalog list.
+        let mut cats = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(cats.rows.len(), 2);
+        assert_eq!(cats.rows[0].key, "000000001");
+        assert_eq!(cats.rows[0].description, "Демо-товар");
+        assert_eq!(cats.rows[0].date, "");
+        cats.filter = "демо".into();
+        assert_eq!(cats.filtered_rows(), vec![0]);
+        cats.filter = "ТОВАР".into();
+        assert_eq!(cats.filtered_rows(), vec![0, 1]);
+        cats.filter = String::new();
+        assert_eq!(cats.filtered_rows(), vec![0, 1]);
+        cats.select(1);
+        let opened_cat = cats.open_selected(&db).unwrap();
+        assert_eq!(opened_cat.number, "000000002");
+        let created_cat = cats.create(&db).unwrap();
+        assert!(created_cat.is_new);
+        cats.select(0);
+        cats.delete_selected(&mut db).unwrap();
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(cats.rows.len(), 1);
+        assert_eq!(cats.rows[0].key, "000000002");
+
+        // Document list.
+        let mut docs = ListForm::open(&db, "Заказы").unwrap();
+        assert_eq!(docs.rows.len(), 1);
+        assert_eq!(docs.rows[0].key, "00000001");
+        assert_eq!(docs.rows[0].date, "15.12.2026 13:19:13");
+        assert!(!docs.rows[0].posted);
+        assert_eq!(docs.rows[0].description, "Первый");
+        docs.filter = "первый".into();
+        assert_eq!(docs.filtered_rows(), vec![0]);
+        docs.filter = "нет-совпадений".into();
+        assert!(docs.filtered_rows().is_empty());
+        docs.filter = String::new();
+
+        let created_doc = docs.create(&db).unwrap();
+        assert!(created_doc.is_new);
+        docs.select(0);
+        let opened_doc = docs.open_selected(&db).unwrap();
+        assert_eq!(opened_doc.number, "00000001");
+        assert_eq!(opened_doc.table_rows("Товары").len(), 1);
+
+        docs.post_selected(&mut db).unwrap();
+        assert!(docs.rows[0].posted);
+        assert!(db.document("Заказы", "00000001").unwrap().posted);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+
+        docs.select(0);
+        docs.delete_selected(&mut db).unwrap();
+        assert!(docs.rows[0].marked);
+        assert!(db.document("Заказы", "00000001").unwrap().marked);
+
+        let mut empty = ListForm::open(&db, "Номенклатура").unwrap();
+        assert!(matches!(empty.open_selected(&db), Err(FormError::NoRecord)));
+    }
+
+    #[test]
+    fn apply_command_dispatch_and_post_close() {
+        let mut db = demo_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        fill_document(&mut form, &nom);
+        form.apply_command("post_close", &mut db).unwrap();
+        assert!(form.closed);
+        assert!(form.posted);
+        assert!(!form.close_prompt);
+        assert_eq!(form.number, "00000001");
+        assert!(db.document("Заказы", "00000001").unwrap().posted);
+
+        let mut form2 = ItemForm::new_document(&db, "Заказы").unwrap();
+        form2.set_field("Комментарий", Value::String("X".into())).unwrap();
+        form2.apply_command("write", &mut db).unwrap();
+        assert_eq!(form2.number, "00000002");
+        assert!(!form2.dirty);
+        assert!(matches!(
+            form2.apply_command("unknown", &mut db),
+            Err(FormError::BadField(_))
+        ));
+    }
+
+    #[test]
+    fn form_events_initialize_and_read_existing() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        let src = r#"
+            &НаСервере
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+                Если СтандартнаяОбработка Тогда
+                    Комментарий = "Создан на сервере";
+                КонецЕсли;
+            КонецПроцедуры
+        "#;
+        form.attach_module(&db, src).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Создан на сервере".into()))
+        );
+        assert!(!form.dirty);
+        form.write(&mut db).unwrap();
+        assert_eq!(
+            db.document("Заказы", "00000001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("Создан на сервере".into()))
+        );
+
+        // Existing document: ПриСозданииНаСервере -> ПриЧтенииНаСервере -> ПриОткрытии.
+        let mut opened = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        let src2 = r#"
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+                Комментарий = Комментарий + "C";
+            КонецПроцедуры
+            Процедура ПриЧтенииНаСервере(ТекущийОбъект)
+                Комментарий = ТекущийОбъект.Комментарий + "R";
+                ТекущийОбъект.ПометкаУдаления = Ложь;
+            КонецПроцедуры
+            Процедура ПриОткрытии(Отказ)
+                Комментарий = Комментарий + "O";
+            КонецПроцедуры
+        "#;
+        opened.attach_module(&db, src2).unwrap();
+        assert_eq!(
+            opened.fields.get("Комментарий"),
+            Some(&Value::String("Создан на сервереCRO".into()))
+        );
+        assert!(!opened.dirty);
+
+        // OnOpen can cancel opening.
+        let mut cancelled = ItemForm::new_document(&db, "Заказы").unwrap();
+        let cancel_open = r#"
+            Процедура ПриОткрытии(Отказ)
+                Отказ = Истина;
+            КонецПроцедуры
+        "#;
+        assert!(matches!(
+            cancelled.attach_module(&db, cancel_open),
+            Err(FormError::Cancelled(_))
+        ));
+    }
+
+    #[test]
+    fn form_constructor_events_cannot_write_db() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        let src = r#"
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+                ЭтотОбъект.Записать();
+            КонецПроцедуры
+        "#;
+        let err = form.attach_module(&db, src).unwrap_err();
+        assert!(matches!(err, FormError::Module(_)), "{:?}", err);
+        assert!(db.documents("Заказы").is_empty());
+    }
+
+    #[test]
+    fn form_write_events_order_and_after_write() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        let src = r#"
+            Процедура ПередЗаписьюНаСервере(Отказ, ТекущийОбъект)
+                ТекущийОбъект.Комментарий = "Изменено перед записью";
+            КонецПроцедуры
+            Процедура ПриЗаписиНаСервере(Отказ, ТекущийОбъект)
+                Если ТекущийОбъект.Номер = "" Тогда
+                    ВызватьИсключение "номер не присвоен";
+                КонецЕсли;
+            КонецПроцедуры
+            Процедура ПослеЗаписиНаСервере(ТекущийОбъект, ПараметрыЗаписи)
+                Комментарий = ТекущийОбъект.Комментарий + " (после)";
+            КонецПроцедуры
+        "#;
+        form.attach_module(&db, src).unwrap();
+        form.set_field("Комментарий", Value::String("Исходный".into()))
+            .unwrap();
+        form.write(&mut db).unwrap();
+        assert_eq!(form.number, "00000001");
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Изменено перед записью (после)".into()))
+        );
+        assert!(!form.dirty);
+        assert!(!form.is_new);
+        assert_eq!(
+            db.document("Заказы", "00000001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("Изменено перед записью".into()))
+        );
+    }
+
+    #[test]
+    fn form_write_cancel_and_errors_roll_back() {
+        // Отказ in ПередЗаписьюНаСервере restores form and leaves Db intact.
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        let cancel_src = r#"
+            Процедура ПередЗаписьюНаСервере(Отказ, ТекущийОбъект)
+                ТекущийОбъект.Комментарий = "Не сохранять";
+                Отказ = Истина;
+            КонецПроцедуры
+        "#;
+        form.attach_module(&db, cancel_src).unwrap();
+        form.set_field("Комментарий", Value::String("Исходный".into()))
+            .unwrap();
+        let err = form.write(&mut db).unwrap_err();
+        assert!(matches!(err, FormError::Cancelled(_)), "{:?}", err);
+        assert!(db.documents("Заказы").is_empty());
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Исходный".into()))
+        );
+        assert!(form.is_new);
+        assert!(form.number.is_empty());
+        assert!(form.dirty);
+
+        // Exception in ПриЗаписиНаСервере rolls back the record and form.
+        let mut db2 = demo_db();
+        let mut form2 = ItemForm::new_document(&db2, "Заказы").unwrap();
+        let err_src = r#"
+            Процедура ПередЗаписьюНаСервере(Отказ, ТекущийОбъект)
+                ТекущийОбъект.Комментарий = "Будет откат";
+            КонецПроцедуры
+            Процедура ПриЗаписиНаСервере(Отказ, ТекущийОбъект)
+                ВызватьИсключение "сбой";
+            КонецПроцедуры
+        "#;
+        form2.attach_module(&db2, err_src).unwrap();
+        let err = form2.write(&mut db2).unwrap_err();
+        assert!(matches!(err, FormError::Module(_)), "{:?}", err);
+        assert!(db2.documents("Заказы").is_empty());
+        assert_eq!(
+            form2.fields.get("Комментарий"),
+            Some(&Value::String(String::new()))
+        );
+        assert!(form2.is_new);
+        assert!(form2.number.is_empty());
+
+        // Отказ in ПриЗаписиНаСервере also rolls the write back.
+        let mut db3 = demo_db();
+        let mut form3 = ItemForm::new_document(&db3, "Заказы").unwrap();
+        let onwrite_cancel = r#"
+            Процедура ПриЗаписиНаСервере(Отказ, ТекущийОбъект)
+                Отказ = Истина;
+            КонецПроцедуры
+        "#;
+        form3.attach_module(&db3, onwrite_cancel).unwrap();
+        assert!(matches!(
+            form3.write(&mut db3),
+            Err(FormError::Cancelled(_))
+        ));
+        assert!(db3.documents("Заказы").is_empty());
+        assert!(form3.is_new);
+    }
+
+    #[test]
+    fn form_command_procedures_dispatch() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.model.commands.push(FormCommand {
+            name: "Очистить".into(),
+            title: "Очистить".into(),
+            action: "clear".into(),
+            enabled_when: None,
+        });
+        form.model.commands.push(FormCommand {
+            name: "МояПроцедура".into(),
+            title: "Моя процедура".into(),
+            action: "my_proc".into(),
+            enabled_when: None,
+        });
+        let src = r#"
+            Процедура КомандаЗаполнитьДанные(Команда)
+                Комментарий = "Заполнено командой";
+            КонецПроцедуры
+            Процедура КомандаОчистить(Команда)
+                Комментарий = "";
+            КонецПроцедуры
+            Процедура МояПроцедура(Команда)
+                Комментарий = "Прямая процедура";
+            КонецПроцедуры
+            Процедура КомандаСохранить(Команда)
+                Объект.Комментарий = "Сохранено";
+                Объект.Записать();
+            КонецПроцедуры
+        "#;
+        form.model.attach_module(src).unwrap();
+
+        form.apply_command("ЗаполнитьДанные", &mut db).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Заполнено командой".into()))
+        );
+        assert!(form.dirty);
+
+        // Command found by metadata action id (case-insensitive).
+        form.apply_command("CLEAR", &mut db).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String(String::new()))
+        );
+
+        // Plain procedure matching a declared command name.
+        form.apply_command("my_proc", &mut db).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Прямая процедура".into()))
+        );
+
+        // Command procedure can write the object through the writable Db.
+        form.apply_command("сохранить", &mut db).unwrap();
+        assert_eq!(form.number, "00000001");
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Сохранено".into()))
+        );
+        assert_eq!(
+            db.document("Заказы", "00000001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("Сохранено".into()))
+        );
+
+        // Built-in commands still work and unknown commands fail.
+        assert!(matches!(
+            form.apply_command("unknown", &mut db),
+            Err(FormError::BadField(_))
+        ));
+        form.apply_command("write", &mut db).unwrap();
+    }
+
+    #[test]
+    fn layout_commands_from_form_meta_dispatch_and_report_errors() {
+        use crate::meta::form_layout::FormLayoutElement;
+        use crate::meta::{FormKind, FormMeta};
+        use crate::meta::form_layout::FormLayout;
+
+        let mut db = demo_db();
+        let module = r#"
+            Процедура КомандаЗаполнитьИзМакета(Команда)
+                Комментарий = "Из макета формы";
+            КонецПроцедуры
+            Процедура КомандаОшибка(Команда)
+                ВызватьИсключение "сбой модуля формы";
+            КонецПроцедуры
+        "#;
+        let layout = FormLayout {
+            elements: vec![
+                FormLayoutElement {
+                    tag: 29,
+                    name: "КомандаЗаполнитьИзМакета".into(),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 29,
+                    name: "Записать".into(),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 29,
+                    name: "КомандаОшибка".into(),
+                    ..Default::default()
+                },
+            ],
+            module: module.to_string(),
+            ..Default::default()
+        };
+        let meta = FormMeta {
+            name: "ФормаДокумента".into(),
+            kind: FormKind::Item,
+            module: module.to_string(),
+            layout: Some(layout),
+        };
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.model.apply_layout(&meta);
+        assert_eq!(form.model.commands.len(), 3);
+        assert_eq!(
+            form.model.command("Записать").map(|c| c.action.as_str()),
+            Some("write")
+        );
+        assert!(form.model.module_error.is_none());
+        form.model.attach_module(module).unwrap();
+        assert_eq!(
+            form.model.command_handler("КомандаЗаполнитьИзМакета"),
+            Some("КомандаЗаполнитьИзМакета")
+        );
+
+        form.apply_command("заполнитьизмакета", &mut db).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Из макета формы".into()))
+        );
+        assert!(form.dirty);
+
+        let err = form.apply_command("ошибка", &mut db).unwrap_err();
+        assert!(matches!(err, FormError::Module(_)), "{:?}", err);
+        assert!(err.to_string().contains("сбой модуля формы"), "{}", err);
+
+        // Standard layout button «Записать» maps to the built-in write.
+        form.apply_command("write", &mut db).unwrap();
+        assert_eq!(
+            db.document("Заказы", "00000001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("Из макета формы".into()))
+        );
+
+        // write_close writes and closes the form.
+        let mut form2 = ItemForm::new_document(&db, "Заказы").unwrap();
+        form2.set_field("Комментарий", Value::String("Закрыть".into())).unwrap();
+        form2.apply_command("write_close", &mut db).unwrap();
+        assert!(form2.closed);
+        assert!(!form2.is_new);
+        assert_eq!(form2.number, "00000002");
+
+        // unpost clears posting on an existing document.
+        let mut posted = ItemForm::open_document(&db, "Заказы", "00000002").unwrap();
+        posted.apply_command("post", &mut db).unwrap();
+        assert!(db.document("Заказы", "00000002").unwrap().posted);
+        posted.apply_command("unpost", &mut db).unwrap();
+        assert!(!posted.posted);
+        assert!(!db.document("Заказы", "00000002").unwrap().posted);
+    }
+
+    #[test]
+    fn list_form_runs_module_events_and_commands() {
+        use crate::meta::{FormKind, FormMeta};
+        let mut db = demo_db();
+        let module = r#"
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+                Если Отказ Тогда
+                    ВызватьИсключение "не должно";
+                КонецЕсли;
+            КонецПроцедуры
+            Процедура КомандаОбновить(Команда)
+                ВызватьИсключение "сбой команды списка";
+            КонецПроцедуры
+        "#;
+        let meta = FormMeta {
+            name: "ФормаСписка".into(),
+            kind: FormKind::List,
+            module: module.to_string(),
+            layout: None,
+        };
+        if let Some(obj) = db.config.objects.iter_mut().find(|o| o.name == "Номенклатура") {
+            obj.forms.retain(|f| f.kind != FormKind::List);
+            obj.forms.push(meta);
+        }
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(list.model.title, "ФормаСписка");
+        assert!(list.model.module_error.is_none(), "{:?}", list.model.module_error);
+        assert!(
+            list.model.module.contains("КомандаОбновить"),
+            "module={:?} cmds={:?} handlers={:?}",
+            list.model.module,
+            list.model.commands,
+            list.model.command_handlers
+        );
+        assert_eq!(
+            list.model.command_handler("обновить"),
+            Some("КомандаОбновить")
+        );
+        let err = list.apply_command("обновить", &mut db).unwrap_err();
+        assert!(matches!(err, FormError::Module(_)), "{:?}", err);
+        assert!(err.to_string().contains("сбой команды списка"), "{}", err);
+
+        // An open-time module error surfaces from ListForm::open.
+        if let Some(obj) = db.config.objects.iter_mut().find(|o| o.name == "Заказы") {
+            obj.forms.retain(|f| f.kind != FormKind::List);
+            obj.forms.push(FormMeta {
+                name: "ПлохаяФормаСписка".into(),
+                kind: FormKind::List,
+                module: "Процедура ПриСозданииНаСервере(Отказ)\n    ВызватьИсключение \"сбой открытия\";\nКонецПроцедуры".into(),
+                layout: None,
+            });
+        }
+        let err = ListForm::open(&db, "Заказы").unwrap_err();
+        assert!(matches!(err, FormError::Module(_)), "{:?}", err);
+        assert!(err.to_string().contains("сбой открытия"), "{}", err);
+    }
+
+    #[test]
+    fn catalog_form_events_and_attributes() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        let src = r#"
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+                Наименование = "Товар из модуля";
+                Цена = 55;
+            КонецПроцедуры
+        "#;
+        form.attach_module(&db, src).unwrap();
+        assert_eq!(
+            form.fields.get("Наименование"),
+            Some(&Value::String("Товар из модуля".into()))
+        );
+        assert_eq!(form.fields.get("Цена"), Some(&Value::Number(55.0)));
+        assert!(!form.dirty);
+        form.write(&mut db).unwrap();
+        let item = db.catalog_item("Номенклатура", &form.number).unwrap();
+        assert_eq!(item.description, "Товар из модуля");
+        assert_eq!(item.attrs.get("Цена"), Some(&Value::Number(55.0)));
+
+        // Existing catalog: ПриЧтенииНаСервере sees the current object.
+        let mut opened = ItemForm::open_catalog(&db, "Номенклатура", &form.number).unwrap();
+        let read_src = r#"
+            Процедура ПриЧтенииНаСервере(ТекущийОбъект)
+                Наименование = ТекущийОбъект.Наименование + "!";
+                Цена = ТекущийОбъект.Цена + 5;
+            КонецПроцедуры
+        "#;
+        opened.attach_module(&db, read_src).unwrap();
+        assert_eq!(
+            opened.fields.get("Наименование"),
+            Some(&Value::String("Товар из модуля!".into()))
+        );
+        assert_eq!(opened.fields.get("Цена"), Some(&Value::Number(60.0)));
+        assert_eq!(opened.number, form.number);
+        assert!(!opened.dirty);
+    }
+
+    fn plain_attr(name: &str, ty: crate::meta::TypeDef) -> crate::meta::Attribute {
+        crate::meta::Attribute {
+            name: name.into(),
+            synonym: name.into(),
+            ty,
+            required: false,
+            role: crate::meta::AttributeRole::Attribute,
+        }
+    }
+
+    /// Configuration with a catalog and a document that define no forms.
+    fn plain_config() -> crate::meta::Configuration {
+        use crate::meta::{Configuration, MetadataObject, ObjectKind, TabularSection, TypeDef};
+        Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            object_tables: Vec::new(),
+            objects: vec![
+                MetadataObject {
+                    name: "Товары".into(),
+                    synonym: "Товары".into(),
+                    kind: ObjectKind::Catalog,
+                    attributes: vec![
+                        plain_attr("Артикул", TypeDef::String { length: 20 }),
+                        plain_attr(
+                            "Цена",
+                            TypeDef::Number {
+                                length: 10,
+                                precision: 2,
+                            },
+                        ),
+                    ],
+                    tabular_sections: vec![],
+                    forms: vec![],
+                    module: String::new(),
+                    posting: false,
+                    number_length: 9,
+                    number_auto: true,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "Счета".into(),
+                    synonym: "Счета".into(),
+                    kind: ObjectKind::Document,
+                    attributes: vec![plain_attr(
+                        "Комментарий",
+                        TypeDef::String { length: 200 },
+                    )],
+                    tabular_sections: vec![TabularSection {
+                        name: "Строки".into(),
+                        synonym: "Строки".into(),
+                        attributes: vec![
+                            plain_attr(
+                                "Товар",
+                                TypeDef::Ref {
+                                    object: "Товары".into(),
+                                },
+                            ),
+                            plain_attr(
+                                "Сумма",
+                                TypeDef::Number {
+                                    length: 10,
+                                    precision: 2,
+                                },
+                            ),
+                        ],
+                    }],
+                    forms: vec![],
+                    module: String::new(),
+                    posting: true,
+                    number_length: 8,
+                    number_auto: true,
+                    periodic: false,
+                },
+            ],
+            subsystems: vec![],
+        subsystem_defs: vec![],
+        metadata_refs: Vec::new(),
+        object_extras: Default::default(),
+        common_modules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn default_item_form_used_when_object_has_no_forms() {
+        let db = Db::new(plain_config());
+        let form = ItemForm::new_catalog(&db, "Товары").unwrap();
+        assert_eq!(form.model.title, "Товары");
+        assert!(form.model.attribute("Код").is_some());
+        assert!(form.model.attribute("Артикул").is_some());
+        assert!(crate::forms::default_forms::uses_default_item_form(
+            db.config.object("Товары").unwrap()
+        ));
+    }
+
+    #[test]
+    fn default_list_form_and_selection_open_item_form() {
+        let mut db = Db::new(plain_config());
+        let mut created = ItemForm::new_catalog(&db, "Товары").unwrap();
+        created
+            .set_field("Наименование", Value::String("Товар 1".into()))
+            .unwrap();
+        created.write(&mut db).unwrap();
+        let code = created.number.clone();
+
+        let mut list = ListForm::open(&db, "Товары").unwrap();
+        assert_eq!(list.model.title, "Товары");
+        assert_eq!(list.rows.len(), 1);
+        list.select(0);
+        let opened = list.open_selected(&db).unwrap();
+        assert_eq!(opened.number, code);
+        assert_eq!(opened.model.title, "Товары");
+        assert_eq!(
+            opened.fields.get("Наименование"),
+            Some(&Value::String("Товар 1".into()))
+        );
+    }
+
+    #[test]
+    fn editing_through_default_form_writes_values() {
+        let mut db = Db::new(plain_config());
+        let mut form = ItemForm::new_catalog(&db, "Товары").unwrap();
+        form.set_field("Наименование", Value::String("Товар А".into()))
+            .unwrap();
+        form.set_field("Артикул", Value::String("A-1".into()))
+            .unwrap();
+        form.set_field("Цена", Value::Number(10.0)).unwrap();
+        form.write(&mut db).unwrap();
+
+        let item = db.catalog_item("Товары", &form.number).unwrap();
+        assert_eq!(item.description, "Товар А");
+        assert_eq!(item.attrs.get("Артикул"), Some(&Value::String("A-1".into())));
+        assert_eq!(item.attrs.get("Цена"), Some(&Value::Number(10.0)));
+    }
+
+    #[test]
+    fn default_document_form_supports_tabular_sections() {
+        let mut db = Db::new(plain_config());
+        let mut form = ItemForm::new_document(&db, "Счета").unwrap();
+        assert!(form.model.attribute("Номер").is_some());
+        assert!(form.model.attribute("Дата").is_some());
+        assert!(form.model.attribute("Проведен").is_some());
+        assert_eq!(form.model.element("Строки").unwrap().children.len(), 3);
+
+        form.set_field("Дата", Value::String("17.12.2026 12:00:00".into()))
+            .unwrap();
+        let row = form.add_table_row("Строки").unwrap();
+        form.set_cell("Строки", row, "Сумма", Value::Number(42.0))
+            .unwrap();
+        form.write(&mut db).unwrap();
+
+        let reopened = ItemForm::open_document(&db, "Счета", &form.number).unwrap();
+        assert_eq!(reopened.table_rows("Строки").len(), 1);
+        assert_eq!(
+            reopened.table_rows("Строки")[0].get("Сумма"),
+            Some(&Value::Number(42.0))
+        );
+    }
+
+    #[test]
+    fn configured_form_preferred_in_runtime() {
+        let db = demo_db();
+        let item = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        assert_eq!(item.model.title, "ФормаЭлемента");
+        let list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(list.model.title, "ФормаСписка");
+        assert!(!crate::forms::default_forms::uses_default_list_form(
+            db.config.object("Номенклатура").unwrap()
+        ));
+    }
+
+    fn add_catalog_items(db: &mut Db, names: &[&str]) -> Vec<String> {
+        let mut codes = Vec::new();
+        for name in names {
+            let mut form = ItemForm::new_catalog(db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String((*name).into()))
+                .unwrap();
+            form.write(db).unwrap();
+            codes.push(form.number);
+        }
+        codes
+    }
+
+    #[test]
+    fn list_filter_eq_and_not_eq() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("яблоко".into()), CompareOp::Eq);
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.filtered_rows(), vec![0]);
+
+        list.clear_filters();
+        list.add_filter(
+            "Наименование",
+            Value::String("Яблоко".into()),
+            CompareOp::NotEq,
+        );
+        assert_eq!(list.filtered_rows(), vec![1, 2]);
+
+        list.clear_filters();
+        assert!(list.filters().is_empty());
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_filter_contains_and_multiple_filters() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("ябло".into()), CompareOp::Contains);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+
+        // Filters are ANDed.
+        list.add_filter("Наименование", Value::String("сок".into()), CompareOp::Contains);
+        assert_eq!(list.filtered_rows(), vec![2]);
+
+        list.clear_filters();
+        list.add_filter("Код", Value::String("000000002".into()), CompareOp::Eq);
+        assert_eq!(list.filtered_rows(), vec![1]);
+    }
+
+    #[test]
+    fn list_sort_ascending_and_descending() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.set_sort("Наименование", true);
+        assert_eq!(list.filtered_rows(), vec![1, 0, 2]);
+        list.set_sort("Наименование", false);
+        assert_eq!(list.filtered_rows(), vec![2, 0, 1]);
+        list.clear_sort();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_sort_by_number_attribute_is_numeric() {
+        let mut db = demo_db();
+        for (name, price) in [("Дешёвый", 2.0), ("Дорогой", 10.0), ("Средний", 5.0)] {
+            let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String(name.into()))
+                .unwrap();
+            form.set_field("Цена", Value::Number(price)).unwrap();
+            form.write(&mut db).unwrap();
+        }
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        list.set_sort("Цена", true);
+        assert_eq!(list.filtered_rows(), vec![0, 2, 1]); // 2 < 5 < 10
+    }
+
+    #[test]
+    fn list_search_across_displayed_columns() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.set_search("банан");
+        assert_eq!(list.filtered_rows(), vec![1]);
+        list.set_search("000000003");
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.set_search("ЯБЛОЧНЫЙ");
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.set_search("");
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_filter_search_and_sort_combined() {
+        let mut db = demo_db();
+        add_catalog_items(
+            &mut db,
+            &["Яблоко", "Яблочный сок", "Яблочный пирог", "Банан"],
+        );
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("яблоч".into()), CompareOp::Contains);
+        list.set_search("ый");
+        list.set_sort("Наименование", false);
+        assert_eq!(list.filtered_rows(), vec![1, 2]);
+        let descriptions: Vec<&str> = list
+            .visible_rows()
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect();
+        assert_eq!(descriptions, vec!["Яблочный сок", "Яблочный пирог"]);
+    }
+
+    #[test]
+    fn list_empty_result() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        list.add_filter(
+            "Наименование",
+            Value::String("нет такого".into()),
+            CompareOp::Contains,
+        );
+        assert!(list.filtered_rows().is_empty());
+        assert!(list.visible_rows().is_empty());
+        list.clear_filters();
+        assert_eq!(list.filtered_rows().len(), 2);
+    }
+
+    #[test]
+    fn list_selection_stable_by_key_after_filtering() {
+        let mut db = demo_db();
+        let codes = add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("яблоч".into()), CompareOp::Contains);
+        list.set_sort("Наименование", false);
+        assert!(list.select_by_key(&codes[0]));
+        assert_eq!(list.selected_key(), Some(codes[0].as_str()));
+
+        // Re-sorting does not move the selection: it is an index into `rows`.
+        list.set_sort("Наименование", true);
+        assert_eq!(list.selected_key(), Some(codes[0].as_str()));
+        let opened = list.open_selected(&db).unwrap();
+        assert_eq!(opened.number, codes[0]);
+
+        assert!(!list.select_by_key("нет такого"));
+        assert!(list.selected_row().is_none());
+    }
+
+    #[test]
+    fn list_document_filter_search_and_date_sort() {
+        let mut db = demo_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let mut first = ItemForm::new_document(&db, "Заказы").unwrap();
+        first
+            .set_field("Дата", Value::String("10.01.2026 10:00:00".into()))
+            .unwrap();
+        fill_document(&mut first, &nom);
+        first.write(&mut db).unwrap();
+        first.post(&mut db).unwrap();
+
+        let mut second = ItemForm::new_document(&db, "Заказы").unwrap();
+        second
+            .set_field("Дата", Value::String("05.02.2026 12:00:00".into()))
+            .unwrap();
+        fill_document(&mut second, &nom);
+        second.write(&mut db).unwrap();
+
+        let mut list = ListForm::open(&db, "Заказы").unwrap();
+        list.add_filter("Проведен", Value::Bool(true), CompareOp::Eq);
+        assert_eq!(list.filtered_rows(), vec![0]);
+
+        list.clear_filters();
+        list.set_search("05.02.2026");
+        assert_eq!(list.filtered_rows(), vec![1]);
+
+        list.set_search("");
+        list.set_sort("Дата", true);
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+    }
+
+    #[test]
+    fn choice_form_selects_and_returns_ref() {
+        let mut db = demo_db();
+        let codes = add_catalog_items(&mut db, &["Товар А", "Товар Б", "Товар В"]);
+        let mut choice = ChoiceForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(choice.list.model.kind, crate::meta::FormKind::Choice);
+        assert!(matches!(choice.choose(), Err(FormError::NoRecord)));
+
+        choice.set_search("Б");
+        assert_eq!(choice.list.filtered_rows(), vec![1]);
+        assert!(choice.select_by_key(&codes[1]));
+        assert_eq!(choice.choose().unwrap(), Ref::new("Номенклатура", &codes[1]));
+        assert_eq!(
+            choice.selected_value(),
+            Some(Value::Ref(Ref::new("Номенклатура", &codes[1])))
+        );
+
+        choice.set_search("");
+        choice.add_filter(
+            "Наименование",
+            Value::String("Товар В".into()),
+            CompareOp::Eq,
+        );
+        assert_eq!(choice.filters().len(), 1);
+        assert!(choice.select_by_key(&codes[2]));
+        assert_eq!(choice.selected_row().unwrap().description, "Товар В");
+
+        choice.clear_filters();
+        choice.set_sort("Наименование", false);
+        assert_eq!(choice.visible_rows()[0].description, "Товар В");
+        choice.clear_sort();
+        choice.refresh(&db);
+        assert_eq!(choice.list.rows.len(), 3);
+    }
+
+    // ---- Register list form -------------------------------------------------
+
+    /// Demo configuration plus a periodic and a non-periodic information
+    /// register, and the order -> ОстаткиТоваров posting rule.
+    fn register_db() -> Db {
+        let mut config = demo_configuration();
+        config
+            .objects
+            .push(crate::meta::demo::demo_information_register());
+        let mut non_periodic = crate::meta::demo::demo_information_register();
+        non_periodic.name = "Склады".into();
+        non_periodic.synonym = "Склады".into();
+        non_periodic.periodic = false;
+        config.objects.push(non_periodic);
+        let mut db = Db::new(config);
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db
+    }
+
+    fn post_order(db: &mut Db, date: &str, nom: &Ref, qty: f64) -> String {
+        let mut form = ItemForm::new_document(db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String(date.into()))
+            .unwrap();
+        let row = form.add_table_row("Товары").unwrap();
+        form.set_cell("Товары", row, "Номенклатура", Value::Ref(nom.clone()))
+            .unwrap();
+        form.set_cell("Товары", row, "Количество", Value::Number(qty))
+            .unwrap();
+        form.write(db).unwrap();
+        form.post(db).unwrap();
+        form.number
+    }
+
+    fn information_record(
+        period: Option<&str>,
+        currency: &str,
+        rate: f64,
+    ) -> crate::core::InformationRecord {
+        crate::core::InformationRecord {
+            period: period.map(str::to_string),
+            dims: BTreeMap::from([("Валюта".to_string(), Value::String(currency.into()))]),
+            resources: BTreeMap::from([("Курс".to_string(), Value::Number(rate))]),
+        }
+    }
+
+    #[test]
+    fn register_list_accumulation_row_from_posted_document() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let number = post_order(&mut db, "15.12.2026 13:19:13", &nom, 3.0);
+
+        let form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        assert_eq!(form.title(), "Остатки товаров");
+        assert!(form.list.model.commands.is_empty());
+        assert_eq!(form.list.rows.len(), 1);
+        let row = &form.list.rows[0];
+        assert_eq!(row.date, "15.12.2026 13:19:13");
+        assert_eq!(
+            row.values.get("Период"),
+            Some(&Value::Date("15.12.2026 13:19:13".into()))
+        );
+        assert_eq!(
+            row.values.get("Регистратор"),
+            Some(&Value::Ref(Ref::new("Заказы", &number)))
+        );
+        assert_eq!(row.values.get("Номенклатура"), Some(&Value::Ref(nom)));
+        assert_eq!(row.values.get("Количество"), Some(&Value::Number(3.0)));
+        assert_eq!(form.filtered_rows(), vec![0]);
+    }
+
+    #[test]
+    fn register_list_filter_by_dimension() {
+        let mut db = register_db();
+        let a = db
+            .create_catalog_item("Номенклатура", "", "Товар А")
+            .unwrap();
+        let b = db
+            .create_catalog_item("Номенклатура", "", "Товар Б")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &a, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &b, 2.0);
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        assert_eq!(form.list.rows.len(), 2);
+        form.add_filter("Номенклатура", Value::Ref(b), CompareOp::Eq);
+        assert_eq!(form.filters().len(), 1);
+        assert_eq!(form.filtered_rows(), vec![1]);
+        assert_eq!(
+            form.visible_rows()[0].values.get("Количество"),
+            Some(&Value::Number(2.0))
+        );
+    }
+
+    #[test]
+    fn register_list_search_by_registrar() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1.0);
+        let second = post_order(&mut db, "11.01.2026 10:00:00", &nom, 2.0);
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        // `Регистратор` text is the document number; the second number is not
+        // a substring of the dimension code, so only its row matches.
+        form.set_search(&second);
+        assert_eq!(form.filtered_rows(), vec![1]);
+        form.set_search("");
+        form.add_filter(
+            "Регистратор",
+            Value::Ref(Ref::new("Заказы", &second)),
+            CompareOp::Eq,
+        );
+        assert_eq!(form.filtered_rows(), vec![1]);
+        form.clear_filters();
+        assert_eq!(form.filtered_rows(), vec![0, 1]);
+    }
+
+    #[test]
+    fn register_list_sort_by_resource() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        for (date, qty) in [
+            ("10.01.2026 10:00:00", 5.0),
+            ("11.01.2026 10:00:00", 2.0),
+            ("12.01.2026 10:00:00", 10.0),
+        ] {
+            post_order(&mut db, date, &nom, qty);
+        }
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        form.set_sort("Количество", true);
+        assert_eq!(form.filtered_rows(), vec![1, 0, 2]); // 2 < 5 < 10
+        form.set_sort("Количество", false);
+        assert_eq!(form.filtered_rows(), vec![2, 0, 1]);
+        form.clear_sort();
+        assert_eq!(form.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn register_list_information_periodic_rows() {
+        let mut db = register_db();
+        db.write_information_record(
+            "КурсыВалют",
+            information_record(Some("01.01.2026 00:00:00"), "USD", 90.5),
+        )
+        .unwrap();
+        db.write_information_record(
+            "КурсыВалют",
+            information_record(Some("02.01.2026 00:00:00"), "USD", 91.0),
+        )
+        .unwrap();
+
+        let form = RegisterListForm::open(&db, "КурсыВалют").unwrap();
+        assert_eq!(form.list.rows.len(), 2);
+        let row = &form.list.rows[0];
+        assert_eq!(row.date, "01.01.2026 00:00:00");
+        assert_eq!(
+            row.values.get("Период"),
+            Some(&Value::Date("01.01.2026 00:00:00".into()))
+        );
+        assert_eq!(
+            row.values.get("Валюта"),
+            Some(&Value::String("USD".into()))
+        );
+        assert_eq!(row.values.get("Курс"), Some(&Value::Number(90.5)));
+    }
+
+    #[test]
+    fn register_list_information_non_periodic_rows() {
+        let mut db = register_db();
+        db.write_information_record(
+            "Склады",
+            information_record(Some("01.01.2026 00:00:00"), "EUR", 100.0),
+        )
+        .unwrap();
+
+        let form = RegisterListForm::open(&db, "Склады").unwrap();
+        assert_eq!(form.list.rows.len(), 1);
+        let row = &form.list.rows[0];
+        // Non-periodic registers ignore the period and have no Период column.
+        assert!(row.date.is_empty());
+        assert!(!row.values.contains_key("Период"));
+        assert_eq!(
+            row.values.get("Валюта"),
+            Some(&Value::String("EUR".into()))
+        );
+        assert_eq!(row.values.get("Курс"), Some(&Value::Number(100.0)));
+    }
+
+    #[test]
+    fn register_list_empty_register() {
+        let db = register_db();
+        let form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        assert!(form.list.rows.is_empty());
+        assert!(form.filtered_rows().is_empty());
+        assert!(form.visible_rows().is_empty());
+        assert!(form.selected_row().is_none());
+    }
+
+    #[test]
+    fn register_list_unknown_register_errors() {
+        let db = register_db();
+        assert!(matches!(
+            RegisterListForm::open(&db, "НетТакого"),
+            Err(FormError::Db(DbError::ObjectNotFound(_)))
+        ));
+        // A catalog is not a register.
+        assert!(matches!(
+            RegisterListForm::open(&db, "Номенклатура"),
+            Err(FormError::Db(DbError::NotARegister(_)))
+        ));
+    }
+
+    #[test]
+    fn register_list_selection_stable_after_filtering() {
+        let mut db = register_db();
+        let a = db
+            .create_catalog_item("Номенклатура", "", "Товар А")
+            .unwrap();
+        let b = db
+            .create_catalog_item("Номенклатура", "", "Товар Б")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &a, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &b, 2.0);
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        let key = form.list.rows[1].key.clone();
+        assert!(form.select_by_key(&key));
+        form.add_filter("Номенклатура", Value::Ref(a), CompareOp::Eq);
+        assert_eq!(form.filtered_rows(), vec![0]);
+        // Selection is an index into `rows`, unaffected by the filter.
+        assert_eq!(form.selected_key(), Some(key.as_str()));
+        form.clear_filters();
+        form.set_sort("Количество", false);
+        assert_eq!(form.selected_key(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn list_filtered_cache_reuses_result_until_inputs_change() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        // Identity view: one allocation, then the same shared vector.
+        let first = list.filtered_indices();
+        assert_eq!(*first, vec![0, 1, 2]);
+        let second = list.filtered_indices();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+
+        // Direct mutation of `search` (as the GUI does) invalidates.
+        list.search = "банан".into();
+        let searched = list.filtered_indices();
+        assert!(!Arc::ptr_eq(&second, &searched));
+        assert_eq!(*searched, vec![1]);
+        let repeated = list.filtered_indices();
+        assert!(Arc::ptr_eq(&searched, &repeated));
+
+        // Direct mutation of the legacy quick filter.
+        list.search.clear();
+        list.filter = "000000002".into();
+        let quick = list.filtered_indices();
+        assert_eq!(*quick, vec![1]);
+        assert!(Arc::ptr_eq(&quick, &list.filtered_indices()));
+        list.filter.clear();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+
+        // Direct mutation of `sort`.
+        list.sort = Some(ListSort {
+            field: "Наименование".into(),
+            ascending: false,
+        });
+        let sorted = list.filtered_indices();
+        assert_eq!(*sorted, vec![2, 0, 1]);
+        assert!(Arc::ptr_eq(&sorted, &list.filtered_indices()));
+        list.sort.as_mut().unwrap().ascending = true;
+        assert_eq!(list.filtered_rows(), vec![1, 0, 2]);
+
+        // Structured filters (via API and direct vec mutation).
+        list.clear_sort();
+        list.add_filter(
+            "Наименование",
+            Value::String("ябло".into()),
+            CompareOp::Contains,
+        );
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        list.filters.clear();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_filtered_cache_tracks_direct_row_mutations() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("ПометкаУдаления", Value::Bool(true), CompareOp::Eq);
+        assert!(list.filtered_rows().is_empty());
+        assert!(list.filtered_indices().is_empty());
+
+        // Direct mutation of `rows[i].marked` invalidates the cache.
+        list.rows[0].marked = true;
+        assert_eq!(list.filtered_rows(), vec![0]);
+        let marked_cache = list.filtered_indices();
+        assert!(Arc::ptr_eq(&marked_cache, &list.filtered_indices()));
+        list.rows[0].marked = false;
+        assert!(list.filtered_rows().is_empty());
+
+        // Direct mutation of description / key is visible to search.
+        list.clear_filters();
+        list.search = "банан".into();
+        assert_eq!(list.filtered_rows(), vec![1]);
+        list.rows[0].description = "Банан".into();
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+        list.rows[0].description = "Яблоко".into();
+        list.search = "000000099".into();
+        list.rows[1].key = "000000099".into();
+        assert_eq!(list.filtered_rows(), vec![1]);
+        list.rows[0].key = "000000099".into();
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+
+        // Direct mutation of the row's attribute map is visible to filters.
+        list.search.clear();
+        list.add_filter("Цена", Value::Number(5.0), CompareOp::Eq);
+        assert!(list.filtered_rows().is_empty());
+        list.rows[1]
+            .values
+            .insert("Цена".into(), Value::Number(5.0));
+        assert_eq!(list.filtered_rows(), vec![1]);
+    }
+
+    #[test]
+    fn list_filtered_cache_tracks_rows_added_removed_cleared_and_refreshed() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        let base = list.filtered_indices();
+        assert_eq!(*base, vec![0, 1]);
+
+        let mut extra = list.rows[0].clone();
+        extra.key = "000000003".into();
+        extra.description = "Вишня".into();
+        list.rows.push(extra);
+        list.search = "вишня".into();
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.search.clear();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+
+        list.rows.pop();
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+        list.rows.clear();
+        assert!(list.filtered_rows().is_empty());
+        assert!(!Arc::ptr_eq(&base, &list.filtered_indices()));
+
+        // Refresh from the database rebuilds the cache for the new rows.
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Вишня"]);
+        list.refresh(&db);
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2, 3, 4]);
+        list.set_search("000000004");
+        assert_eq!(list.filtered_rows(), vec![3]);
+    }
+
+    #[test]
+    fn register_list_filtered_indices_cache_tracks_changes() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &nom, 2.0);
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+
+        let first = form.filtered_indices();
+        assert_eq!(*first, vec![0, 1]);
+        assert!(Arc::ptr_eq(&first, &form.filtered_indices()));
+
+        form.set_search("11.01.2026");
+        assert_eq!(form.filtered_rows(), vec![1]);
+        assert_eq!(form.filtered_rows(), vec![1]);
+
+        form.set_search("");
+        form.set_sort("Количество", false);
+        assert_eq!(form.filtered_rows(), vec![1, 0]);
+
+        // A refreshed register list reflects newly posted movements.
+        post_order(&mut db, "12.01.2026 10:00:00", &nom, 3.0);
+        form.refresh(&db);
+        form.clear_sort();
+        assert_eq!(form.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_forms_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ListForm>();
+        assert_send_sync::<RegisterListForm>();
+        assert_send_sync::<ChoiceForm>();
+    }
+
+    fn db_with_form_users() -> Db {
+        use crate::meta::rights::{Right, RightsManager, Role, User};
+        let mut db = demo_db();
+        if db.config.object("КурсыВалют").is_none() {
+            db.config
+                .objects
+                .push(crate::meta::demo::demo_information_register());
+            db.information_registers
+                .insert("КурсыВалют".into(), Vec::new());
+        }
+        let mut manager = RightsManager::new();
+
+        let mut reader = Role::new("Чтение");
+        reader.grant_object("Номенклатура", Right::Read);
+        reader.grant_object("Заказы", Right::Read);
+        reader.grant_object("ОстаткиТоваров", Right::Read);
+        manager.add_role(reader).unwrap();
+
+        let mut catalog = Role::new("Каталог");
+        catalog.grant_object("Номенклатура", Right::Read);
+        catalog.grant_object("Номенклатура", Right::Insert);
+        catalog.grant_object("Заказы", Right::Read);
+        manager.add_role(catalog).unwrap();
+
+        let mut deleter = Role::new("Удаляющий");
+        deleter.grant_object("Заказы", Right::Read);
+        deleter.grant_object("Заказы", Right::Delete);
+        deleter.grant_object("Номенклатура", Right::Read);
+        deleter.grant_object("Номенклатура", Right::Delete);
+        manager.add_role(deleter).unwrap();
+
+        manager.add_role(Role::new("БезПрав")).unwrap();
+
+        let mut admin = Role::new("Администратор");
+        admin.grant(Right::Administration);
+        manager.add_role(admin).unwrap();
+
+        manager
+            .add_user(User::new("Читатель").with_role("Чтение"))
+            .unwrap();
+        manager
+            .add_user(User::new("БезПрав").with_role("БезПрав"))
+            .unwrap();
+        manager
+            .add_user(User::new("Каталог").with_role("Каталог"))
+            .unwrap();
+        manager
+            .add_user(User::new("Удаляющий").with_role("Удаляющий"))
+            .unwrap();
+        manager
+            .add_user(User::new("Админ").with_role("Администратор"))
+            .unwrap();
+        db.rights = manager;
+        db
+    }
+
+    fn is_denied(result: Result<impl std::fmt::Debug, FormError>, right: &str) -> bool {
+        match result {
+            Err(FormError::Db(DbError::PermissionDenied { right: got, .. })) => got == right,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn forms_enforce_read_and_insert_rights() {
+        let mut db = db_with_form_users();
+        db.authenticate("Админ").unwrap();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        let mut row = TabularRow::new();
+        row.insert("Номенклатура".into(), Value::Ref(nom.clone()));
+        doc.tabular_rows_mut("Товары").push(row);
+        db.save_document("Заказы", doc).unwrap();
+
+        // Anonymous session: every form open/create is denied.
+        db.logout();
+        assert!(is_denied(
+            ItemForm::new_document(&db, "Заказы").map(|_| ()),
+            "Insert"
+        ));
+        assert!(is_denied(
+            ItemForm::new_catalog(&db, "Номенклатура").map(|_| ()),
+            "Insert"
+        ));
+        assert!(is_denied(
+            ItemForm::open_document(&db, "Заказы", "00000001").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            ItemForm::open_catalog(&db, "Номенклатура", "000000001").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            ListForm::open(&db, "Номенклатура").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            RegisterListForm::open(&db, "ОстаткиТоваров").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            ChoiceForm::open(&db, "Номенклатура").map(|_| ()),
+            "Read"
+        ));
+
+        // Read-only user can open lists/items, but cannot create.
+        db.authenticate("Читатель").unwrap();
+        assert!(ListForm::open(&db, "Номенклатура").is_ok());
+        assert!(ListForm::open(&db, "Заказы").is_ok());
+        assert!(ItemForm::open_catalog(&db, "Номенклатура", "000000001").is_ok());
+        assert!(ItemForm::open_document(&db, "Заказы", "00000001").is_ok());
+        assert!(ChoiceForm::open(&db, "Номенклатура").is_ok());
+        assert!(RegisterListForm::open(&db, "ОстаткиТоваров").is_ok());
+        assert!(is_denied(
+            RegisterListForm::open(&db, "КурсыВалют").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            ItemForm::new_catalog(&db, "Номенклатура").map(|_| ()),
+            "Insert"
+        ));
+        assert!(is_denied(
+            ItemForm::new_document(&db, "Заказы").map(|_| ()),
+            "Insert"
+        ));
+        db.logout();
+        db.authenticate("БезПрав").unwrap();
+        assert!(is_denied(
+            ListForm::open(&db, "Номенклатура").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            ChoiceForm::open(&db, "Номенклатура").map(|_| ()),
+            "Read"
+        ));
+        assert!(is_denied(
+            RegisterListForm::open(&db, "ОстаткиТоваров").map(|_| ()),
+            "Read"
+        ));
+    }
+
+    #[test]
+    fn forms_enforce_update_and_delete_rights() {
+        let mut db = db_with_form_users();
+        db.authenticate("Админ").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Второй").unwrap();
+        db.save_document("Заказы", db.new_document("Заказы").unwrap()).unwrap();
+
+        // Catalog writer may insert, but updating an existing item needs Update.
+        db.logout();
+        db.authenticate("Каталог").unwrap();
+        let mut existing = ItemForm::open_catalog(&db, "Номенклатура", "000000001").unwrap();
+        existing
+            .set_field("Наименование", Value::String("Изменено".into()))
+            .unwrap();
+        let err = existing.write(&mut db).unwrap_err();
+        assert!(
+            matches!(&err, FormError::Db(DbError::PermissionDenied { right, .. }) if right == "Update"),
+            "{:?}",
+            err
+        );
+        assert_eq!(
+            db.catalog_item("Номенклатура", "000000001")
+                .unwrap()
+                .description,
+            "Товар"
+        );
+
+        let mut fresh = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        fresh
+            .set_field("Наименование", Value::String("Новый".into()))
+            .unwrap();
+        fresh.write(&mut db).unwrap();
+        assert_eq!(db.catalog_items("Номенклатура").len(), 3);
+
+        // Deleting a catalog item without Delete is refused.
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        list.select_by_key("000000001");
+        let err = list.delete_selected(&mut db).unwrap_err();
+        assert!(
+            matches!(&err, FormError::Db(DbError::PermissionDenied { right, .. }) if right == "Delete"),
+            "{:?}",
+            err
+        );
+        assert!(db.catalog_item("Номенклатура", "000000001").is_some());
+
+        // Deleting (marking) a document without Delete is refused.
+        let mut docs = ListForm::open(&db, "Заказы").unwrap();
+        docs.select_by_key("00000001");
+        let err = docs.delete_selected(&mut db).unwrap_err();
+        assert!(
+            matches!(&err, FormError::Db(DbError::PermissionDenied { right, .. }) if right == "Delete"),
+            "{:?}",
+            err
+        );
+        assert!(!db.document("Заказы", "00000001").unwrap().marked);
+
+        // A role with Delete may mark the document and delete a catalog item.
+        db.logout();
+        db.authenticate("Удаляющий").unwrap();
+        let mut docs = ListForm::open(&db, "Заказы").unwrap();
+        docs.select_by_key("00000001");
+        docs.delete_selected(&mut db).unwrap();
+        assert!(db.document("Заказы", "00000001").unwrap().marked);
+        let mut items = ListForm::open(&db, "Номенклатура").unwrap();
+        items.select_by_key("000000002");
+        items.delete_selected(&mut db).unwrap();
+        assert!(db.catalog_item("Номенклатура", "000000002").is_none());
+    }
+}

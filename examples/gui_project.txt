@@ -1,0 +1,18 @@
+remove1c-config 1
+name Учёт
+synonym Учёт
+catalog Номенклатура
+  synonym Номенклатура
+  attribute Наименование
+    synonym Наименование
+    type string
+    required false
+document Заказы
+  synonym Заказы
+  posting true
+  tabular Товары
+    synonym Товары
+    attribute Номенклатура
+      synonym Номенклатура
+      type ref Номенклатура
+      required false

@@ -1,0 +1,5530 @@
+//! Query execution over `core::Db` (joins INNER/LEFT/RIGHT/FULL/CROSS,
+//! aggregates, grouping, IN/BETWEEN/LIKE/IS NULL).
+
+use super::parser::{
+    AggFunc, BinOp, Expr, JoinClause, JoinKind, OrderItem, Query, SelectItem, SourceRef, Statement,
+    UnOp,
+};
+use super::{QueryError, QueryResult};
+use crate::core::raw_store::{hex_bytes, RawTable, RawValue};
+use crate::core::{Db, InformationRecord, Movement, Ref, Value};
+use crate::meta::{
+    AttributeRole, MetadataObject, ObjectKind, ObjectTableMapping, TabularSection,
+    TabularTableMapping, TypeDef,
+};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone, Default)]
+struct SourceSchema {
+    /// lowercase field name -> canonical field name
+    bare: BTreeMap<String, String>,
+    /// lowercase namespace -> (lowercase field -> canonical field)
+    namespaces: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl SourceSchema {
+    fn add_bare_name(&mut self, name: &str) {
+        self.bare
+            .entry(name.to_lowercase())
+            .or_insert_with(|| name.to_string());
+    }
+
+    fn add_ns_names(&mut self, ns: &str, names: &[String]) {
+        let entry = self.namespaces.entry(ns.to_lowercase()).or_default();
+        for n in names {
+            entry
+                .entry(n.to_lowercase())
+                .or_insert_with(|| n.clone());
+        }
+    }
+
+    fn absorb(&mut self, fields: &[(String, Value)], namespaces: &[String]) {
+        for (name, _) in fields {
+            self.add_bare_name(name);
+        }
+        for ns in namespaces {
+            let entry = self.namespaces.entry(ns.to_lowercase()).or_default();
+            for (name, _) in fields {
+                entry
+                    .entry(name.to_lowercase())
+                    .or_insert_with(|| name.clone());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RowData {
+    /// lowercase field name -> value for unqualified lookup
+    bare: BTreeMap<String, Value>,
+    /// lowercase namespace -> (lowercase field -> value)
+    namespaces: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+struct SourceData {
+    schema: SourceSchema,
+    columns: Vec<String>,
+    rows: Vec<RowData>,
+}
+
+struct Projection {
+    expr: Expr,
+    output: String,
+}
+
+enum OrderKey {
+    Output(usize),
+    Expr(Expr),
+}
+
+struct ResolvedOrder {
+    key: OrderKey,
+    desc: bool,
+}
+
+enum RowContext {
+    Row(usize),
+    Group(Vec<usize>),
+}
+
+/// Evaluation context: database (for subquery execution), query parameters
+/// and pre-evaluated IN-subquery result lists keyed by `Query` node address.
+struct EvalEnv<'a> {
+    db: &'a Db,
+    params: &'a BTreeMap<String, Value>,
+    subqueries: HashMap<usize, Vec<Value>>,
+    /// Temporary tables of the current query package (lowercase name ->
+    /// materialized result).
+    temps: &'a BTreeMap<String, QueryResult>,
+}
+
+fn subquery_key(q: &Query) -> usize {
+    q as *const Query as usize
+}
+
+struct ProjectedRow {
+    context: RowContext,
+    values: Vec<Value>,
+}
+
+fn find_object<'a>(db: &'a Db, name: &str) -> Option<&'a MetadataObject> {
+    db.config
+        .objects
+        .iter()
+        .find(|o| o.name.eq_ignore_ascii_case(name))
+}
+
+fn find_object_of_kind<'a>(
+    db: &'a Db,
+    name: &str,
+    kind: &ObjectKind,
+) -> Option<&'a MetadataObject> {
+    db.config
+        .objects
+        .iter()
+        .find(|o| &o.kind == kind && o.name.eq_ignore_ascii_case(name))
+}
+
+fn push_unique(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        names.push(name.to_string());
+    }
+}
+
+fn push_field(out: &mut Vec<(String, Value)>, name: &str, value: Value) {
+    if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        out.push((name.to_string(), value));
+    }
+}
+
+fn add_columns(columns: &mut Vec<String>, fields: &[(String, Value)]) {
+    for (name, _) in fields {
+        push_unique(columns, name);
+    }
+}
+
+fn field_map(fields: &[(String, Value)]) -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    for (name, value) in fields {
+        map.insert(name.to_lowercase(), value.clone());
+    }
+    map
+}
+
+fn namespaces_for(object_name: &str, alias: Option<&str>) -> Vec<String> {
+    let mut names = vec![object_name.to_lowercase()];
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+    }
+    names
+}
+
+fn catalog_names(obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    push_unique(&mut names, "Код");
+    push_unique(&mut names, "Наименование");
+    push_unique(&mut names, "ПометкаУдаления");
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    push_unique(&mut names, "Ссылка");
+    names
+}
+
+fn document_names(obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    push_unique(&mut names, "Номер");
+    push_unique(&mut names, "Дата");
+    push_unique(&mut names, "Проведен");
+    push_unique(&mut names, "ПометкаУдаления");
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    push_unique(&mut names, "Ссылка");
+    names
+}
+
+fn register_names(obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    push_unique(&mut names, "Регистратор");
+    names
+}
+
+/// Split register attributes into dimensions and resources. Explicit
+/// [`AttributeRole::Dimension`]/[`AttributeRole::Resource`] roles win; when
+/// none are specified (modeled loader/demo fallback) non-numeric attributes
+/// are dimensions and numeric ones are resources.
+fn register_layout(obj: &MetadataObject) -> (Vec<String>, Vec<String>) {
+    let explicit = obj
+        .attributes
+        .iter()
+        .any(|a| matches!(a.role, AttributeRole::Dimension | AttributeRole::Resource));
+    let mut dims = Vec::new();
+    let mut resources = Vec::new();
+    for a in &obj.attributes {
+        let is_resource = if explicit {
+            a.role == AttributeRole::Resource
+        } else {
+            matches!(a.ty, TypeDef::Number { .. })
+        };
+        if is_resource {
+            push_unique(&mut resources, &a.name);
+        } else {
+            push_unique(&mut dims, &a.name);
+        }
+    }
+    (dims, resources)
+}
+
+// ---- Information registers -----------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfoSliceKind {
+    Last,
+    First,
+}
+
+fn info_slice_kind(name: &str) -> Option<InfoSliceKind> {
+    match name.to_lowercase().as_str() {
+        "срезпоследних" | "slicelast" => Some(InfoSliceKind::Last),
+        "срезпервых" | "slicefirst" => Some(InfoSliceKind::First),
+        _ => None,
+    }
+}
+
+fn info_direct_namespaces(register_name: &str, alias: Option<&str>) -> Vec<String> {
+    let lower = register_name.to_lowercase();
+    let mut names = vec![
+        lower.clone(),
+        format!("информационныйрегистр.{}", lower),
+        format!("informationregister.{}", lower),
+    ];
+    if let Some(a) = alias {
+        let a_lower = a.to_lowercase();
+        if !names.contains(&a_lower) {
+            names.push(a_lower);
+        }
+    }
+    names
+}
+
+fn info_slice_namespaces(
+    register_name: &str,
+    alias: Option<&str>,
+    kind: InfoSliceKind,
+) -> Vec<String> {
+    let lower_reg = register_name.to_lowercase();
+    let (ru, en) = match kind {
+        InfoSliceKind::Last => ("срезпоследних", "slicelast"),
+        InfoSliceKind::First => ("срезпервых", "slicefirst"),
+    };
+    let mut names = vec![
+        lower_reg.clone(),
+        ru.to_string(),
+        en.to_string(),
+        format!("{}.{}", lower_reg, ru),
+        format!("{}.{}", lower_reg, en),
+        format!("информационныйрегистр.{}.{}", lower_reg, ru),
+        format!("informationregister.{}.{}", lower_reg, en),
+    ];
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+    }
+    names
+}
+
+/// Columns exposed by a direct information register read: the standard
+/// `Период` field first for periodic registers, then all attributes.
+fn info_register_columns(obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    if obj.periodic {
+        push_unique(&mut names, "Период");
+    }
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    names
+}
+
+fn info_record_fields(
+    obj: &MetadataObject,
+    rec: &InformationRecord,
+) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if obj.periodic {
+        push_field(
+            &mut out,
+            "Период",
+            Value::Date(rec.period.clone().unwrap_or_default()),
+        );
+    }
+    for a in &obj.attributes {
+        let value = if let Some((_, v)) = rec
+            .dims
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else if let Some((_, v)) = rec
+            .resources
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else {
+            a.ty.default_value()
+        };
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &rec.dims {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    for (k, v) in &rec.resources {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn info_period_key(rec: &InformationRecord) -> i64 {
+    rec.period
+        .as_deref()
+        .and_then(parse_date_key)
+        .unwrap_or(i64::MIN / 2)
+}
+
+/// Modeled slice semantics: group periodic records by dimension values and
+/// pick, per group, the record with the maximum period `<= bound`
+/// (`СрезПоследних`) or the minimum period `>= bound` (`СрезПервых`);
+/// bounds are inclusive and optional. Non-periodic registers return their
+/// records (already unique by dimensions) in insertion order.
+fn select_info_slice<'a>(
+    obj: &MetadataObject,
+    records: &'a [InformationRecord],
+    bound: Option<i64>,
+    kind: InfoSliceKind,
+) -> Vec<&'a InformationRecord> {
+    if !obj.periodic {
+        return records.iter().collect();
+    }
+    let mut groups: Vec<(BTreeMap<String, Value>, &'a InformationRecord, i64)> = Vec::new();
+    for rec in records {
+        let key = info_period_key(rec);
+        let dims: BTreeMap<String, Value> = rec.dims.clone();
+        let ok = match bound {
+            Some(b) => match kind {
+                InfoSliceKind::Last => key <= b,
+                InfoSliceKind::First => key >= b,
+            },
+            None => true,
+        };
+        if !ok {
+            continue;
+        }
+        match groups.iter_mut().find(|(k, _, _)| *k == dims) {
+            Some((_, chosen, chosen_key)) => {
+                let better = match kind {
+                    InfoSliceKind::Last => key > *chosen_key,
+                    InfoSliceKind::First => key < *chosen_key,
+                };
+                if better {
+                    *chosen = rec;
+                    *chosen_key = key;
+                }
+            }
+            None => groups.push((dims, rec, key)),
+        }
+    }
+    groups.into_iter().map(|(_, rec, _)| rec).collect()
+}
+
+fn build_info_record_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+) -> SourceData {
+    let ns_names = info_direct_namespaces(&obj.name, alias);
+    let base_names = info_register_columns(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for rec in db.information_records(&obj.name) {
+        let fields = info_record_fields(obj, rec);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_info_slice_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+    args: &[Option<Expr>],
+    env: &EvalEnv,
+    kind: InfoSliceKind,
+) -> Result<SourceData, QueryError> {
+    if args.len() > 2 {
+        return Err(QueryError::Unsupported(
+            "virtual slice table accepts at most two arguments (period, condition)".into(),
+        ));
+    }
+    let bound = if obj.periodic {
+        optional_period_arg(args, 0, env)?
+    } else {
+        if matches!(args.first(), Some(Some(_))) {
+            return Err(QueryError::Unsupported(
+                "slice period argument is not supported for non-periodic information register"
+                    .into(),
+            ));
+        }
+        None
+    };
+    let condition = args.get(1).and_then(|a| a.as_ref());
+
+    let ns_names = info_slice_namespaces(&obj.name, alias, kind);
+    let base_names = info_register_columns(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    let records = select_info_slice(obj, db.information_records(&obj.name), bound, kind);
+    for rec in records {
+        let fields = info_record_fields(obj, rec);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    apply_virtual_condition(source, condition, env)
+}
+
+fn tabular_names(ts: &TabularSection) -> Vec<String> {
+    ts.attributes.iter().map(|a| a.name.clone()).collect()
+}
+
+fn catalog_fields(obj: &MetadataObject, item: &crate::core::CatalogItem) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    push_field(&mut out, "Код", Value::String(item.code.clone()));
+    push_field(
+        &mut out,
+        "Наименование",
+        Value::String(item.description.clone()),
+    );
+    push_field(&mut out, "ПометкаУдаления", Value::Bool(item.marked));
+    for a in &obj.attributes {
+        if out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&a.name)) {
+            continue;
+        }
+        let value = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| a.ty.default_value());
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &item.attrs {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    let reference = Value::Ref(Ref::new(&obj.name, &item.code));
+    push_field(&mut out, "Ссылка", reference);
+    out
+}
+
+fn document_fields(obj: &MetadataObject, doc: &crate::core::DocumentObject) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    push_field(&mut out, "Номер", Value::String(doc.number.clone()));
+    push_field(&mut out, "Дата", Value::Date(doc.date.clone()));
+    push_field(&mut out, "Проведен", Value::Bool(doc.posted));
+    push_field(&mut out, "ПометкаУдаления", Value::Bool(doc.marked));
+    for a in &obj.attributes {
+        if out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&a.name)) {
+            continue;
+        }
+        let value = doc
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| a.ty.default_value());
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &doc.attrs {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    let reference = Value::Ref(Ref::new(&obj.name, &doc.number));
+    push_field(&mut out, "Ссылка", reference);
+    out
+}
+
+fn register_fields(obj: &MetadataObject, m: &Movement) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for a in &obj.attributes {
+        let value = if let Some((_, v)) = m
+            .dims
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else if let Some((_, n)) = m
+            .resources
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            Value::Number(*n)
+        } else {
+            a.ty.default_value()
+        };
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &m.dims {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    for (k, n) in &m.resources {
+        if !out.iter().any(|(name, _)| name.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), Value::Number(*n)));
+        }
+    }
+    push_field(
+        &mut out,
+        "Регистратор",
+        Value::Ref(m.registrar.clone()),
+    );
+    out
+}
+
+fn tabular_fields(ts: &TabularSection, row: &crate::core::TabularRow) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for a in &ts.attributes {
+        let value = row
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| a.ty.default_value());
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in row {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn build_normal_row(
+    source: &mut SourceData,
+    fields: Vec<(String, Value)>,
+    ns_names: &[String],
+) {
+    source.schema.absorb(&fields, ns_names);
+    add_columns(&mut source.columns, &fields);
+    let map = field_map(&fields);
+    let mut namespaces = BTreeMap::new();
+    for ns in ns_names {
+        namespaces.insert(ns.clone(), map.clone());
+    }
+    source.rows.push(RowData {
+        bare: map,
+        namespaces,
+    });
+}
+
+fn build_catalog_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+) -> SourceData {
+    let ns_names = namespaces_for(&obj.name, alias);
+    let base_names = catalog_names(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for item in db.catalog_items(&obj.name) {
+        let fields = catalog_fields(obj, item);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_document_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+) -> SourceData {
+    let ns_names = namespaces_for(&obj.name, alias);
+    let base_names = document_names(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for doc in db.documents(&obj.name) {
+        let fields = document_fields(obj, doc);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_register_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+) -> SourceData {
+    let ns_names = namespaces_for(&obj.name, alias);
+    let base_names = register_names(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for movement in db.register_movements(&obj.name) {
+        let fields = register_fields(obj, movement);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_tabular_source(
+    db: &Db,
+    doc: &MetadataObject,
+    ts: &TabularSection,
+    alias: Option<&str>,
+) -> SourceData {
+    let parent_names = document_names(doc);
+    let row_names = tabular_names(ts);
+    let mut combined_names = row_names.clone();
+    for n in &parent_names {
+        push_unique(&mut combined_names, n);
+    }
+    let object_ns = doc.name.to_lowercase();
+    let section_ns = ts.name.to_lowercase();
+    let full_ns = format!("{}.{}", doc.name, ts.name).to_lowercase();
+    let mut combined_ns = vec![section_ns.clone(), full_ns.clone()];
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !combined_ns.contains(&lower) {
+            combined_ns.push(lower);
+        }
+    }
+
+    let mut schema = SourceSchema::default();
+    for n in &combined_names {
+        schema.add_bare_name(n);
+    }
+    schema.add_ns_names(&object_ns, &parent_names);
+    for ns in &combined_ns {
+        schema.add_ns_names(ns, &combined_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: combined_names,
+        rows: Vec::new(),
+    };
+
+    for document in db.documents(&doc.name) {
+        let parent_fields = document_fields(doc, document);
+        for tab_row in document.tabular_rows(&ts.name) {
+            let row_fields = tabular_fields(ts, tab_row);
+            let mut combined_fields = row_fields.clone();
+            for (name, value) in &parent_fields {
+                if !combined_fields
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(name))
+                {
+                    combined_fields.push((name.clone(), value.clone()));
+                }
+            }
+            source.schema.absorb(&parent_fields, std::slice::from_ref(&object_ns));
+            source
+                .schema
+                .absorb(&combined_fields, &combined_ns);
+            add_columns(&mut source.columns, &combined_fields);
+
+            let parent_map = field_map(&parent_fields);
+            let combined_map = field_map(&combined_fields);
+            let mut namespaces = BTreeMap::new();
+            namespaces.insert(object_ns.clone(), parent_map);
+            for ns in &combined_ns {
+                namespaces.insert(ns.clone(), combined_map.clone());
+            }
+            source.rows.push(RowData {
+                bare: combined_map,
+                namespaces,
+            });
+        }
+    }
+    source
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualTableKind {
+    Balance,
+    Turnover,
+}
+
+fn virtual_table_kind(name: &str) -> Option<VirtualTableKind> {
+    match name.to_lowercase().as_str() {
+        "остатки" | "balances" => Some(VirtualTableKind::Balance),
+        "обороты" | "turnovers" => Some(VirtualTableKind::Turnover),
+        _ => None,
+    }
+}
+
+fn virtual_namespaces(
+    register_name: &str,
+    alias: Option<&str>,
+    kind: VirtualTableKind,
+) -> Vec<String> {
+    let lower_reg = register_name.to_lowercase();
+    let (ru, en) = match kind {
+        VirtualTableKind::Balance => ("остатки", "balances"),
+        VirtualTableKind::Turnover => ("обороты", "turnovers"),
+    };
+    let mut names = vec![
+        lower_reg.clone(),
+        ru.to_string(),
+        en.to_string(),
+        format!("{}.{}", lower_reg, ru),
+        format!("{}.{}", lower_reg, en),
+        format!("регистрнакопления.{}.{}", lower_reg, ru),
+        format!("accumulationregister.{}.{}", lower_reg, en),
+    ];
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+    }
+    names
+}
+
+fn period_key_from_expr(expr: &Expr, env: &EvalEnv) -> Result<i64, QueryError> {
+    let empty = RowData::default();
+    let value = eval_expr(expr, &empty, env)?;
+    match value {
+        Value::Date(s) | Value::String(s) => parse_date_key(&s).ok_or_else(|| {
+            QueryError::Unsupported(format!("invalid period date: {}", s))
+        }),
+        Value::Number(_) => Err(QueryError::Unsupported(
+            "numeric period is not supported; use a date or string".into(),
+        )),
+        other => Err(QueryError::Unsupported(format!(
+            "period must be a date or string, got {}",
+            other
+        ))),
+    }
+}
+
+fn optional_period_arg(
+    args: &[Option<Expr>],
+    index: usize,
+    env: &EvalEnv,
+) -> Result<Option<i64>, QueryError> {
+    match args.get(index) {
+        Some(Some(e)) => Ok(Some(period_key_from_expr(e, env)?)),
+        _ => Ok(None),
+    }
+}
+
+fn movement_period_key(db: &Db, movement: &Movement) -> Option<i64> {
+    let doc = db.document(&movement.registrar.object, &movement.registrar.key)?;
+    if doc.date.trim().is_empty() {
+        return None;
+    }
+    parse_date_key(&doc.date)
+}
+
+fn build_virtual_source(
+    db: &Db,
+    register: &MetadataObject,
+    alias: Option<&str>,
+    args: &[Option<Expr>],
+    env: &EvalEnv,
+    kind: VirtualTableKind,
+) -> Result<SourceData, QueryError> {
+    let (balance_period, start_key, end_key, periodicity, condition) = match kind {
+        VirtualTableKind::Balance => {
+            if args.len() > 2 {
+                return Err(QueryError::Unsupported(
+                    "virtual balance table accepts at most two arguments (period, condition)"
+                        .into(),
+                ));
+            }
+            (
+                optional_period_arg(args, 0, env)?,
+                None,
+                None,
+                None,
+                args.get(1).and_then(|a| a.as_ref()),
+            )
+        }
+        VirtualTableKind::Turnover => {
+            if args.len() > 4 {
+                return Err(QueryError::Unsupported(
+                    "virtual turnover table accepts at most four arguments (start, end, periodicity, condition)"
+                        .into(),
+                ));
+            }
+            let periodicity = match args.get(2) {
+                Some(Some(expr)) => Some(periodicity_from_expr(expr, env)?),
+                _ => None,
+            };
+            (
+                None,
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                periodicity,
+                args.get(3).and_then(|a| a.as_ref()),
+            )
+        }
+    };
+
+    let (dim_names, resource_names) = register_layout(register);
+    let period_column: Option<&str> = match periodicity {
+        Some(Periodicity::Registrar) => Some("Регистратор"),
+        Some(_) => Some("Период"),
+        None => None,
+    };
+    let mut base_names = Vec::new();
+    if let Some(c) = period_column {
+        push_unique(&mut base_names, c);
+    }
+    for d in &dim_names {
+        push_unique(&mut base_names, d);
+    }
+    for r in &resource_names {
+        push_unique(&mut base_names, r);
+    }
+    let ns_names = virtual_namespaces(&register.name, alias, kind);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+
+    // Modeled: all groups with at least one movement are returned, even when
+    // every summed resource is zero (1C itself hides zeros only via report
+    // composition). Groups preserve first-seen movement order.
+    struct VirtualGroup {
+        period: Option<Value>,
+        registrar: Option<Value>,
+        dims: Vec<Value>,
+        sums: Vec<f64>,
+    }
+    let mut groups: Vec<VirtualGroup> = Vec::new();
+    for movement in db.register_movements(&register.name) {
+        match kind {
+            VirtualTableKind::Balance => {
+                if let Some(period_key) = balance_period {
+                    let Some(doc_key) = movement_period_key(db, movement) else {
+                        continue;
+                    };
+                    if doc_key > period_key {
+                        continue;
+                    }
+                }
+            }
+            VirtualTableKind::Turnover => {
+                if start_key.is_some() || end_key.is_some() {
+                    let Some(doc_key) = movement_period_key(db, movement) else {
+                        continue;
+                    };
+                    if let Some(start) = start_key {
+                        if doc_key < start {
+                            continue;
+                        }
+                    }
+                    if let Some(end) = end_key {
+                        if doc_key > end {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let mut period_value = None;
+        let mut registrar_value = None;
+        match periodicity {
+            Some(Periodicity::Registrar) => {
+                registrar_value = Some(Value::Ref(movement.registrar.clone()));
+            }
+            Some(p) => {
+                let Some(doc_key) = movement_period_key(db, movement) else {
+                    continue;
+                };
+                period_value = Some(Value::Date(format_date_key(period_bucket_start(
+                    doc_key, p,
+                ))));
+            }
+            None => {}
+        }
+        let dim_values: Vec<Value> = dim_names
+            .iter()
+            .map(|d| {
+                movement
+                    .dims
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(d))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined)
+            })
+            .collect();
+        let group_idx = match groups.iter().position(|g| {
+            g.period == period_value && g.registrar == registrar_value && g.dims == dim_values
+        }) {
+            Some(i) => i,
+            None => {
+                groups.push(VirtualGroup {
+                    period: period_value,
+                    registrar: registrar_value,
+                    dims: dim_values,
+                    sums: vec![0.0; resource_names.len()],
+                });
+                groups.len() - 1
+            }
+        };
+        for (i, rname) in resource_names.iter().enumerate() {
+            if let Some((_, value)) = movement
+                .resources
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(rname))
+            {
+                groups[group_idx].sums[i] += *value;
+            }
+        }
+    }
+
+    for group in groups {
+        let mut fields = Vec::new();
+        if let Some(c) = period_column {
+            let value = if c == "Регистратор" {
+                group.registrar.unwrap_or(Value::Undefined)
+            } else {
+                group.period.unwrap_or(Value::Undefined)
+            };
+            push_field(&mut fields, c, value);
+        }
+        for (name, value) in dim_names.iter().zip(group.dims.into_iter()) {
+            push_field(&mut fields, name, value);
+        }
+        for (name, sum) in resource_names.iter().zip(group.sums.into_iter()) {
+            push_field(&mut fields, name, Value::Number(sum));
+        }
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    apply_virtual_condition(source, condition, env)
+}
+
+fn build_param_table_source(
+    env: &EvalEnv,
+    name: &str,
+    alias: Option<&str>,
+) -> Result<SourceData, QueryError> {
+    let param = lookup_param(env.params, name).ok_or_else(|| {
+        QueryError::Unsupported(format!("table parameter not found: &{}", name))
+    })?;
+    match param {
+        Value::String(table_name) => {
+            if let Some(result) = env.temps.get(&table_name.to_lowercase()) {
+                return Ok(build_temp_source(result, table_name, alias));
+            }
+            if let Some(table) = lookup_raw_table(env.db, table_name) {
+                return Ok(build_raw_source(table, alias));
+            }
+            Err(QueryError::Unsupported(format!(
+                "table parameter &{}: table '{}' is not loaded",
+                name, table_name
+            )))
+        }
+        Value::Array(rows) => {
+            let mut columns: Vec<String> = Vec::new();
+            for row in rows {
+                match row {
+                    Value::Structure(map) => {
+                        for k in map.keys() {
+                            push_unique(&mut columns, k);
+                        }
+                    }
+                    Value::Map(pairs) => {
+                        for (k, _) in pairs {
+                            if let Value::String(s) = k {
+                                push_unique(&mut columns, s);
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(QueryError::Unsupported(format!(
+                            "table parameter &{}: rows must be structures or maps",
+                            name
+                        )))
+                    }
+                }
+            }
+            let ns_names: Vec<String> = alias
+                .map(|a| vec![a.to_lowercase()])
+                .unwrap_or_default();
+            let mut schema = SourceSchema::default();
+            for c in &columns {
+                schema.add_bare_name(c);
+            }
+            for ns in &ns_names {
+                schema.add_ns_names(ns, &columns);
+            }
+            let mut source = SourceData {
+                schema,
+                columns: columns.clone(),
+                rows: Vec::with_capacity(rows.len()),
+            };
+            for row in rows {
+                let mut fields: Vec<(String, Value)> = Vec::with_capacity(columns.len());
+                match row {
+                    Value::Structure(map) => {
+                        for c in &columns {
+                            let value = map
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(c))
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or(Value::Undefined);
+                            fields.push((c.clone(), value));
+                        }
+                    }
+                    Value::Map(pairs) => {
+                        for c in &columns {
+                            let value = pairs
+                                .iter()
+                                .find_map(|(k, v)| match k {
+                                    Value::String(s) if s.eq_ignore_ascii_case(c) => {
+                                        Some(v.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(Value::Undefined);
+                            fields.push((c.clone(), value));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                build_normal_row(&mut source, fields, &ns_names);
+            }
+            Ok(source)
+        }
+        other => Err(QueryError::Unsupported(format!(
+            "table parameter &{}: expected an array of row structures or a table name, got {}",
+            name, other
+        ))),
+    }
+}
+
+fn build_temp_source(result: &QueryResult, table_name: &str, alias: Option<&str>) -> SourceData {
+    let mut ns_names = vec![table_name.to_lowercase()];
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !ns_names.contains(&lower) {
+            ns_names.push(lower);
+        }
+    }
+    let mut schema = SourceSchema::default();
+    for c in &result.columns {
+        schema.add_bare_name(c);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &result.columns);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: result.columns.clone(),
+        rows: Vec::with_capacity(result.rows.len()),
+    };
+    for values in &result.rows {
+        let fields: Vec<(String, Value)> = result
+            .columns
+            .iter()
+            .cloned()
+            .zip(values.iter().cloned())
+            .collect();
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_subquery_source(result: QueryResult, alias: Option<&str>) -> SourceData {
+    let QueryResult { columns, rows } = result;
+    let mut schema = SourceSchema::default();
+    for c in &columns {
+        schema.add_bare_name(c);
+    }
+    let mut ns_names = Vec::new();
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !ns_names.contains(&lower) {
+            ns_names.push(lower);
+        }
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &columns);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: columns.clone(),
+        rows: Vec::new(),
+    };
+    for values in rows {
+        let fields: Vec<(String, Value)> = columns
+            .iter()
+            .cloned()
+            .zip(values.into_iter())
+            .collect();
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+/// Explicit prefix for raw table sources: `raw.Reference53`,
+/// `сырые.Document56_VT57`.
+fn is_raw_prefix(name: &str) -> bool {
+    name.eq_ignore_ascii_case("raw")
+        || name.eq_ignore_ascii_case("сырые")
+        || name.eq_ignore_ascii_case("сырая")
+}
+
+/// Looks up a raw table by exact name (like [`Db::raw_table`]) and then
+/// case-insensitively over all stored table names.
+fn lookup_raw_table<'a>(db: &'a Db, name: &str) -> Option<&'a RawTable> {
+    if let Some(table) = db.raw_table(name) {
+        return Some(table);
+    }
+    db.raw_tables()
+        .iter()
+        .find(|(_, table)| table.name.eq_ignore_ascii_case(name))
+        .map(|(_, table)| table)
+}
+
+/// Resolves a source path to a raw table:
+/// `<Table>`, `raw.<Table>`, `сырые.<Table>`, `<Owner>.<VT>` -> `<Owner>_<VT>`,
+/// `raw.<Owner>.<VT>` -> `<Owner>_<VT>`.
+fn resolve_raw_table<'a>(db: &'a Db, path: &[String]) -> Option<&'a RawTable> {
+    if path.is_empty() {
+        return None;
+    }
+    if is_raw_prefix(&path[0]) {
+        if path.len() < 2 {
+            return None;
+        }
+        let name = path[1..].join("_");
+        return lookup_raw_table(db, &name);
+    }
+    if path.len() == 1 {
+        return lookup_raw_table(db, &path[0]);
+    }
+    if path.len() == 2 {
+        return lookup_raw_table(db, &format!("{}_{}", path[0], path[1]));
+    }
+    None
+}
+
+/// Converts a raw table cell into a query value.
+///
+/// * `Null` -> `Value::Null`, so `ЕСТЬ NULL` / `IS NULL` work as expected;
+/// * scalars (`Bool`, `Number`, `String`, `Date`) map directly;
+/// * `Guid` and `Bytes` become lowercase hex strings (`hex_bytes`);
+/// * `Ref { table, id }` becomes `Value::Ref(Ref::new(table, hex(id)))`; an
+///   empty id (raw zero reference) becomes `Value::Undefined`;
+/// * `List` (composite multi-type or generic reference fields): a single
+///   non-null item is unwrapped; `[tag, GUID|bytes]` (a generic reference
+///   without a target table) becomes `Value::Ref(Ref::new("", hex(id)))`;
+///   otherwise the non-null items are joined with `", "` into a string.
+fn raw_value_to_value(raw: &RawValue) -> Value {
+    match raw {
+        RawValue::Null => Value::Null,
+        RawValue::Bool(b) => Value::Bool(*b),
+        RawValue::Number(n) => Value::Number(*n),
+        RawValue::String(s) => Value::String(s.to_string()),
+        RawValue::Date(s) => Value::Date(s.to_string()),
+        RawValue::Guid(g) => Value::String(hex_bytes(g)),
+        RawValue::Bytes(b) => Value::String(hex_bytes(b)),
+        RawValue::Ref(r) => {
+            if r.id.is_empty() {
+                Value::Undefined
+            } else {
+                Value::Ref(Ref::new(&r.table, &hex_bytes(&r.id)))
+            }
+        }
+        RawValue::List(items) => raw_list_to_value(items),
+    }
+}
+
+fn raw_list_to_value(items: &[RawValue]) -> Value {
+    let present: Vec<&RawValue> = items
+        .iter()
+        .filter(|item| !matches!(item, RawValue::Null))
+        .collect();
+    match present.as_slice() {
+        [] => Value::Null,
+        [one] => raw_value_to_value(one),
+        [RawValue::Number(_), RawValue::Guid(g)] => Value::Ref(Ref::new("", &hex_bytes(g))),
+        [RawValue::Number(_), RawValue::Bytes(b)] if !b.is_empty() => {
+            Value::Ref(Ref::new("", &hex_bytes(b)))
+        }
+        many => Value::String(
+            many.iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+/// Builds a query source from a raw `.dt` table. Field names are the schema
+/// field names (`RawTable::fields`); leading sub-table prefix values (parent
+/// reference and service columns of `VT*` tables) are exposed as extra
+/// columns `_Prefix1`, `_Prefix2`, ... when present. Fields are addressable
+/// bare, via the table name, its schema name or the query alias.
+fn build_raw_source(table: &RawTable, alias: Option<&str>) -> SourceData {
+    let mut field_names = table.fields.clone();
+    let max_prefix = table.prefixes.iter().map(Vec::len).max().unwrap_or(0);
+    let mut prefix_cols: Vec<String> = Vec::new();
+    for index in 0..max_prefix {
+        let mut name = format!("_Prefix{}", index + 1);
+        while field_names
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&name))
+        {
+            name.push('_');
+        }
+        prefix_cols.push(name.clone());
+        field_names.push(name);
+    }
+    let mut ns_names: Vec<String> = Vec::new();
+    let push_ns = |name: &str, out: &mut Vec<String>| {
+        let lower = name.to_lowercase();
+        if !lower.is_empty() && !out.contains(&lower) {
+            out.push(lower);
+        }
+    };
+    push_ns(&table.name, &mut ns_names);
+    if table.schema_name != table.name {
+        push_ns(&table.schema_name, &mut ns_names);
+    }
+    if !table.owner.is_empty() {
+        push_ns(&format!("{}.{}", table.owner, table.schema_name), &mut ns_names);
+    }
+    if let Some(alias) = alias {
+        push_ns(alias, &mut ns_names);
+    }
+
+    let mut schema = SourceSchema::default();
+    for n in &field_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &field_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: field_names.clone(),
+        rows: Vec::with_capacity(table.rows.len()),
+    };
+    for (row_index, row) in table.rows.iter().enumerate() {
+        let mut fields: Vec<(String, Value)> =
+            Vec::with_capacity(field_names.len());
+        for (col_index, field_name) in table.fields.iter().enumerate() {
+            let value = row
+                .get(col_index)
+                .map(raw_value_to_value)
+                .unwrap_or(Value::Null);
+            fields.push((field_name.clone(), value));
+        }
+        for (p_index, p_name) in prefix_cols.iter().enumerate() {
+            let value = table
+                .prefix(row_index)
+                .get(p_index)
+                .map(raw_value_to_value)
+                .unwrap_or(Value::Null);
+            fields.push((p_name.clone(), value));
+        }
+        let map = field_map(&fields);
+        let mut namespaces = BTreeMap::new();
+        for ns in &ns_names {
+            namespaces.insert(ns.clone(), map.clone());
+        }
+        source.rows.push(RowData {
+            bare: map,
+            namespaces,
+        });
+    }
+    source
+}
+
+// ---- Metadata object -> raw table mapping sources -------------------------
+
+/// Recognizes a 1C query object-kind prefix (`Справочник`/`Catalog`,
+/// `РегистрБухгалтерии`/`AccountingRegister`, ...).
+fn kind_prefix_kind(name: &str) -> Option<ObjectKind> {
+    match name.to_lowercase().as_str() {
+        "справочник" | "catalog" => Some(ObjectKind::Catalog),
+        "документ" | "document" => Some(ObjectKind::Document),
+        "журналдокументов" | "documentjournal" => Some(ObjectKind::DocumentJournal),
+        "бизнеспроцесс" | "businessprocess" => Some(ObjectKind::BusinessProcess),
+        "задача" | "task" => Some(ObjectKind::Task),
+        "перечисление" | "enumeration" | "enum" => Some(ObjectKind::Enumeration),
+        "регистрнакопления" | "accumulationregister" => Some(ObjectKind::AccumulationRegister),
+        "регистрсведений" | "информационныйрегистр" | "informationregister" => {
+            Some(ObjectKind::InformationRegister)
+        }
+        "константа" | "constant" => Some(ObjectKind::Constant),
+        "плансчетов" | "chartofaccounts" => Some(ObjectKind::ChartOfAccounts),
+        "планвидовхарактеристик" | "chartofcharacteristictypes" => {
+            Some(ObjectKind::ChartOfCharacteristicTypes)
+        }
+        "планвидоврасчета" | "chartofcalculationtypes" => {
+            Some(ObjectKind::ChartOfCalculationTypes)
+        }
+        "регистрбухгалтерии" | "accountingregister" => Some(ObjectKind::AccountingRegister),
+        "регистррасчета" | "calculationregister" => Some(ObjectKind::CalculationRegister),
+        "планобмена" | "exchangeplan" => Some(ObjectKind::ExchangePlan),
+        "критерийотбора" | "filtercriterion" => Some(ObjectKind::FilterCriterion),
+        "последовательность" | "sequence" => Some(ObjectKind::Sequence),
+        "внешнийисточник" | "externaldatasource" => Some(ObjectKind::ExternalDataSource),
+        "отчет" | "report" => Some(ObjectKind::Report),
+        "обработка" | "dataprocessor" => Some(ObjectKind::DataProcessor),
+        _ => None,
+    }
+}
+
+/// Canonical Russian and English query prefixes of a metadata kind.
+fn kind_query_prefixes(kind: &ObjectKind) -> (&'static str, &'static str) {
+    match kind {
+        ObjectKind::Catalog => ("Справочник", "Catalog"),
+        ObjectKind::Document => ("Документ", "Document"),
+        ObjectKind::DocumentJournal => ("ЖурналДокументов", "DocumentJournal"),
+        ObjectKind::BusinessProcess => ("БизнесПроцесс", "BusinessProcess"),
+        ObjectKind::Task => ("Задача", "Task"),
+        ObjectKind::Enumeration => ("Перечисление", "Enumeration"),
+        ObjectKind::AccumulationRegister => ("РегистрНакопления", "AccumulationRegister"),
+        ObjectKind::InformationRegister => ("РегистрСведений", "InformationRegister"),
+        ObjectKind::Report => ("Отчет", "Report"),
+        ObjectKind::DataProcessor => ("Обработка", "DataProcessor"),
+        ObjectKind::Constant => ("Константа", "Constant"),
+        ObjectKind::ChartOfAccounts => ("ПланСчетов", "ChartOfAccounts"),
+        ObjectKind::ChartOfCharacteristicTypes => {
+            ("ПланВидовХарактеристик", "ChartOfCharacteristicTypes")
+        }
+        ObjectKind::ChartOfCalculationTypes => ("ПланВидовРасчета", "ChartOfCalculationTypes"),
+        ObjectKind::AccountingRegister => ("РегистрБухгалтерии", "AccountingRegister"),
+        ObjectKind::CalculationRegister => ("РегистрРасчета", "CalculationRegister"),
+        ObjectKind::ExchangePlan => ("ПланОбмена", "ExchangePlan"),
+        ObjectKind::FilterCriterion => ("КритерийОтбора", "FilterCriterion"),
+        ObjectKind::Sequence => ("Последовательность", "Sequence"),
+        ObjectKind::ExternalDataSource => ("ВнешнийИсточник", "ExternalDataSource"),
+    }
+}
+
+/// Full namespaces of an object or virtual table in the 1C style:
+/// `Справочник.X`/`Catalog.X` (plus the exact prefix the query used).
+fn kind_qualified_namespaces(
+    kind: &ObjectKind,
+    object_name: &str,
+    actual_prefix: Option<&str>,
+) -> Vec<String> {
+    let lower = object_name.to_lowercase();
+    let mut out = Vec::new();
+    let (ru, en) = kind_query_prefixes(kind);
+    for prefix in [actual_prefix.unwrap_or(""), ru, en] {
+        if prefix.is_empty() {
+            continue;
+        }
+        let ns = format!("{}.{}", prefix.to_lowercase(), lower);
+        if !out.contains(&ns) {
+            out.push(ns);
+        }
+    }
+    out
+}
+
+fn virtual_qualified_namespaces(
+    kind: &ObjectKind,
+    object_name: &str,
+    actual_prefix: Option<&str>,
+    virtual_ru: &str,
+    virtual_en: &str,
+) -> Vec<String> {
+    let lower = object_name.to_lowercase();
+    let (ru_p, en_p) = kind_query_prefixes(kind);
+    let vru = virtual_ru.to_lowercase();
+    let ven = virtual_en.to_lowercase();
+    let mut out = Vec::new();
+    for prefix in [actual_prefix.unwrap_or(""), ru_p, en_p] {
+        if prefix.is_empty() {
+            continue;
+        }
+        for v in [&vru, &ven] {
+            out.push(format!("{}.{}.{}", prefix.to_lowercase(), lower, v));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Adds a namespace (`Справочник.X`, alias, `X.Товары`, ...) covering all
+/// fields of `source` (for typed sources, whose namespaces were built before
+/// the caller knew the prefix used in the query).
+fn add_source_namespace(source: &mut SourceData, ns: &str) {
+    let lower = ns.to_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    let columns = source.columns.clone();
+    source.schema.add_ns_names(&lower, &columns);
+    for row in &mut source.rows {
+        row.namespaces.insert(lower.clone(), row.bare.clone());
+    }
+}
+
+fn push_ns_name(name: &str, out: &mut Vec<String>) {
+    let lower = name.to_lowercase();
+    if !lower.is_empty() && !out.contains(&lower) {
+        out.push(lower);
+    }
+}
+
+fn add_plan_translation(
+    translations: &mut Vec<(String, String)>,
+    field: &Option<String>,
+    canonical: &str,
+) {
+    if let Some(field) = field {
+        translations.push((field.clone(), canonical.to_string()));
+    }
+}
+
+/// Computes raw-field -> metadata-column translation and the ordered column
+/// list for a mapped table. Standard field translations come first, then
+/// attribute mappings; raw fields without a mapping keep their raw name.
+fn mapped_plan(
+    raw_fields: &[String],
+    translations: &[(String, String)],
+) -> (HashMap<String, String>, Vec<String>) {
+    let mut translate: HashMap<String, String> = HashMap::new();
+    for (raw, canonical) in translations {
+        translate
+            .entry(raw.to_lowercase())
+            .or_insert_with(|| canonical.clone());
+    }
+    let mut columns: Vec<String> = Vec::new();
+    if raw_fields.is_empty() {
+        for (_, canonical) in translations {
+            push_unique(&mut columns, canonical);
+        }
+    } else {
+        for field in raw_fields {
+            let canonical = translate
+                .get(&field.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| field.clone());
+            push_unique(&mut columns, &canonical);
+        }
+    }
+    (translate, columns)
+}
+
+/// Adds schema/row aliases (e.g. `Recorder` -> `Регистратор`) without making
+/// them separate output columns.
+fn apply_field_aliases(source: &mut SourceData, aliases: &[(&str, &str)]) {
+    for (alias, canonical) in aliases {
+        let alias_lower = alias.to_lowercase();
+        let canon_lower = canonical.to_lowercase();
+        source
+            .schema
+            .bare
+            .entry(alias_lower.clone())
+            .or_insert_with(|| canonical.to_string());
+        for fields in source.schema.namespaces.values_mut() {
+            fields
+                .entry(alias_lower.clone())
+                .or_insert_with(|| canonical.to_string());
+        }
+        for row in &mut source.rows {
+            if let Some(value) = row.bare.get(&canon_lower).cloned() {
+                row.bare.entry(alias_lower.clone()).or_insert(value);
+            }
+            for fields in row.namespaces.values_mut() {
+                if let Some(value) = fields.get(&canon_lower).cloned() {
+                    fields.entry(alias_lower.clone()).or_insert(value);
+                }
+            }
+        }
+    }
+}
+
+/// Builds a query source for a metadata object from its raw table mapping:
+/// raw columns are exposed under metadata names (`Code` -> `Код`,
+/// `Description` -> `Наименование`, `Period` -> `Период`, `Recorder` ->
+/// `Регистратор`, `Fld123` -> attribute name, ...). Unmapped raw fields keep
+/// their raw names. A mapped table missing from `RawTableStore` (an empty
+/// table in a dump) still yields a zero-row source with the mapped columns.
+fn build_mapped_source(
+    db: &Db,
+    mapping: &ObjectTableMapping,
+    alias: Option<&str>,
+    extra_ns: &[String],
+) -> SourceData {
+    let table = lookup_raw_table(db, &mapping.table);
+    let raw_fields: Vec<String> = table.map(|t| t.fields.clone()).unwrap_or_default();
+    let mut translations: Vec<(String, String)> = Vec::new();
+    add_plan_translation(&mut translations, &mapping.id_field, "Ссылка");
+    add_plan_translation(&mut translations, &mapping.code_field, "Код");
+    add_plan_translation(&mut translations, &mapping.description_field, "Наименование");
+    add_plan_translation(&mut translations, &mapping.marked_field, "ПометкаУдаления");
+    add_plan_translation(&mut translations, &mapping.number_field, "Номер");
+    add_plan_translation(&mut translations, &mapping.date_field, "Дата");
+    add_plan_translation(&mut translations, &mapping.posted_field, "Проведен");
+    add_plan_translation(&mut translations, &mapping.period_field, "Период");
+    add_plan_translation(&mut translations, &mapping.recorder_field, "Регистратор");
+    add_plan_translation(&mut translations, &mapping.active_field, "Активность");
+    for (attr, field) in &mapping.fields {
+        translations.push((field.clone(), attr.clone()));
+    }
+    let (translate, mut columns) = mapped_plan(&raw_fields, &translations);
+    let max_prefix = table.map(|t| t.prefixes.iter().map(Vec::len).max().unwrap_or(0)).unwrap_or(0);
+    let mut prefix_cols: Vec<String> = Vec::new();
+    for index in 0..max_prefix {
+        let mut name = format!("_Prefix{}", index + 1);
+        while columns.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
+            name.push('_');
+        }
+        prefix_cols.push(name.clone());
+        columns.push(name);
+    }
+    let mut ns_names: Vec<String> = Vec::new();
+    push_ns_name(&mapping.object, &mut ns_names);
+    if let Some(table) = table {
+        push_ns_name(&table.name, &mut ns_names);
+        if table.schema_name != table.name {
+            push_ns_name(&table.schema_name, &mut ns_names);
+        }
+        if !table.owner.is_empty() {
+            push_ns_name(&format!("{}.{}", table.owner, table.schema_name), &mut ns_names);
+        }
+    }
+    for ns in extra_ns {
+        push_ns_name(ns, &mut ns_names);
+    }
+    if let Some(alias) = alias {
+        push_ns_name(alias, &mut ns_names);
+    }
+    let mut schema = SourceSchema::default();
+    for name in &columns {
+        schema.add_bare_name(name);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &columns);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: columns.clone(),
+        rows: Vec::new(),
+    };
+    if let Some(table) = table {
+        source.rows.reserve(table.rows.len());
+        for (row_index, row) in table.rows.iter().enumerate() {
+            let mut fields: Vec<(String, Value)> = Vec::new();
+            for (i, fname) in table.fields.iter().enumerate() {
+                let canonical = translate
+                    .get(&fname.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| fname.clone());
+                let value = row.get(i).map(raw_value_to_value).unwrap_or(Value::Null);
+                push_field(&mut fields, &canonical, value);
+            }
+            for (pi, pname) in prefix_cols.iter().enumerate() {
+                let value = table
+                    .prefix(row_index)
+                    .get(pi)
+                    .map(raw_value_to_value)
+                    .unwrap_or(Value::Null);
+                push_field(&mut fields, pname, value);
+            }
+            build_normal_row(&mut source, fields, &ns_names);
+        }
+    }
+    apply_field_aliases(
+        &mut source,
+        &[
+            ("Recorder", "Регистратор"),
+            ("Registrar", "Регистратор"),
+            ("Active", "Активность"),
+        ],
+    );
+    source
+}
+
+/// Builds a query source for a tabular section from its mapped raw sub-table
+/// (`Document56_VT57`): section attributes use metadata names, `LineNo*`
+/// becomes `НомерСтроки`, and the owner reference prefix becomes `Ссылка`.
+fn build_mapped_tabular_source(
+    db: &Db,
+    mapping: &ObjectTableMapping,
+    tm: &TabularTableMapping,
+    alias: Option<&str>,
+    extra_ns: &[String],
+) -> SourceData {
+    let table = lookup_raw_table(db, &tm.table);
+    let raw_fields: Vec<String> = table.map(|t| t.fields.clone()).unwrap_or_default();
+    let mut translations: Vec<(String, String)> = Vec::new();
+    add_plan_translation(&mut translations, &tm.line_no_field, "НомерСтроки");
+    add_plan_translation(&mut translations, &tm.parent_field, "Ссылка");
+    for (attr, field) in &tm.fields {
+        translations.push((field.clone(), attr.clone()));
+    }
+    let (translate, mut columns) = mapped_plan(&raw_fields, &translations);
+    let have_parent_column = columns.iter().any(|c| c.eq_ignore_ascii_case("Ссылка"));
+    let max_prefix = table.map(|t| t.prefixes.iter().map(Vec::len).max().unwrap_or(0)).unwrap_or(0);
+    let prefix_parent = !have_parent_column && max_prefix > 0;
+    if prefix_parent {
+        let mut name = "Ссылка".to_string();
+        while columns.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
+            name.push('_');
+        }
+        columns.push(name);
+    }
+    let mut prefix_cols: Vec<String> = Vec::new();
+    let first_extra_prefix = if prefix_parent { 1 } else { 0 };
+    for index in first_extra_prefix..max_prefix {
+        let mut name = format!("_Prefix{}", index + 1);
+        while columns.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
+            name.push('_');
+        }
+        prefix_cols.push(name.clone());
+        columns.push(name);
+    }
+    let mut ns_names: Vec<String> = Vec::new();
+    push_ns_name(&tm.section, &mut ns_names);
+    push_ns_name(&format!("{}.{}", mapping.object, tm.section), &mut ns_names);
+    push_ns_name(&mapping.object, &mut ns_names);
+    if let Some(table) = table {
+        push_ns_name(&table.name, &mut ns_names);
+        if table.schema_name != table.name {
+            push_ns_name(&table.schema_name, &mut ns_names);
+        }
+    }
+    for ns in extra_ns {
+        push_ns_name(ns, &mut ns_names);
+    }
+    if let Some(alias) = alias {
+        push_ns_name(alias, &mut ns_names);
+    }
+    let mut schema = SourceSchema::default();
+    for name in &columns {
+        schema.add_bare_name(name);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &columns);
+    }
+    let mut source = SourceData {
+        schema,
+        columns,
+        rows: Vec::new(),
+    };
+    if let Some(table) = table {
+        source.rows.reserve(table.rows.len());
+        for (row_index, row) in table.rows.iter().enumerate() {
+            let mut fields: Vec<(String, Value)> = Vec::new();
+            for (i, fname) in table.fields.iter().enumerate() {
+                let canonical = translate
+                    .get(&fname.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| fname.clone());
+                let value = row.get(i).map(raw_value_to_value).unwrap_or(Value::Null);
+                push_field(&mut fields, &canonical, value);
+            }
+            let prefix = table.prefix(row_index);
+            if prefix_parent {
+                let value = prefix.first().map(raw_value_to_value).unwrap_or(Value::Null);
+                push_field(&mut fields, "Ссылка", value);
+            }
+            for (pi, pname) in prefix_cols.iter().enumerate() {
+                let value = prefix
+                    .get(first_extra_prefix + pi)
+                    .map(raw_value_to_value)
+                    .unwrap_or(Value::Null);
+                push_field(&mut fields, pname, value);
+            }
+            build_normal_row(&mut source, fields, &ns_names);
+        }
+    }
+    apply_field_aliases(&mut source, &[("LineNo", "НомерСтроки"), ("Owner", "Ссылка")]);
+    source
+}
+
+/// Raw table cell as a date key (display date or string), if it is a date.
+fn raw_date_key(value: &RawValue) -> Option<i64> {
+    match value {
+        RawValue::Date(s) | RawValue::String(s) => parse_date_key(s),
+        _ => None,
+    }
+}
+
+fn raw_number(value: &RawValue) -> f64 {
+    match value {
+        RawValue::Number(n) => *n,
+        RawValue::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        RawValue::String(s) => s.trim().replace(',', ".").parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn raw_field_is_numeric(table: &RawTable, field: &str) -> bool {
+    let Some(index) = table.field_index(field) else {
+        return false;
+    };
+    table
+        .field_types
+        .get(index)
+        .map(|types| types.iter().any(|t| t == "N" || t == "N->"))
+        .unwrap_or(false)
+}
+
+fn find_raw_field(table: &RawTable, name: &str) -> Option<String> {
+    table
+        .fields
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case(name))
+        .cloned()
+}
+
+fn normalize_nullish(value: Value) -> Value {
+    match value {
+        Value::Undefined | Value::Null => Value::Null,
+        other => other,
+    }
+}
+
+fn row_raw_value(table: &RawTable, row: usize, field: &str) -> Option<RawValue> {
+    let col = table.field_index(field)?;
+    table.rows.get(row)?.get(col).cloned()
+}
+
+fn row_value_normalized(table: &RawTable, row: usize, field: &str) -> Value {
+    row_raw_value(table, row, field)
+        .map(|v| normalize_nullish(raw_value_to_value(&v)))
+        .unwrap_or(Value::Null)
+}
+
+// ---- Accounting register virtual tables ----------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountingVirtualKind {
+    Balances,
+    Turnovers,
+    BalancesAndTurnovers,
+    TurnoversDtCt,
+    MovementsWithSubconto,
+}
+
+fn accounting_virtual_kind(name: &str) -> Option<AccountingVirtualKind> {
+    match name.to_lowercase().as_str() {
+        "остатки" | "balances" => Some(AccountingVirtualKind::Balances),
+        "обороты" | "turnovers" => Some(AccountingVirtualKind::Turnovers),
+        "остаткииобороты" | "balancesandturnovers" | "balanceandturnovers" => {
+            Some(AccountingVirtualKind::BalancesAndTurnovers)
+        }
+        "оборотыдткт" | "turnoverdtct" | "turnoversdtct" => {
+            Some(AccountingVirtualKind::TurnoversDtCt)
+        }
+        "движенияссубконто" | "motionswithsubconto" | "movementswithsubconto" => {
+            Some(AccountingVirtualKind::MovementsWithSubconto)
+        }
+        _ => None,
+    }
+}
+
+fn expr_is_auto_periodicity(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(path) if path.len() == 1 => matches!(
+            path[0].to_lowercase().as_str(),
+            "авто" | "auto" | "регистратор" | "recorder"
+        ),
+        Expr::Str(s) => matches!(
+            s.trim().to_lowercase().as_str(),
+            "авто" | "auto" | "регистратор" | "recorder"
+        ),
+        _ => false,
+    }
+}
+
+/// Trailing omitted arguments (`(, )`) are allowed for 1C virtual tables;
+/// any supplied extra argument other than the supported optional
+/// periodicity (`Авто`, accepted as a no-op) is an explicit limitation.
+fn check_virtual_extra_args(
+    args: &[Option<Expr>],
+    from: usize,
+    what: &str,
+    allow_auto_periodicity: bool,
+) -> Result<(), QueryError> {
+    if allow_auto_periodicity && from == 2 {
+        if let Some(Some(expr)) = args.get(2) {
+            if !expr_is_auto_periodicity(expr) {
+                return Err(QueryError::Unsupported(format!(
+                    "{}: turnover periodicity is not supported (only Авто); explicit periodicity needs period grouping",
+                    what
+                )));
+            }
+        }
+    }
+    let skip = if allow_auto_periodicity && from == 2 { 3 } else { from };
+    for (index, arg) in args.iter().enumerate().skip(skip) {
+        if arg.is_some() {
+            return Err(QueryError::Unsupported(format!(
+                "{}: argument {} is not supported (modeled restriction)",
+                what,
+                index + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Filters a virtual-table result by its condition argument (the last
+/// argument of 1C virtual tables, e.g. `Остатки(, Счет = &Счет)`). The
+/// condition expression is validated against the virtual table's own columns.
+fn apply_virtual_condition(
+    mut source: SourceData,
+    condition: Option<&Expr>,
+    env: &EvalEnv,
+) -> Result<SourceData, QueryError> {
+    let Some(condition) = condition else {
+        return Ok(source);
+    };
+    reject_aggregate(Some(condition), "virtual table condition")?;
+    validate_expr(condition, &source.schema)?;
+    let mut rows = Vec::with_capacity(source.rows.len());
+    for row in source.rows.into_iter() {
+        if eval_expr(condition, &row, env)?.truthy() {
+            rows.push(row);
+        }
+    }
+    source.rows = rows;
+    Ok(source)
+}
+
+struct AccountingResource {
+    name: String,
+    dt_field: String,
+    ct_field: String,
+}
+
+struct AccountingLayout {
+    account_dt: String,
+    account_ct: String,
+    sub_dt: Vec<Option<String>>,
+    sub_ct: Vec<Option<String>>,
+    resources: Vec<AccountingResource>,
+    period_field: Option<String>,
+    active_field: Option<String>,
+}
+
+fn accounting_layout(table: &RawTable, mapping: &ObjectTableMapping) -> Option<AccountingLayout> {
+    let account_dt = ["AccountDt", "СчетДт"]
+        .iter()
+        .find_map(|n| find_raw_field(table, n))?;
+    let account_ct = ["AccountCt", "СчетКт"]
+        .iter()
+        .find_map(|n| find_raw_field(table, n))?;
+    let mut sub_count = 0usize;
+    for i in 1..=5 {
+        let dt = find_raw_field(table, &format!("ValueDt{}", i));
+        let ct = find_raw_field(table, &format!("ValueCt{}", i));
+        if dt.is_some() || ct.is_some() {
+            sub_count = i;
+        }
+    }
+    let mut sub_dt = Vec::with_capacity(sub_count);
+    let mut sub_ct = Vec::with_capacity(sub_count);
+    for i in 1..=sub_count {
+        sub_dt.push(find_raw_field(table, &format!("ValueDt{}", i)));
+        sub_ct.push(find_raw_field(table, &format!("ValueCt{}", i)));
+    }
+    let mut resources = Vec::new();
+    for (attr, field) in &mapping.fields {
+        if !raw_field_is_numeric(table, field) {
+            continue;
+        }
+        let lower = field.to_ascii_lowercase();
+        let (dt_field, ct_field) = if let Some(base) = lower.strip_suffix("dt") {
+            let ct_candidate = format!("{}ct", &field[..base.len()]);
+            let ct_actual = table
+                .fields
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(&ct_candidate))
+                .cloned()
+                .unwrap_or_else(|| field.clone());
+            (field.clone(), ct_actual)
+        } else if let Some(base) = lower.strip_suffix("ct") {
+            let dt_candidate = format!("{}dt", &field[..base.len()]);
+            let dt_actual = table
+                .fields
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(&dt_candidate))
+                .cloned()
+                .unwrap_or_else(|| field.clone());
+            (dt_actual, field.clone())
+        } else {
+            (field.clone(), field.clone())
+        };
+        resources.push(AccountingResource {
+            name: attr.clone(),
+            dt_field,
+            ct_field,
+        });
+    }
+    let period_field = mapping
+        .period_field
+        .clone()
+        .or_else(|| find_raw_field(table, "Period"));
+    let active_field = mapping
+        .active_field
+        .clone()
+        .or_else(|| find_raw_field(table, "Active"));
+    Some(AccountingLayout {
+        account_dt,
+        account_ct,
+        sub_dt,
+        sub_ct,
+        resources,
+        period_field,
+        active_field,
+    })
+}
+
+struct AccMove {
+    period: i64,
+    account: Value,
+    sub: Vec<Value>,
+    debit: bool,
+    amounts: Vec<f64>,
+}
+
+fn accounting_movements(table: &RawTable, layout: &AccountingLayout) -> Vec<AccMove> {
+    let mut moves = Vec::new();
+    let min_key = i64::MIN / 2;
+    for (row_index, _) in table.rows.iter().enumerate() {
+        if let Some(active) = &layout.active_field {
+            if let Some(RawValue::Bool(false)) = row_raw_value(table, row_index, active) {
+                continue;
+            }
+        }
+        let period = layout
+            .period_field
+            .as_deref()
+            .and_then(|f| row_raw_value(table, row_index, f))
+            .and_then(|v| raw_date_key(&v))
+            .unwrap_or(min_key);
+        let account_dt = row_value_normalized(table, row_index, &layout.account_dt);
+        if !matches!(account_dt, Value::Null) {
+            let sub: Vec<Value> = layout
+                .sub_dt
+                .iter()
+                .map(|f| match f {
+                    Some(field) => row_value_normalized(table, row_index, field),
+                    None => Value::Null,
+                })
+                .collect();
+            let amounts = layout
+                .resources
+                .iter()
+                .map(|r| {
+                    row_raw_value(table, row_index, &r.dt_field)
+                        .map(|v| raw_number(&v))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            moves.push(AccMove {
+                period,
+                account: account_dt,
+                sub,
+                debit: true,
+                amounts,
+            });
+        }
+        let account_ct = row_value_normalized(table, row_index, &layout.account_ct);
+        if !matches!(account_ct, Value::Null) {
+            let sub: Vec<Value> = layout
+                .sub_ct
+                .iter()
+                .map(|f| match f {
+                    Some(field) => row_value_normalized(table, row_index, field),
+                    None => Value::Null,
+                })
+                .collect();
+            let amounts = layout
+                .resources
+                .iter()
+                .map(|r| {
+                    row_raw_value(table, row_index, &r.ct_field)
+                        .map(|v| raw_number(&v))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            moves.push(AccMove {
+                period,
+                account: account_ct,
+                sub,
+                debit: false,
+                amounts,
+            });
+        }
+    }
+    moves
+}
+
+struct AccGroup {
+    account: Value,
+    sub: Vec<Value>,
+    start: Vec<f64>,
+    end: Vec<f64>,
+    dt: Vec<f64>,
+    ct: Vec<f64>,
+}
+
+/// Builds `ОборотыДтКт` (one row per debit/credit account correspondence)
+/// and `ДвиженияССубконто` (turnovers with account + subconto detail).
+fn build_accounting_pair_source(
+    table: &RawTable,
+    layout: &AccountingLayout,
+    register_name: &str,
+    alias: Option<&str>,
+    actual_prefix: Option<&str>,
+    kind: AccountingVirtualKind,
+    start_key: Option<i64>,
+    end_key: Option<i64>,
+    condition: Option<&Expr>,
+    env: &EvalEnv,
+) -> Result<SourceData, QueryError> {
+    let min_key = i64::MIN / 2;
+    let start = start_key.unwrap_or(min_key);
+    let end = end_key.unwrap_or(i64::MAX / 2);
+    let sub_count = layout.sub_dt.len();
+    let res_count = layout.resources.len();
+    let (virtual_ru, virtual_en) = match kind {
+        AccountingVirtualKind::TurnoversDtCt => ("оборотыдткт", "turnoversdtct"),
+        _ => ("движенияссубконто", "motionswithsubconto"),
+    };
+    let ns_names = virtual_namespaces_ext(
+        register_name,
+        alias,
+        &ObjectKind::AccountingRegister,
+        actual_prefix,
+        virtual_ru,
+        virtual_en,
+    );
+    let mut base_names: Vec<String> = Vec::new();
+    if kind == AccountingVirtualKind::TurnoversDtCt {
+        push_unique(&mut base_names, "СчетДт");
+        push_unique(&mut base_names, "СчетКт");
+        for i in 1..=sub_count {
+            push_unique(&mut base_names, &format!("СубконтоДт{}", i));
+            push_unique(&mut base_names, &format!("СубконтоКт{}", i));
+        }
+    } else {
+        push_unique(&mut base_names, "Счет");
+        for i in 1..=sub_count {
+            push_unique(&mut base_names, &format!("Субконто{}", i));
+        }
+    }
+    for r in &layout.resources {
+        push_unique(&mut base_names, &format!("{}Оборот", r.name));
+        push_unique(&mut base_names, &format!("{}ОборотДт", r.name));
+        push_unique(&mut base_names, &format!("{}ОборотКт", r.name));
+    }
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    if kind == AccountingVirtualKind::TurnoversDtCt {
+        struct DtCtGroup {
+            account_dt: Value,
+            account_ct: Value,
+            sub_dt: Vec<Value>,
+            sub_ct: Vec<Value>,
+            dt: Vec<f64>,
+            ct: Vec<f64>,
+        }
+        let mut groups: Vec<DtCtGroup> = Vec::new();
+        for row_index in 0..table.rows.len() {
+            if let Some(active) = &layout.active_field {
+                if let Some(RawValue::Bool(false)) = row_raw_value(table, row_index, active) {
+                    continue;
+                }
+            }
+            let period = layout
+                .period_field
+                .as_deref()
+                .and_then(|f| row_raw_value(table, row_index, f))
+                .and_then(|v| raw_date_key(&v))
+                .unwrap_or(min_key);
+            if period < start || period > end {
+                continue;
+            }
+            let account_dt = row_value_normalized(table, row_index, &layout.account_dt);
+            let account_ct = row_value_normalized(table, row_index, &layout.account_ct);
+            if matches!(account_dt, Value::Null) && matches!(account_ct, Value::Null) {
+                continue;
+            }
+            let sub_dt: Vec<Value> = layout
+                .sub_dt
+                .iter()
+                .map(|f| match f {
+                    Some(field) => row_value_normalized(table, row_index, field),
+                    None => Value::Null,
+                })
+                .collect();
+            let sub_ct: Vec<Value> = layout
+                .sub_ct
+                .iter()
+                .map(|f| match f {
+                    Some(field) => row_value_normalized(table, row_index, field),
+                    None => Value::Null,
+                })
+                .collect();
+            let dt_amounts: Vec<f64> = layout
+                .resources
+                .iter()
+                .map(|r| {
+                    row_raw_value(table, row_index, &r.dt_field)
+                        .map(|v| raw_number(&v))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let ct_amounts: Vec<f64> = layout
+                .resources
+                .iter()
+                .map(|r| {
+                    row_raw_value(table, row_index, &r.ct_field)
+                        .map(|v| raw_number(&v))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let idx = match groups.iter().position(|g| {
+                g.account_dt == account_dt
+                    && g.account_ct == account_ct
+                    && g.sub_dt == sub_dt
+                    && g.sub_ct == sub_ct
+            }) {
+                Some(i) => i,
+                None => {
+                    groups.push(DtCtGroup {
+                        account_dt,
+                        account_ct,
+                        sub_dt,
+                        sub_ct,
+                        dt: vec![0.0; res_count],
+                        ct: vec![0.0; res_count],
+                    });
+                    groups.len() - 1
+                }
+            };
+            for i in 0..res_count {
+                groups[idx].dt[i] += dt_amounts[i];
+                groups[idx].ct[i] += ct_amounts[i];
+            }
+        }
+        for g in groups {
+            let mut fields: Vec<(String, Value)> = Vec::new();
+            push_field(&mut fields, "СчетДт", g.account_dt);
+            push_field(&mut fields, "СчетКт", g.account_ct);
+            for (i, v) in g.sub_dt.into_iter().enumerate() {
+                push_field(&mut fields, &format!("СубконтоДт{}", i + 1), v);
+            }
+            for (i, v) in g.sub_ct.into_iter().enumerate() {
+                push_field(&mut fields, &format!("СубконтоКт{}", i + 1), v);
+            }
+            for (i, r) in layout.resources.iter().enumerate() {
+                let dt = g.dt[i];
+                let ct = g.ct[i];
+                push_field(
+                    &mut fields,
+                    &format!("{}Оборот", r.name),
+                    Value::Number(dt + ct),
+                );
+                push_field(
+                    &mut fields,
+                    &format!("{}ОборотДт", r.name),
+                    Value::Number(dt),
+                );
+                push_field(
+                    &mut fields,
+                    &format!("{}ОборотКт", r.name),
+                    Value::Number(ct),
+                );
+            }
+            build_normal_row(&mut source, fields, &ns_names);
+        }
+    } else {
+        struct SubGroup {
+            account: Value,
+            sub: Vec<Value>,
+            dt: Vec<f64>,
+            ct: Vec<f64>,
+        }
+        let mut groups: Vec<SubGroup> = Vec::new();
+        for mv in accounting_movements(table, layout) {
+            if mv.period < start || mv.period > end {
+                continue;
+            }
+            let idx = match groups
+                .iter()
+                .position(|g| g.account == mv.account && g.sub == mv.sub)
+            {
+                Some(i) => i,
+                None => {
+                    groups.push(SubGroup {
+                        account: mv.account.clone(),
+                        sub: mv.sub.clone(),
+                        dt: vec![0.0; res_count],
+                        ct: vec![0.0; res_count],
+                    });
+                    groups.len() - 1
+                }
+            };
+            for i in 0..res_count {
+                if mv.debit {
+                    groups[idx].dt[i] += mv.amounts[i];
+                } else {
+                    groups[idx].ct[i] += mv.amounts[i];
+                }
+            }
+        }
+        for g in groups {
+            let mut fields: Vec<(String, Value)> = Vec::new();
+            push_field(&mut fields, "Счет", g.account);
+            for (i, v) in g.sub.into_iter().enumerate() {
+                push_field(&mut fields, &format!("Субконто{}", i + 1), v);
+            }
+            for (i, r) in layout.resources.iter().enumerate() {
+                let dt = g.dt[i];
+                let ct = g.ct[i];
+                push_field(
+                    &mut fields,
+                    &format!("{}Оборот", r.name),
+                    Value::Number(dt + ct),
+                );
+                push_field(
+                    &mut fields,
+                    &format!("{}ОборотДт", r.name),
+                    Value::Number(dt),
+                );
+                push_field(
+                    &mut fields,
+                    &format!("{}ОборотКт", r.name),
+                    Value::Number(ct),
+                );
+            }
+            build_normal_row(&mut source, fields, &ns_names);
+        }
+    }
+    apply_virtual_condition(source, condition, env)
+}
+
+fn build_accounting_virtual_source(
+    db: &Db,
+    register_name: &str,
+    mapping: &ObjectTableMapping,
+    alias: Option<&str>,
+    args: &[Option<Expr>],
+    env: &EvalEnv,
+    kind: AccountingVirtualKind,
+    actual_prefix: Option<&str>,
+) -> Result<SourceData, QueryError> {
+    let table = lookup_raw_table(db, &mapping.table);
+    let (what, virtual_ru, virtual_en) = match kind {
+        AccountingVirtualKind::Balances => ("Остатки", "остатки", "balances"),
+        AccountingVirtualKind::Turnovers => ("Обороты", "обороты", "turnovers"),
+        AccountingVirtualKind::BalancesAndTurnovers => {
+            ("ОстаткиИОбороты", "остаткииобороты", "balancesandturnovers")
+        }
+        AccountingVirtualKind::TurnoversDtCt => ("ОборотыДтКт", "оборотыдткт", "turnoversdtct"),
+        AccountingVirtualKind::MovementsWithSubconto => {
+            ("ДвиженияССубконто", "движенияссубконто", "motionswithsubconto")
+        }
+    };
+    let full = format!("РегистрБухгалтерии.{}.{}", register_name, what);
+    let reject_periodicity = |expr: &Expr| -> Result<(), QueryError> {
+        if expr_is_auto_periodicity(expr) {
+            Ok(())
+        } else {
+            Err(QueryError::Unsupported(format!(
+                "{}: explicit periodicity other than Авто is not supported (modeled limitation)",
+                full
+            )))
+        }
+    };
+    let (start_key, end_key, balance_period, condition): (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<&Expr>,
+    ) = match kind {
+        AccountingVirtualKind::Balances => {
+            if args.len() > 2 {
+                return Err(QueryError::Unsupported(format!(
+                    "{}: balance table accepts at most two arguments (period, condition)",
+                    full
+                )));
+            }
+            (
+                None,
+                None,
+                optional_period_arg(args, 0, env)?,
+                args.get(1).and_then(|a| a.as_ref()),
+            )
+        }
+        AccountingVirtualKind::Turnovers | AccountingVirtualKind::MovementsWithSubconto => {
+            if args.len() > 4 {
+                return Err(QueryError::Unsupported(format!(
+                    "{}: turnover table accepts at most four arguments (start, end, periodicity, condition)",
+                    full
+                )));
+            }
+            if let Some(Some(expr)) = args.get(2) {
+                reject_periodicity(expr)?;
+            }
+            (
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                None,
+                args.get(3).and_then(|a| a.as_ref()),
+            )
+        }
+        AccountingVirtualKind::BalancesAndTurnovers => {
+            if args.len() > 5 {
+                return Err(QueryError::Unsupported(format!(
+                    "{}: table accepts at most five arguments (start, end, periodicity, addition method, condition)",
+                    full
+                )));
+            }
+            if let Some(Some(expr)) = args.get(2) {
+                reject_periodicity(expr)?;
+            }
+            // The 4th argument is the modeled "addition method" no-op; when
+            // only four arguments are given it may also carry the condition.
+            let condition = if args.len() >= 5 {
+                args.get(4).and_then(|a| a.as_ref())
+            } else {
+                args.get(3).and_then(|a| a.as_ref())
+            };
+            (
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                None,
+                condition,
+            )
+        }
+        AccountingVirtualKind::TurnoversDtCt => {
+            if args.len() > 4 {
+                return Err(QueryError::Unsupported(format!(
+                    "{}: table accepts at most four arguments (start, end, periodicity, condition)",
+                    full
+                )));
+            }
+            let mut condition = args.get(3).and_then(|a| a.as_ref());
+            if let Some(Some(expr)) = args.get(2) {
+                if args.len() == 3 && !expr_is_auto_periodicity(expr) {
+                    // Third argument is the condition when periodicity is omitted.
+                    condition = Some(expr);
+                } else {
+                    reject_periodicity(expr)?;
+                }
+            }
+            (
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                None,
+                condition,
+            )
+        }
+    };
+    let minimal_layout = |columns: Vec<String>| -> SourceData {
+        let ns_names = virtual_namespaces_ext(
+            register_name,
+            alias,
+            &ObjectKind::AccountingRegister,
+            actual_prefix,
+            virtual_ru,
+            virtual_en,
+        );
+        let mut schema = SourceSchema::default();
+        for n in &columns {
+            schema.add_bare_name(n);
+        }
+        for ns in &ns_names {
+            schema.add_ns_names(ns, &columns);
+        }
+        SourceData {
+            schema,
+            columns,
+            rows: Vec::new(),
+        }
+    };
+    let Some(table) = table else {
+        // Mapped but empty/absent table: expose the standard account columns
+        // with no rows (subconto/resource columns are unknown without schema).
+        let columns = match kind {
+            AccountingVirtualKind::TurnoversDtCt => {
+                vec!["СчетДт".to_string(), "СчетКт".to_string()]
+            }
+            _ => vec!["Счет".to_string()],
+        };
+        return apply_virtual_condition(minimal_layout(columns), condition, env);
+    };
+    let Some(layout) = accounting_layout(table, mapping) else {
+        return Err(QueryError::Unsupported(format!(
+            "accounting register '{}': table '{}' has no AccountDt/AccountCt fields",
+            register_name, mapping.table
+        )));
+    };
+    if matches!(
+        kind,
+        AccountingVirtualKind::TurnoversDtCt | AccountingVirtualKind::MovementsWithSubconto
+    ) {
+        return build_accounting_pair_source(
+            table,
+            &layout,
+            register_name,
+            alias,
+            actual_prefix,
+            kind,
+            start_key,
+            end_key,
+            condition,
+            env,
+        );
+    }
+    let sub_count = layout.sub_dt.len();
+    let res_count = layout.resources.len();
+    let min_key = i64::MIN / 2;
+    let mut groups: Vec<AccGroup> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    let moves = accounting_movements(table, &layout);
+    for mv in moves {
+        let group_key = format!("{:?}|{:?}", mv.account, mv.sub);
+        let need = match kind {
+            AccountingVirtualKind::Balances => {
+                let bound = balance_period.unwrap_or(i64::MAX / 2);
+                mv.period <= bound
+            }
+            AccountingVirtualKind::Turnovers => {
+                let start = start_key.unwrap_or(min_key);
+                let end = end_key.unwrap_or(i64::MAX / 2);
+                mv.period >= start && mv.period <= end
+            }
+            AccountingVirtualKind::BalancesAndTurnovers => {
+                let end = end_key.unwrap_or(i64::MAX / 2);
+                mv.period <= end
+            }
+            AccountingVirtualKind::TurnoversDtCt
+            | AccountingVirtualKind::MovementsWithSubconto => unreachable!(),
+        };
+        if !need {
+            continue;
+        }
+        let idx = match group_index.get(&group_key) {
+            Some(&i) => i,
+            None => {
+                groups.push(AccGroup {
+                    account: mv.account.clone(),
+                    sub: mv.sub.clone(),
+                    start: vec![0.0; res_count],
+                    end: vec![0.0; res_count],
+                    dt: vec![0.0; res_count],
+                    ct: vec![0.0; res_count],
+                });
+                group_index.insert(group_key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        let group = &mut groups[idx];
+        match kind {
+            AccountingVirtualKind::Balances => {
+                for i in 0..res_count {
+                    let amount = mv.amounts[i];
+                    if mv.debit {
+                        group.end[i] += amount;
+                    } else {
+                        group.end[i] -= amount;
+                    }
+                }
+            }
+            AccountingVirtualKind::Turnovers => {
+                for i in 0..res_count {
+                    if mv.debit {
+                        group.dt[i] += mv.amounts[i];
+                    } else {
+                        group.ct[i] += mv.amounts[i];
+                    }
+                }
+            }
+            AccountingVirtualKind::BalancesAndTurnovers => {
+                let start = start_key.unwrap_or(min_key);
+                let before_start = mv.period < start;
+                for i in 0..res_count {
+                    let amount = mv.amounts[i];
+                    let signed = if mv.debit { amount } else { -amount };
+                    if before_start {
+                        group.start[i] += signed;
+                    } else if mv.debit {
+                        group.dt[i] += amount;
+                    } else {
+                        group.ct[i] += amount;
+                    }
+                    group.end[i] += signed;
+                }
+            }
+            AccountingVirtualKind::TurnoversDtCt
+            | AccountingVirtualKind::MovementsWithSubconto => unreachable!(),
+        }
+    }
+
+    let mut base_names: Vec<String> = vec!["Счет".to_string()];
+    for i in 1..=sub_count {
+        push_unique(&mut base_names, &format!("Субконто{}", i));
+    }
+    match kind {
+        AccountingVirtualKind::Balances => {
+            for r in &layout.resources {
+                push_unique(&mut base_names, &format!("{}Остаток", r.name));
+            }
+        }
+        AccountingVirtualKind::Turnovers => {
+            for r in &layout.resources {
+                push_unique(&mut base_names, &format!("{}Оборот", r.name));
+                push_unique(&mut base_names, &format!("{}ОборотДт", r.name));
+                push_unique(&mut base_names, &format!("{}ОборотКт", r.name));
+            }
+        }
+        AccountingVirtualKind::BalancesAndTurnovers => {
+            for r in &layout.resources {
+                push_unique(&mut base_names, &format!("{}ОстатокНачало", r.name));
+                push_unique(&mut base_names, &format!("{}ОстатокКонец", r.name));
+                push_unique(&mut base_names, &format!("{}Остаток", r.name));
+                push_unique(&mut base_names, &format!("{}Оборот", r.name));
+                push_unique(&mut base_names, &format!("{}ОборотДт", r.name));
+                push_unique(&mut base_names, &format!("{}ОборотКт", r.name));
+            }
+        }
+        AccountingVirtualKind::TurnoversDtCt
+        | AccountingVirtualKind::MovementsWithSubconto => unreachable!(),
+    }
+    let ns_names = virtual_namespaces_ext(
+        register_name,
+        alias,
+        &ObjectKind::AccountingRegister,
+        actual_prefix,
+        virtual_ru,
+        virtual_en,
+    );
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for group in groups {
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        push_field(&mut fields, "Счет", group.account);
+        for (i, value) in group.sub.into_iter().enumerate() {
+            push_field(&mut fields, &format!("Субконто{}", i + 1), value);
+        }
+        match kind {
+            AccountingVirtualKind::Balances => {
+                for (i, r) in layout.resources.iter().enumerate() {
+                    push_field(
+                        &mut fields,
+                        &format!("{}Остаток", r.name),
+                        Value::Number(group.end[i]),
+                    );
+                }
+            }
+            AccountingVirtualKind::Turnovers => {
+                for (i, r) in layout.resources.iter().enumerate() {
+                    let dt = group.dt[i];
+                    let ct = group.ct[i];
+                    push_field(
+                        &mut fields,
+                        &format!("{}Оборот", r.name),
+                        Value::Number(dt + ct),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОборотДт", r.name),
+                        Value::Number(dt),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОборотКт", r.name),
+                        Value::Number(ct),
+                    );
+                }
+            }
+            AccountingVirtualKind::BalancesAndTurnovers => {
+                for (i, r) in layout.resources.iter().enumerate() {
+                    let dt = group.dt[i];
+                    let ct = group.ct[i];
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОстатокНачало", r.name),
+                        Value::Number(group.start[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОстатокКонец", r.name),
+                        Value::Number(group.end[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Остаток", r.name),
+                        Value::Number(group.end[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Оборот", r.name),
+                        Value::Number(dt + ct),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОборотДт", r.name),
+                        Value::Number(dt),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОборотКт", r.name),
+                        Value::Number(ct),
+                    );
+                }
+            }
+            AccountingVirtualKind::TurnoversDtCt
+            | AccountingVirtualKind::MovementsWithSubconto => unreachable!(),
+        }
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    apply_virtual_condition(source, condition, env)
+}
+
+/// Virtual-table namespaces: register name, virtual RU/EN name,
+/// `reg.virtual`, `kind_prefix.reg.virtual` (RU and EN), plus alias.
+fn virtual_namespaces_ext(
+    register_name: &str,
+    alias: Option<&str>,
+    kind: &ObjectKind,
+    actual_prefix: Option<&str>,
+    virtual_ru: &str,
+    virtual_en: &str,
+) -> Vec<String> {
+    let reg = register_name.to_lowercase();
+    let vru = virtual_ru.to_lowercase();
+    let ven = virtual_en.to_lowercase();
+    let mut names = vec![
+        reg.clone(),
+        vru.clone(),
+        ven.clone(),
+        format!("{}.{}", reg, vru),
+        format!("{}.{}", reg, ven),
+    ];
+    for ns in virtual_qualified_namespaces(kind, register_name, actual_prefix, virtual_ru, virtual_en)
+    {
+        if !names.contains(&ns) {
+            names.push(ns);
+        }
+    }
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+    }
+    names
+}
+
+// ---- Calculation register virtual tables ---------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalcVirtualKind {
+    Balances,
+    Turnovers,
+    BalancesAndTurnovers,
+}
+
+fn calc_virtual_kind(name: &str) -> Option<CalcVirtualKind> {
+    match name.to_lowercase().as_str() {
+        "остатки" | "balances" => Some(CalcVirtualKind::Balances),
+        "обороты" | "turnovers" => Some(CalcVirtualKind::Turnovers),
+        "остаткииобороты" | "balancesandturnovers" | "balanceandturnovers" => {
+            Some(CalcVirtualKind::BalancesAndTurnovers)
+        }
+        _ => None,
+    }
+}
+
+fn is_unsupported_calc_virtual(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "данныеграфика"
+            | "scheduledata"
+            | "график"
+            | "базовыеданные"
+            | "basedata"
+            | "база"
+    )
+}
+
+struct CalcGroup {
+    dims: Vec<Value>,
+    start: Vec<f64>,
+    end: Vec<f64>,
+    turnover: Vec<f64>,
+}
+
+fn build_calculation_virtual_source(
+    db: &Db,
+    register_name: &str,
+    mapping: &ObjectTableMapping,
+    alias: Option<&str>,
+    args: &[Option<Expr>],
+    env: &EvalEnv,
+    kind: CalcVirtualKind,
+    actual_prefix: Option<&str>,
+) -> Result<SourceData, QueryError> {
+    let (what, virtual_ru, virtual_en) = match kind {
+        CalcVirtualKind::Balances => ("Остатки", "остатки", "balances"),
+        CalcVirtualKind::Turnovers => ("Обороты", "обороты", "turnovers"),
+        CalcVirtualKind::BalancesAndTurnovers => {
+            ("ОстаткиИОбороты", "остаткииобороты", "balancesandturnovers")
+        }
+    };
+    let full = format!("РегистрРасчета.{}.{}", register_name, what);
+    let (start_key, end_key, balance_period) = match kind {
+        CalcVirtualKind::Balances => {
+            check_virtual_extra_args(args, 1, &full, false)?;
+            (None, None, optional_period_arg(args, 0, env)?)
+        }
+        CalcVirtualKind::Turnovers => {
+            check_virtual_extra_args(args, 2, &full, true)?;
+            (
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                None,
+            )
+        }
+        CalcVirtualKind::BalancesAndTurnovers => {
+            check_virtual_extra_args(args, 2, &full, true)?;
+            (
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                None,
+            )
+        }
+    };
+    let Some(table) = lookup_raw_table(db, &mapping.table) else {
+        return Err(QueryError::UnknownTable(format!(
+            "{} (table '{}' is not loaded)",
+            full, mapping.table
+        )));
+    };
+    let mut dims_plan: Vec<(String, String)> = Vec::new();
+    let mut res_plan: Vec<(String, String)> = Vec::new();
+    for (attr, field) in &mapping.fields {
+        if raw_field_is_numeric(table, field) {
+            res_plan.push((attr.clone(), field.clone()));
+        } else {
+            dims_plan.push((attr.clone(), field.clone()));
+        }
+    }
+    let period_field = mapping
+        .period_field
+        .clone()
+        .or_else(|| find_raw_field(table, "Period"));
+    let active_field = mapping
+        .active_field
+        .clone()
+        .or_else(|| find_raw_field(table, "Active"));
+    let storno_field = find_raw_field(table, "Storno");
+    let min_key = i64::MIN / 2;
+    let res_count = res_plan.len();
+    let mut groups: Vec<CalcGroup> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    for row_index in 0..table.rows.len() {
+        if let Some(active) = &active_field {
+            if let Some(RawValue::Bool(false)) = row_raw_value(table, row_index, active) {
+                continue;
+            }
+        }
+        let period = period_field
+            .as_deref()
+            .and_then(|f| row_raw_value(table, row_index, f))
+            .and_then(|v| raw_date_key(&v))
+            .unwrap_or(min_key);
+        let sign = match storno_field
+            .as_deref()
+            .and_then(|f| row_raw_value(table, row_index, f))
+        {
+            Some(RawValue::Bool(true)) => -1.0,
+            Some(RawValue::Number(n)) if n != 0.0 => -1.0,
+            _ => 1.0,
+        };
+        let include = match kind {
+            CalcVirtualKind::Balances => {
+                let bound = balance_period.unwrap_or(i64::MAX / 2);
+                period <= bound
+            }
+            CalcVirtualKind::Turnovers => {
+                let start = start_key.unwrap_or(min_key);
+                let end = end_key.unwrap_or(i64::MAX / 2);
+                period >= start && period <= end
+            }
+            CalcVirtualKind::BalancesAndTurnovers => {
+                period <= end_key.unwrap_or(i64::MAX / 2)
+            }
+        };
+        if !include {
+            continue;
+        }
+        let dim_values: Vec<Value> = dims_plan
+            .iter()
+            .map(|(_, field)| row_value_normalized(table, row_index, field))
+            .collect();
+        let group_key = format!("{:?}", dim_values);
+        let idx = match group_index.get(&group_key) {
+            Some(&i) => i,
+            None => {
+                groups.push(CalcGroup {
+                    dims: dim_values.clone(),
+                    start: vec![0.0; res_count],
+                    end: vec![0.0; res_count],
+                    turnover: vec![0.0; res_count],
+                });
+                group_index.insert(group_key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        let group = &mut groups[idx];
+        let start = start_key.unwrap_or(min_key);
+        for (i, (_, field)) in res_plan.iter().enumerate() {
+            let amount = row_raw_value(table, row_index, field)
+                .map(|v| raw_number(&v))
+                .unwrap_or(0.0)
+                * sign;
+            match kind {
+                CalcVirtualKind::Balances => group.end[i] += amount,
+                CalcVirtualKind::Turnovers => group.turnover[i] += amount,
+                CalcVirtualKind::BalancesAndTurnovers => {
+                    if period < start {
+                        group.start[i] += amount;
+                    } else {
+                        group.turnover[i] += amount;
+                    }
+                    group.end[i] += amount;
+                }
+            }
+        }
+    }
+    let mut base_names: Vec<String> = Vec::new();
+    for (attr, _) in &dims_plan {
+        push_unique(&mut base_names, attr);
+    }
+    match kind {
+        CalcVirtualKind::Balances => {
+            for (attr, _) in &res_plan {
+                push_unique(&mut base_names, &format!("{}Остаток", attr));
+            }
+        }
+        CalcVirtualKind::Turnovers => {
+            for (attr, _) in &res_plan {
+                push_unique(&mut base_names, &format!("{}Оборот", attr));
+            }
+        }
+        CalcVirtualKind::BalancesAndTurnovers => {
+            for (attr, _) in &res_plan {
+                push_unique(&mut base_names, &format!("{}ОстатокНачало", attr));
+                push_unique(&mut base_names, &format!("{}ОстатокКонец", attr));
+                push_unique(&mut base_names, &format!("{}Остаток", attr));
+                push_unique(&mut base_names, &format!("{}Оборот", attr));
+            }
+        }
+    }
+    let ns_names = virtual_namespaces_ext(
+        register_name,
+        alias,
+        &ObjectKind::CalculationRegister,
+        actual_prefix,
+        virtual_ru,
+        virtual_en,
+    );
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for group in groups {
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        for ((attr, _), value) in dims_plan.iter().zip(group.dims.into_iter()) {
+            push_field(&mut fields, attr, value);
+        }
+        match kind {
+            CalcVirtualKind::Balances => {
+                for (i, (attr, _)) in res_plan.iter().enumerate() {
+                    push_field(
+                        &mut fields,
+                        &format!("{}Остаток", attr),
+                        Value::Number(group.end[i]),
+                    );
+                }
+            }
+            CalcVirtualKind::Turnovers => {
+                for (i, (attr, _)) in res_plan.iter().enumerate() {
+                    push_field(
+                        &mut fields,
+                        &format!("{}Оборот", attr),
+                        Value::Number(group.turnover[i]),
+                    );
+                }
+            }
+            CalcVirtualKind::BalancesAndTurnovers => {
+                for (i, (attr, _)) in res_plan.iter().enumerate() {
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОстатокНачало", attr),
+                        Value::Number(group.start[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}ОстатокКонец", attr),
+                        Value::Number(group.end[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Остаток", attr),
+                        Value::Number(group.end[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Оборот", attr),
+                        Value::Number(group.turnover[i]),
+                    );
+                }
+            }
+        }
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    Ok(source)
+}
+
+// ---- Sequence virtual table ----------------------------------------------
+
+fn is_sequence_boundaries(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "границыпоследовательности" | "boundaries" | "sequenceboundaries"
+    )
+}
+
+fn build_sequence_boundaries_source(
+    db: &Db,
+    mapping: &ObjectTableMapping,
+    alias: Option<&str>,
+    args: &[Option<Expr>],
+    env: &EvalEnv,
+    extra_ns: &[String],
+) -> Result<SourceData, QueryError> {
+    let full = format!("Последовательность.{}.ГраницыПоследовательности", mapping.object);
+    check_virtual_extra_args(args, 1, &full, false)?;
+    let bound = optional_period_arg(args, 0, env)?;
+    let extra = virtual_qualified_namespaces(
+        &ObjectKind::Sequence,
+        &mapping.object,
+        None,
+        "границыпоследовательности",
+        "boundaries",
+    );
+    let mut all_ns = extra_ns.to_vec();
+    for ns in extra {
+        if !all_ns.contains(&ns) {
+            all_ns.push(ns);
+        }
+    }
+    let mut source = build_mapped_source(db, mapping, alias, &all_ns);
+    if let Some(bound) = bound {
+        let period_key = source
+            .schema
+            .bare
+            .get("период")
+            .cloned()
+            .or_else(|| source.schema.bare.get("period").cloned());
+        let Some(period_key) = period_key else {
+            return Err(QueryError::Unsupported(format!(
+                "{}: the sequence table '{}' has no period field",
+                full, mapping.table
+            )));
+        };
+        let key = period_key.to_lowercase();
+        source.rows.retain(|row| match row.bare.get(&key) {
+            Some(Value::Date(s)) | Some(Value::String(s)) => {
+                parse_date_key(s).map(|k| k <= bound).unwrap_or(true)
+            }
+            _ => true,
+        });
+    }
+    Ok(source)
+}
+
+/// Resolves a direct (non-virtual) source by object name, optionally with an
+/// expected metadata kind from a 1C prefix (`Справочник.Номенклатура`).
+fn build_direct_source(
+    db: &Db,
+    kind_hint: Option<&ObjectKind>,
+    name: &str,
+    alias: Option<&str>,
+    actual_prefix: Option<&str>,
+) -> Result<SourceData, QueryError> {
+    let full = match actual_prefix {
+        Some(p) => format!("{}.{}", p, name),
+        None => name.to_string(),
+    };
+    let typed_build = |db: &Db,
+                       kind: &ObjectKind,
+                       obj: &MetadataObject,
+                       alias: Option<&str>|
+     -> Option<SourceData> {
+        match kind {
+            ObjectKind::Catalog => Some(build_catalog_source(db, obj, alias)),
+            ObjectKind::Document => Some(build_document_source(db, obj, alias)),
+            ObjectKind::AccumulationRegister => Some(build_register_source(db, obj, alias)),
+            ObjectKind::InformationRegister => Some(build_info_record_source(db, obj, alias)),
+            _ => None,
+        }
+    };
+    if let Some(kind) = kind_hint {
+        let obj = find_object_of_kind(db, name, kind);
+        if let Some(obj) = obj {
+            if let Some(mut source) = typed_build(db, kind, obj, alias) {
+                for ns in kind_qualified_namespaces(kind, &obj.name, actual_prefix) {
+                    add_source_namespace(&mut source, &ns);
+                }
+                return Ok(source);
+            }
+        }
+        if let Some(mapping) = db.config.object_table_of_kind(name, kind) {
+            let extra = kind_qualified_namespaces(kind, &mapping.object, actual_prefix);
+            return Ok(build_mapped_source(db, mapping, alias, &extra));
+        }
+        return Err(QueryError::UnknownTable(full));
+    }
+    if let Some(obj) = find_object(db, name) {
+        if let Some(mut source) = typed_build(db, &obj.kind, obj, alias) {
+            for ns in kind_qualified_namespaces(&obj.kind, &obj.name, None) {
+                add_source_namespace(&mut source, &ns);
+            }
+            return Ok(source);
+        }
+        if let Some(mapping) = db.config.object_table_of_kind(name, &obj.kind) {
+            let extra = kind_qualified_namespaces(&obj.kind, &obj.name, None);
+            return Ok(build_mapped_source(db, mapping, alias, &extra));
+        }
+        if let Some(table) = resolve_raw_table(db, std::slice::from_ref(&name.to_string())) {
+            return Ok(build_raw_source(table, alias));
+        }
+        return Err(QueryError::UnknownTable(name.to_string()));
+    }
+    if let Some(mapping) = db.config.object_table(name) {
+        let extra = kind_qualified_namespaces(&mapping.kind, &mapping.object, None);
+        return Ok(build_mapped_source(db, mapping, alias, &extra));
+    }
+    if let Some(table) = resolve_raw_table(db, std::slice::from_ref(&name.to_string())) {
+        return Ok(build_raw_source(table, alias));
+    }
+    Err(QueryError::UnknownTable(name.to_string()))
+}
+
+fn tabular_extra_namespaces(
+    kind: &ObjectKind,
+    mapping: &ObjectTableMapping,
+    tm: &TabularTableMapping,
+    actual_prefix: Option<&str>,
+) -> Vec<String> {
+    let mut extra = kind_qualified_namespaces(kind, &mapping.object, actual_prefix);
+    let (ru, en) = kind_query_prefixes(kind);
+    for prefix in [actual_prefix.unwrap_or(""), ru, en] {
+        if !prefix.is_empty() {
+            extra.push(format!(
+                "{}.{}.{}",
+                prefix.to_lowercase(),
+                mapping.object.to_lowercase(),
+                tm.section.to_lowercase()
+            ));
+        }
+    }
+    extra
+}
+
+fn reject_source_args(src: &SourceRef, full: &str) -> Result<(), QueryError> {
+    if !src.args.is_empty() {
+        return Err(QueryError::Unsupported(format!(
+            "arguments are not supported for source {}",
+            full
+        )));
+    }
+    Ok(())
+}
+
+fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
+    if let Some(sub) = &src.subquery {
+        let result = execute_query_ctx(env.db, sub, env.params, env.temps)?;
+        return Ok(build_subquery_source(result, src.alias.as_deref()));
+    }
+    if let Some(param) = &src.param {
+        return build_param_table_source(env, param, src.alias.as_deref());
+    }
+    // Temporary table from the current package.
+    if src.path.len() == 1 && src.args.is_empty() {
+        if let Some(result) = env.temps.get(&src.path[0].to_lowercase()) {
+            return Ok(build_temp_source(
+                result,
+                &src.path[0],
+                src.alias.as_deref(),
+            ));
+        }
+    }
+    let db = env.db;
+    let full = src.path.join(".");
+    // Explicit raw table source: `raw.Reference53`, `сырые.Document56_VT57`,
+    // `raw.Document56.VT57`.
+    if is_raw_prefix(&src.path[0]) {
+        reject_source_args(src, &full)?;
+        return resolve_raw_table(db, &src.path)
+            .map(|table| build_raw_source(table, src.alias.as_deref()))
+            .ok_or(QueryError::UnknownTable(full));
+    }
+    // Split `[KindPrefix, Object, Tail...]` / `[Object, Tail...]`.
+    let parsed_prefix = if src.path.len() >= 2 {
+        kind_prefix_kind(&src.path[0])
+    } else {
+        None
+    };
+    let (prefix_kind, object_name, tail, actual_prefix): (
+        Option<ObjectKind>,
+        &str,
+        &[String],
+        Option<&str>,
+    ) = if let Some(kind) = parsed_prefix {
+        (
+            Some(kind),
+            src.path[1].as_str(),
+            &src.path[2..],
+            Some(src.path[0].as_str()),
+        )
+    } else {
+        (
+            None,
+            src.path[0].as_str(),
+            &src.path[1..],
+            None,
+        )
+    };
+    let target_obj = match &prefix_kind {
+        Some(kind) => find_object_of_kind(db, object_name, kind),
+        None => find_object(db, object_name),
+    };
+    let target_mapping = match &prefix_kind {
+        Some(kind) => db.config.object_table_of_kind(object_name, kind),
+        None => target_obj
+            .and_then(|o| db.config.object_table_of_kind(object_name, &o.kind))
+            .or_else(|| db.config.object_table(object_name)),
+    };
+    if let Some(_kind) = &prefix_kind {
+        let valid_kind = target_obj.is_some() || target_mapping.is_some();
+        if !valid_kind {
+            return Err(QueryError::UnknownTable(full));
+        }
+    }
+    let target_kind: Option<ObjectKind> = prefix_kind
+        .clone()
+        .or_else(|| target_obj.map(|o| o.kind.clone()))
+        .or_else(|| target_mapping.map(|m| m.kind.clone()));
+
+    if tail.is_empty() {
+        reject_source_args(src, &full)?;
+        return build_direct_source(
+            db,
+            prefix_kind.as_ref(),
+            object_name,
+            src.alias.as_deref(),
+            actual_prefix,
+        );
+    }
+    if tail.len() > 1 {
+        return Err(QueryError::UnknownTable(full));
+    }
+    let tail0 = &tail[0];
+    let kind_for_virtual = target_kind.clone();
+    if let Some(kind) = &kind_for_virtual {
+        match kind {
+            ObjectKind::AccumulationRegister => {
+                if let Some(vkind) = virtual_table_kind(tail0) {
+                    let obj = target_obj
+                        .filter(|o| o.kind == ObjectKind::AccumulationRegister)
+                        .ok_or_else(|| QueryError::UnknownTable(full.clone()))?;
+                    return build_virtual_source(
+                        db,
+                        obj,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        vkind,
+                    );
+                }
+            }
+            ObjectKind::InformationRegister => {
+                if let Some(slice) = info_slice_kind(tail0) {
+                    let obj = target_obj
+                        .filter(|o| o.kind == ObjectKind::InformationRegister)
+                        .ok_or_else(|| QueryError::UnknownTable(full.clone()))?;
+                    let mut source = build_info_slice_source(
+                        db,
+                        obj,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        slice,
+                    )?;
+                    let (vru, ven) = match slice {
+                        InfoSliceKind::Last => ("срезпоследних", "slicelast"),
+                        InfoSliceKind::First => ("срезпервых", "slicefirst"),
+                    };
+                    for ns in virtual_qualified_namespaces(
+                        &ObjectKind::InformationRegister,
+                        &obj.name,
+                        actual_prefix,
+                        vru,
+                        ven,
+                    ) {
+                        add_source_namespace(&mut source, &ns);
+                    }
+                    return Ok(source);
+                }
+            }
+            ObjectKind::AccountingRegister => {
+                let supported =
+                    "Остатки, Обороты, ОстаткиИОбороты, ОборотыДтКт, ДвиженияССубконто";
+                if let Some(vkind) = accounting_virtual_kind(tail0) {
+                    let Some(mapping) = target_mapping else {
+                        return Err(QueryError::Unsupported(format!(
+                            "accounting register '{}' has no table mapping (load a .dt dump or query the raw table directly); supported virtual tables: {}",
+                            object_name, supported
+                        )));
+                    };
+                    return build_accounting_virtual_source(
+                        db,
+                        object_name,
+                        mapping,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        vkind,
+                        actual_prefix,
+                    );
+                }
+                return Err(QueryError::Unsupported(format!(
+                    "unknown virtual table '{}' of accounting register '{}' (supported: {})",
+                    tail0, object_name, supported
+                )));
+            }
+            ObjectKind::CalculationRegister => {
+                let supported = "Остатки, Обороты, ОстаткиИОбороты";
+                if let Some(vkind) = calc_virtual_kind(tail0) {
+                    let Some(mapping) = target_mapping else {
+                        return Err(QueryError::Unsupported(format!(
+                            "calculation register '{}' has no table mapping (load a .dt dump); supported virtual tables: {}",
+                            object_name, supported
+                        )));
+                    };
+                    return build_calculation_virtual_source(
+                        db,
+                        object_name,
+                        mapping,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        vkind,
+                        actual_prefix,
+                    );
+                }
+                if is_unsupported_calc_virtual(tail0) {
+                    return Err(QueryError::Unsupported(format!(
+                        "virtual table '{}' of calculation register '{}' is not modeled (supported aggregates: {})",
+                        tail0, object_name, supported
+                    )));
+                }
+                return Err(QueryError::Unsupported(format!(
+                    "unknown virtual table '{}' of calculation register '{}' (supported: {})",
+                    tail0, object_name, supported
+                )));
+            }
+            ObjectKind::Sequence => {
+                if is_sequence_boundaries(tail0) {
+                    let Some(mapping) = target_mapping else {
+                        return Err(QueryError::Unsupported(format!(
+                            "sequence '{}' has no table mapping (load a .dt dump); query the raw table directly",
+                            object_name
+                        )));
+                    };
+                    let extra = kind_qualified_namespaces(
+                        &ObjectKind::Sequence,
+                        object_name,
+                        actual_prefix,
+                    );
+                    return build_sequence_boundaries_source(
+                        db,
+                        mapping,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        &extra,
+                    );
+                }
+                return Err(QueryError::Unsupported(format!(
+                    "unknown virtual table '{}' of sequence '{}' (supported: ГраницыПоследовательности)",
+                    tail0, object_name
+                )));
+            }
+            _ => {}
+        }
+        // Tabular section of a typed document (priority when it has rows) or
+        // a mapped object/raw sub-table.
+        if let Some(obj) = target_obj {
+            if obj.kind == ObjectKind::Document {
+                if let Some(ts) = obj
+                    .tabular_sections
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(tail0))
+                {
+                    // If the typed storage has no tabular rows (for example a
+                    // .cf metadata configuration used with raw tables), fall
+                    // back to the mapped raw sub-table when it is loaded.
+                    let typed_has_rows = db
+                        .documents(&obj.name)
+                        .iter()
+                        .any(|d| !d.tabular_rows(&ts.name).is_empty());
+                    if !typed_has_rows {
+                        if let Some(mapping) = target_mapping {
+                            if let Some(tm) = mapping.tabular_section(tail0) {
+                                if lookup_raw_table(db, &tm.table).is_some() {
+                                    reject_source_args(src, &full)?;
+                                    let extra = tabular_extra_namespaces(
+                                        kind,
+                                        mapping,
+                                        tm,
+                                        actual_prefix,
+                                    );
+                                    return Ok(build_mapped_tabular_source(
+                                        db,
+                                        mapping,
+                                        tm,
+                                        src.alias.as_deref(),
+                                        &extra,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    reject_source_args(src, &full)?;
+                    let mut source =
+                        build_tabular_source(db, obj, ts, src.alias.as_deref());
+                    for ns in kind_qualified_namespaces(kind, &obj.name, actual_prefix) {
+                        add_source_namespace(&mut source, &ns);
+                    }
+                    let (ru, en) = kind_query_prefixes(kind);
+                    for prefix in [actual_prefix.unwrap_or(""), ru, en] {
+                        if !prefix.is_empty() {
+                            let ns = format!(
+                                "{}.{}.{}",
+                                prefix.to_lowercase(),
+                                obj.name.to_lowercase(),
+                                ts.name.to_lowercase()
+                            );
+                            add_source_namespace(&mut source, &ns);
+                        }
+                    }
+                    return Ok(source);
+                }
+            }
+        }
+        if let Some(mapping) = target_mapping {
+            if let Some(tm) = mapping.tabular_section(tail0) {
+                reject_source_args(src, &full)?;
+                let extra = tabular_extra_namespaces(kind, mapping, tm, actual_prefix);
+                return Ok(build_mapped_tabular_source(
+                    db,
+                    mapping,
+                    tm,
+                    src.alias.as_deref(),
+                    &extra,
+                ));
+            }
+        }
+    }
+    // Raw table fallback: `Document56.VT57`, `Owner.SubTable`, ...
+    if let Some(table) = resolve_raw_table(db, &src.path) {
+        reject_source_args(src, &full)?;
+        return Ok(build_raw_source(table, src.alias.as_deref()));
+    }
+    Err(QueryError::UnknownTable(full))
+}
+
+fn resolve_field_canonical(
+    schema: &SourceSchema,
+    path: &[String],
+) -> Result<String, QueryError> {
+    if path.is_empty() {
+        return Err(QueryError::Syntax("empty field reference".into()));
+    }
+    if path.len() == 1 {
+        schema
+            .bare
+            .get(&path[0].to_lowercase())
+            .cloned()
+            .ok_or_else(|| QueryError::UnknownField(path[0].clone()))
+    } else {
+        let ns = path[..path.len() - 1]
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let field = path[path.len() - 1].to_lowercase();
+        schema
+            .namespaces
+            .get(&ns)
+            .and_then(|m| m.get(&field))
+            .cloned()
+            .ok_or_else(|| QueryError::UnknownField(path.join(".")))
+    }
+}
+
+fn validate_expr(expr: &Expr, schema: &SourceSchema) -> Result<(), QueryError> {
+    validate_expr_full(expr, schema, None)
+}
+
+fn validate_expr_full(
+    expr: &Expr,
+    schema: &SourceSchema,
+    aliases: Option<&[String]>,
+) -> Result<(), QueryError> {
+    match expr {
+        Expr::Field(path) => {
+            if let Some(aliases) = aliases {
+                if path.len() == 1 {
+                    let want = path[0].to_lowercase();
+                    if aliases.iter().any(|a| a.to_lowercase() == want) {
+                        return Ok(());
+                    }
+                }
+            }
+            resolve_field_canonical(schema, path)?;
+            Ok(())
+        }
+        Expr::Unary { expr, .. } => validate_expr_full(expr, schema, aliases),
+        Expr::IsNull { expr, .. } => validate_expr_full(expr, schema, aliases),
+        Expr::Cast { expr, .. } => validate_expr_full(expr, schema, aliases),
+        Expr::ValueRef(_) => Ok(()),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_expr_full(op, schema, aliases)?;
+            }
+            for (cond, value) in whens {
+                validate_expr_full(cond, schema, aliases)?;
+                validate_expr_full(value, schema, aliases)?;
+            }
+            if let Some(e) = else_expr {
+                validate_expr_full(e, schema, aliases)?;
+            }
+            Ok(())
+        }
+        Expr::Func { name, args } => {
+            if matches!(name.as_str(), "типзначения" | "valuetype" | "type") {
+                // `ТИПЗНАЧЕНИЯ(Справочник.X)` takes a type reference, not a
+                // dataset field: accept multi-part paths without validation.
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 {
+                        match arg {
+                            Expr::Field(path) if path.len() > 1 => {}
+                            Expr::Field(path)
+                                if matches!(
+                                    path[0].to_lowercase().as_str(),
+                                    "строка"
+                                        | "string"
+                                        | "число"
+                                        | "number"
+                                        | "дата"
+                                        | "date"
+                                        | "булево"
+                                        | "boolean"
+                                ) => {}
+                            other => validate_expr_full(other, schema, aliases)?,
+                        }
+                    } else {
+                        validate_expr_full(arg, schema, aliases)?;
+                    }
+                }
+                return Ok(());
+            }
+            for arg in args {
+                validate_expr_full(arg, schema, aliases)?;
+            }
+            Ok(())
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_expr_full(left, schema, aliases)?;
+            validate_expr_full(right, schema, aliases)
+        }
+        Expr::InList { expr, list } => {
+            validate_expr_full(expr, schema, aliases)?;
+            for item in list {
+                validate_expr_full(item, schema, aliases)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { expr, .. } => {
+            validate_expr_full(expr, schema, aliases)
+        }
+        Expr::Between { expr, low, high } => {
+            validate_expr_full(expr, schema, aliases)?;
+            validate_expr_full(low, schema, aliases)?;
+            validate_expr_full(high, schema, aliases)
+        }
+        Expr::Like { expr, pattern } => {
+            validate_expr_full(expr, schema, aliases)?;
+            validate_expr_full(pattern, schema, aliases)
+        }
+        Expr::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                if has_aggregate(a) {
+                    return Err(QueryError::Unsupported(
+                        "nested aggregate functions are not supported".into(),
+                    ));
+                }
+                validate_expr_full(a, schema, aliases)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn has_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Aggregate { .. } => true,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            has_aggregate(expr)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().map(has_aggregate).unwrap_or(false)
+                || whens
+                    .iter()
+                    .any(|(c, v)| has_aggregate(c) || has_aggregate(v))
+                || else_expr.as_deref().map(has_aggregate).unwrap_or(false)
+        }
+        Expr::Func { args, .. } => args.iter().any(has_aggregate),
+        Expr::Binary { left, right, .. } => has_aggregate(left) || has_aggregate(right),
+        Expr::InList { expr, list } => {
+            has_aggregate(expr) || list.iter().any(has_aggregate)
+        }
+        Expr::InSubquery { expr, .. } => has_aggregate(expr),
+        Expr::Between { expr, low, high } => {
+            has_aggregate(expr) || has_aggregate(low) || has_aggregate(high)
+        }
+        Expr::Like { expr, pattern } => has_aggregate(expr) || has_aggregate(pattern),
+        _ => false,
+    }
+}
+
+fn reject_aggregate(expr: Option<&Expr>, place: &str) -> Result<(), QueryError> {
+    if let Some(e) = expr {
+        if has_aggregate(e) {
+            return Err(QueryError::Unsupported(format!(
+                "aggregate functions are not allowed in {}",
+                place
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn combine_schemas(left: &SourceSchema, right: &SourceSchema) -> SourceSchema {
+    let mut out = left.clone();
+    for (k, v) in &right.bare {
+        out.bare.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for (ns, fields) in &right.namespaces {
+        let entry = out.namespaces.entry(ns.clone()).or_default();
+        for (k, v) in fields {
+            entry.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    out
+}
+
+fn empty_row(schema: &SourceSchema) -> RowData {
+    let mut bare = BTreeMap::new();
+    for k in schema.bare.keys() {
+        bare.insert(k.clone(), Value::Undefined);
+    }
+    let mut namespaces = BTreeMap::new();
+    for (ns, fields) in &schema.namespaces {
+        let mut map = BTreeMap::new();
+        for k in fields.keys() {
+            map.insert(k.clone(), Value::Undefined);
+        }
+        namespaces.insert(ns.clone(), map);
+    }
+    RowData { bare, namespaces }
+}
+
+fn combine_rows(left: &RowData, right: &RowData) -> RowData {
+    let mut bare = left.bare.clone();
+    for (k, v) in &right.bare {
+        bare.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    let mut namespaces = left.namespaces.clone();
+    for (ns, map) in &right.namespaces {
+        let entry = namespaces.entry(ns.clone()).or_default();
+        for (k, v) in map {
+            entry.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    RowData { bare, namespaces }
+}
+
+/// Combine an all-Undefined left row with a real right row for RIGHT JOIN;
+/// right values take precedence while left aliases remain addressable as
+/// Undefined.
+fn combine_rows_right_unmatched(empty_left: &RowData, right: &RowData) -> RowData {
+    let mut bare = right.bare.clone();
+    for (k, v) in &empty_left.bare {
+        bare.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    let mut namespaces = right.namespaces.clone();
+    for (ns, map) in &empty_left.namespaces {
+        let entry = namespaces.entry(ns.clone()).or_default();
+        for (k, v) in map {
+            entry.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    RowData { bare, namespaces }
+}
+
+fn apply_join(
+    env: &EvalEnv,
+    left: SourceData,
+    join: &JoinClause,
+) -> Result<SourceData, QueryError> {
+    let right = build_source(env, &join.source)?;
+    let schema = combine_schemas(&left.schema, &right.schema);
+    let mut columns = left.columns;
+    for col in &right.columns {
+        push_unique(&mut columns, col);
+    }
+
+    if join.kind == JoinKind::Cross {
+        // Comma-separated sources: cartesian product, no ON condition.
+        let mut rows = Vec::with_capacity(left.rows.len() * right.rows.len());
+        for left_row in &left.rows {
+            for right_row in &right.rows {
+                rows.push(combine_rows(left_row, right_row));
+            }
+        }
+        return Ok(SourceData {
+            schema,
+            columns,
+            rows,
+        });
+    }
+
+    let on = join.on.as_ref().ok_or_else(|| {
+        QueryError::Syntax("JOIN requires ON/ПО condition".into())
+    })?;
+    reject_aggregate(Some(on), "ON")?;
+    validate_expr(on, &schema)?;
+    let empty_right = empty_row(&right.schema);
+    let needs_empty_left = matches!(join.kind, JoinKind::Right | JoinKind::Full);
+    let empty_left = if needs_empty_left {
+        Some(empty_row(&left.schema))
+    } else {
+        None
+    };
+    let mut right_matched = vec![false; right.rows.len()];
+    let mut rows = Vec::new();
+    for left_row in &left.rows {
+        let mut matched = false;
+        for (ri, right_row) in right.rows.iter().enumerate() {
+            let combined = combine_rows(left_row, right_row);
+            if eval_expr(on, &combined, env)?.truthy() {
+                matched = true;
+                if needs_empty_left {
+                    right_matched[ri] = true;
+                }
+                rows.push(combined);
+            }
+        }
+        if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
+            rows.push(combine_rows(left_row, &empty_right));
+        }
+    }
+    if needs_empty_left {
+        let empty_left = empty_left.as_ref().unwrap();
+        for (ri, right_row) in right.rows.iter().enumerate() {
+            if !right_matched[ri] {
+                rows.push(combine_rows_right_unmatched(empty_left, right_row));
+            }
+        }
+    }
+    Ok(SourceData {
+        schema,
+        columns,
+        rows,
+    })
+}
+
+fn lookup_field(row: &RowData, path: &[String]) -> Value {
+    if path.len() == 1 {
+        row.bare
+            .get(&path[0].to_lowercase())
+            .cloned()
+            .unwrap_or(Value::Undefined)
+    } else {
+        let ns = path[..path.len() - 1]
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let field = path[path.len() - 1].to_lowercase();
+        row.namespaces
+            .get(&ns)
+            .and_then(|m| m.get(&field))
+            .cloned()
+            .unwrap_or(Value::Undefined)
+    }
+}
+
+fn lookup_param<'a>(params: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
+    params.get(name).or_else(|| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    })
+}
+
+fn build_projections(
+    query: &Query,
+    source: &SourceData,
+) -> Result<Vec<Projection>, QueryError> {
+    let mut projections = Vec::new();
+    let mut unnamed = 0usize;
+    for item in &query.select {
+        match item {
+            SelectItem::Star => {
+                for col in &source.columns {
+                    projections.push(Projection {
+                        expr: Expr::Field(vec![col.clone()]),
+                        output: col.clone(),
+                    });
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                validate_expr(expr, &source.schema)?;
+                let output = if let Some(a) = alias {
+                    a.clone()
+                } else if let Expr::Field(path) = expr {
+                    resolve_field_canonical(&source.schema, path)?
+                } else {
+                    unnamed += 1;
+                    format!("Поле{}", unnamed)
+                };
+                projections.push(Projection {
+                    expr: expr.clone(),
+                    output,
+                });
+            }
+        }
+    }
+    Ok(projections)
+}
+
+fn resolve_orders(
+    query: &Query,
+    projections: &[Projection],
+    source: &SourceData,
+) -> Result<Vec<ResolvedOrder>, QueryError> {
+    let columns: Vec<String> = projections.iter().map(|p| p.output.clone()).collect();
+    let mut orders = Vec::new();
+    for item in &query.order_by {
+        let key = resolve_order_item(item, projections, source, &columns)?;
+        orders.push(ResolvedOrder {
+            key,
+            desc: item.desc,
+        });
+    }
+    Ok(orders)
+}
+
+fn resolve_order_item(
+    item: &OrderItem,
+    projections: &[Projection],
+    source: &SourceData,
+    columns: &[String],
+) -> Result<OrderKey, QueryError> {
+    if let Expr::Number(n) = item.expr {
+        if n.fract() == 0.0 && n >= 1.0 && (n as usize) <= projections.len() {
+            return Ok(OrderKey::Output(n as usize - 1));
+        }
+    }
+    if let Expr::Field(path) = &item.expr {
+        if path.len() == 1 {
+            let lower = path[0].to_lowercase();
+            if let Some(idx) = projections
+                .iter()
+                .position(|p| p.output.to_lowercase() == lower)
+            {
+                return Ok(OrderKey::Output(idx));
+            }
+        }
+    }
+    // Output aliases may also appear inside complex expressions.
+    validate_expr_full(&item.expr, &source.schema, Some(columns))?;
+    Ok(OrderKey::Expr(item.expr.clone()))
+}
+
+fn date_literal_value(digits: &str) -> Result<Value, QueryError> {
+    if (digits.len() != 8 && digits.len() != 14)
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(QueryError::Syntax(format!(
+            "bad date literal '{}'",
+            digits
+        )));
+    }
+    let num = |a: usize, b: usize| -> Result<i64, QueryError> {
+        digits[a..b]
+            .parse::<i64>()
+            .map_err(|_| QueryError::Syntax(format!("bad date literal '{}'", digits)))
+    };
+    let y = num(0, 4)?;
+    let mo = num(4, 6)?;
+    let d = num(6, 8)?;
+    let (h, mi, se) = if digits.len() == 14 {
+        (num(8, 10)?, num(10, 12)?, num(12, 14)?)
+    } else {
+        (0, 0, 0)
+    };
+    Ok(Value::Date(format!(
+        "{:02}.{:02}.{:04} {}:{:02}:{:02}",
+        d, mo, y, h, mi, se
+    )))
+}
+
+fn eval_expr(
+    expr: &Expr,
+    row: &RowData,
+    env: &EvalEnv,
+) -> Result<Value, QueryError> {
+    match expr {
+        Expr::Number(n) => Ok(Value::Number(*n)),
+        Expr::Str(s) => Ok(Value::String(s.clone())),
+        Expr::DateLit(d) => date_literal_value(d),
+        Expr::Bool(b) => Ok(Value::Bool(*b)),
+        Expr::Undefined => Ok(Value::Undefined),
+        Expr::Null => Ok(Value::Null),
+        Expr::Field(path) => Ok(lookup_field(row, path)),
+        Expr::Param(name) => lookup_param(env.params, name)
+            .cloned()
+            .ok_or_else(|| QueryError::Unsupported(format!("parameter not found: &{}", name))),
+        Expr::Aggregate { .. } => Err(QueryError::Unsupported(
+            "aggregate function outside aggregate context".into(),
+        )),
+        Expr::InList { expr, list } => {
+            let v = eval_expr(expr, row, env)?;
+            let mut found = false;
+            for item in list {
+                let iv = eval_expr(item, row, env)?;
+                if values_equal(&v, &iv) {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(Value::Bool(found))
+        }
+        Expr::InSubquery { expr, query } => {
+            let v = eval_expr(expr, row, env)?;
+            let values = env
+                .subqueries
+                .get(&subquery_key(query))
+                .ok_or_else(|| {
+                    QueryError::Unsupported("subquery was not evaluated".into())
+                })?;
+            Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
+        }
+        Expr::Between { expr, low, high } => {
+            let v = eval_expr(expr, row, env)?;
+            let lo = eval_expr(low, row, env)?;
+            let hi = eval_expr(high, row, env)?;
+            Ok(Value::Bool(between_inclusive(&v, &lo, &hi)))
+        }
+        Expr::Like { expr, pattern } => {
+            let v = eval_expr(expr, row, env)?;
+            let p = eval_expr(pattern, row, env)?;
+            Ok(Value::Bool(like_eval(&v, &p)))
+        }
+        Expr::IsNull { expr, negated } => {
+            let v = eval_expr(expr, row, env)?;
+            let is_null = is_nullish(&v);
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            let operand_val = match operand {
+                Some(e) => Some(eval_expr(e, row, env)?),
+                None => None,
+            };
+            for (cond, value) in whens {
+                let matched = match &operand_val {
+                    Some(ov) => {
+                        let cv = eval_expr(cond, row, env)?;
+                        values_equal(ov, &cv)
+                    }
+                    None => eval_expr(cond, row, env)?.truthy(),
+                };
+                if matched {
+                    return eval_expr(value, row, env);
+                }
+            }
+            match else_expr {
+                Some(e) => eval_expr(e, row, env),
+                None => Ok(Value::Null),
+            }
+        }
+        Expr::Func { name, args } => eval_function(name, args, row, env),
+        Expr::ValueRef(path) => Ok(value_ref_value(path)),
+        Expr::Cast { expr, type_name } => {
+            let v = eval_expr(expr, row, env)?;
+            apply_cast(v, type_name)
+        }
+        Expr::Unary { op, expr } => {
+            let v = eval_expr(expr, row, env)?;
+            apply_unary(*op, v)
+        }
+        Expr::Binary { op, left, right } => match op {
+            BinOp::And => {
+                let l = eval_expr(left, row, env)?.truthy();
+                if !l {
+                    Ok(Value::Bool(false))
+                } else {
+                    Ok(Value::Bool(eval_expr(right, row, env)?.truthy()))
+                }
+            }
+            BinOp::Or => {
+                let l = eval_expr(left, row, env)?.truthy();
+                if l {
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(eval_expr(right, row, env)?.truthy()))
+                }
+            }
+            _ => {
+                let l = eval_expr(left, row, env)?;
+                let r = eval_expr(right, row, env)?;
+                eval_binary(*op, l, r)
+            }
+        },
+    }
+}
+
+fn value_ref_value(path: &[String]) -> Value {
+    let last = path.last().map(|s| s.as_str()).unwrap_or("");
+    let lower = last.to_lowercase();
+    if lower.is_empty() || lower == "пустаяссылка" || lower == "emptyref" {
+        return Value::Undefined;
+    }
+    // Modeled: enum/constant values are represented by their name.
+    Value::String(last.to_string())
+}
+
+fn apply_cast(value: Value, type_name: &str) -> Result<Value, QueryError> {
+    let lower = type_name.trim().to_lowercase();
+    if lower.starts_with("строка") || lower.starts_with("string") {
+        if is_nullish(&value) {
+            return Ok(Value::String(String::new()));
+        }
+        return Ok(Value::String(value.to_1c_string()));
+    }
+    if lower.starts_with("число") || lower.starts_with("number") {
+        return match value {
+            Value::Number(n) => Ok(Value::Number(n)),
+            Value::String(s) => s
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .map(Value::Number)
+                .map_err(|_| {
+                    QueryError::Unsupported(format!("cannot cast '{}' to number", s))
+                }),
+            Value::Bool(b) => Ok(Value::Number(if b { 1.0 } else { 0.0 })),
+            Value::Undefined | Value::Null => Ok(Value::Number(0.0)),
+            other => Err(QueryError::Unsupported(format!(
+                "cannot cast {} to number",
+                other
+            ))),
+        };
+    }
+    if lower.starts_with("булево") || lower.starts_with("boolean") {
+        return Ok(Value::Bool(value.truthy()));
+    }
+    Ok(value)
+}
+
+fn type_name_of_value(v: &Value) -> String {
+    match v {
+        Value::Undefined => "Неопределено".into(),
+        Value::Null => "Null".into(),
+        Value::Bool(_) => "Булево".into(),
+        Value::Number(_) => "Число".into(),
+        Value::String(_) => "Строка".into(),
+        Value::Date(_) => "Дата".into(),
+        Value::Ref(r) => format!("Ссылка.{}", r.object),
+        _ => "Произвольный".into(),
+    }
+}
+
+fn value_as_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => Some(*n),
+        Value::String(s) => s.trim().replace(',', ".").parse::<f64>().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn date_key_of_value(v: &Value) -> Option<i64> {
+    match v {
+        Value::Date(s) | Value::String(s) => parse_date_key(s),
+        _ => None,
+    }
+}
+
+fn eval_function(
+    name: &str,
+    args: &[Expr],
+    row: &RowData,
+    env: &EvalEnv,
+) -> Result<Value, QueryError> {
+    eval_function_with(name, args, row, |e| eval_expr(e, row, env))
+}
+
+fn eval_function_with(
+    name: &str,
+    args: &[Expr],
+    row: &RowData,
+    mut eval_arg: impl FnMut(&Expr) -> Result<Value, QueryError>,
+) -> Result<Value, QueryError> {
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        "естьnull" | "isnull" | "coalesce" | "nvl" | "естьнулл" => {
+            for arg in args {
+                let v = eval_arg(arg)?;
+                if !is_nullish(&v) {
+                    return Ok(v);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "типзначения" | "valuetype" | "type" => {
+            if let Some(Expr::Field(path)) = args.first() {
+                let known = if path.len() == 1 {
+                    let key = path[0].to_lowercase();
+                    row.bare.contains_key(&key)
+                } else {
+                    let ns = path[..path.len() - 1]
+                        .iter()
+                        .map(|s| s.to_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    row.namespaces.contains_key(&ns)
+                };
+                if !known {
+                    return Ok(Value::String(path.join(".")));
+                }
+            }
+            match args.first() {
+                Some(first) => {
+                    let v = eval_arg(first)?;
+                    Ok(Value::String(type_name_of_value(&v)))
+                }
+                None => Ok(Value::String(String::new())),
+            }
+        }
+        "представление" | "presentation" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("ПРЕДСТАВЛЕНИЕ requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string()))
+        }
+        "подстрока" | "substring" => {
+            if args.len() < 2 {
+                return Err(QueryError::Syntax(
+                    "ПОДСТРОКА requires a string and a start position".into(),
+                ));
+            }
+            let text = eval_arg(&args[0])?.to_1c_string();
+            let start = value_as_number(&eval_arg(&args[1])?).unwrap_or(1.0);
+            let chars: Vec<char> = text.chars().collect();
+            let start_idx = if start < 1.0 {
+                0usize
+            } else {
+                (start as usize).saturating_sub(1)
+            };
+            let result: String = if let Some(len_expr) = args.get(2) {
+                let len = value_as_number(&eval_arg(len_expr)?).unwrap_or(0.0);
+                if len <= 0.0 || start_idx >= chars.len() {
+                    String::new()
+                } else {
+                    let end = start_idx.saturating_add(len as usize).min(chars.len());
+                    chars[start_idx..end].iter().collect()
+                }
+            } else if start_idx >= chars.len() {
+                String::new()
+            } else {
+                chars[start_idx..].iter().collect()
+            };
+            Ok(Value::String(result))
+        }
+        "длинастроки" | "strlen" | "length" | "длина" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("ДЛИНАСТРОКИ requires an argument".into())
+            })?)?;
+            Ok(Value::Number(v.to_1c_string().chars().count() as f64))
+        }
+        "врег" | "upper" | "uppercase" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("ВРЕГ requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string().to_uppercase()))
+        }
+        "нрег" | "lower" | "lowercase" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("НРЕГ requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string().to_lowercase()))
+        }
+        "сокрл" | "ltrim" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("СОКРЛ requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string().trim_start().to_string()))
+        }
+        "сокрп" | "rtrim" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("СОКРП requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string().trim_end().to_string()))
+        }
+        "сокр" | "trim" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("СОКР requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string().trim().to_string()))
+        }
+        "стрнайти" | "strfind" => {
+            if args.len() < 2 {
+                return Err(QueryError::Syntax(
+                    "СТРНАЙТИ requires a string and a search value".into(),
+                ));
+            }
+            let text = eval_arg(&args[0])?.to_1c_string();
+            let needle = eval_arg(&args[1])?.to_1c_string();
+            if let Some(pos) = text.find(&needle) {
+                let chars = text[..pos].chars().count() as f64 + 1.0;
+                Ok(Value::Number(chars))
+            } else {
+                Ok(Value::Number(0.0))
+            }
+        }
+        "стрзаменить" | "strreplace" => {
+            if args.len() < 3 {
+                return Err(QueryError::Syntax(
+                    "СТРЗАМЕНИТЬ requires a string, search and replacement".into(),
+                ));
+            }
+            let text = eval_arg(&args[0])?.to_1c_string();
+            let from = eval_arg(&args[1])?.to_1c_string();
+            let to = eval_arg(&args[2])?.to_1c_string();
+            Ok(Value::String(text.replace(&from, &to)))
+        }
+        "строка" | "string" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("СТРОКА requires an argument".into())
+            })?)?;
+            Ok(Value::String(v.to_1c_string()))
+        }
+        "число" | "number" => {
+            let v = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("ЧИСЛО requires an argument".into())
+            })?)?;
+            match value_as_number(&v) {
+                Some(n) => Ok(Value::Number(n)),
+                None => Ok(Value::Undefined),
+            }
+        }
+        "макс" | "max" | "мин" | "min" => {
+            let mut best: Option<Value> = None;
+            for arg in args {
+                let v = eval_arg(arg)?;
+                if is_nullish(&v) {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v),
+                    Some(cur) => {
+                        let ord = compare_non_null(&v, cur)
+                            .unwrap_or_else(|| v.to_1c_string().cmp(&cur.to_1c_string()));
+                        let take = if matches!(lower.as_str(), "мин" | "min") {
+                            ord == Ordering::Less
+                        } else {
+                            ord == Ordering::Greater
+                        };
+                        if take {
+                            best = Some(v);
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(Value::Undefined))
+        }
+        "окр" | "round" => {
+            let value = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("ОКР requires an argument".into())
+            })?)?;
+            let Some(n) = value_as_number(&value) else {
+                return Ok(Value::Undefined);
+            };
+            let digits = match args.get(1) {
+                Some(e) => value_as_number(&eval_arg(e)?).unwrap_or(0.0) as i32,
+                None => 0,
+            };
+            let factor = 10f64.powi(digits);
+            Ok(Value::Number((n * factor).round() / factor))
+        }
+        "цел" | "int" | "trunc" => {
+            let value = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("ЦЕЛ requires an argument".into())
+            })?)?;
+            let Some(n) = value_as_number(&value) else {
+                return Ok(Value::Undefined);
+            };
+            Ok(Value::Number(n.trunc()))
+        }
+        "абс" | "abs" => {
+            let value = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("АБС requires an argument".into())
+            })?)?;
+            let Some(n) = value_as_number(&value) else {
+                return Ok(Value::Undefined);
+            };
+            Ok(Value::Number(n.abs()))
+        }
+        "год" | "year" | "месяц" | "month" | "день" | "day" | "квартал" | "quarter" => {
+            let value = eval_arg(args.first().ok_or_else(|| {
+                QueryError::Syntax("date part function requires an argument".into())
+            })?)?;
+            let Some(key) = date_key_of_value(&value) else {
+                return Ok(Value::Undefined);
+            };
+            let day = key.div_euclid(86400);
+            let (y, m, d) = civil_from_days(day);
+            let part = match lower.as_str() {
+                "год" | "year" => y as f64,
+                "месяц" | "month" => m as f64,
+                "день" | "day" => d as f64,
+                _ => ((m - 1) / 3 + 1) as f64,
+            };
+            Ok(Value::Number(part))
+        }
+        "началопериода" | "beginofperiod" => {
+            if args.len() < 2 {
+                return Err(QueryError::Syntax(
+                    "НАЧАЛОПЕРИОДА requires a date and a period".into(),
+                ));
+            }
+            let value = eval_arg(&args[0])?;
+            let Some(key) = date_key_of_value(&value) else {
+                return Ok(Value::Undefined);
+            };
+            let period_name = eval_arg(&args[1])?.to_1c_string();
+            let p = parse_periodicity(&period_name)?;
+            Ok(Value::Date(format_date_key(period_bucket_start(key, p))))
+        }
+        _ => Err(QueryError::Unsupported(format!(
+            "query function '{}' is not supported",
+            name
+        ))),
+    }
+}
+
+fn eval_group_expr(
+    expr: &Expr,
+    source: &SourceData,
+    rows: &[usize],
+    env: &EvalEnv,
+    aliases: Option<&BTreeMap<String, Value>>,
+) -> Result<Value, QueryError> {
+    match expr {
+        Expr::Aggregate {
+            func,
+            arg,
+            distinct,
+        } => eval_aggregate(*func, arg.as_deref(), *distinct, source, rows, env),
+        Expr::Field(path) => {
+            if let Some(aliases) = aliases {
+                if path.len() == 1 {
+                    if let Some(v) = aliases.get(&path[0].to_lowercase()) {
+                        return Ok(v.clone());
+                    }
+                }
+            }
+            if let Some(&idx) = rows.first() {
+                Ok(lookup_field(&source.rows[idx], path))
+            } else {
+                Ok(Value::Undefined)
+            }
+        }
+        Expr::Unary { op, expr } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            apply_unary(*op, v)
+        }
+        Expr::IsNull { expr, negated } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let is_null = is_nullish(&v);
+            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            let operand_val = match operand {
+                Some(e) => Some(eval_group_expr(e, source, rows, env, aliases)?),
+                None => None,
+            };
+            for (cond, value) in whens {
+                let matched = match &operand_val {
+                    Some(ov) => {
+                        let cv = eval_group_expr(cond, source, rows, env, aliases)?;
+                        values_equal(ov, &cv)
+                    }
+                    None => eval_group_expr(cond, source, rows, env, aliases)?.truthy(),
+                };
+                if matched {
+                    return eval_group_expr(value, source, rows, env, aliases);
+                }
+            }
+            match else_expr {
+                Some(e) => eval_group_expr(e, source, rows, env, aliases),
+                None => Ok(Value::Null),
+            }
+        }
+        Expr::Func { name, args } => {
+            let empty = RowData::default();
+            let rep = rows
+                .first()
+                .map(|&idx| &source.rows[idx])
+                .unwrap_or(&empty);
+            eval_function_with(name, args, rep, |e| {
+                eval_group_expr(e, source, rows, env, aliases)
+            })
+        }
+        Expr::ValueRef(path) => Ok(value_ref_value(path)),
+        Expr::Cast { expr, type_name } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            apply_cast(v, type_name)
+        }
+        Expr::Binary { op, left, right } => match op {
+            BinOp::And => {
+                let l = eval_group_expr(left, source, rows, env, aliases)?.truthy();
+                if !l {
+                    Ok(Value::Bool(false))
+                } else {
+                    Ok(Value::Bool(
+                        eval_group_expr(right, source, rows, env, aliases)?.truthy(),
+                    ))
+                }
+            }
+            BinOp::Or => {
+                let l = eval_group_expr(left, source, rows, env, aliases)?.truthy();
+                if l {
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(
+                        eval_group_expr(right, source, rows, env, aliases)?.truthy(),
+                    ))
+                }
+            }
+            _ => {
+                let l = eval_group_expr(left, source, rows, env, aliases)?;
+                let r = eval_group_expr(right, source, rows, env, aliases)?;
+                eval_binary(*op, l, r)
+            }
+        },
+        Expr::InList { expr, list } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let mut found = false;
+            for item in list {
+                let iv = eval_group_expr(item, source, rows, env, aliases)?;
+                if values_equal(&v, &iv) {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(Value::Bool(found))
+        }
+        Expr::InSubquery { expr, query } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let values = env
+                .subqueries
+                .get(&subquery_key(query))
+                .ok_or_else(|| {
+                    QueryError::Unsupported("subquery was not evaluated".into())
+                })?;
+            Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
+        }
+        Expr::Between { expr, low, high } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let lo = eval_group_expr(low, source, rows, env, aliases)?;
+            let hi = eval_group_expr(high, source, rows, env, aliases)?;
+            Ok(Value::Bool(between_inclusive(&v, &lo, &hi)))
+        }
+        Expr::Like { expr, pattern } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let p = eval_group_expr(pattern, source, rows, env, aliases)?;
+            Ok(Value::Bool(like_eval(&v, &p)))
+        }
+        _ => {
+            let empty = RowData::default();
+            let rep = rows
+                .first()
+                .map(|&idx| &source.rows[idx])
+                .unwrap_or(&empty);
+            eval_expr(expr, rep, env)
+        }
+    }
+}
+
+fn eval_aggregate(
+    func: AggFunc,
+    arg: Option<&Expr>,
+    distinct: bool,
+    source: &SourceData,
+    rows: &[usize],
+    env: &EvalEnv,
+) -> Result<Value, QueryError> {
+    // COUNT(*) and COUNT() count rows, not argument values.
+    if func == AggFunc::Count && !distinct && arg.is_none() {
+        return Ok(Value::Number(rows.len() as f64));
+    }
+    let Some(e) = arg else {
+        return Err(QueryError::Syntax(
+            "aggregate function requires an expression".into(),
+        ));
+    };
+    let mut values: Vec<Value> = Vec::new();
+    for &idx in rows {
+        let v = eval_expr(e, &source.rows[idx], env)?;
+        if distinct {
+            if is_nullish(&v) || values.contains(&v) {
+                continue;
+            }
+        }
+        values.push(v);
+    }
+    match func {
+        AggFunc::Count => {
+            let count = values.iter().filter(|v| !is_nullish(v)).count();
+            Ok(Value::Number(count as f64))
+        }
+        AggFunc::Sum | AggFunc::Avg => {
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for v in &values {
+                if let Value::Number(n) = v {
+                    sum += *n;
+                    count += 1;
+                }
+            }
+            if func == AggFunc::Avg {
+                if count == 0 {
+                    Ok(Value::Undefined)
+                } else {
+                    Ok(Value::Number(sum / count as f64))
+                }
+            } else {
+                Ok(Value::Number(sum))
+            }
+        }
+        AggFunc::Max | AggFunc::Min => {
+            let mut best: Option<Value> = None;
+            for v in values {
+                if is_nullish(&v) {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v),
+                    Some(cur) => {
+                        let ord = compare_non_null(&v, cur)
+                            .unwrap_or_else(|| v.to_1c_string().cmp(&cur.to_1c_string()));
+                        let take = match func {
+                            AggFunc::Max => ord == Ordering::Greater,
+                            AggFunc::Min => ord == Ordering::Less,
+                            _ => false,
+                        };
+                        if take {
+                            best = Some(v);
+                        }
+                    }
+                }
+            }
+            Ok(best.unwrap_or(Value::Undefined))
+        }
+    }
+}
+
+fn apply_unary(op: UnOp, v: Value) -> Result<Value, QueryError> {
+    match op {
+        UnOp::Not => Ok(Value::Bool(!v.truthy())),
+        UnOp::Neg => match v {
+            Value::Number(n) => Ok(Value::Number(-n)),
+            other => Err(QueryError::Unsupported(format!(
+                "unary minus on non-number: {}",
+                other
+            ))),
+        },
+        UnOp::Pos => match v {
+            Value::Number(n) => Ok(Value::Number(n)),
+            other => Err(QueryError::Unsupported(format!(
+                "unary plus on non-number: {}",
+                other
+            ))),
+        },
+    }
+}
+
+fn between_inclusive(v: &Value, low: &Value, high: &Value) -> bool {
+    if is_nullish(v) || is_nullish(low) || is_nullish(high) {
+        return false;
+    }
+    let Some(a) = compare_non_null(v, low) else {
+        return false;
+    };
+    let Some(b) = compare_non_null(v, high) else {
+        return false;
+    };
+    a != Ordering::Less && b != Ordering::Greater
+}
+
+fn like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let mut dp = vec![vec![false; p.len() + 1]; t.len() + 1];
+    dp[0][0] = true;
+    for j in 1..=p.len() {
+        if p[j - 1] == '%' {
+            dp[0][j] = dp[0][j - 1];
+        }
+    }
+    for i in 1..=t.len() {
+        for j in 1..=p.len() {
+            if p[j - 1] == '%' {
+                dp[i][j] = dp[i][j - 1] || dp[i - 1][j];
+            } else if p[j - 1] == '_' || p[j - 1] == t[i - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[t.len()][p.len()]
+}
+
+fn like_eval(value: &Value, pattern: &Value) -> bool {
+    if is_nullish(value) || is_nullish(pattern) {
+        return false;
+    }
+    like_match(&value.to_1c_string(), &pattern.to_1c_string())
+}
+
+fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, QueryError> {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+            let (Value::Number(a), Value::Number(b)) = (&l, &r) else {
+                return Err(QueryError::Unsupported(format!(
+                    "arithmetic on non-numbers: {} and {}",
+                    l, r
+                )));
+            };
+            let result = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => {
+                    if *b == 0.0 {
+                        return Err(QueryError::Unsupported("division by zero".into()));
+                    }
+                    a / b
+                }
+                _ => unreachable!(),
+            };
+            Ok(Value::Number(result))
+        }
+        BinOp::Eq => Ok(Value::Bool(values_equal(&l, &r))),
+        BinOp::Ne => Ok(Value::Bool(!values_equal(&l, &r))),
+        BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+            if is_nullish(&l) || is_nullish(&r) {
+                return Ok(Value::Bool(false));
+            }
+            let Some(ord) = compare_non_null(&l, &r) else {
+                return Ok(Value::Bool(false));
+            };
+            let res = match op {
+                BinOp::Lt => ord == Ordering::Less,
+                BinOp::Gt => ord == Ordering::Greater,
+                BinOp::Le => ord != Ordering::Greater,
+                BinOp::Ge => ord != Ordering::Less,
+                _ => unreachable!(),
+            };
+            Ok(Value::Bool(res))
+        }
+        BinOp::And | BinOp::Or => unreachable!(),
+    }
+}
+
+fn is_nullish(v: &Value) -> bool {
+    matches!(v, Value::Undefined | Value::Null)
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Undefined, Value::Undefined) => true,
+        (Value::Null, Value::Null) => true,
+        (Value::Undefined, _) | (_, Value::Undefined) => false,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Ref(x), Value::Ref(y)) => x == y,
+        (Value::Date(x), Value::Date(y)) => match (parse_date_key(x), parse_date_key(y)) {
+            (Some(kx), Some(ky)) => kx == ky,
+            _ => x == y,
+        },
+        (Value::Date(x), Value::String(y)) | (Value::String(y), Value::Date(x)) => {
+            match (parse_date_key(x), parse_date_key(y)) {
+                (Some(kx), Some(ky)) => kx == ky,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn compare_non_null(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.partial_cmp(y),
+        (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        (Value::Ref(x), Value::Ref(y)) => {
+            Some((x.object.as_str(), x.key.as_str()).cmp(&(y.object.as_str(), y.key.as_str())))
+        }
+        (Value::Date(x), Value::Date(y)) => Some(match (parse_date_key(x), parse_date_key(y)) {
+            (Some(kx), Some(ky)) => kx.cmp(&ky),
+            _ => x.cmp(y),
+        }),
+        (Value::Date(x), Value::String(y)) => Some(
+            match (parse_date_key(x), parse_date_key(y)) {
+                (Some(kx), Some(ky)) => kx.cmp(&ky),
+                _ => x.cmp(y),
+            },
+        ),
+        (Value::String(x), Value::Date(y)) => Some(
+            match (parse_date_key(x), parse_date_key(y)) {
+                (Some(kx), Some(ky)) => kx.cmp(&ky),
+                _ => x.cmp(y),
+            },
+        ),
+        _ => None,
+    }
+}
+
+fn compare_sort_values(a: &Value, b: &Value, desc: bool) -> Ordering {
+    let an = is_nullish(a);
+    let bn = is_nullish(b);
+    if an || bn {
+        return if an && bn {
+            Ordering::Equal
+        } else if an {
+            // Undefined/Null always sort last, even in descending order.
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    match compare_non_null(a, b) {
+        Some(ord) => {
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        None => {
+            let (sa, sb) = (a.to_1c_string(), b.to_1c_string());
+            if desc {
+                sb.cmp(&sa)
+            } else {
+                sa.cmp(&sb)
+            }
+        }
+    }
+}
+
+fn parse_date_key(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if (t.len() == 8 || t.len() == 14) && t.chars().all(|c| c.is_ascii_digit()) {
+        let y: i64 = t[0..4].parse().ok()?;
+        let mo: i64 = t[4..6].parse().ok()?;
+        let d: i64 = t[6..8].parse().ok()?;
+        let (h, mi, se) = if t.len() == 14 {
+            (
+                t[8..10].parse().ok()?,
+                t[10..12].parse().ok()?,
+                t[12..14].parse().ok()?,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
+            return None;
+        }
+        return Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se);
+    }
+    let mut parts = t.split_whitespace();
+    let date_part = parts.next()?;
+    let time_part = parts.next().unwrap_or("");
+    let dparts: Vec<&str> = date_part.split('.').collect();
+    if dparts.len() != 3 {
+        return None;
+    }
+    let d: i64 = dparts[0].parse().ok()?;
+    let mo: i64 = dparts[1].parse().ok()?;
+    let y: i64 = dparts[2].parse().ok()?;
+    let (h, mi, se) = if time_part.is_empty() {
+        (0, 0, 0)
+    } else {
+        let tparts: Vec<&str> = time_part.split(':').collect();
+        if tparts.len() < 2 || tparts.len() > 3 {
+            return None;
+        }
+        let h: i64 = tparts[0].parse().ok()?;
+        let mi: i64 = tparts[1].parse().ok()?;
+        let se: i64 = if tparts.len() == 3 {
+            tparts[2].parse().ok()?
+        } else {
+            0
+        };
+        (h, mi, se)
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Inverse of [`days_from_civil`]: (year, month, day) for days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
+}
+
+/// Turnover periodicity (`Обороты(Начало, Конец, Периодичность)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Periodicity {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Decade,
+    Month,
+    Quarter,
+    HalfYear,
+    Year,
+    Registrar,
+}
+
+fn parse_periodicity(name: &str) -> Result<Periodicity, QueryError> {
+    match name.trim().to_lowercase().as_str() {
+        "секунда" | "second" => Ok(Periodicity::Second),
+        "минута" | "minute" => Ok(Periodicity::Minute),
+        "час" | "hour" => Ok(Periodicity::Hour),
+        "день" | "day" => Ok(Periodicity::Day),
+        "неделя" | "week" => Ok(Periodicity::Week),
+        "декада" | "decade" => Ok(Periodicity::Decade),
+        "месяц" | "month" => Ok(Periodicity::Month),
+        "квартал" | "quarter" => Ok(Periodicity::Quarter),
+        "полугодие" | "halfyear" | "half_year" | "half-year" => Ok(Periodicity::HalfYear),
+        "год" | "year" => Ok(Periodicity::Year),
+        "регистратор" | "recorder" => Ok(Periodicity::Registrar),
+        // Modeled: the model has no register periodicity metadata, so `Авто`
+        // groups by recorder (the finest standard periodicity).
+        "авто" | "auto" => Ok(Periodicity::Registrar),
+        other => Err(QueryError::Unsupported(format!(
+            "unknown turnover periodicity: {}",
+            other
+        ))),
+    }
+}
+
+fn periodicity_from_expr(expr: &Expr, env: &EvalEnv) -> Result<Periodicity, QueryError> {
+    let name = match expr {
+        Expr::Field(path) if path.len() == 1 => path[0].clone(),
+        Expr::Str(s) => s.clone(),
+        other => {
+            let empty = RowData::default();
+            match eval_expr(other, &empty, env)? {
+                Value::String(s) => s,
+                other => {
+                    return Err(QueryError::Unsupported(format!(
+                        "turnover periodicity must be a name or string, got {}",
+                        other
+                    )))
+                }
+            }
+        }
+    };
+    parse_periodicity(&name)
+}
+
+/// Start (in date-key seconds) of the calendar bucket containing `key`.
+/// Weeks start on Monday; decades split a month into 1-10, 11-20, 21-end.
+fn period_bucket_start(key: i64, p: Periodicity) -> i64 {
+    match p {
+        Periodicity::Minute => key - key.rem_euclid(60),
+        Periodicity::Hour => key - key.rem_euclid(3600),
+        Periodicity::Second | Periodicity::Registrar => key,
+        _ => {
+            let day = key.div_euclid(86400);
+            let (y, m, d) = civil_from_days(day);
+            let start_day = match p {
+                Periodicity::Day => day,
+                Periodicity::Week => day - (day + 3).rem_euclid(7),
+                Periodicity::Decade => {
+                    let sd = if d <= 10 {
+                        1
+                    } else if d <= 20 {
+                        11
+                    } else {
+                        21
+                    };
+                    days_from_civil(y, m, sd)
+                }
+                Periodicity::Month => days_from_civil(y, m, 1),
+                Periodicity::Quarter => {
+                    let sm = ((m - 1) / 3) * 3 + 1;
+                    days_from_civil(y, sm, 1)
+                }
+                Periodicity::HalfYear => {
+                    let sm = if m <= 6 { 1 } else { 7 };
+                    days_from_civil(y, sm, 1)
+                }
+                Periodicity::Year => days_from_civil(y, 1, 1),
+                Periodicity::Minute
+                | Periodicity::Hour
+                | Periodicity::Second
+                | Periodicity::Registrar => unreachable!(),
+            };
+            start_day * 86400
+        }
+    }
+}
+
+/// Format a date-key back into the 1C display form `DD.MM.YYYY H:MM:SS`.
+fn format_date_key(key: i64) -> String {
+    let day = key.div_euclid(86400);
+    let secs = key.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(day);
+    format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+        d,
+        m,
+        y,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn collect_expr_subqueries(
+    expr: &Expr,
+    db: &Db,
+    params: &BTreeMap<String, Value>,
+    temps: &BTreeMap<String, QueryResult>,
+    out: &mut HashMap<usize, Vec<Value>>,
+) -> Result<(), QueryError> {
+    match expr {
+        Expr::InSubquery { expr, query } => {
+            collect_expr_subqueries(expr, db, params, temps, out)?;
+            let result = execute_query_ctx(db, query, params, temps)?;
+            if result.columns.len() != 1 {
+                return Err(QueryError::Syntax(format!(
+                    "subquery in IN/В must return exactly one column, got {}",
+                    result.columns.len()
+                )));
+            }
+            let values: Vec<Value> = result
+                .rows
+                .into_iter()
+                .map(|mut row| row.remove(0))
+                .collect();
+            out.insert(subquery_key(query), values);
+            collect_subqueries(query, db, params, temps, out)?;
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            collect_expr_subqueries(expr, db, params, temps, out)?;
+        }
+        Expr::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_expr_subqueries(a, db, params, temps, out)?;
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_subqueries(op, db, params, temps, out)?;
+            }
+            for (cond, value) in whens {
+                collect_expr_subqueries(cond, db, params, temps, out)?;
+                collect_expr_subqueries(value, db, params, temps, out)?;
+            }
+            if let Some(e) = else_expr {
+                collect_expr_subqueries(e, db, params, temps, out)?;
+            }
+        }
+        Expr::Func { args, .. } => {
+            for arg in args {
+                collect_expr_subqueries(arg, db, params, temps, out)?;
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_subqueries(left, db, params, temps, out)?;
+            collect_expr_subqueries(right, db, params, temps, out)?;
+        }
+        Expr::InList { expr, list } => {
+            collect_expr_subqueries(expr, db, params, temps, out)?;
+            for item in list {
+                collect_expr_subqueries(item, db, params, temps, out)?;
+            }
+        }
+        Expr::Between { expr, low, high } => {
+            collect_expr_subqueries(expr, db, params, temps, out)?;
+            collect_expr_subqueries(low, db, params, temps, out)?;
+            collect_expr_subqueries(high, db, params, temps, out)?;
+        }
+        Expr::Like { expr, pattern } => {
+            collect_expr_subqueries(expr, db, params, temps, out)?;
+            collect_expr_subqueries(pattern, db, params, temps, out)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_source_subqueries(
+    src: &SourceRef,
+    db: &Db,
+    params: &BTreeMap<String, Value>,
+    temps: &BTreeMap<String, QueryResult>,
+    out: &mut HashMap<usize, Vec<Value>>,
+) -> Result<(), QueryError> {
+    for arg in &src.args {
+        if let Some(arg) = arg {
+            collect_expr_subqueries(arg, db, params, temps, out)?;
+        }
+    }
+    if let Some(sub) = &src.subquery {
+        collect_subqueries(sub, db, params, temps, out)?;
+    }
+    Ok(())
+}
+
+fn collect_subqueries(
+    query: &Query,
+    db: &Db,
+    params: &BTreeMap<String, Value>,
+    temps: &BTreeMap<String, QueryResult>,
+    out: &mut HashMap<usize, Vec<Value>>,
+) -> Result<(), QueryError> {
+    collect_source_subqueries(&query.source, db, params, temps, out)?;
+    for join in &query.joins {
+        collect_source_subqueries(&join.source, db, params, temps, out)?;
+        if let Some(on) = &join.on {
+            collect_expr_subqueries(on, db, params, temps, out)?;
+        }
+    }
+    for item in &query.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_expr_subqueries(expr, db, params, temps, out)?;
+        }
+    }
+    if let Some(w) = &query.where_expr {
+        collect_expr_subqueries(w, db, params, temps, out)?;
+    }
+    for g in &query.group_by {
+        collect_expr_subqueries(g, db, params, temps, out)?;
+    }
+    if let Some(h) = &query.having {
+        collect_expr_subqueries(h, db, params, temps, out)?;
+    }
+    for o in &query.order_by {
+        collect_expr_subqueries(&o.expr, db, params, temps, out)?;
+    }
+    Ok(())
+}
+
+/// Executes a query or query package against `db`. Statements run in order
+/// sharing a temporary-table map; the result of the last SELECT statement is
+/// returned (`ПОМЕСТИТЬ` and `УНИЧТОЖИТЬ` statements yield an empty result).
+pub fn execute_package(
+    db: &Db,
+    statements: &[Statement],
+    params: &BTreeMap<String, Value>,
+) -> Result<QueryResult, QueryError> {
+    let mut temps: BTreeMap<String, QueryResult> = BTreeMap::new();
+    let mut last = QueryResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+    };
+    for statement in statements {
+        match statement {
+            Statement::Destroy(name) => {
+                temps.remove(&name.to_lowercase());
+                last = QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                };
+            }
+            Statement::Query(query) => {
+                let result = execute_query_ctx(db, query, params, &temps)?;
+                if let Some(name) = &query.into {
+                    temps.insert(name.to_lowercase(), result);
+                    last = QueryResult {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    };
+                } else {
+                    last = result;
+                }
+            }
+        }
+    }
+    Ok(last)
+}
+
+#[allow(dead_code)]
+pub fn execute_query(
+    db: &Db,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+) -> Result<QueryResult, QueryError> {
+    let empty = BTreeMap::new();
+    execute_query_ctx(db, query, params, &empty)
+}
+
+fn execute_query_ctx(
+    db: &Db,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    temps: &BTreeMap<String, QueryResult>,
+) -> Result<QueryResult, QueryError> {
+    if query.unions.is_empty() {
+        return execute_query_single(db, query, params, temps);
+    }
+    let mut base_query = query.clone();
+    base_query.unions.clear();
+    base_query.order_by.clear();
+    base_query.auto_order = false;
+    let mut result = execute_query_single(db, &base_query, params, temps)?;
+    for branch in &query.unions {
+        let branch_result = execute_query_ctx(db, &branch.query, params, temps)?;
+        if branch_result.columns.len() != result.columns.len() {
+            return Err(QueryError::Syntax(format!(
+                "UNION queries return different column counts: {} and {}",
+                result.columns.len(),
+                branch_result.columns.len()
+            )));
+        }
+        if branch.all {
+            result.rows.extend(branch_result.rows);
+        } else {
+            let mut unique: Vec<Vec<Value>> = Vec::new();
+            for row in result.rows.drain(..) {
+                if !unique.contains(&row) {
+                    unique.push(row);
+                }
+            }
+            for row in branch_result.rows {
+                if !unique.contains(&row) {
+                    unique.push(row);
+                }
+            }
+            result.rows = unique;
+        }
+    }
+    if !query.order_by.is_empty() {
+        apply_union_order(db, query, &mut result, params, temps)?;
+    }
+    Ok(result)
+}
+
+/// Sorts the combined rows of a UNION query by the trailing ORDER BY, using
+/// the output columns of the first branch as a synthetic row schema.
+fn apply_union_order(
+    db: &Db,
+    query: &Query,
+    result: &mut QueryResult,
+    params: &BTreeMap<String, Value>,
+    temps: &BTreeMap<String, QueryResult>,
+) -> Result<(), QueryError> {
+    let mut schema = SourceSchema::default();
+    for col in &result.columns {
+        schema.add_bare_name(col);
+    }
+    let rows: Vec<RowData> = result
+        .rows
+        .iter()
+        .map(|row| {
+            let mut data = RowData::default();
+            for (i, col) in result.columns.iter().enumerate() {
+                data.bare.insert(
+                    col.to_lowercase(),
+                    row.get(i).cloned().unwrap_or(Value::Undefined),
+                );
+            }
+            data
+        })
+        .collect();
+    let source = SourceData {
+        schema,
+        columns: result.columns.clone(),
+        rows,
+    };
+    let env = EvalEnv {
+        db,
+        params,
+        subqueries: HashMap::new(),
+        temps,
+    };
+    let mut orders: Vec<(OrderKey, bool)> = Vec::new();
+    for item in &query.order_by {
+        if let Expr::Number(n) = item.expr {
+            if n.fract() == 0.0 && n >= 1.0 && (n as usize) <= result.columns.len() {
+                orders.push((OrderKey::Output(n as usize - 1), item.desc));
+                continue;
+            }
+        }
+        if let Expr::Field(path) = &item.expr {
+            if path.len() == 1 {
+                let lower = path[0].to_lowercase();
+                if let Some(idx) = result
+                    .columns
+                    .iter()
+                    .position(|c| c.to_lowercase() == lower)
+                {
+                    orders.push((OrderKey::Output(idx), item.desc));
+                    continue;
+                }
+            }
+        }
+        validate_expr(&item.expr, &source.schema)?;
+        orders.push((OrderKey::Expr(item.expr.clone()), item.desc));
+    }
+    let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(result.rows.len());
+    for (idx, row) in result.rows.iter().enumerate() {
+        let mut keys = Vec::with_capacity(orders.len());
+        for (key, _) in &orders {
+            let value = match key {
+                OrderKey::Output(i) => row.get(*i).cloned().unwrap_or(Value::Undefined),
+                OrderKey::Expr(expr) => eval_expr(expr, &source.rows[idx], &env)?,
+            };
+            keys.push(value);
+        }
+        keyed.push((keys, row.clone()));
+    }
+    keyed.sort_by(|a, b| {
+        for (i, (_, desc)) in orders.iter().enumerate() {
+            let cmp = compare_sort_values(&a.0[i], &b.0[i], *desc);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        Ordering::Equal
+    });
+    result.rows = keyed.into_iter().map(|(_, row)| row).collect();
+    Ok(())
+}
+
+fn execute_query_single(
+    db: &Db,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    temps: &BTreeMap<String, QueryResult>,
+) -> Result<QueryResult, QueryError> {
+    // AUTOORDER is accepted for compatibility; applies no implicit ordering
+    // beyond an explicit ORDER BY (modeled).
+    let _ = query.auto_order;
+
+    let mut subqueries = HashMap::new();
+    collect_subqueries(query, db, params, temps, &mut subqueries)?;
+    let env = EvalEnv {
+        db,
+        params,
+        subqueries,
+        temps,
+    };
+
+    let mut source = build_source(&env, &query.source)?;
+    for join in &query.joins {
+        source = apply_join(&env, source, join)?;
+    }
+
+    if let Some(w) = &query.where_expr {
+        reject_aggregate(Some(w), "WHERE")?;
+        validate_expr(w, &source.schema)?;
+    }
+    for g in &query.group_by {
+        reject_aggregate(Some(g), "GROUP BY")?;
+        validate_expr(g, &source.schema)?;
+    }
+
+    let projections = build_projections(query, &source)?;
+    let columns: Vec<String> = projections.iter().map(|p| p.output.clone()).collect();
+    if let Some(h) = &query.having {
+        validate_expr_full(h, &source.schema, Some(&columns))?;
+    }
+    let orders = resolve_orders(query, &projections, &source)?;
+
+    let select_has_agg = query.select.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => has_aggregate(expr),
+        SelectItem::Star => false,
+    });
+    let order_has_agg = query.order_by.iter().any(|item| has_aggregate(&item.expr));
+    let aggregated = !query.group_by.is_empty()
+        || query.having.is_some()
+        || select_has_agg
+        || order_has_agg;
+
+    // WHERE row filter (before grouping).
+    let mut filtered: Vec<usize> = Vec::new();
+    for (idx, row) in source.rows.iter().enumerate() {
+        if let Some(w) = &query.where_expr {
+            if !eval_expr(w, row, &env)?.truthy() {
+                continue;
+            }
+        }
+        filtered.push(idx);
+    }
+
+    let mut projected: Vec<ProjectedRow> = Vec::new();
+    if aggregated {
+        let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+        if query.group_by.is_empty() {
+            // Aggregate without GROUP BY always yields one group (one output row,
+            // even for empty input).
+            groups.push((Vec::new(), filtered));
+        } else {
+            for &idx in &filtered {
+                let row = &source.rows[idx];
+                let mut key = Vec::with_capacity(query.group_by.len());
+                for g in &query.group_by {
+                    key.push(eval_expr(g, row, &env)?);
+                }
+                if let Some((_, rows)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                    rows.push(idx);
+                } else {
+                    groups.push((key, vec![idx]));
+                }
+            }
+        }
+        for (_, rows) in groups {
+            let mut values = Vec::with_capacity(projections.len());
+            for p in &projections {
+                values.push(eval_group_expr(&p.expr, &source, &rows, &env, None)?);
+            }
+            if let Some(h) = &query.having {
+                let mut aliases = BTreeMap::new();
+                for (i, col) in columns.iter().enumerate() {
+                    aliases.entry(col.to_lowercase()).or_insert_with(|| {
+                        values.get(i).cloned().unwrap_or(Value::Undefined)
+                    });
+                }
+                let cond = eval_group_expr(h, &source, &rows, &env, Some(&aliases))?;
+                if !cond.truthy() {
+                    continue;
+                }
+            }
+            projected.push(ProjectedRow {
+                context: RowContext::Group(rows),
+                values,
+            });
+        }
+    } else {
+        for idx in filtered {
+            let row = &source.rows[idx];
+            let mut values = Vec::with_capacity(projections.len());
+            for p in &projections {
+                values.push(eval_expr(&p.expr, row, &env)?);
+            }
+            projected.push(ProjectedRow {
+                context: RowContext::Row(idx),
+                values,
+            });
+        }
+    }
+
+    // Order of operations: FROM/JOIN -> WHERE -> GROUP BY -> aggregates/HAVING
+    // -> projection -> DISTINCT -> ORDER BY -> TOP.
+    if query.distinct {
+        let mut unique: Vec<ProjectedRow> = Vec::new();
+        for p in projected {
+            if !unique.iter().any(|u| u.values == p.values) {
+                unique.push(p);
+            }
+        }
+        projected = unique;
+    }
+
+    if !orders.is_empty() {
+        let mut keyed: Vec<(ProjectedRow, Vec<Value>)> = Vec::with_capacity(projected.len());
+        for p in projected {
+            let mut keys = Vec::with_capacity(orders.len());
+            // Output column aliases are visible inside ORDER BY expressions.
+            let mut aliases: BTreeMap<String, Value> = BTreeMap::new();
+            for (i, col) in columns.iter().enumerate() {
+                aliases
+                    .entry(col.to_lowercase())
+                    .or_insert_with(|| p.values.get(i).cloned().unwrap_or(Value::Undefined));
+            }
+            for ord in &orders {
+                let value = match &ord.key {
+                    OrderKey::Output(i) => p.values[*i].clone(),
+                    OrderKey::Expr(e) => match &p.context {
+                        RowContext::Row(idx) => {
+                            eval_group_expr(e, &source, &[*idx], &env, Some(&aliases))?
+                        }
+                        RowContext::Group(rows) => {
+                            eval_group_expr(e, &source, rows, &env, Some(&aliases))?
+                        }
+                    },
+                };
+                keys.push(value);
+            }
+            keyed.push((p, keys));
+        }
+        keyed.sort_by(|a, b| {
+            for (i, ord) in orders.iter().enumerate() {
+                let cmp = compare_sort_values(&a.1[i], &b.1[i], ord.desc);
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+            Ordering::Equal
+        });
+        projected = keyed.into_iter().map(|(p, _)| p).collect();
+    }
+
+    if let Some(top) = query.top {
+        if projected.len() > top {
+            projected.truncate(top);
+        }
+    }
+
+    Ok(QueryResult {
+        columns,
+        rows: projected.into_iter().map(|p| p.values).collect(),
+    })
+}

@@ -1,0 +1,17 @@
+//! Core data engine: values, object stores, posting, registers, transactions.
+
+pub mod value;
+pub mod db;
+pub mod persist;
+pub mod migration;
+pub mod locks;
+pub mod eventlog;
+pub mod sequences;
+pub mod sessions;
+pub mod dt_load;
+pub mod raw_store;
+pub mod snapshot;
+
+pub use db::{CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow};
+pub use persist::load_demo;
+pub use value::{Ref, Value};

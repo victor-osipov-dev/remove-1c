@@ -1,0 +1,1555 @@
+//! Metadata-driven form model.
+//!
+//! Forms are described logically (attributes, elements, tables, commands,
+//! events) from configuration metadata — independent of pixels. The UI layer
+//! maps this model onto the measured 1C skin; the data layer binds it to `core`.
+//! This replaces the hand-coded screens as the engine matures.
+
+pub mod default_forms;
+pub mod runtime;
+pub mod managed;
+
+pub use runtime::{
+    ChoiceForm, CloseDecision, CompareOp, FormError, ItemForm, ListFilter, ListForm, ListRow,
+    ListSort, RegisterListForm,
+};
+
+use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
+use self::managed::{
+    AppearanceFormat, AppearanceItem, ConditionalAppearance, FormGroup, FormPage, GroupKind,
+};
+use crate::core::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElementKind {
+    /// Single-line field bound to a form attribute or object attribute.
+    Field,
+    /// Tabular section displayed as a table; columns are element children.
+    Table,
+    /// Command button (e.g. "Провести и закрыть").
+    Button,
+    /// Static text (header / label / decoration).
+    Label,
+    /// Managed group/panel (including command bars, nested groups/pages).
+    Group,
+    /// One page of a `Pages` group (used in nested layout trees).
+    Page,
+    /// Checkbox/boolean field.
+    CheckBox,
+}
+
+/// One element positioned for drawing by the UI layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderElement {
+    pub name: String,
+    pub kind: ElementKind,
+    pub title: String,
+    pub data_path: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormElement {
+    pub name: String,
+    pub kind: ElementKind,
+    /// Data path: form attribute name / object attribute / tabular section name.
+    pub data_path: String,
+    pub title: String,
+    pub children: Vec<FormElement>,
+    pub visible: bool,
+}
+
+impl FormElement {
+    pub fn field(name: &str, data_path: &str, title: &str) -> Self {
+        FormElement {
+            name: name.into(),
+            kind: ElementKind::Field,
+            data_path: data_path.into(),
+            title: title.into(),
+            children: Vec::new(),
+            visible: true,
+        }
+    }
+    pub fn button(name: &str, title: &str) -> Self {
+        FormElement {
+            name: name.into(),
+            kind: ElementKind::Button,
+            data_path: String::new(),
+            title: title.into(),
+            children: Vec::new(),
+            visible: true,
+        }
+    }
+    pub fn label(name: &str, title: &str) -> Self {
+        FormElement {
+            name: name.into(),
+            kind: ElementKind::Label,
+            data_path: String::new(),
+            title: title.into(),
+            children: Vec::new(),
+            visible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FormCommand {
+    pub name: String,
+    pub title: String,
+    pub action: String,
+    pub enabled_when: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FormAttribute {
+    pub name: String,
+    pub ty: Option<TypeDef>,
+    pub main: bool,
+}
+
+/// Logical form description: what the form shows and which events it handles.
+#[derive(Debug, Clone)]
+pub struct FormModel {
+    /// Metadata object the form belongs to ("Заказы", "Номенклатура").
+    pub object: String,
+    pub object_kind: ObjectKind,
+    pub kind: FormKind,
+    pub title: String,
+    pub attributes: Vec<FormAttribute>,
+    pub elements: Vec<FormElement>,
+    pub commands: Vec<FormCommand>,
+    /// Event name -> handler procedure name.
+    pub events: BTreeMap<String, String>,
+    /// Command name/action (lowercase) -> handler procedure name in `module`.
+    pub command_handlers: BTreeMap<String, String>,
+    /// 1C module of the form (source text, possibly empty).
+    pub module: String,
+    /// Element name -> computed geometry `(x, y, width, height)`.
+    pub layout_geometry: BTreeMap<String, (f64, f64, f64, f64)>,
+    /// Conditional appearance rules (managed form «условное оформление»).
+    pub appearance: ConditionalAppearance,
+    /// Managed element groups/pages (`forms::managed::FormGroup`).
+    pub groups: Vec<FormGroup>,
+    /// Error of the last form-module parse/attach attempt, if any.
+    pub module_error: Option<String>,
+}
+
+fn names_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+/// ASCII/Unicode word key for matching standard command names: lowercase,
+/// digits and letters only (`Провести и закрыть` -> `провестиизакрыть`).
+fn command_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Strips the 1C command-name prefix `Команда` / `Command` when present.
+fn strip_command_prefix(name: &str) -> Option<&str> {
+    let lower = name.to_lowercase();
+    for prefix in ["команда", "command"] {
+        if lower.starts_with(prefix) && name.len() > prefix.len() {
+            return Some(&name[prefix.len()..]);
+        }
+    }
+    None
+}
+
+/// Turns an identifier into a readable title: `ПечатьДокумента` ->
+/// `Печать Документа`, `my_command` -> `My Command` word boundaries.
+fn humanize_identifier(raw: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' || ch == ' ' {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = ch.is_lowercase() || ch.is_numeric();
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let title = words.join(" ");
+    let mut chars = title.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => title,
+    }
+}
+
+/// Recognizes standard 1C form commands (`Записать`, `Провести и закрыть`,
+/// `Создать`, `Удалить`, ...) in a layout button name, including generated
+/// names such as `СписокКнопкаСоздать` or `ФормаОбъект_ЗаписатьИЗакрыть`.
+/// Returns `(action, russian title)`.
+fn standard_command(name: &str) -> Option<(&'static str, &'static str)> {
+    fn candidates(name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |s: &str| {
+            let key = command_key(s);
+            if !key.is_empty() && !out.contains(&key) {
+                out.push(key);
+            }
+        };
+        push(name);
+        if let Some(suffix) = strip_command_prefix(name) {
+            push(suffix);
+        }
+        // Generated standard button names carry control prefixes. Strip them
+        // repeatedly so `СписокКнопкаСоздать` finds `создать`.
+        const PREFIXES: &[&str] = &[
+            "формаобъект",
+            "формакоманднаяпанель",
+            "списоккнопка",
+            "формакнопка",
+            "команднаяпанель",
+            "список",
+            "форма",
+            "кнопка",
+            "объект",
+            "панель",
+        ];
+        let mut current = command_key(name);
+        if let Some(suffix) = strip_command_prefix(name) {
+            let key = command_key(suffix);
+            if !key.is_empty() {
+                current = key;
+                push_owned(&mut out, &current);
+            }
+        }
+        loop {
+            let mut stripped = false;
+            for prefix in PREFIXES {
+                if let Some(rest) = current.strip_prefix(prefix) {
+                    if !rest.is_empty() && rest != current {
+                        current = rest.to_string();
+                        push_owned(&mut out, &current);
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+            if !stripped {
+                break;
+            }
+            for prefix in ["команда", "command"] {
+                if let Some(rest) = current.strip_prefix(prefix) {
+                    if !rest.is_empty() {
+                        current = rest.to_string();
+                        push_owned(&mut out, &current);
+                    }
+                }
+            }
+        }
+        fn push_owned(out: &mut Vec<String>, key: &str) {
+            if !key.is_empty() && !out.iter().any(|k| k == key) {
+                out.push(key.to_string());
+            }
+        }
+        out
+    }
+    for key in candidates(name) {
+        let found = match key.as_str() {
+            "записать" | "write" | "save" => Some(("write", "Записать")),
+            "провести" | "post" => Some(("post", "Провести")),
+            "отменитьпроведение" | "unpost" => Some(("unpost", "Отменить проведение")),
+            "открыть" | "edit" => Some(("edit", "Открыть")),
+            "провестиизакрыть" | "postandclose" | "postclose" => {
+                Some(("post_close", "Провести и закрыть"))
+            }
+            "записатьизакрыть" | "writeandclose" | "writeclose" => {
+                Some(("write_close", "Записать и закрыть"))
+            }
+            "создать" | "create" => Some(("create", "Создать")),
+            "удалить" | "delete" => Some(("delete", "Удалить")),
+            "закрыть" | "close" => Some(("close", "Закрыть")),
+            "копировать" | "copy" => Some(("copy", "Копировать")),
+            "обновить" | "refresh" | "перечитать" => Some(("refresh", "Обновить")),
+            "еще" | "more" => Some(("more", "Еще")),
+            "выбрать" | "choose" => Some(("choose", "Выбрать")),
+            "отмена" | "cancel" => Some(("cancel", "Отмена")),
+            _ => None,
+        };
+        if let Some((action, title)) = found {
+            return Some((action, title));
+        }
+    }
+    None
+}
+
+/// Removes generated control-name prefixes for a readable fallback caption.
+fn clean_button_name(name: &str) -> &str {
+    let lower = name.to_lowercase();
+    for prefix in [
+        "списоккнопка",
+        "формаобъект",
+        "формакнопка",
+        "список",
+        "форма",
+    ] {
+        if lower.starts_with(prefix) && name.len() > prefix.len() {
+            let rest = &name[prefix.len()..];
+            let rest = rest.trim_start_matches('_');
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    name
+}
+
+/// Derives `(title, action, is_standard)` for a layout button (tag 29/31).
+fn button_command_meta(name: &str) -> (String, String, bool) {
+    if let Some((action, title)) = standard_command(name) {
+        return (title.to_string(), action.to_string(), true);
+    }
+    let suffix = strip_command_prefix(name);
+    let source = suffix.unwrap_or(name);
+    let action = if suffix.is_some() {
+        source.to_lowercase()
+    } else {
+        name.to_lowercase()
+    };
+    let cleaned = clean_button_name(source);
+    (humanize_identifier(cleaned), action, false)
+}
+
+fn find_in_elements<'a>(elements: &'a [FormElement], name: &str) -> Option<&'a FormElement> {
+    for element in elements {
+        if names_eq(&element.name, name) {
+            return Some(element);
+        }
+        if let Some(found) = find_in_elements(&element.children, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Visibility of `name` inside an element tree: the element and all of its
+/// enclosing elements must be visible.
+fn tree_visible(elements: &[FormElement], name: &str) -> Option<bool> {
+    for element in elements {
+        if names_eq(&element.name, name) {
+            return Some(element.visible);
+        }
+        if let Some(inner) = tree_visible(&element.children, name) {
+            return Some(element.visible && inner);
+        }
+    }
+    None
+}
+
+fn collect_visible<'a>(elements: &'a [FormElement], out: &mut Vec<&'a FormElement>) {
+    for element in elements {
+        if !element.visible {
+            continue;
+        }
+        out.push(element);
+        collect_visible(&element.children, out);
+    }
+}
+
+fn collect_group_visible<'a>(elements: &'a [FormElement], out: &mut Vec<&'a FormElement>) {
+    for element in elements {
+        if !element.visible {
+            continue;
+        }
+        out.push(element);
+        collect_group_visible(&element.children, out);
+    }
+}
+
+fn tree_visible_refs(elements: &[&FormElement], name: &str) -> Option<bool> {
+    for element in elements {
+        if names_eq(&element.name, name) {
+            return Some(element.visible);
+        }
+        if let Some(inner) = tree_visible_refs_ref(&element.children, name) {
+            return Some(element.visible && inner);
+        }
+    }
+    None
+}
+
+fn tree_visible_refs_ref(elements: &[FormElement], name: &str) -> Option<bool> {
+    tree_visible(elements, name)
+}
+
+struct BuiltLayoutNode {
+    tag: i64,
+    layout_kind: crate::meta::form_layout::FormLayoutElementKind,
+    element: FormElement,
+}
+
+fn effective_layout_kind(
+    source: &crate::meta::form_layout::FormLayoutElement,
+) -> crate::meta::form_layout::FormLayoutElementKind {
+    use crate::meta::form_layout::FormLayoutElementKind as K;
+    if source.kind != K::Unknown {
+        return source.kind;
+    }
+    match source.tag {
+        28 | 29 | 30 | 31 => K::Button,
+        17 | 18 | 19 | 20 | 21 | 22 => K::Group,
+        32 | 33 | 34 | 35 | 37 => K::Field,
+        47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 => K::Table,
+        8 | 10 | 11 | 12 => K::Label,
+        3 | 4 | 5 => K::SearchString,
+        _ => K::Unknown,
+    }
+}
+
+fn is_layout_group_kind(kind: crate::meta::form_layout::FormLayoutElementKind) -> bool {
+    use crate::meta::form_layout::FormLayoutElementKind as K;
+    matches!(
+        kind,
+        K::Group | K::ButtonGroup | K::Pages | K::Page | K::CommandBar | K::ContextMenu
+    )
+}
+
+fn element_kind_for_layout(kind: crate::meta::form_layout::FormLayoutElementKind) -> ElementKind {
+    use crate::meta::form_layout::FormLayoutElementKind as K;
+    match kind {
+        K::Button => ElementKind::Button,
+        K::Field => ElementKind::Field,
+        K::CheckBox => ElementKind::CheckBox,
+        K::Table => ElementKind::Table,
+        K::Page | K::Pages => ElementKind::Page,
+        K::Group | K::ButtonGroup | K::CommandBar | K::ContextMenu => ElementKind::Group,
+        K::Label | K::Decoration | K::ExtendedTooltip | K::SearchString | K::ViewState
+        | K::SearchControl => ElementKind::Label,
+        K::Unknown => ElementKind::Field,
+    }
+}
+
+fn layout_button_title_and_action(
+    source: &crate::meta::form_layout::FormLayoutElement,
+    layout: &crate::meta::form_layout::FormLayout,
+) -> (String, String) {
+    let referenced = source.command.as_deref().and_then(|name| {
+        layout
+            .commands
+            .iter()
+            .find(|command| names_eq(&command.name, name))
+    });
+    if let Some(command) = referenced {
+        let title = if !command.title.trim().is_empty() {
+            command.title.clone()
+        } else if let Some(title) = source.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            title.to_string()
+        } else {
+            button_command_meta(&source.name).0
+        };
+        let action = command
+            .action
+            .clone()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| command.name.clone())
+            .to_lowercase();
+        (title, action)
+    } else {
+        let (fallback_title, fallback_action, _) = button_command_meta(&source.name);
+        let title = source
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(fallback_title);
+        (title, fallback_action)
+    }
+}
+
+/// Builds the element tree of a form layout: `parent` indices become element
+/// children and each layout kind maps to its logical [`ElementKind`].
+fn build_layout_nodes(layout: &crate::meta::form_layout::FormLayout) -> Vec<BuiltLayoutNode> {
+    let len = layout.elements.len();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); len];
+    let mut roots: Vec<usize> = Vec::new();
+    for (index, element) in layout.elements.iter().enumerate() {
+        match element.parent {
+            Some(parent) if parent < len && parent != index => children[parent].push(index),
+            _ => roots.push(index),
+        }
+    }
+    fn build(
+        index: usize,
+        layout: &crate::meta::form_layout::FormLayout,
+        children: &[Vec<usize>],
+        visited: &mut [bool],
+    ) -> BuiltLayoutNode {
+        visited[index] = true;
+        let source = &layout.elements[index];
+        let layout_kind = effective_layout_kind(source);
+        let kind = element_kind_for_layout(layout_kind);
+        let title = if kind == ElementKind::Button {
+            layout_button_title_and_action(source, layout).0
+        } else {
+            source
+                .title
+                .clone()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| source.name.clone())
+        };
+        let data_path = source
+            .data_path
+            .clone()
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| source.name.clone());
+        let visible = source.visible.unwrap_or_else(|| layout_kind.is_visual());
+        let mut kids = Vec::new();
+        for &child in &children[index] {
+            if !visited[child] {
+                kids.push(build(child, layout, children, visited).element);
+            }
+        }
+        BuiltLayoutNode {
+            tag: source.tag,
+            layout_kind,
+            element: FormElement {
+                name: source.name.clone(),
+                kind,
+                data_path,
+                title,
+                children: kids,
+                visible,
+            },
+        }
+    }
+    let mut visited = vec![false; len];
+    let mut out = Vec::with_capacity(len);
+    for &root in &roots {
+        if !visited[root] {
+            out.push(build(root, layout, &children, &mut visited));
+        }
+    }
+    // Elements whose parent pointers form a cycle are still shown as roots.
+    for index in 0..len {
+        if !visited[index] {
+            out.push(build(index, layout, &children, &mut visited));
+        }
+    }
+    out
+}
+
+fn type_def_from_hint(hint: Option<&str>) -> Option<TypeDef> {
+    let hint = hint?.trim();
+    let lower = hint.to_lowercase();
+    if lower == "boolean" || lower == "bool" {
+        return Some(TypeDef::Boolean);
+    }
+    if lower == "date" {
+        return Some(TypeDef::Date);
+    }
+    if lower == "string" {
+        return Some(TypeDef::String { length: 0 });
+    }
+    if let Some(rest) = lower.strip_prefix("string(") {
+        let len = rest.trim_end_matches(')').parse::<u32>().unwrap_or(0);
+        return Some(TypeDef::String { length: len });
+    }
+    if lower == "number" {
+        return Some(TypeDef::Number {
+            length: 0,
+            precision: 0,
+        });
+    }
+    if let Some(rest) = lower.strip_prefix("number(") {
+        let len = rest.trim_end_matches(')').parse::<u32>().unwrap_or(0);
+        return Some(TypeDef::Number {
+            length: len,
+            precision: 0,
+        });
+    }
+    if lower == "dynamiclist" || hint.starts_with('#') {
+        return None;
+    }
+    Some(TypeDef::Any)
+}
+
+impl FormModel {
+    /// Adds a managed group (with optional pages) to the form.
+    pub fn add_group(&mut self, group: FormGroup) {
+        self.groups.push(group);
+    }
+
+    /// Finds an element by name among top-level elements, nested children,
+    /// group children and pages (case-insensitive).
+    pub fn find_element_named(&self, name: &str) -> Option<&FormElement> {
+        find_in_elements(&self.elements, name).or_else(|| {
+            self.groups.iter().find_map(|g| {
+                find_in_elements(&g.children, name).or_else(|| {
+                    g.pages
+                        .iter()
+                        .find_map(|p| find_in_elements(&p.children, name))
+                })
+            })
+        })
+    }
+
+    /// Whether an element is visible for the given field values: its own and
+    /// enclosing group's visibility, active page for `Pages` groups, and the
+    /// conditional appearance visibility flag.
+    pub fn element_visible(&self, name: &str, values: &BTreeMap<String, Value>) -> bool {
+        let mut visible = tree_visible(&self.elements, name);
+        if visible.is_none() {
+            for group in &self.groups {
+                if !group.visible {
+                    continue;
+                }
+                let children = group.visible_children();
+                if let Some(v) = tree_visible_refs(&children, name) {
+                    visible = Some(v);
+                    break;
+                }
+            }
+        }
+        match visible {
+            Some(v) => v && self.appearance.element_visible(values),
+            None => false,
+        }
+    }
+
+    /// Visible top-level elements plus visible children of visible groups
+    /// (only the current page for `Pages` groups), recursively depth-first.
+    pub fn visible_elements(&self) -> Vec<&FormElement> {
+        let mut out: Vec<&FormElement> = Vec::new();
+        collect_visible(&self.elements, &mut out);
+        for group in &self.groups {
+            for child in group.visible_children() {
+                collect_group_visible(std::slice::from_ref(child), &mut out);
+            }
+        }
+        out
+    }
+
+    /// Adds a conditional appearance rule to the form.
+    pub fn add_appearance(&mut self, item: AppearanceItem) {
+        self.appearance.add(item);
+    }
+
+    /// Merged conditional appearance for the given field values.
+    pub fn appearance_format(&self, values: &BTreeMap<String, Value>) -> AppearanceFormat {
+        self.appearance.format_for(values)
+    }
+
+    /// Positions form elements for drawing: uses `layout_geometry` when
+    /// present and a simple vertical flow otherwise.
+    pub fn render_layout(&self, width: f64, height: f64) -> Vec<RenderElement> {
+        let width = width.max(80.0);
+        let _ = height;
+        let margin = 8.0;
+        let row_h = 24.0;
+        let gap = 4.0;
+        let mut y = margin;
+        let visible = self.visible_elements();
+        let mut out = Vec::with_capacity(visible.len());
+        for element in visible {
+            let (x, ey, w, h) = if let Some(rect) = self.layout_geometry.get(&element.name) {
+                *rect
+            } else {
+                let rect = (margin, y, (width - 2.0 * margin).max(40.0).min(240.0), row_h);
+                y += row_h + gap;
+                rect
+            };
+            y = y.max(ey + h + gap);
+            out.push(RenderElement {
+                name: element.name.clone(),
+                kind: element.kind.clone(),
+                title: element.title.clone(),
+                data_path: element.data_path.clone(),
+                x,
+                y: ey,
+                width: w,
+                height: h,
+            });
+        }
+        out
+    }
+
+    /// Applies a parsed `<form>.0` layout and/or module from metadata: computes
+    /// auto-layout geometry, maps layout items to form elements (groups, fields
+    /// and buttons), declares commands for every button, attaches the module
+    /// and resolves event handlers. A configured form without a parsed layout
+    /// still gets its module attached.
+    pub fn apply_layout(&mut self, form: &crate::meta::FormMeta) {
+        let layout = form.layout.as_ref().map(|layout| {
+            let mut layout = layout.clone();
+            layout.compute_auto_geometry(800.0, 600.0);
+            layout
+        });
+        if let Some(layout) = &layout {
+            self.layout_geometry = layout
+                .elements
+                .iter()
+                .filter_map(|e| e.geometry.map(|g| (e.name.clone(), g)))
+                .collect();
+            if !layout.elements.is_empty() {
+                let nodes = build_layout_nodes(layout);
+                let mut elements = Vec::new();
+                let mut groups = Vec::new();
+                for node in nodes {
+                    let is_group = is_layout_group_kind(node.layout_kind)
+                        || matches!(node.tag, 21 | 22);
+                    if is_group {
+                        let mut regular = Vec::new();
+                        let mut page_elements = Vec::new();
+                        for child in node.element.children {
+                            if child.kind == ElementKind::Page {
+                                page_elements.push(child);
+                            } else {
+                                regular.push(child);
+                            }
+                        }
+                        let use_pages = !page_elements.is_empty()
+                            && matches!(
+                                node.layout_kind,
+                                crate::meta::form_layout::FormLayoutElementKind::Pages
+                                    | crate::meta::form_layout::FormLayoutElementKind::Page
+                            );
+                        let visible_regular: Vec<&FormElement> =
+                            regular.iter().filter(|c| c.visible).collect();
+                        let kind = if use_pages {
+                            GroupKind::Pages
+                        } else if node.layout_kind
+                            == crate::meta::form_layout::FormLayoutElementKind::ButtonGroup
+                            || (!visible_regular.is_empty()
+                                && visible_regular
+                                    .iter()
+                                    .all(|c| c.kind == ElementKind::Button))
+                        {
+                            GroupKind::ButtonGroup
+                        } else {
+                            GroupKind::Usual
+                        };
+                        let (children, pages) = if use_pages {
+                            (
+                                Vec::new(),
+                                page_elements
+                                    .into_iter()
+                                    .map(|page| FormPage {
+                                        name: page.name,
+                                        title: page.title,
+                                        children: page.children,
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            (regular, Vec::new())
+                        };
+                        groups.push(FormGroup {
+                            name: node.element.name.clone(),
+                            kind,
+                            title: node.element.title.clone(),
+                            visible: node.element.visible,
+                            children,
+                            pages,
+                            current_page: 0,
+                        });
+                    } else {
+                        elements.push(node.element);
+                    }
+                }
+                self.elements = elements;
+                self.groups = groups;
+            }
+            // One command per layout button (all button records, not only 29)
+            // plus standalone layout commands not represented by a button.
+            let mut commands: Vec<FormCommand> = Vec::new();
+            for element in &layout.elements {
+                if effective_layout_kind(element)
+                    != crate::meta::form_layout::FormLayoutElementKind::Button
+                {
+                    continue;
+                }
+                let (title, action) = layout_button_title_and_action(element, layout);
+                commands.push(FormCommand {
+                    name: element.name.clone(),
+                    title,
+                    action,
+                    enabled_when: None,
+                });
+            }
+            for command in &layout.commands {
+                if commands
+                    .iter()
+                    .any(|existing| names_eq(&existing.name, &command.name))
+                {
+                    continue;
+                }
+                let action = command
+                    .action
+                    .clone()
+                    .filter(|action| !action.trim().is_empty())
+                    .unwrap_or_else(|| command.name.clone())
+                    .to_lowercase();
+                let title = if command.title.trim().is_empty() {
+                    command.name.clone()
+                } else {
+                    command.title.clone()
+                };
+                commands.push(FormCommand {
+                    name: command.name.clone(),
+                    title,
+                    action,
+                    enabled_when: None,
+                });
+            }
+            if !commands.is_empty() {
+                self.commands = commands;
+            }
+            if !layout.attributes.is_empty() {
+                for attribute in &layout.attributes {
+                    let mapped = FormAttribute {
+                        name: attribute.name.clone(),
+                        ty: type_def_from_hint(attribute.ty_hint.as_deref()),
+                        main: attribute.main,
+                    };
+                    if let Some(existing) = self
+                        .attributes
+                        .iter_mut()
+                        .find(|a| names_eq(&a.name, &mapped.name))
+                    {
+                        if existing.ty.is_none() {
+                            existing.ty = mapped.ty;
+                        }
+                        if mapped.main {
+                            existing.main = true;
+                        }
+                    } else {
+                        self.attributes.push(mapped);
+                    }
+                }
+            }
+            if let Some(title) = layout
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                self.title = title.to_string();
+            }
+        }
+        let module_source = if !form.module.trim().is_empty() {
+            Some(form.module.as_str())
+        } else {
+            layout
+                .as_ref()
+                .map(|l| l.module.as_str())
+                .filter(|m| !m.trim().is_empty())
+        };
+        if let Some(source) = module_source {
+            match self.attach_module(source) {
+                Ok(()) => self.module_error = None,
+                Err(e) => {
+                    self.module = String::new();
+                    self.events.clear();
+                    self.command_handlers.clear();
+                    self.module_error = Some(e);
+                }
+            }
+        }
+        if let Some(layout) = &layout {
+            for (event, handler) in layout.resolved_events() {
+                self.events.insert(event, handler);
+            }
+        }
+    }
+
+    /// Build the list form of a catalog/document from metadata.
+    pub fn build_list(config: &Configuration, object_name: &str) -> Option<FormModel> {
+        let obj = config.object(object_name)?;
+        if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            return None;
+        }
+        let mut elements = vec![
+            FormElement::button("Создать", "Создать"),
+            FormElement::button("Удалить", "Удалить"),
+            FormElement::button("Еще", "Еще"),
+        ];
+        let table = match obj.kind {
+            ObjectKind::Document => {
+                let mut cols = vec![
+                    FormElement::field("Дата", "Дата", "Дата"),
+                    FormElement::field("Номер", "Номер", "Номер"),
+                    FormElement::field("Проведен", "Проведен", ""),
+                ];
+                cols.push(FormElement::field("Комментарий", "Комментарий", "Комментарий"));
+                FormElement {
+                    name: "Список".into(),
+                    kind: ElementKind::Table,
+                    data_path: obj.name.clone(),
+                    title: obj.synonym.clone(),
+                    children: cols,
+                    visible: true,
+                }
+            }
+            _ => {
+                let cols = vec![
+                    FormElement::field("Код", "Код", "Код"),
+                    FormElement::field("Наименование", "Наименование", "Наименование"),
+                ];
+                FormElement {
+                    name: "Список".into(),
+                    kind: ElementKind::Table,
+                    data_path: obj.name.clone(),
+                    title: obj.synonym.clone(),
+                    children: cols,
+                    visible: true,
+                }
+            }
+        };
+        elements.push(table);
+        Some(FormModel {
+        appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
+            module_error: None,
+        layout_geometry: BTreeMap::new(),
+            object: obj.name.clone(),
+            object_kind: obj.kind.clone(),
+            kind: FormKind::List,
+            title: obj.synonym.clone(),
+            attributes: vec![],
+            elements,
+            commands: vec![
+                FormCommand {
+                    name: "Создать".into(),
+                    title: "Создать".into(),
+                    action: "create".into(),
+                    enabled_when: None,
+                },
+                FormCommand {
+                    name: "Провести".into(),
+                    title: "Провести".into(),
+                    action: "post".into(),
+                    enabled_when: if obj.kind == ObjectKind::Document {
+                        Some("Проведен = Ложь".into())
+                    } else {
+                        None
+                    },
+                },
+            ],
+            events: BTreeMap::new(),
+            command_handlers: BTreeMap::new(),
+            module: String::new(),
+        })
+    }
+
+    /// Build the item form of a catalog/document from metadata.
+    pub fn build_item(config: &Configuration, object_name: &str) -> Option<FormModel> {
+        let obj = config.object(object_name)?;
+        if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            return None;
+        }
+        let mut elements = Vec::new();
+        if obj.kind == ObjectKind::Document {
+            elements.push(FormElement::button("Провести и закрыть", "Провести и закрыть"));
+        }
+        elements.push(FormElement::button("Записать", "Записать"));
+        if obj.kind == ObjectKind::Document {
+            elements.push(FormElement::button("Провести", "Провести"));
+        }
+        elements.push(FormElement::button("Еще", "Еще"));
+
+        let mut attributes = Vec::new();
+        if obj.kind == ObjectKind::Document {
+            attributes.push(FormAttribute {
+                name: "Номер".into(),
+                ty: Some(TypeDef::String { length: obj.number_length.max(1) }),
+                main: false,
+            });
+            attributes.push(FormAttribute {
+                name: "Дата".into(),
+                ty: Some(TypeDef::Date),
+                main: false,
+            });
+        } else {
+            attributes.push(FormAttribute {
+                name: "Код".into(),
+                ty: Some(TypeDef::String {
+                    length: obj.number_length.max(1),
+                }),
+                main: false,
+            });
+        }
+        attributes.push(FormAttribute {
+            name: "Наименование".into(),
+            ty: Some(TypeDef::String { length: 150 }),
+            main: matches!(obj.kind, ObjectKind::Catalog),
+        });
+        for a in &obj.attributes {
+            attributes.push(FormAttribute {
+                name: a.name.clone(),
+                ty: Some(a.ty.clone()),
+                main: false,
+            });
+            elements.push(FormElement::field(&a.name, &a.name, &a.synonym));
+        }
+        for ts in &obj.tabular_sections {
+            let mut cols = Vec::new();
+            cols.push(FormElement::field("N", "N", "N"));
+            for a in &ts.attributes {
+                cols.push(FormElement::field(&a.name, &a.name, &a.synonym));
+            }
+            elements.push(FormElement {
+                name: ts.name.clone(),
+                kind: ElementKind::Table,
+                data_path: ts.name.clone(),
+                title: ts.synonym.clone(),
+                children: cols,
+                visible: true,
+            });
+        }
+        Some(FormModel {
+        appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
+            module_error: None,
+        layout_geometry: BTreeMap::new(),
+            object: obj.name.clone(),
+            object_kind: obj.kind.clone(),
+            kind: FormKind::Item,
+            title: obj.synonym.clone(),
+            attributes,
+            elements,
+            commands: vec![
+                FormCommand {
+                    name: "ПровестиИЗакрыть".into(),
+                    title: "Провести и закрыть".into(),
+                    action: "post_close".into(),
+                    enabled_when: None,
+                },
+                FormCommand {
+                    name: "Записать".into(),
+                    title: "Записать".into(),
+                    action: "write".into(),
+                    enabled_when: None,
+                },
+                FormCommand {
+                    name: "Провести".into(),
+                    title: "Провести".into(),
+                    action: "post".into(),
+                    enabled_when: None,
+                },
+                FormCommand {
+                    name: "Еще".into(),
+                    title: "Еще".into(),
+                    action: "more".into(),
+                    enabled_when: None,
+                },
+            ],
+            events: BTreeMap::new(),
+            command_handlers: BTreeMap::new(),
+            module: String::new(),
+        })
+    }
+
+    /// Parse and attach a 1C form module. Recognizes standard server event
+    /// handlers (`ПриСозданииНаСервере`, `ПриЧтенииНаСервере`,
+    /// `ПередЗаписьюНаСервере`, `ПриЗаписиНаСервере`,
+    /// `ПослеЗаписиНаСервере`, `ПриОткрытии` and English aliases) and command
+    /// handlers `Команда<ИмяКоманды>` / `Command<Name>` (also plain
+    /// procedure names matching a command name or action).
+    pub fn attach_module(&mut self, source: &str) -> Result<(), String> {
+        let module = crate::lang::parse_module(source).map_err(|e| e.to_string())?;
+        self.module = source.to_string();
+        self.events.clear();
+        self.command_handlers.clear();
+        for event in crate::lang::FormEvent::ALL {
+            if let Some(f) = module.functions.iter().find(|f| {
+                event
+                    .aliases()
+                    .iter()
+                    .any(|alias| names_eq(&f.name, alias))
+            }) {
+                self.events
+                    .insert(event.handler_name().to_string(), f.name.clone());
+            }
+        }
+        // `Команда<Name>` / `Command<Name>` procedures.
+        for f in &module.functions {
+            let lower = f.name.to_lowercase();
+            let prefix_len = if lower.starts_with("команда") {
+                "команда".len()
+            } else if lower.starts_with("command") {
+                "command".len()
+            } else {
+                continue;
+            };
+            let suffix = &f.name[prefix_len..];
+            if !suffix.is_empty() {
+                self.command_handlers
+                    .entry(suffix.to_lowercase())
+                    .or_insert_with(|| f.name.clone());
+            }
+        }
+        // Bind declared form commands by name/action to module procedures.
+        for cmd in &self.commands {
+            let candidates = [
+                format!("Команда{}", cmd.name),
+                format!("Command{}", cmd.name),
+                cmd.name.clone(),
+                cmd.action.clone(),
+                format!("Команда{}", cmd.action),
+            ];
+            if let Some(f) = module
+                .functions
+                .iter()
+                .find(|f| candidates.iter().any(|c| names_eq(&f.name, c)))
+            {
+                self.command_handlers
+                    .insert(cmd.name.to_lowercase(), f.name.clone());
+                if !cmd.action.is_empty() {
+                    self.command_handlers
+                        .insert(cmd.action.to_lowercase(), f.name.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handler procedure name attached to a standard form event, if any.
+    pub fn event_handler(&self, event: crate::lang::FormEvent) -> Option<&str> {
+        let mut names: Vec<&str> = vec![event.handler_name()];
+        names.extend(event.aliases().iter().copied());
+        self.events
+            .iter()
+            .find(|(k, _)| names.iter().any(|n| names_eq(k, n)))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Find a form command by command name or action id.
+    pub fn command(&self, name_or_action: &str) -> Option<&FormCommand> {
+        self.commands.iter().find(|c| {
+            names_eq(&c.name, name_or_action) || names_eq(&c.action, name_or_action)
+        })
+    }
+
+    /// Handler procedure attached to a command (matched by command name or
+    /// action id), if the form module defines one.
+    pub fn command_handler(&self, name_or_action: &str) -> Option<&str> {
+        if let Some(cmd) = self.command(name_or_action) {
+            for key in [cmd.name.to_lowercase(), cmd.action.to_lowercase()] {
+                if let Some(h) = self.command_handlers.get(&key) {
+                    return Some(h.as_str());
+                }
+            }
+        }
+        self.command_handlers
+            .get(&name_or_action.to_lowercase())
+            .map(|s| s.as_str())
+    }
+
+    pub fn element(&self, name: &str) -> Option<&FormElement> {
+        self.elements.iter().find(|e| e.name == name)
+    }
+
+    pub fn attribute(&self, name: &str) -> Option<&FormAttribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+}
+
+/// Attributes displayed for a metadata object (helper shared by forms/tests).
+pub fn visible_attributes(obj: &MetadataObject) -> Vec<&Attribute> {
+    obj.attributes.iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::demo::demo_configuration;
+
+    #[test]
+    fn builds_demo_document_forms() {
+        let cfg = demo_configuration();
+        let list = FormModel::build_list(&cfg, "Заказы").unwrap();
+        assert_eq!(list.kind, FormKind::List);
+        let table = list
+            .elements
+            .iter()
+            .find(|e| e.kind == ElementKind::Table)
+            .unwrap();
+        let cols: Vec<&str> = table.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cols, vec!["Дата", "Номер", "Проведен", "Комментарий"]);
+
+        let item = FormModel::build_item(&cfg, "Заказы").unwrap();
+        assert_eq!(item.kind, FormKind::Item);
+        let товары = item.element("Товары").unwrap();
+        assert_eq!(товары.kind, ElementKind::Table);
+        let col_names: Vec<&str> = товары.children.iter().map(|c| c.name.as_str()).collect();
+        assert!(col_names.contains(&"Номенклатура"));
+        assert!(col_names.contains(&"Сумма"));
+        assert!(item.attribute("Номер").is_some());
+        assert!(item.attribute("Дата").is_some());
+        assert!(item.element("Провести и закрыть").is_some());
+    }
+
+    #[test]
+    fn builds_catalog_forms() {
+        let cfg = demo_configuration();
+        let item = FormModel::build_item(&cfg, "Номенклатура").unwrap();
+        assert!(item.attribute("Код").is_some());
+        assert!(item.attribute("Наименование").unwrap().main);
+        let list = FormModel::build_list(&cfg, "Номенклатура").unwrap();
+        let table = list
+            .elements
+            .iter()
+            .find(|e| e.kind == ElementKind::Table)
+            .unwrap();
+        assert_eq!(table.children.len(), 2);
+    }
+
+    #[test]
+    fn apply_layout_builds_groups_and_commands_for_all_buttons() {
+        use crate::forms::managed::GroupKind;
+        use crate::meta::form_layout::{FormEventBinding, FormLayout, FormLayoutElement};
+        use crate::meta::FormMeta;
+
+        let layout = FormLayout {
+            elements: vec![
+                FormLayoutElement {
+                    tag: 22,
+                    name: "ГруппаКнопок".into(),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 29,
+                    name: "КомандаПечатьДокумента".into(),
+                    parent: Some(0),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 29,
+                    name: "Записать".into(),
+                    parent: Some(0),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 29,
+                    name: "CommandSearch".into(),
+                    parent: Some(0),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 29,
+                    name: "ПровестиИЗакрыть".into(),
+                    geometry: Some((10.0, 20.0, 120.0, 30.0)),
+                    parent: None,
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 22,
+                    name: "Поля".into(),
+                    ..Default::default()
+                },
+                FormLayoutElement {
+                    tag: 22,
+                    name: "Сумма".into(),
+                    parent: Some(5),
+                    ..Default::default()
+                },
+            ],
+            events: vec![FormEventBinding {
+                event: "ПриОткрытии".into(),
+                handler_guid: "52dbb775-1631-4fd5-8c55-c0f5e0b3b3a4".into(),
+                ..Default::default()
+            }],
+            module: "Процедура КомандаПечатьДокумента(Команда)\nКонецПроцедуры\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры".into(),
+            ..Default::default()
+        };
+        let form = FormMeta {
+            name: "ФормаЭлемента".into(),
+            kind: FormKind::Item,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").unwrap();
+        model.apply_layout(&form);
+
+        // Tag 22 becomes a managed group with its children; nested tag 22
+        // stays a group element inside its parent.
+        assert_eq!(model.groups.len(), 2);
+        assert_eq!(model.groups[0].name, "ГруппаКнопок");
+        assert_eq!(model.groups[0].kind, GroupKind::ButtonGroup);
+        let child_names: Vec<&str> = model.groups[0]
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            child_names,
+            vec!["КомандаПечатьДокумента", "Записать", "CommandSearch"]
+        );
+        assert_eq!(model.groups[1].name, "Поля");
+        assert_eq!(model.groups[1].children[0].name, "Сумма");
+        // Root button remains a top-level element.
+        assert!(model.element("ПровестиИЗакрыть").is_some());
+
+        // Every tag-29 button declares a command with a derived title/action.
+        assert_eq!(model.commands.len(), 4);
+        let print = model.command("КомандаПечатьДокумента").unwrap();
+        assert_eq!(print.title, "Печать Документа");
+        assert_eq!(print.action, "печатьдокумента");
+        assert_eq!(
+            model.command_handler("КомандаПечатьДокумента"),
+            Some("КомандаПечатьДокумента")
+        );
+        let write = model.command("Записать").unwrap();
+        assert_eq!(write.title, "Записать");
+        assert_eq!(write.action, "write");
+        let search = model.command("CommandSearch").unwrap();
+        assert_eq!(search.title, "Search");
+        assert_eq!(search.action, "search");
+        let post_close = model.command("ПровестиИЗакрыть").unwrap();
+        assert_eq!(post_close.title, "Провести и закрыть");
+        assert_eq!(post_close.action, "post_close");
+
+        // Layout module is attached even when FormMeta.module is empty.
+        assert!(model.module.contains("Процедура ПриОткрытии"));
+        assert_eq!(
+            model.events.get("ПриОткрытии").map(String::as_str),
+            Some("ПриОткрытии")
+        );
+        assert!(model.module_error.is_none());
+
+        // Auto geometry covers group children and render_layout exposes all
+        // four layout buttons (not just top-level elements).
+        assert_eq!(
+            model.layout_geometry.get("ПровестиИЗакрыть"),
+            Some(&(10.0, 20.0, 120.0, 30.0))
+        );
+        let rendered = model.render_layout(800.0, 600.0);
+        let buttons: Vec<&str> = rendered
+            .iter()
+            .filter(|r| r.kind == ElementKind::Button)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(buttons.len(), 4, "{:?}", buttons);
+        assert!(buttons.contains(&"CommandSearch"));
+        assert!(buttons.contains(&"ПровестиИЗакрыть"));
+    }
+
+    #[test]
+    fn apply_layout_records_module_parse_error() {
+        use crate::meta::FormMeta;
+        let form = FormMeta {
+            name: "Форма".into(),
+            kind: FormKind::Item,
+            module: "Процедура СломанныйМодуль(".into(),
+            layout: None,
+        };
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").unwrap();
+        model.apply_layout(&form);
+        assert!(model.module_error.is_some());
+        assert!(model.module.is_empty());
+    }
+
+    #[test]
+    fn apply_layout_maps_rich_attributes_commands_elements_and_events() {
+        use crate::meta::form_layout::{
+            FormEventBinding, FormLayout, FormLayoutAttribute, FormLayoutCommand,
+            FormLayoutElement, FormLayoutElementKind as K,
+        };
+        use crate::meta::FormMeta;
+
+        let module = r#"
+            &НаКлиенте
+            Процедура ОтправитьПовторно(Команда)
+                ПричинаОтклонения = "Отправлено";
+            КонецПроцедуры
+            &НаСервере
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+            КонецПроцедуры
+            &НаКлиенте
+            Процедура ПользователиПриАктивизацииСтроки(Элемент)
+            КонецПроцедуры
+        "#;
+        let attr = |id: i64, name: &str, hint: &str, main: bool| FormLayoutAttribute {
+            id,
+            name: name.into(),
+            title: Some(format!("{} (синоним)", name)),
+            ty_hint: Some(hint.into()),
+            main,
+            columns: Vec::new(),
+        };
+        let el = |tag: i64, name: &str, parent: Option<usize>, kind: K| FormLayoutElement {
+            tag,
+            name: name.into(),
+            parent,
+            kind,
+            ..Default::default()
+        };
+        let mut field = el(37, "ПричинаОтклонения", Some(0), K::Field);
+        field.title = Some("Причина".into());
+        field.data_path = Some("ПричинаОтклонения".into());
+        let mut checkbox = el(37, "Согласен", Some(0), K::CheckBox);
+        checkbox.data_path = Some("Согласен".into());
+        let mut button = el(31, "ОтправитьПовторно", Some(0), K::Button);
+        button.title = Some("Отправить повторно".into());
+        button.command = Some("ОтправитьПовторно".into());
+        let mut table = el(55, "Подписи", Some(0), K::Table);
+        table.data_path = Some("Подписи".into());
+        let mut column = el(37, "ПодписиВладелец", Some(4), K::Field);
+        column.title = Some("Владелец".into());
+        column.data_path = Some("Подписи.Владелец".into());
+        let mut tooltip = el(12, "ОтправитьПовторноРасширеннаяПодсказка", Some(3), K::ExtendedTooltip);
+        tooltip.title = Some("Подсказка".into());
+
+        let layout = FormLayout {
+            title: Some("Форма электронного документа".into()),
+            attributes: vec![
+                attr(10, "Объект", "#874d34da", true),
+                attr(7, "ПричинаОтклонения", "String", false),
+                attr(9, "Согласен", "Boolean", false),
+                attr(10, "Подписи", "#acf6192e", false),
+            ],
+            commands: vec![FormLayoutCommand {
+                id: 6,
+                name: "ОтправитьПовторно".into(),
+                title: "Отправить повторно".into(),
+                action: Some("ОтправитьПовторно".into()),
+                ..Default::default()
+            }],
+            elements: vec![
+                el(22, "ГруппаШапка", None, K::Group),
+                field,
+                checkbox,
+                button,
+                table,
+                column,
+                tooltip,
+            ],
+            events: vec![
+                FormEventBinding {
+                    event: "ПриСозданииНаСервере".into(),
+                    handler_guid: "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b".into(),
+                    handler_name: Some("ПриСозданииНаСервере".into()),
+                },
+                FormEventBinding {
+                    event: "ПользователиПриАктивизацииСтроки".into(),
+                    handler_guid: "60edb81d-887b-478e-94ee-7fef2b13393d".into(),
+                    handler_name: Some("ПользователиПриАктивизацииСтроки".into()),
+                },
+            ],
+            module: module.into(),
+            ..Default::default()
+        };
+        let form = FormMeta {
+            name: "ФормаЭлемента".into(),
+            kind: FormKind::Item,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").unwrap();
+        model.apply_layout(&form);
+
+        assert_eq!(model.title, "Форма электронного документа");
+        assert!(model.attributes.len() >= 4);
+        for name in ["Объект", "ПричинаОтклонения", "Согласен", "Подписи"] {
+            assert!(model.attribute(name).is_some(), "attribute {} kept", name);
+        }
+        assert!(model.attribute("Объект").unwrap().ty.is_none());
+        assert_eq!(model.attribute("Объект").unwrap().name, "Объект");
+        assert!(model.attribute("Объект").unwrap().main);
+        assert_eq!(model.attribute("ПричинаОтклонения").unwrap().ty, Some(TypeDef::String { length: 0 }));
+        assert_eq!(model.attribute("Согласен").unwrap().ty, Some(TypeDef::Boolean));
+        assert!(!model.attribute("Подписи").unwrap().main);
+
+        assert_eq!(model.groups.len(), 1);
+        let group = &model.groups[0];
+        assert_eq!(group.name, "ГруппаШапка");
+        assert_eq!(group.title, "ГруппаШапка");
+        assert_eq!(group.children.len(), 4);
+        let field = group.children.iter().find(|e| e.name == "ПричинаОтклонения").unwrap();
+        assert_eq!(field.kind, ElementKind::Field);
+        assert_eq!(field.title, "Причина");
+        assert_eq!(field.data_path, "ПричинаОтклонения");
+        let checkbox = group.children.iter().find(|e| e.name == "Согласен").unwrap();
+        assert_eq!(checkbox.kind, ElementKind::CheckBox);
+        let table = group.children.iter().find(|e| e.name == "Подписи").unwrap();
+        assert_eq!(table.kind, ElementKind::Table);
+        assert_eq!(table.children.len(), 1);
+        assert_eq!(table.children[0].title, "Владелец");
+        assert_eq!(table.children[0].data_path, "Подписи.Владелец");
+        let tooltip = group.children.iter().find(|e| e.name == "ОтправитьПовторноРасширеннаяПодсказка");
+        assert!(tooltip.is_none(), "tooltip is a child of the button, not the group");
+        let button = group.children.iter().find(|e| e.name == "ОтправитьПовторно").unwrap();
+        assert_eq!(button.kind, ElementKind::Button);
+        assert!(button.children.iter().any(|c| c.name == "ОтправитьПовторноРасширеннаяПодсказка" && !c.visible));
+
+        let cmd = model.command("ОтправитьПовторно").expect("layout command");
+        assert_eq!(cmd.title, "Отправить повторно");
+        assert_eq!(cmd.action, "отправитьповторно");
+        assert_eq!(
+            model.command_handler("ОтправитьПовторно"),
+            Some("ОтправитьПовторно")
+        );
+        assert_eq!(
+            model.events.get("ПриСозданииНаСервере").map(String::as_str),
+            Some("ПриСозданииНаСервере")
+        );
+        assert_eq!(
+            model.events.get("ПользователиПриАктивизацииСтроки").map(String::as_str),
+            Some("ПользователиПриАктивизацииСтроки")
+        );
+        assert!(model.module_error.is_none());
+        // Invisible helper controls are not returned as visible elements.
+        assert!(!model.visible_elements().iter().any(|e| e.name.ends_with("РасширеннаяПодсказка")));
+    }
+
+    #[test]
+    fn apply_layout_builds_pages_group_from_page_children() {
+        use crate::meta::form_layout::{FormLayout, FormLayoutElement, FormLayoutElementKind as K};
+        use crate::meta::FormMeta;
+        let el = |tag: i64, name: &str, parent: Option<usize>, kind: K| FormLayoutElement {
+            tag,
+            name: name.into(),
+            parent,
+            kind,
+            title: Some(name.into()),
+            ..Default::default()
+        };
+        let layout = FormLayout {
+            elements: vec![
+                el(22, "Страницы", None, K::Pages),
+                el(22, "Страница1", Some(0), K::Page),
+                el(37, "Поле1", Some(1), K::Field),
+                el(22, "Страница2", Some(0), K::Page),
+                el(37, "Поле2", Some(3), K::Field),
+            ],
+            ..Default::default()
+        };
+        let form = FormMeta {
+            name: "Форма".into(),
+            kind: FormKind::Item,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").unwrap();
+        model.apply_layout(&form);
+        assert_eq!(model.groups.len(), 1);
+        let group = &model.groups[0];
+        assert_eq!(group.kind, GroupKind::Pages);
+        assert_eq!(group.pages.len(), 2);
+        assert_eq!(group.pages[0].name, "Страница1");
+        assert_eq!(group.pages[0].children[0].name, "Поле1");
+        assert_eq!(group.pages[1].children[0].name, "Поле2");
+        assert!(model.visible_elements().iter().any(|e| e.name == "Поле1"));
+        assert!(!model.visible_elements().iter().any(|e| e.name == "Поле2"));
+        model.groups[0].show_page("Страница2");
+        assert!(model.visible_elements().iter().any(|e| e.name == "Поле2"));
+    }
+}

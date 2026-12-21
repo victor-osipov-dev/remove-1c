@@ -1,0 +1,1831 @@
+//! Data-only snapshot persistence for the enterprise runtime.
+//!
+//! A snapshot stores the DATA part of a [`Db`] (catalogs, documents, registers,
+//! constants, enumerations, event log, counters, ...) and never the
+//! configuration (`db.config`), so it is independent of 1C's `1CD`/`.dt`
+//! formats.
+//!
+//! The format is line-oriented UTF-8 text:
+//!
+//! ```text
+//! remove1c-data-snapshot 1
+//! <record-tag>\t<escaped-field>\t...
+//! ...
+//! end\t<record-count>
+//! ```
+//!
+//! Every field is backslash-escaped (`\\`, `\"`, `\n`, `\r`, `\t`,
+//! `\u{HEX}` for other control characters), so strings may contain any
+//! Unicode, newlines, quotes, tabs, carriage returns and backslashes. Values
+//! use a small self-delimiting tagged encoding: `U` (Undefined), `N` (Null),
+//! `B0`/`B1` (Bool), `F<16 hex digits>` (f64 IEEE-754 bits, lossless),
+//! `S"..."` (String), `D"..."` (Date), `R"obj""key"` (Ref), `A[...]` (Array),
+//! `T{"k":v,...}` (Structure, sorted keys) and `M[k:v,...]` (Map, insertion
+//! order). Records are emitted in deterministic `BTreeMap` order.
+
+use super::db::{
+    CatalogItem, Db, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow,
+};
+use super::eventlog::{EventLevel, EventLog, EventLogEntry};
+use super::value::{Ref, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// First line of every data snapshot file.
+pub const DATA_SNAPSHOT_HEADER: &str = "remove1c-data-snapshot 1";
+
+const MAX_VALUE_DEPTH: usize = 512;
+
+// ---------------------------------------------------------------------------
+// String escaping
+// ---------------------------------------------------------------------------
+
+fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_str(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return Err("unterminated escape sequence".into());
+        };
+        match esc {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                if chars.next() != Some('{') {
+                    return Err("invalid unicode escape: expected '{'".into());
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(h) if h.is_ascii_hexdigit() => hex.push(h),
+                        Some(h) => {
+                            return Err(format!("invalid unicode escape character '{}'", h))
+                        }
+                        None => return Err("unterminated unicode escape".into()),
+                    }
+                }
+                if hex.is_empty() || hex.len() > 6 {
+                    return Err("invalid unicode escape length".into());
+                }
+                let code = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("invalid unicode escape '{}'", hex))?;
+                let decoded = char::from_u32(code)
+                    .ok_or_else(|| format!("invalid unicode code point U+{}", hex))?;
+                out.push(decoded);
+            }
+            other => return Err(format!("unknown escape sequence '\\{}'", other)),
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Value encoding
+// ---------------------------------------------------------------------------
+
+fn runtime_variant_name(v: &Value) -> &'static str {
+    match v {
+        Value::Query(_) => "Query",
+        Value::QueryResult(_) => "QueryResult",
+        Value::QuerySelection(_) => "QuerySelection",
+        Value::CatalogsRoot => "CatalogsRoot",
+        Value::DocumentsRoot => "DocumentsRoot",
+        Value::CatalogManager(_) => "CatalogManager",
+        Value::DocumentManager(_) => "DocumentManager",
+        Value::CatalogObject(_) => "CatalogObject",
+        Value::DocumentObject(_) => "DocumentObject",
+        Value::TabularSection(_) => "TabularSection",
+        Value::TabularRow(_) => "TabularRow",
+        Value::ValueTable(_) => "ValueTable",
+        Value::ValueTableColumns(_) => "ValueTableColumns",
+        Value::ValueTableRow(_) => "ValueTableRow",
+        _ => "unknown",
+    }
+}
+
+fn encode_value(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Undefined => Ok("U".to_string()),
+        Value::Null => Ok("N".to_string()),
+        Value::Bool(true) => Ok("B1".to_string()),
+        Value::Bool(false) => Ok("B0".to_string()),
+        Value::Number(n) => Ok(format!("F{:016x}", n.to_bits())),
+        Value::String(s) => Ok(format!("S\"{}\"", escape_str(s))),
+        Value::Date(s) => Ok(format!("D\"{}\"", escape_str(s))),
+        Value::Ref(r) => Ok(format!(
+            "R\"{}\"\"{}\"",
+            escape_str(&r.object),
+            escape_str(&r.key)
+        )),
+        Value::Array(items) => {
+            let mut out = String::from("A[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&encode_value(item)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+        Value::Structure(map) => {
+            let mut out = String::from("T{");
+            for (i, (key, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&escape_str(key));
+                out.push_str("\":");
+                out.push_str(&encode_value(val)?);
+            }
+            out.push('}');
+            Ok(out)
+        }
+        Value::Map(pairs) => {
+            let mut out = String::from("M[");
+            for (i, (key, val)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&encode_value(key)?);
+                out.push(':');
+                out.push_str(&encode_value(val)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+        other => Err(format!(
+            "cannot snapshot runtime-only Value variant {} (only data values can be persisted)",
+            runtime_variant_name(other)
+        )),
+    }
+}
+
+struct ValueParser<'a> {
+    s: &'a str,
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> ValueParser<'a> {
+    fn new(s: &'a str, line: usize) -> Self {
+        Self { s, pos: 0, line }
+    }
+
+    fn err(&self, msg: &str) -> String {
+        format!("line {}: bad value: {}", self.line, msg)
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.s[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), String> {
+        match self.bump() {
+            Some(c) if c == expected => Ok(()),
+            Some(c) => Err(self.err(&format!("expected '{}', got '{}'", expected, c))),
+            None => Err(self.err(&format!("expected '{}', got end of value", expected))),
+        }
+    }
+
+    fn parse_quoted(&mut self) -> Result<String, String> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            let Some(ch) = self.bump() else {
+                return Err(self.err("unterminated string"));
+            };
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let Some(esc) = self.bump() else {
+                        return Err(self.err("unterminated escape"));
+                    };
+                    match esc {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            if self.bump() != Some('{') {
+                                return Err(self.err("invalid unicode escape"));
+                            }
+                            let mut hex = String::new();
+                            loop {
+                                match self.bump() {
+                                    Some('}') => break,
+                                    Some(h) if h.is_ascii_hexdigit() => hex.push(h),
+                                    Some(h) => {
+                                        return Err(self.err(&format!(
+                                            "invalid unicode escape character '{}'",
+                                            h
+                                        )))
+                                    }
+                                    None => return Err(self.err("unterminated unicode escape")),
+                                }
+                            }
+                            if hex.is_empty() || hex.len() > 6 {
+                                return Err(self.err("invalid unicode escape length"));
+                            }
+                            let code = u32::from_str_radix(&hex, 16)
+                                .map_err(|_| self.err("invalid unicode escape"))?;
+                            let decoded = char::from_u32(code)
+                                .ok_or_else(|| self.err("invalid unicode code point"))?;
+                            out.push(decoded);
+                        }
+                        other => {
+                            return Err(self.err(&format!("unknown escape '\\{}'", other)))
+                        }
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.err("value nesting too deep"));
+        }
+        let tag = self
+            .bump()
+            .ok_or_else(|| self.err("empty value encoding"))?;
+        match tag {
+            'U' => Ok(Value::Undefined),
+            'N' => Ok(Value::Null),
+            'B' => match self.bump() {
+                Some('1') => Ok(Value::Bool(true)),
+                Some('0') => Ok(Value::Bool(false)),
+                _ => Err(self.err("bad boolean encoding")),
+            },
+            'F' => {
+                let mut hex = String::with_capacity(16);
+                for _ in 0..16 {
+                    match self.bump() {
+                        Some(c) if c.is_ascii_hexdigit() => hex.push(c),
+                        _ => return Err(self.err("bad number encoding")),
+                    }
+                }
+                let bits = u64::from_str_radix(&hex, 16)
+                    .map_err(|_| self.err("bad number encoding"))?;
+                Ok(Value::Number(f64::from_bits(bits)))
+            }
+            'S' => Ok(Value::String(self.parse_quoted()?)),
+            'D' => Ok(Value::Date(self.parse_quoted()?)),
+            'R' => {
+                let object = self.parse_quoted()?;
+                let key = self.parse_quoted()?;
+                Ok(Value::Ref(Ref { object, key }))
+            }
+            'A' => {
+                self.expect('[')?;
+                let mut items = Vec::new();
+                if self.peek() == Some(']') {
+                    self.bump();
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(self.parse_value(depth + 1)?);
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some(']') => break,
+                        Some(c) => {
+                            return Err(self.err(&format!(
+                                "expected ',' or ']' in array, got '{}'",
+                                c
+                            )))
+                        }
+                        None => return Err(self.err("unterminated array")),
+                    }
+                }
+                Ok(Value::Array(items))
+            }
+            'T' => {
+                self.expect('{')?;
+                let mut map = BTreeMap::new();
+                if self.peek() == Some('}') {
+                    self.bump();
+                    return Ok(Value::Structure(map));
+                }
+                loop {
+                    let key = self.parse_quoted()?;
+                    self.expect(':')?;
+                    let val = self.parse_value(depth + 1)?;
+                    if map.insert(key.clone(), val).is_some() {
+                        return Err(self.err(&format!(
+                            "duplicate structure key '{}'",
+                            escape_str(&key)
+                        )));
+                    }
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some('}') => break,
+                        Some(c) => {
+                            return Err(self.err(&format!(
+                                "expected ',' or '}}' in structure, got '{}'",
+                                c
+                            )))
+                        }
+                        None => return Err(self.err("unterminated structure")),
+                    }
+                }
+                Ok(Value::Structure(map))
+            }
+            'M' => {
+                self.expect('[')?;
+                let mut pairs = Vec::new();
+                if self.peek() == Some(']') {
+                    self.bump();
+                    return Ok(Value::Map(pairs));
+                }
+                loop {
+                    let key = self.parse_value(depth + 1)?;
+                    self.expect(':')?;
+                    let val = self.parse_value(depth + 1)?;
+                    pairs.push((key, val));
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some(']') => break,
+                        Some(c) => {
+                            return Err(self.err(&format!(
+                                "expected ',' or ']' in map, got '{}'",
+                                c
+                            )))
+                        }
+                        None => return Err(self.err("unterminated map")),
+                    }
+                }
+                Ok(Value::Map(pairs))
+            }
+            other => Err(self.err(&format!("unknown value tag '{}'", other))),
+        }
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos == self.s.len() {
+            Ok(())
+        } else {
+            Err(self.err(&format!(
+                "trailing characters after value: '{}'",
+                escape_str(self.rest())
+            )))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot writer
+// ---------------------------------------------------------------------------
+
+fn bool_field(b: bool) -> String {
+    if b {
+        "1".to_string()
+    } else {
+        "0".to_string()
+    }
+}
+
+struct Writer {
+    out: String,
+    records: usize,
+}
+
+impl Writer {
+    fn new() -> Self {
+        Self {
+            out: format!("{DATA_SNAPSHOT_HEADER}\n"),
+            records: 0,
+        }
+    }
+
+    fn rec(&mut self, tag: &str, fields: &[String]) {
+        self.out.push_str(tag);
+        for field in fields {
+            self.out.push('\t');
+            self.out.push_str(&escape_str(field));
+        }
+        self.out.push('\n');
+        self.records += 1;
+    }
+
+    fn finish(mut self) -> String {
+        let count = self.records.to_string();
+        self.rec("end", &[count]);
+        self.out
+    }
+}
+
+fn push_value_map(out: &mut Vec<String>, map: &BTreeMap<String, Value>) -> Result<(), String> {
+    out.push(map.len().to_string());
+    for (key, value) in map {
+        out.push(key.clone());
+        out.push(encode_value(value)?);
+    }
+    Ok(())
+}
+
+fn push_tabular(
+    out: &mut Vec<String>,
+    tabular: &BTreeMap<String, Vec<TabularRow>>,
+) -> Result<(), String> {
+    out.push(tabular.len().to_string());
+    for (section, rows) in tabular {
+        out.push(section.clone());
+        out.push(rows.len().to_string());
+        for row in rows {
+            push_value_map(out, row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Serialize the data part of `db` (never its configuration) to snapshot text.
+/// Deterministic output; errors on runtime-only `Value` variants.
+pub fn snapshot_data(db: &Db) -> Result<String, String> {
+    let mut w = Writer::new();
+
+    w.rec("session_user", &[db.session_user().to_string()]);
+    w.rec("session_date", &[db.session_date().to_string()]);
+
+    for (name, next) in &db.next_catalog_code {
+        w.rec("catalog_counter", &[name.clone(), next.to_string()]);
+    }
+    for (name, next) in &db.next_document_number {
+        w.rec("document_counter", &[name.clone(), next.to_string()]);
+    }
+    for (doc_type, source) in &db.document_modules {
+        w.rec("document_module", &[doc_type.clone(), source.clone()]);
+    }
+
+    for (name, items) in &db.catalogs {
+        w.rec("catalog", &[name.clone()]);
+        for item in items {
+            let mut fields = vec![
+                name.clone(),
+                item.code.clone(),
+                item.description.clone(),
+                bool_field(item.marked),
+            ];
+            push_value_map(&mut fields, &item.attrs)?;
+            push_tabular(&mut fields, &item.tabular)?;
+            w.rec("catalog_item", &fields);
+        }
+    }
+
+    for (doc_type, docs) in &db.documents {
+        w.rec("document_type", &[doc_type.clone()]);
+        for doc in docs {
+            let mut fields = vec![
+                doc_type.clone(),
+                doc.number.clone(),
+                doc.date.clone(),
+                bool_field(doc.posted),
+                bool_field(doc.written),
+                bool_field(doc.marked),
+            ];
+            push_value_map(&mut fields, &doc.attrs)?;
+            push_tabular(&mut fields, &doc.tabular)?;
+            w.rec("document", &fields);
+        }
+    }
+
+    for (name, movements) in &db.registers {
+        w.rec("register", &[name.clone()]);
+        for movement in movements {
+            let mut fields = vec![
+                name.clone(),
+                movement.registrar.object.clone(),
+                movement.registrar.key.clone(),
+            ];
+            push_value_map(&mut fields, &movement.dims)?;
+            fields.push(movement.resources.len().to_string());
+            for (key, value) in &movement.resources {
+                fields.push(key.clone());
+                fields.push(format!("{:016x}", value.to_bits()));
+            }
+            w.rec("movement", &fields);
+        }
+    }
+
+    for (name, records) in &db.information_registers {
+        w.rec("information_register", &[name.clone()]);
+        for record in records {
+            let mut fields = vec![
+                name.clone(),
+                match &record.period {
+                    Some(_) => "1".to_string(),
+                    None => "0".to_string(),
+                },
+                record.period.clone().unwrap_or_default(),
+            ];
+            push_value_map(&mut fields, &record.dims)?;
+            push_value_map(&mut fields, &record.resources)?;
+            w.rec("information_record", &fields);
+        }
+    }
+
+    for (name, value) in &db.constants {
+        w.rec("constant", &[name.clone(), encode_value(value)?]);
+    }
+
+    for (name, values) in &db.enumerations {
+        w.rec("enumeration", &[name.clone()]);
+        for value in values {
+            w.rec("enumeration_entry", &[name.clone(), encode_value(value)?]);
+        }
+    }
+
+    for rule in &db.posting_rules {
+        let mut fields = vec![
+            rule.document.clone(),
+            rule.tabular_section.clone(),
+            rule.register.clone(),
+            rule.dim_map.len().to_string(),
+        ];
+        for (from, to) in &rule.dim_map {
+            fields.push(from.clone());
+            fields.push(to.clone());
+        }
+        fields.push(rule.resource_map.len().to_string());
+        for (from, to) in &rule.resource_map {
+            fields.push(from.clone());
+            fields.push(to.clone());
+        }
+        w.rec("posting_rule", &fields);
+    }
+
+    for (name, rows) in &db.object_rows {
+        w.rec("object_rows_type", &[name.clone()]);
+        for row in rows {
+            let mut fields = vec![name.clone()];
+            push_value_map(&mut fields, row)?;
+            w.rec("object_row", &fields);
+        }
+    }
+
+    w.rec("event_capacity", &[db.event_log.capacity().to_string()]);
+    for entry in db.event_log.entries() {
+        w.rec(
+            "event",
+            &[
+                entry.date.clone(),
+                entry.level.as_str().to_string(),
+                entry.event.clone(),
+                entry.user.clone(),
+                entry.metadata.clone(),
+                entry.data.clone(),
+                entry.comment.clone(),
+                entry.session.to_string(),
+            ],
+        );
+    }
+
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot parser
+// ---------------------------------------------------------------------------
+
+struct Fields {
+    values: Vec<String>,
+    pos: usize,
+    line: usize,
+}
+
+impl Fields {
+    fn next(&mut self, what: &str) -> Result<String, String> {
+        match self.values.get(self.pos) {
+            Some(v) => {
+                self.pos += 1;
+                Ok(v.clone())
+            }
+            None => Err(format!(
+                "line {}: missing field: {}",
+                self.line, what
+            )),
+        }
+    }
+
+    fn next_usize(&mut self, what: &str) -> Result<usize, String> {
+        let raw = self.next(what)?;
+        raw.parse::<usize>()
+            .map_err(|_| format!("line {}: bad {} '{}': expected unsigned integer", self.line, what, escape_str(&raw)))
+    }
+
+    fn next_u64(&mut self, what: &str) -> Result<u64, String> {
+        let raw = self.next(what)?;
+        raw.parse::<u64>()
+            .map_err(|_| format!("line {}: bad {} '{}': expected unsigned integer", self.line, what, escape_str(&raw)))
+    }
+
+    fn next_bool(&mut self, what: &str) -> Result<bool, String> {
+        let raw = self.next(what)?;
+        match raw.as_str() {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            other => Err(format!(
+                "line {}: bad {} '{}': expected 0 or 1",
+                self.line,
+                what,
+                escape_str(other)
+            )),
+        }
+    }
+
+    fn next_value(&mut self, what: &str) -> Result<Value, String> {
+        let raw = self.next(what)?;
+        let mut parser = ValueParser::new(&raw, self.line);
+        let value = parser.parse_value(0)?;
+        parser.finish()?;
+        Ok(value)
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos == self.values.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "line {}: unexpected trailing field '{}'",
+                self.line,
+                escape_str(&self.values[self.pos])
+            ))
+        }
+    }
+}
+
+fn read_value_map(f: &mut Fields, what: &str) -> Result<BTreeMap<String, Value>, String> {
+    let count = f.next_usize(what)?;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        let key = f.next(what)?;
+        let value = f.next_value(what)?;
+        if map.insert(key.clone(), value).is_some() {
+            return Err(format!(
+                "line {}: duplicate key '{}' in {}",
+                f.line,
+                escape_str(&key),
+                what
+            ));
+        }
+    }
+    Ok(map)
+}
+
+fn read_tabular(
+    f: &mut Fields,
+) -> Result<BTreeMap<String, Vec<TabularRow>>, String> {
+    let section_count = f.next_usize("tabular section count")?;
+    let mut tabular = BTreeMap::new();
+    for _ in 0..section_count {
+        let section = f.next("tabular section name")?;
+        let row_count = f.next_usize("tabular row count")?;
+        let mut rows = Vec::with_capacity(row_count.min(1024));
+        for _ in 0..row_count {
+            rows.push(read_value_map(f, "tabular row")?);
+        }
+        if tabular.insert(section.clone(), rows).is_some() {
+            return Err(format!(
+                "line {}: duplicate tabular section '{}'",
+                f.line,
+                escape_str(&section)
+            ));
+        }
+    }
+    Ok(tabular)
+}
+
+fn parse_bits(s: &str, line: usize, what: &str) -> Result<f64, String> {
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "line {}: bad {} '{}': expected 16 hex digits",
+            line,
+            what,
+            escape_str(s)
+        ));
+    }
+    let bits = u64::from_str_radix(s, 16)
+        .map_err(|_| format!("line {}: bad {} encoding", line, what))?;
+    Ok(f64::from_bits(bits))
+}
+
+fn parse_level(s: &str, line: usize) -> Result<EventLevel, String> {
+    match s {
+        "Information" => Ok(EventLevel::Information),
+        "Warning" => Ok(EventLevel::Warning),
+        "Error" => Ok(EventLevel::Error),
+        other => Err(format!(
+            "line {}: unknown event level '{}'",
+            line,
+            escape_str(other)
+        )),
+    }
+}
+
+struct Parsed {
+    catalogs: BTreeMap<String, Vec<CatalogItem>>,
+    documents: BTreeMap<String, Vec<DocumentObject>>,
+    registers: BTreeMap<String, Vec<Movement>>,
+    information_registers: BTreeMap<String, Vec<InformationRecord>>,
+    constants: BTreeMap<String, Value>,
+    enumerations: BTreeMap<String, Vec<Value>>,
+    posting_rules: Vec<PostingRule>,
+    object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    document_modules: BTreeMap<String, String>,
+    next_catalog_code: BTreeMap<String, u64>,
+    next_document_number: BTreeMap<String, u64>,
+    session_user: String,
+    session_date: String,
+    event_capacity: usize,
+    event_entries: Vec<EventLogEntry>,
+}
+
+impl Parsed {
+    fn new() -> Self {
+        Self {
+            catalogs: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            registers: BTreeMap::new(),
+            information_registers: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            enumerations: BTreeMap::new(),
+            posting_rules: Vec::new(),
+            object_rows: BTreeMap::new(),
+            document_modules: BTreeMap::new(),
+            next_catalog_code: BTreeMap::new(),
+            next_document_number: BTreeMap::new(),
+            session_user: String::new(),
+            session_date: String::new(),
+            event_capacity: 1000,
+            event_entries: Vec::new(),
+        }
+    }
+}
+
+fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), String> {
+    match tag {
+        "session_user" => {
+            parsed.session_user = f.next("session user")?;
+        }
+        "session_date" => {
+            parsed.session_date = f.next("session date")?;
+        }
+        "catalog_counter" => {
+            let name = f.next("catalog name")?;
+            let next = f.next_u64("catalog counter")?;
+            if parsed.next_catalog_code.insert(name.clone(), next).is_some() {
+                return Err(format!(
+                    "line {}: duplicate catalog counter '{}'",
+                    f.line,
+                    escape_str(&name)
+                ));
+            }
+        }
+        "document_counter" => {
+            let name = f.next("document type")?;
+            let next = f.next_u64("document counter")?;
+            if parsed.next_document_number.insert(name.clone(), next).is_some() {
+                return Err(format!(
+                    "line {}: duplicate document counter '{}'",
+                    f.line,
+                    escape_str(&name)
+                ));
+            }
+        }
+        "document_module" => {
+            let name = f.next("document type")?;
+            let source = f.next("module source")?;
+            parsed.document_modules.insert(name, source);
+        }
+        "catalog" => {
+            let name = f.next("catalog name")?;
+            parsed.catalogs.entry(name).or_default();
+        }
+        "catalog_item" => {
+            let catalog = f.next("catalog name")?;
+            let code = f.next("catalog code")?;
+            let description = f.next("catalog description")?;
+            let marked = f.next_bool("catalog marked flag")?;
+            let attrs = read_value_map(f, "catalog attributes")?;
+            let tabular = read_tabular(f)?;
+            parsed
+                .catalogs
+                .entry(catalog)
+                .or_default()
+                .push(CatalogItem {
+                    code,
+                    description,
+                    attrs,
+                    marked,
+                    tabular,
+                });
+        }
+        "document_type" => {
+            let name = f.next("document type")?;
+            parsed.documents.entry(name).or_default();
+        }
+        "document" => {
+            let doc_type = f.next("document type")?;
+            let number = f.next("document number")?;
+            let date = f.next("document date")?;
+            let posted = f.next_bool("document posted flag")?;
+            let written = f.next_bool("document written flag")?;
+            let marked = f.next_bool("document marked flag")?;
+            let attrs = read_value_map(f, "document attributes")?;
+            let tabular = read_tabular(f)?;
+            parsed
+                .documents
+                .entry(doc_type)
+                .or_default()
+                .push(DocumentObject {
+                    number,
+                    date,
+                    posted,
+                    written,
+                    marked,
+                    attrs,
+                    tabular,
+                });
+        }
+        "register" => {
+            let name = f.next("register name")?;
+            parsed.registers.entry(name).or_default();
+        }
+        "movement" => {
+            let register = f.next("register name")?;
+            let registrar_object = f.next("registrar object")?;
+            let registrar_key = f.next("registrar key")?;
+            let dims = read_value_map(f, "movement dimensions")?;
+            let res_count = f.next_usize("movement resource count")?;
+            let mut resources = BTreeMap::new();
+            for _ in 0..res_count {
+                let key = f.next("movement resource name")?;
+                let raw = f.next("movement resource value")?;
+                let value = parse_bits(&raw, f.line, "movement resource")?;
+                if resources.insert(key.clone(), value).is_some() {
+                    return Err(format!(
+                        "line {}: duplicate movement resource '{}'",
+                        f.line,
+                        escape_str(&key)
+                    ));
+                }
+            }
+            parsed
+                .registers
+                .entry(register)
+                .or_default()
+                .push(Movement {
+                    registrar: Ref {
+                        object: registrar_object,
+                        key: registrar_key,
+                    },
+                    dims,
+                    resources,
+                });
+        }
+        "information_register" => {
+            let name = f.next("information register name")?;
+            parsed.information_registers.entry(name).or_default();
+        }
+        "information_record" => {
+            let register = f.next("information register name")?;
+            let has_period = f.next_bool("information record period flag")?;
+            let period_text = f.next("information record period")?;
+            let period = if has_period { Some(period_text) } else { None };
+            let dims = read_value_map(f, "information record dimensions")?;
+            let resources = read_value_map(f, "information record resources")?;
+            parsed
+                .information_registers
+                .entry(register)
+                .or_default()
+                .push(InformationRecord {
+                    period,
+                    dims,
+                    resources,
+                });
+        }
+        "constant" => {
+            let name = f.next("constant name")?;
+            let value = f.next_value("constant value")?;
+            if parsed.constants.insert(name.clone(), value).is_some() {
+                return Err(format!(
+                    "line {}: duplicate constant '{}'",
+                    f.line,
+                    escape_str(&name)
+                ));
+            }
+        }
+        "enumeration" => {
+            let name = f.next("enumeration name")?;
+            parsed.enumerations.entry(name).or_default();
+        }
+        "enumeration_entry" => {
+            let name = f.next("enumeration name")?;
+            let value = f.next_value("enumeration value")?;
+            parsed
+                .enumerations
+                .entry(name)
+                .or_default()
+                .push(value);
+        }
+        "posting_rule" => {
+            let document = f.next("posting rule document")?;
+            let tabular_section = f.next("posting rule tabular section")?;
+            let register = f.next("posting rule register")?;
+            let dim_count = f.next_usize("posting rule dimension map size")?;
+            let mut dim_map = Vec::new();
+            for _ in 0..dim_count {
+                let from = f.next("posting rule dimension source")?;
+                let to = f.next("posting rule dimension target")?;
+                dim_map.push((from, to));
+            }
+            let resource_count = f.next_usize("posting rule resource map size")?;
+            let mut resource_map = Vec::new();
+            for _ in 0..resource_count {
+                let from = f.next("posting rule resource source")?;
+                let to = f.next("posting rule resource target")?;
+                resource_map.push((from, to));
+            }
+            parsed.posting_rules.push(PostingRule {
+                document,
+                tabular_section,
+                register,
+                dim_map,
+                resource_map,
+            });
+        }
+        "object_rows_type" => {
+            let name = f.next("object rows type")?;
+            parsed.object_rows.entry(name).or_default();
+        }
+        "object_row" => {
+            let name = f.next("object rows type")?;
+            let row = read_value_map(f, "object row")?;
+            parsed.object_rows.entry(name).or_default().push(row);
+        }
+        "event_capacity" => {
+            let cap = f.next_usize("event log capacity")?;
+            if cap == 0 {
+                return Err(format!("line {}: event log capacity must be at least 1", f.line));
+            }
+            parsed.event_capacity = cap;
+        }
+        "event" => {
+            let date = f.next("event date")?;
+            let level_raw = f.next("event level")?;
+            let level = parse_level(&level_raw, f.line)?;
+            let event = f.next("event name")?;
+            let user = f.next("event user")?;
+            let metadata = f.next("event metadata")?;
+            let data = f.next("event data")?;
+            let comment = f.next("event comment")?;
+            let session = f.next_u64("event session")?;
+            parsed.event_entries.push(EventLogEntry {
+                date,
+                level,
+                event,
+                user,
+                metadata,
+                data,
+                comment,
+                session,
+            });
+        }
+        other => {
+            return Err(format!(
+                "line {}: unknown snapshot record '{}'",
+                f.line,
+                escape_str(other)
+            ))
+        }
+    }
+    f.finish()
+}
+
+fn parse_snapshot(text: &str) -> Result<Parsed, String> {
+    let mut lines = text.split('\n');
+    let header = match lines.next() {
+        Some(line) => line.strip_suffix('\r').unwrap_or(line),
+        None => return Err("empty snapshot: missing header".into()),
+    };
+    if header != DATA_SNAPSHOT_HEADER {
+        return Err(format!(
+            "unsupported snapshot header '{}': expected '{}'",
+            escape_str(header),
+            DATA_SNAPSHOT_HEADER
+        ));
+    }
+
+    let mut parsed = Parsed::new();
+    let mut record_count = 0usize;
+    let mut saw_end = false;
+
+    for (idx, raw_line) in lines.enumerate() {
+        let line_no = idx + 2;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if saw_end {
+            return Err(format!(
+                "line {}: unexpected data after end record",
+                line_no
+            ));
+        }
+        let mut parts = line.split('\t');
+        let tag = parts.next().unwrap_or("");
+        let mut fields = Vec::new();
+        for part in parts {
+            fields.push(
+                unescape_str(part)
+                    .map_err(|e| format!("line {}: bad field escape: {}", line_no, e))?,
+            );
+        }
+        let mut reader = Fields {
+            values: fields,
+            pos: 0,
+            line: line_no,
+        };
+        if tag == "end" {
+            let expected = reader.next_usize("end record count")?;
+            reader.finish()?;
+            if expected != record_count {
+                return Err(format!(
+                    "line {}: end record count {} does not match {} parsed records",
+                    line_no, expected, record_count
+                ));
+            }
+            saw_end = true;
+            continue;
+        }
+        parse_record(&mut parsed, tag, &mut reader)?;
+        record_count += 1;
+    }
+
+    if !saw_end {
+        return Err("truncated snapshot: missing end record".into());
+    }
+    if parsed.event_entries.len() > parsed.event_capacity {
+        return Err(format!(
+            "event log has {} entries, exceeding capacity {}",
+            parsed.event_entries.len(),
+            parsed.event_capacity
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Parse `text` and replace the data collections of `db` (keeping `db.config`
+/// untouched). Atomic: any parse/validation error leaves `db` unchanged.
+pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
+    let parsed = parse_snapshot(text)?;
+    let Parsed {
+        catalogs,
+        documents,
+        registers,
+        information_registers,
+        constants,
+        enumerations,
+        posting_rules,
+        object_rows,
+        document_modules,
+        next_catalog_code,
+        next_document_number,
+        session_user,
+        session_date,
+        event_capacity,
+        event_entries,
+    } = parsed;
+
+    let mut event_log = EventLog::new(event_capacity);
+    for entry in event_entries {
+        event_log.record(entry);
+    }
+
+    // All fallible work is complete: commit into the database.
+    db.catalogs = catalogs;
+    db.documents = documents;
+    db.registers = registers;
+    db.information_registers = information_registers;
+    db.constants = constants;
+    db.enumerations = enumerations;
+    db.posting_rules = posting_rules;
+    db.object_rows = object_rows;
+    db.document_modules = document_modules;
+    db.next_catalog_code = next_catalog_code;
+    db.next_document_number = next_document_number;
+    db.event_log = event_log;
+    db.set_session_context(session_user, session_date);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// File helpers
+// ---------------------------------------------------------------------------
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Save a data snapshot atomically: serialize first, write a temporary file in
+/// the same directory, then rename it over `path`. Parent directories are
+/// created as needed.
+pub fn save_snapshot(db: &Db, path: &Path) -> Result<(), String> {
+    let text = snapshot_data(db)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating snapshot directory {}: {}", parent.display(), e))?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("invalid snapshot path {}", path.display()))?;
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        unique
+    ));
+    if let Err(e) = std::fs::write(&temp, text.as_bytes()) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("writing snapshot temp file {}: {}", temp.display(), e));
+    }
+    if let Err(e) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("replacing snapshot {}: {}", path.display(), e));
+    }
+    Ok(())
+}
+
+/// Read snapshot file text. `Ok(None)` when the file does not exist; `Err` on
+/// other I/O or UTF-8 errors.
+pub fn load_snapshot(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading snapshot {}: {}", path.display(), e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::db::Db;
+    use crate::meta::demo::demo_configuration;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "remove1c-snapshot-{}-{}-{}",
+                tag,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tricky_structure(reference: &Ref) -> Value {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "str".to_string(),
+            Value::String(
+                "line1\nline2\r\ttab \"quoted\" back\\slash Привет 🌍 \u{1} end".to_string(),
+            ),
+        );
+        map.insert("num".to_string(), Value::Number(-1234.56789));
+        map.insert("neg_zero".to_string(), Value::Number(-0.0));
+        map.insert("tiny".to_string(), Value::Number(1e-300));
+        map.insert("frac".to_string(), Value::Number(0.1 + 0.2));
+        map.insert("bool".to_string(), Value::Bool(true));
+        map.insert(
+            "date".to_string(),
+            Value::Date("31.12.2026 23:59:59".to_string()),
+        );
+        map.insert("ref".to_string(), Value::Ref(reference.clone()));
+        map.insert(
+            "array".to_string(),
+            Value::Array(vec![
+                Value::Undefined,
+                Value::Null,
+                Value::Number(-2.5),
+                Value::String(String::new()),
+                Value::Array(vec![]),
+            ]),
+        );
+        map.insert(
+            "map".to_string(),
+            Value::Map(vec![
+                (Value::String("k\"1\"".to_string()), Value::Number(42.0)),
+                (Value::Number(1.0), Value::Array(vec![])),
+                (
+                    Value::Ref(reference.clone()),
+                    Value::Structure(BTreeMap::new()),
+                ),
+            ]),
+        );
+        Value::Structure(map)
+    }
+
+    fn sample_db() -> Db {
+        let mut db = Db::new(demo_configuration());
+        db.set_session_context("Тестер \"Иванов\"\\\n", "20260101120000");
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+
+        let reference = db
+            .create_catalog_item("Номенклатура", "", "Товар \"А\"\nстрока\t\\")
+            .unwrap();
+        {
+            let item = db.catalog_item_mut("Номенклатура", &reference.key).unwrap();
+            item.marked = true;
+            item.attrs.insert("Описание".into(), tricky_structure(&reference));
+            item.attrs
+                .insert("Пусто".into(), Value::Undefined);
+            item.attrs.insert("Ничто".into(), Value::Null);
+            let mut row = TabularRow::new();
+            row.insert("Цвет".into(), Value::String("красный\r\n\"кот\"".into()));
+            row.insert("Вес".into(), Value::Number(-0.125));
+            item.tabular_rows_mut("Доп").push(row);
+        }
+        // Empty catalog map entries must survive too.
+        db.catalogs.insert("ПустойСправочник".into(), Vec::new());
+
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.date = "15.12.2026 13:19:13".into();
+        doc.attrs.insert(
+            "Комментарий".into(),
+            Value::String("коммент\nс \"кавычками\"\tи \\".into()),
+        );
+        let mut row = TabularRow::new();
+        row.insert("Номенклатура".into(), Value::Ref(reference.clone()));
+        row.insert("Цена".into(), Value::Number(100.0));
+        row.insert("Количество".into(), Value::Number(2.0));
+        row.insert("Скидка".into(), Value::Number(-0.5));
+        row.insert("Сумма".into(), Value::Number(199.0));
+        doc.tabular_rows_mut("Товары").push(row);
+        let number = db.save_document("Заказы", doc).unwrap();
+        db.post_document("Заказы", &number).unwrap();
+
+        let mut doc2 = db.new_document("Заказы").unwrap();
+        doc2.date = "16.12.2026 00:00:00".into();
+        doc2.marked = true;
+        doc2.attrs.insert("Комментарий".into(), Value::Null);
+        db.save_document("Заказы", doc2).unwrap();
+
+        db.registers.insert("ПустойРегистр".into(), Vec::new());
+
+        db.information_registers.insert(
+            "КурсыВалют".into(),
+            vec![
+                InformationRecord {
+                    period: Some("20260101120000".into()),
+                    dims: BTreeMap::from([(
+                        "Валюта".into(),
+                        Value::String("USD\n$".into()),
+                    )]),
+                    resources: BTreeMap::from([
+                        ("Курс".into(), Value::Number(90.5)),
+                        ("Кратность".into(), Value::Number(1.0)),
+                    ]),
+                },
+                InformationRecord {
+                    period: None,
+                    dims: BTreeMap::from([("Валюта".into(), Value::String("EUR".into()))]),
+                    resources: BTreeMap::from([("Курс".into(), Value::Number(99.25))]),
+                },
+            ],
+        );
+        db.information_registers
+            .insert("ПустойИнфоРегистр".into(), Vec::new());
+
+        db.constants
+            .insert("Организация".into(), Value::String("ООО \"Ромашка\"\n".into()));
+        db.constants.insert("СтавкаНДС".into(), Value::Number(20.0));
+        db.constants.insert("Флаг".into(), Value::Bool(false));
+
+        db.enumerations.insert(
+            "ТипыЦен".into(),
+            vec![
+                Value::Ref(Ref::new("ТипыЦен", "Оптовая")),
+                Value::Ref(Ref::new("ТипыЦен", "Розничная")),
+            ],
+        );
+        db.enumerations.insert("ПустоеПеречисление".into(), Vec::new());
+
+        db.object_rows.insert(
+            "ЖурналДокументов".into(),
+            vec![
+                BTreeMap::from([
+                    ("Документ".into(), Value::Ref(Ref::new("Заказы", &number))),
+                    ("Сумма".into(), Value::Number(1.5)),
+                    ("Текст".into(), Value::String("a\tb\nc".into())),
+                ]),
+                BTreeMap::from([("Пусто".into(), Value::Null)]),
+            ],
+        );
+        db.object_rows.insert("ПустыеСтроки".into(), Vec::new());
+
+        db.set_document_module(
+            "Заказы",
+            "Процедура ПриЗаписи()\n\t// \" \\ \nКонецПроцедуры\n",
+        );
+        db
+    }
+
+    #[test]
+    fn populated_db_round_trip() {
+        let db = sample_db();
+        let snapshot = snapshot_data(&db).unwrap();
+        assert!(snapshot.starts_with(DATA_SNAPSHOT_HEADER));
+        assert!(snapshot.ends_with('\n'));
+        // Deterministic output.
+        assert_eq!(snapshot, snapshot_data(&db).unwrap());
+
+        let mut restored = Db::new(demo_configuration());
+        apply_snapshot(&mut restored, &snapshot).unwrap();
+
+        // Whole-data determinism: serializing the restored db yields identical text.
+        assert_eq!(snapshot_data(&restored).unwrap(), snapshot);
+        assert_eq!(restored.event_log, db.event_log);
+        assert!(restored.event_log.len() > 0);
+        assert_eq!(restored.session_user(), db.session_user());
+        assert_eq!(restored.session_date(), db.session_date());
+        assert_eq!(restored.next_catalog_code, db.next_catalog_code);
+        assert_eq!(restored.next_document_number, db.next_document_number);
+        assert_eq!(restored.next_catalog_code.get("Номенклатура"), Some(&2));
+        assert_eq!(restored.next_document_number.get("Заказы"), Some(&3));
+        assert_eq!(
+            restored.document_module("Заказы"),
+            db.document_module("Заказы")
+        );
+
+        // Catalog: attrs, tabular rows, marked flag, empty entries.
+        let item = restored.catalog_item("Номенклатура", "000000001").unwrap();
+        assert_eq!(item.description, "Товар \"А\"\nстрока\t\\");
+        assert!(item.marked);
+        let reference = Ref::new("Номенклатура", "000000001");
+        assert_eq!(item.attrs["Описание"], tricky_structure(&reference));
+        assert_eq!(item.attrs["Пусто"], Value::Undefined);
+        assert_eq!(item.attrs["Ничто"], Value::Null);
+        let rows = item.tabular_rows("Доп");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["Цвет"], Value::String("красный\r\n\"кот\"".into()));
+        assert_eq!(rows[0]["Вес"], Value::Number(-0.125));
+        assert!(restored.catalogs.contains_key("ПустойСправочник"));
+        assert!(restored.catalogs["ПустойСправочник"].is_empty());
+
+        // Documents: attrs, tabular, posted/written/marked.
+        let doc = restored.document("Заказы", "00000001").unwrap();
+        assert!(doc.posted);
+        assert!(doc.written);
+        assert!(!doc.marked);
+        assert_eq!(doc.date, "15.12.2026 13:19:13");
+        assert_eq!(doc.tabular_rows("Товары").len(), 1);
+        assert_eq!(
+            doc.tabular_rows("Товары")[0]["Номенклатура"],
+            Value::Ref(reference.clone())
+        );
+        assert_eq!(doc.tabular_rows("Товары")[0]["Скидка"], Value::Number(-0.5));
+        let doc2 = restored.document("Заказы", "00000002").unwrap();
+        assert!(!doc2.posted);
+        assert!(doc2.written);
+        assert!(doc2.marked);
+        assert_eq!(doc2.attrs["Комментарий"], Value::Null);
+
+        // Accumulation movements.
+        let movements = restored.register_movements("ОстаткиТоваров");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].registrar, Ref::new("Заказы", "00000001"));
+        assert_eq!(movements[0].dims["Номенклатура"], Value::Ref(reference));
+        assert_eq!(movements[0].resources["Количество"], 2.0);
+        assert!(restored.registers.contains_key("ПустойРегистр"));
+        assert!(restored.registers["ПустойРегистр"].is_empty());
+
+        // Information registers, constants, enumerations.
+        assert_eq!(
+            restored.information_records("КурсыВалют"),
+            db.information_records("КурсыВалют")
+        );
+        let records = restored.information_records("КурсыВалют");
+        assert_eq!(records[0].period.as_deref(), Some("20260101120000"));
+        assert_eq!(records[1].period, None);
+        assert_eq!(restored.constants, db.constants);
+        assert_eq!(restored.enumerations, db.enumerations);
+
+        // Object rows, posting rules.
+        assert_eq!(restored.object_rows, db.object_rows);
+        assert_eq!(restored.posting_rules.len(), 1);
+        assert_eq!(restored.posting_rules[0].document, "Заказы");
+        assert_eq!(
+            restored.posting_rules[0].resource_map,
+            vec![("Количество".to_string(), "Количество".to_string())]
+        );
+    }
+
+    #[test]
+    fn apply_replaces_existing_data_but_keeps_config() {
+        let source = sample_db();
+        let snapshot = snapshot_data(&source).unwrap();
+
+        let mut target = Db::new(demo_configuration());
+        target.set_session_context("Старый", "19990101000000");
+        target
+            .create_catalog_item("Номенклатура", "000000099", "СТАРЫЕ ДАННЫЕ")
+            .unwrap();
+        let mut old_doc = target.new_document("Заказы").unwrap();
+        old_doc.number = "00000099".into();
+        target.save_document("Заказы", old_doc).unwrap();
+        target.constants.insert("СтараяКонстанта".into(), Value::Number(1.0));
+        let old_config_objects = target.config.objects.len();
+
+        apply_snapshot(&mut target, &snapshot).unwrap();
+
+        assert!(target.catalog_item("Номенклатура", "000000099").is_none());
+        assert!(target.document("Заказы", "00000099").is_none());
+        assert!(!target.constants.contains_key("СтараяКонстанта"));
+        assert_eq!(snapshot_data(&target).unwrap(), snapshot);
+        assert_eq!(target.config.objects.len(), old_config_objects);
+        assert_eq!(target.config.name, demo_configuration().name);
+        // Next auto code continues from the snapshot counter, not old data.
+        let next = target
+            .create_catalog_item("Номенклатура", "", "Новый")
+            .unwrap();
+        assert_eq!(next.key, "000000002");
+    }
+
+    #[test]
+    fn malformed_snapshot_leaves_db_unchanged() {
+        let source = sample_db();
+        let valid = snapshot_data(&source).unwrap();
+
+        let mut target = Db::new(demo_configuration());
+        target
+            .create_catalog_item("Номенклатура", "000000001", "Живые данные")
+            .unwrap();
+        target.constants.insert("Живая".into(), Value::String("да".into()));
+        let baseline = snapshot_data(&target).unwrap();
+
+        // Corrupt a record near the end so earlier records parse into temporaries first.
+        let lines: Vec<String> = valid.lines().map(|s| s.to_string()).collect();
+        let end_pos = lines.len() - 1;
+        let last_data_pos = end_pos - 1;
+        assert!(lines[end_pos].starts_with("end\t"));
+        let bad_last_joined = {
+            let mut fields: Vec<String> =
+                lines[last_data_pos].split('\t').map(|s| s.to_string()).collect();
+            let last = fields.len() - 1;
+            fields[last] = "Znot-a-value".to_string();
+            let mut bad_lines = lines.clone();
+            bad_lines[last_data_pos] = fields.join("\t");
+            bad_lines.join("\n")
+        };
+
+        let wrong_version = valid.replace(DATA_SNAPSHOT_HEADER, "remove1c-data-snapshot 2");
+        let truncated = lines[..end_pos].join("\n");
+        let wrong_count = {
+            let mut l = lines.clone();
+            l[end_pos] = "end\t999999".to_string();
+            l.join("\n")
+        };
+        let trailing = format!("{}\n{}\n", valid, "extra\tdata");
+        let unknown_tag = {
+            let mut l = lines.clone();
+            l[1] = "bogus_record\t1\t2".to_string();
+            l.join("\n")
+        };
+        let bad_escape = {
+            let mut l = lines.clone();
+            l[1] = "session_user\tbad\\q".to_string();
+            l.join("\n")
+        };
+        let empty = String::new();
+        let header_only = format!("{DATA_SNAPSHOT_HEADER}\n");
+
+        let cases: Vec<(&str, String)> = vec![
+            ("empty", empty),
+            ("header only", header_only),
+            ("wrong header", "wrong header\nend\t0\n".to_string()),
+            ("wrong version", wrong_version),
+            ("truncated", truncated),
+            ("wrong end count", wrong_count),
+            ("trailing after end", trailing),
+            ("unknown tag", unknown_tag),
+            ("bad escape", bad_escape),
+            ("bad field near end", bad_last_joined),
+        ];
+
+        for (label, bad) in cases {
+            let err = apply_snapshot(&mut target, &bad)
+                .expect_err(&format!("{} should be rejected", label));
+            assert!(!err.is_empty(), "{}: empty error", label);
+            assert_eq!(
+                snapshot_data(&target).unwrap(),
+                baseline,
+                "{}: db changed after failed apply",
+                label
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_runtime_values_are_rejected() {
+        let runtime_values = vec![
+            ("Query", Value::Query(1)),
+            ("QueryResult", Value::QueryResult(2)),
+            ("QuerySelection", Value::QuerySelection(3)),
+            ("CatalogsRoot", Value::CatalogsRoot),
+            ("DocumentsRoot", Value::DocumentsRoot),
+            ("CatalogManager", Value::CatalogManager("Номенклатура".into())),
+            ("DocumentManager", Value::DocumentManager("Заказы".into())),
+            ("CatalogObject", Value::CatalogObject(4)),
+            ("DocumentObject", Value::DocumentObject(5)),
+            ("TabularSection", Value::TabularSection(6)),
+            ("TabularRow", Value::TabularRow(7)),
+            ("ValueTable", Value::ValueTable(8)),
+            ("ValueTableColumns", Value::ValueTableColumns(9)),
+            ("ValueTableRow", Value::ValueTableRow(10)),
+        ];
+        for (name, value) in runtime_values {
+            let mut db = Db::new(demo_configuration());
+            db.constants.insert("Плохое".into(), value);
+            let err = snapshot_data(&db).unwrap_err();
+            assert!(
+                err.contains(name),
+                "error for {} should name the variant, got: {}",
+                name,
+                err
+            );
+            assert!(err.contains("cannot snapshot"), "{}", err);
+
+            // Rejected in nested positions too.
+            let mut nested = Db::new(demo_configuration());
+            nested.constants.insert(
+                "Вложенное".into(),
+                Value::Array(vec![Value::Structure(BTreeMap::from([(
+                    "x".into(),
+                    Value::ValueTable(11),
+                )]))]),
+            );
+            let err = snapshot_data(&nested).unwrap_err();
+            assert!(err.contains("ValueTable"), "{}", err);
+        }
+
+        // A save with an opaque value must not create or overwrite the file.
+        let mut db = Db::new(demo_configuration());
+        db.constants.insert("Плохое".into(), Value::Query(1));
+        let dir = TempDir::new("opaque");
+        let path = dir.0.join("bad.snap");
+        assert!(save_snapshot(&db, &path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn save_and_load_snapshot_file_round_trip() {
+        let db = sample_db();
+        let snapshot = snapshot_data(&db).unwrap();
+        let dir = TempDir::new("file");
+        let path = dir.0.join("nested").join("data.snapshot");
+
+        save_snapshot(&db, &path).unwrap();
+        assert!(path.exists());
+        let loaded = load_snapshot(&path).unwrap().expect("snapshot exists");
+        assert_eq!(loaded, snapshot);
+
+        let mut restored = Db::new(demo_configuration());
+        apply_snapshot(&mut restored, &loaded).unwrap();
+        assert_eq!(snapshot_data(&restored).unwrap(), snapshot);
+
+        // Overwriting an existing snapshot replaces it atomically.
+        let mut updated = db.clone();
+        updated.constants.insert("Новая".into(), Value::Number(-3.25));
+        let updated_snapshot = snapshot_data(&updated).unwrap();
+        save_snapshot(&updated, &path).unwrap();
+        assert_eq!(
+            load_snapshot(&path).unwrap().unwrap(),
+            updated_snapshot
+        );
+        let mut reloaded = Db::new(demo_configuration());
+        apply_snapshot(&mut reloaded, &load_snapshot(&path).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            reloaded.constants.get("Новая"),
+            Some(&Value::Number(-3.25))
+        );
+
+        // No leftover temporary files.
+        let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["data.snapshot".to_string()]);
+
+        // Missing file is Ok(None).
+        let missing = dir.0.join("does-not-exist.snap");
+        assert!(load_snapshot(&missing).unwrap().is_none());
+    }
+
+    #[test]
+    fn value_escaping_edge_cases_round_trip() {
+        let mut db = Db::new(demo_configuration());
+        let strings = [
+            "",
+            "plain",
+            "new\nline",
+            "carriage\rreturn",
+            "tab\there",
+            "quote\"here",
+            "back\\slash \\n not newline",
+            "mixed\r\n\t\"\\",
+            "юникод 😀 日本語",
+            "control\u{0}\u{1}\u{1f}\u{7f}end",
+            "looks like a record\nend\t42\n",
+        ];
+        for (i, s) in strings.iter().enumerate() {
+            db.constants
+                .insert(format!("k{i}\t\"\\\n"), Value::String((*s).to_string()));
+        }
+        db.constants.insert(
+            "numbers".into(),
+            Value::Array(vec![
+                Value::Number(f64::MIN_POSITIVE),
+                Value::Number(f64::MAX),
+                Value::Number(-0.0),
+                Value::Number(0.0),
+                Value::Number(1.0 / 3.0),
+                Value::Number(-123456789.987654),
+                Value::Number(1e-320),
+            ]),
+        );
+
+        let snapshot = snapshot_data(&db).unwrap();
+        let mut restored = Db::new(demo_configuration());
+        apply_snapshot(&mut restored, &snapshot).unwrap();
+        assert_eq!(restored.constants, db.constants);
+        for (i, s) in strings.iter().enumerate() {
+            let key = format!("k{i}\t\"\\\n");
+            assert_eq!(
+                restored.constants.get(&key),
+                Some(&Value::String((*s).to_string()))
+            );
+        }
+        // -0.0 bit pattern preserved.
+        let Value::Array(nums) = &restored.constants["numbers"] else {
+            panic!("expected array");
+        };
+        match &nums[2] {
+            Value::Number(n) => assert!(n.is_sign_negative() && *n == 0.0),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn crlf_snapshot_text_is_accepted() {
+        let db = sample_db();
+        let snapshot = snapshot_data(&db).unwrap();
+        let crlf = snapshot.replace('\n', "\r\n");
+        let mut restored = Db::new(demo_configuration());
+        apply_snapshot(&mut restored, &crlf).unwrap();
+        assert_eq!(snapshot_data(&restored).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn session_api_snapshot_round_trip() {
+        use crate::api::Session;
+
+        let mut source = Session::new();
+        source.seed_gui_demo();
+        let snapshot = source.data_snapshot().unwrap();
+
+        let mut target = Session::new();
+        target.load_data_snapshot(&snapshot).unwrap();
+        assert_eq!(target.data_snapshot().unwrap(), snapshot);
+        assert_eq!(target.db.catalog_items("Номенклатура").len(), 2);
+        assert_eq!(target.db.documents("Заказы").len(), 2);
+
+        let dir = TempDir::new("api");
+        let path = dir.0.join("sub").join("session.snap");
+        target.save_data_snapshot(&path).unwrap();
+
+        let mut loaded = Session::new();
+        assert!(loaded.load_data_snapshot_file(&path).unwrap());
+        assert_eq!(loaded.data_snapshot().unwrap(), snapshot);
+
+        let missing = dir.0.join("missing.snap");
+        assert!(!loaded.load_data_snapshot_file(&missing).unwrap());
+        assert_eq!(loaded.data_snapshot().unwrap(), snapshot);
+    }
+
+    fn sample_raw_store() -> crate::core::raw_store::RawTableStore {
+        use crate::core::raw_store::{RawTable, RawTableStore, RawValue};
+        let mut store = RawTableStore::new();
+        store.insert(RawTable {
+            name: "Reference53".into(),
+            schema_name: "Reference53".into(),
+            kind: "N".into(),
+            owner: String::new(),
+            fields: vec!["ID".into(), "Code".into()],
+            field_types: vec![
+                vec!["R->Reference53".into()],
+                vec!["S".into()],
+            ],
+            rows: vec![vec![
+                RawValue::Guid([7; 16]),
+                RawValue::String("777".into()),
+            ]],
+            prefixes: Vec::new(),
+        });
+        store
+    }
+
+    #[test]
+    fn snapshots_ignore_raw_tables_and_apply_snapshot_preserves_them() {
+        use crate::core::raw_store::RawValue;
+
+        let source = sample_db();
+        let text = snapshot_data(&source).unwrap();
+
+        // A Db with raw tables serializes exactly like one without them: raw
+        // tables are part of the source dump, not of the data snapshot.
+        let mut source_with_raw = sample_db();
+        source_with_raw.set_raw_tables(sample_raw_store());
+        assert_eq!(snapshot_data(&source_with_raw).unwrap(), text);
+
+        // Applying a snapshot replaces the enterprise data but keeps the raw
+        // tables attached to the database.
+        let mut target = Db::new(demo_configuration());
+        target.set_raw_tables(sample_raw_store());
+        apply_snapshot(&mut target, &text).unwrap();
+        assert_eq!(snapshot_data(&target).unwrap(), text);
+        let raw = target.raw_table("Reference53").expect("raw preserved");
+        assert_eq!(raw.row_count(), 1);
+        assert_eq!(
+            raw.field_value(0, "Code"),
+            Some(&RawValue::String("777".into()))
+        );
+
+        // A failed apply leaves the raw tables untouched too.
+        let err = apply_snapshot(&mut target, "not a snapshot").unwrap_err();
+        assert!(!err.is_empty());
+        assert!(target.raw_table("Reference53").is_some());
+    }
+}

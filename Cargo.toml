@@ -1,0 +1,55 @@
+[package]
+name = "remove-1c"
+version = "0.1.0"
+edition = "2021"
+description = "remove-1c: independent experimental Rust project for working with data structures and application formats"
+license = "MIT OR Apache-2.0"
+autobins = false
+
+[lib]
+name = "remove_1c"
+path = "src/lib.rs"
+
+[[bin]]
+name = "remove1c-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "cd1config"
+path = "src/bin/cd1config.rs"
+
+[[bin]]
+name = "cd1info"
+path = "src/bin/cd1info.rs"
+
+[[bin]]
+name = "cd1write"
+path = "src/bin/cd1write.rs"
+
+[[bin]]
+name = "dt_info"
+path = "src/bin/dt_info.rs"
+
+[[bin]]
+name = "gui"
+path = "src/bin/gui.rs"
+
+[[bin]]
+name = "load_demo"
+path = "src/bin/load_demo.rs"
+
+[[bin]]
+name = "loop_check"
+path = "src/bin/loop_check.rs"
+
+[[bin]]
+name = "meta_info"
+path = "src/bin/meta_info.rs"
+
+[[bin]]
+name = "bp_audit"
+path = "src/bin/bp_audit.rs"
+
+[dependencies]
+eframe = "0.38.1"
+flate2 = "1"
