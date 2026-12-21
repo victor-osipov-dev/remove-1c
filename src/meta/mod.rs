@@ -12,6 +12,7 @@ pub mod config_headers;
 pub mod demo;
 pub mod form_layout;
 pub mod loader;
+pub mod mxl;
 pub mod v8text;
 pub mod forms;
 pub mod rights;
@@ -175,6 +176,18 @@ pub struct MetaCommand {
 pub struct MetaTemplate {
     pub name: String,
     pub synonym: String,
+}
+
+/// A configuration template (макет) with its decoded MXL payload when the
+/// corresponding `CONFIG` resource (`<template_guid>.0`) was loaded and
+/// parsed. `template` is `None` when the metadata exists but the resource is
+/// missing, is not `MOXCEL`, or could not be decoded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintTemplateDef {
+    pub guid: String,
+    pub name: String,
+    pub synonym: String,
+    pub template: Option<mxl::MxlTemplate>,
 }
 
 /// A field listed on the object editor's «Поле ввода» page (input-by-string
@@ -382,6 +395,9 @@ pub struct Configuration {
     /// Common modules (class 12) with their BSL sources. Empty for
     /// modeled/demo configurations.
     pub common_modules: Vec<CommonModule>,
+    /// Templates (макеты, CONFIG class 2 `Template`) with decoded MXL
+    /// payloads where available. Empty for modeled/demo configurations.
+    pub templates: Vec<PrintTemplateDef>,
 }
 
 impl Configuration {
@@ -417,6 +433,44 @@ impl Configuration {
         self.common_modules
             .iter()
             .find(|m| m.name.to_lowercase() == want)
+    }
+    /// Finds a template (макет) by metadata name (case-insensitive), then by
+    /// synonym.
+    pub fn template(&self, name: &str) -> Option<&PrintTemplateDef> {
+        let want = name.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        self.templates
+            .iter()
+            .find(|t| t.name.trim().to_lowercase() == want)
+            .or_else(|| {
+                self.templates
+                    .iter()
+                    .find(|t| t.synonym.trim().to_lowercase() == want)
+            })
+    }
+    /// Finds a template referenced by a specific object (its `ObjectExtras`
+    /// template list decides between duplicate template names across objects),
+    /// falling back to a configuration-wide lookup.
+    pub fn template_for_object(
+        &self,
+        object: Option<&str>,
+        name: &str,
+    ) -> Option<&PrintTemplateDef> {
+        let want = name.trim().to_lowercase();
+        if let Some(object) = object {
+            if let Some(extras) = self.object_extras_for(object) {
+                if let Some(meta) = extras.templates.iter().find(|t| {
+                    t.name.trim().to_lowercase() == want || t.synonym.trim().to_lowercase() == want
+                }) {
+                    if let Some(found) = self.template(&meta.name) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        self.template(name)
     }
     /// Object extras by metadata object name (exact key, then case-insensitive
     /// fallback).

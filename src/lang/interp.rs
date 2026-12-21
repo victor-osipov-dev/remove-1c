@@ -16,6 +16,7 @@ use super::ast::*;
 use super::debug::{Debugger, DebugTrace, TraceEntry};
 use crate::core::locks::{LockError, LockKey, LockManager, LockMode};
 use crate::core::{CatalogItem, Db, DocumentObject, Ref, Value};
+use crate::meta::mxl::{self, MxlParams};
 use crate::meta::{CommonModule, MetadataObject, ObjectKind, TypeDef};
 use crate::query::QueryResult as EngineQueryResult;
 use std::collections::{BTreeMap, HashMap};
@@ -2434,7 +2435,7 @@ impl Interp {
                     .first()
                     .map(|v| v.to_1c_string())
                     .unwrap_or_default();
-                Ok(Self::make_layout_marker(&layout))
+                Ok(self.make_layout_marker(Some(object_name), &layout))
             }
             _ => self.call_manager_module_exported(kind, object_name, method, args),
         }
@@ -3414,11 +3415,11 @@ impl Interp {
             }
             "получитьобщиймакет" | "getcommonlayout" => {
                 let name = arg(0).to_1c_string();
-                Ok(Self::make_layout_marker(&name))
+                Ok(self.make_layout_marker(None, &name))
             }
             "получитьмакет" | "getlayout" => {
                 let name = arg(0).to_1c_string();
-                Ok(Self::make_layout_marker(&name))
+                Ok(self.make_layout_marker(None, &name))
             }
             "монопольныйрежим" | "exclusivemode" => Ok(Value::Bool(false)),
             "строкасоединенияинформационнойбазы" | "ibconnectionstring" => {
@@ -4970,12 +4971,142 @@ impl Interp {
         }
     }
 
-    fn make_layout_marker(name: &str) -> Value {
+    fn grid_to_value(rows: &[Vec<String>]) -> Value {
+        Value::Array(
+            rows.iter()
+                .map(|row| {
+                    Value::Array(row.iter().map(|c| Value::String(c.clone())).collect())
+                })
+                .collect(),
+        )
+    }
+
+    fn grid_from_value(v: Option<&Value>) -> Vec<Vec<String>> {
+        let Some(Value::Array(rows)) = v else {
+            return Vec::new();
+        };
+        rows.iter()
+            .map(|row| match row {
+                Value::Array(cells) => cells.iter().map(|c| c.to_1c_string()).collect(),
+                other => vec![other.to_1c_string()],
+            })
+            .collect()
+    }
+
+    fn value_to_param_text(v: &Value) -> Option<String> {
+        match v {
+            Value::Undefined | Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => {
+                if n.fract() == 0.0 && n.is_finite() {
+                    Some(format!("{}", *n as i64))
+                } else {
+                    Some(format!("{}", n))
+                }
+            }
+            Value::Bool(b) => Some(if *b { "Да" } else { "Нет" }.to_string()),
+            Value::Date(d) => Some(d.clone()),
+            other => Some(other.to_1c_string()),
+        }
+    }
+
+    fn params_from_value(v: Option<&Value>) -> MxlParams {
+        let mut params = MxlParams::new();
+        if let Some(Value::Structure(fields)) = v {
+            for (k, val) in fields {
+                if let Some(text) = Self::value_to_param_text(val) {
+                    params.insert(k.clone(), text);
+                }
+            }
+        }
+        params
+    }
+
+    fn make_layout_area_marker(name: &str, rows: &[Vec<String>], parameters: &[String]) -> Value {
+        let mut a = BTreeMap::new();
+        a.insert(MARKER_KEY.to_string(), Value::String("ОбластьМакета".into()));
+        a.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+        a.insert("Имя".to_string(), Value::String(name.to_string()));
+        a.insert("Строки".to_string(), Self::grid_to_value(rows));
+        let mut params = BTreeMap::new();
+        for p in parameters {
+            params.insert(p.clone(), Value::Undefined);
+        }
+        a.insert("Параметры".to_string(), Value::Structure(params));
+        Value::Structure(a)
+    }
+
+    /// Builds a `Макет` marker. When the configuration has a decoded MXL
+    /// template with this name (preferring one referenced by `object`), the
+    /// marker carries all named areas and the whole rendered grid so that
+    /// `ПолучитьОбласть`/`ПолучитьТекст` work; otherwise it stays an
+    /// undecoded marker and methods raise «макет не декодирован».
+    fn make_layout_marker(&self, object: Option<&str>, name: &str) -> Value {
         let mut s = BTreeMap::new();
         s.insert(MARKER_KEY.to_string(), Value::String("Макет".into()));
-        s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
-        s.insert("Имя".to_string(), Value::String(name.to_string()));
+        let resolved = self
+            .db
+            .as_ref()
+            .and_then(|db| db.config.template_for_object(object, name));
+        let display_name = resolved
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| name.to_string());
+        s.insert(NAME_KEY.to_string(), Value::String(display_name.clone()));
+        s.insert("Имя".to_string(), Value::String(display_name));
+        if let Some(def) = resolved {
+            if let Some(template) = &def.template {
+                let empty = MxlParams::new();
+                let mut areas = Vec::new();
+                for area_name in template.area_names() {
+                    let rows = template.render_rows(area_name, &empty).unwrap_or_default();
+                    let params = template.parameters(area_name);
+                    areas.push(Self::make_layout_area_marker(area_name, &rows, &params));
+                }
+                s.insert("ЕстьМакет".to_string(), Value::Bool(true));
+                s.insert("Области".to_string(), Value::Array(areas));
+                s.insert(
+                    "СтрокиВсего".to_string(),
+                    Self::grid_to_value(&template.render_all(&empty)),
+                );
+            }
+        }
         Value::Structure(s)
+    }
+
+    fn make_spreadsheet_marker() -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ТабличныйДокумент".into()),
+        );
+        s.insert("Области".to_string(), Value::Array(Vec::new()));
+        Value::Structure(s)
+    }
+
+    /// Plain text/HTML rendering of the areas appended to a `ТабличныйДокумент`
+    /// marker with each area's own parameter values substituted.
+    fn spreadsheet_text(s: &BTreeMap<String, Value>) -> String {
+        let mut blocks: Vec<String> = Vec::new();
+        if let Some(Value::Array(areas)) = s.get("Области") {
+            for area in areas {
+                let text = match area {
+                    Value::Structure(a) if a.contains_key("Строки") => {
+                        let rows = Self::grid_from_value(a.get("Строки"));
+                        let params = Self::params_from_value(a.get("Параметры"));
+                        mxl::render_grid_text(&rows, &params)
+                    }
+                    Value::Structure(a) => a
+                        .get("Текст")
+                        .map(|v| v.to_1c_string())
+                        .unwrap_or_default(),
+                    other => other.to_1c_string(),
+                };
+                if !text.is_empty() {
+                    blocks.push(text);
+                }
+            }
+        }
+        blocks.join("\r\n")
     }
 
     fn make_form_marker(name: &str) -> Value {
@@ -5617,10 +5748,19 @@ impl Interp {
                 "полноеимя" | "fullname" => {
                     Ok(Value::String(format!("Макет.{}", own_name)))
                 }
-                _ => Err(LangError::Runtime(format!(
-                    "макет не декодирован: {}",
-                    own_name
-                ))),
+                "естьмакет" => Ok(Value::Bool(
+                    s.get("ЕстьМакет").map(|v| v.truthy()).unwrap_or(false),
+                )),
+                _ => {
+                    if s.get("ЕстьМакет").map(|v| v.truthy()).unwrap_or(false) {
+                        Ok(Value::Undefined)
+                    } else {
+                        Err(LangError::Runtime(format!(
+                            "макет не декодирован: {}",
+                            own_name
+                        )))
+                    }
+                }
             },
             "форма" | "form" => match norm(name).as_str() {
                 "имяформы" | "formname" | "имя" | "name" | "объект" | "object"
@@ -6000,6 +6140,7 @@ impl Interp {
                 }
                 Ok(Value::Structure(s))
             }
+            "табличныйдокумент" | "spreadsheetdocument" => Ok(Self::make_spreadsheet_marker()),
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
@@ -6008,7 +6149,7 @@ impl Interp {
             | "tempfilemanager" | "параметрвыбора" | "choiceparameter" | "хранилищезначения"
             | "valuestorage" | "квалификаторыстроки" | "stringqualifiers" | "квалификаторычисла"
             | "numberqualifiers" | "квалификаторыдаты" | "datequalifiers" | "текстовыйдокумент"
-            | "textdocument" | "табличныйдокумент" | "spreadsheetdocument" | "двоичныеданные"
+            | "textdocument" | "двоичныеданные"
             | "binarydata" | "связьпараметравыбора" | "choiceparameterlink" | "сжатиеданных"
             | "datacompression" | "чтениеxml" | "xmlreader" | "записьxml"
             | "xmlwriter" | "картинка" | "picture" | "диалогвыборафайла" | "filedialog"
@@ -7768,6 +7909,12 @@ impl Interp {
                 | "openfile"
                 | "открытьстроку"
                 | "openstring"
+                | "вывести"
+                | "append"
+                | "показать"
+                | "show"
+                | "записать"
+                | "write"
         );
         if !is_mut {
             return Ok(None);
@@ -7897,6 +8044,67 @@ impl Interp {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    if names_eq(&kind, "ТабличныйДокумент")
+                        || names_eq(&kind, "SpreadsheetDocument")
+                    {
+                        match m.as_str() {
+                            "вывести" | "append" => {
+                                let area = args.first().cloned().unwrap_or(Value::Undefined);
+                                match s
+                                    .entry("Области".to_string())
+                                    .or_insert_with(|| Value::Array(Vec::new()))
+                                {
+                                    Value::Array(items) => items.push(area),
+                                    other => *other = Value::Array(vec![area]),
+                                }
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "очистить" | "clear" => {
+                                s.insert("Области".to_string(), Value::Array(Vec::new()));
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "показать" | "show" => {
+                                let text = Self::spreadsheet_text(s);
+                                self.output.push(text);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "записать" | "write" => {
+                                let text = Self::spreadsheet_text(s);
+                                let Some(path) = args.first().and_then(Self::file_path_text)
+                                else {
+                                    return Err(LangError::Runtime(
+                                        "ТабличныйДокумент.Записать: не указан путь".into(),
+                                    ));
+                                };
+                                let lower = path.to_lowercase();
+                                let result = if lower.ends_with(".html")
+                                    || lower.ends_with(".htm")
+                                {
+                                    let html = format!(
+                                        "<!DOCTYPE html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"></head><body><pre>{}</pre></body></html>\n",
+                                        crate::report::escape_html(&text)
+                                    );
+                                    std::fs::write(&path, html)
+                                } else {
+                                    std::fs::write(&path, text)
+                                };
+                                match result {
+                                    Ok(()) => return Ok(Some(Value::Undefined)),
+                                    Err(e) => {
+                                        return Err(LangError::Runtime(format!(
+                                            "ТабличныйДокумент.Записать: {}: {}",
+                                            path, e
+                                        )))
+                                    }
+                                }
+                            }
+                            "получитьтекст" | "gettext" => {
+                                let text = Self::spreadsheet_text(s);
+                                return Ok(Some(Value::String(text)));
+                            }
+                            _ => {}
+                        }
+                    }
                     if names_eq(&kind, "ОбъектXDTO") {
                         match m.as_str() {
                             "установитьсвойство" | "setproperty" => {
@@ -8589,7 +8797,7 @@ impl Interp {
                         "объектметаданных" => match m.as_str() {
                             "скопировать" | "copy" => Ok(target.clone()),
                             "получитьмакет" | "getlayout" => {
-                                Ok(Self::make_layout_marker(&arg(0).to_1c_string()))
+                                Ok(self.make_layout_marker(Some(&own), &arg(0).to_1c_string()))
                             }
                             _ => Ok(Value::Undefined),
                         },
@@ -8926,18 +9134,142 @@ impl Interp {
                                 .unwrap_or(Value::Undefined)),
                             _ => Ok(Value::Undefined),
                         },
-                        "макет" | "layout" => match m.as_str() {
-                            "получитьобласть" | "getarea" | "найтиобласть" | "findarea" => {
-                                Err(LangError::Runtime(format!(
-                                    "макет не декодирован: {}",
-                                    own
-                                )))
+                        "макет" | "layout" => {
+                            let decoded = s
+                                .get("ЕстьМакет")
+                                .map(|v| v.truthy())
+                                .unwrap_or(false);
+                            let find_only =
+                                matches!(m.as_str(), "найтиобласть" | "findarea");
+                            match m.as_str() {
+                                "получитьобласть" | "getarea" | "найтиобласть" | "findarea" => {
+                                    if !decoded {
+                                        if find_only {
+                                            return Ok(Value::Undefined);
+                                        }
+                                        return Err(LangError::Runtime(format!(
+                                            "макет не декодирован: {}",
+                                            own
+                                        )));
+                                    }
+                                    let area_name = arg(0).to_1c_string();
+                                    if let Some(Value::Array(areas)) = s.get("Области") {
+                                        for area in areas {
+                                            if let Value::Structure(fields) = area {
+                                                if let Some(found_name) = fields.get("Имя") {
+                                                    if names_eq(
+                                                        &found_name.to_1c_string(),
+                                                        &area_name,
+                                                    ) {
+                                                        return Ok(area.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if area_name.trim().is_empty() {
+                                        let rows =
+                                            Self::grid_from_value(s.get("СтрокиВсего"));
+                                        let params =
+                                            mxl::collect_grid_parameters(&rows);
+                                        return Ok(Self::make_layout_area_marker(
+                                            "", &rows, &params,
+                                        ));
+                                    }
+                                    if find_only {
+                                        return Ok(Value::Undefined);
+                                    }
+                                    return Err(LangError::Runtime(format!(
+                                        "область макета не найдена: {} (макет {})",
+                                        area_name, own
+                                    )));
+                                }
+                                "получитьтекст" | "gettext" => {
+                                    if !decoded {
+                                        return Err(LangError::Runtime(format!(
+                                            "макет не декодирован: {}",
+                                            own
+                                        )));
+                                    }
+                                    if let Some(Value::String(area_name)) = args.first() {
+                                        if !area_name.trim().is_empty() {
+                                            if let Some(Value::Array(areas)) =
+                                                s.get("Области")
+                                            {
+                                                for area in areas {
+                                                    if let Value::Structure(fields) = area {
+                                                        if fields
+                                                            .get("Имя")
+                                                            .map(|v| {
+                                                                names_eq(
+                                                                    &v.to_1c_string(),
+                                                                    area_name,
+                                                                )
+                                                            })
+                                                            .unwrap_or(false)
+                                                        {
+                                                            let rows = Self::grid_from_value(
+                                                                fields.get("Строки"),
+                                                            );
+                                                            let params = Self::params_from_value(
+                                                                fields.get("Параметры"),
+                                                            );
+                                                            return Ok(Value::String(
+                                                                mxl::render_grid_text(
+                                                                    &rows, &params,
+                                                                ),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                if !areas.is_empty() {
+                                                    return Err(LangError::Runtime(
+                                                        format!(
+                                                            "область макета не найдена: {} (макет {})",
+                                                            area_name, own
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let rows = Self::grid_from_value(s.get("СтрокиВсего"));
+                                    let params = Self::params_from_value(args.first());
+                                    Ok(Value::String(mxl::render_grid_text(&rows, &params)))
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод Макет.{} не поддерживается (макет {})",
+                                    name, own
+                                ))),
+                            }
+                        }
+                        "областьмакета" | "layoutarea" | "templatearea" => match m.as_str() {
+                            "получитьтекст" | "gettext" => {
+                                let rows = Self::grid_from_value(s.get("Строки"));
+                                let mut params =
+                                    Self::params_from_value(s.get("Параметры"));
+                                if let Some(extra) = args.first() {
+                                    for (k, v) in Self::params_from_value(Some(extra)) {
+                                        params.insert(k, v);
+                                    }
+                                }
+                                Ok(Value::String(mxl::render_grid_text(&rows, &params)))
                             }
                             "скопировать" | "copy" => Ok(target.clone()),
-                            "получитьтекст" | "gettext" => Ok(Value::String(String::new())),
                             _ => Err(LangError::Runtime(format!(
-                                "метод Макет.{} не поддерживается (макет не декодирован: {})",
-                                name, own
+                                "метод ОбластьМакета.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "табличныйдокумент" | "spreadsheetdocument" => match m.as_str() {
+                            "получитьтекст" | "gettext" => {
+                                Ok(Value::String(Self::spreadsheet_text(s)))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ТабличныйДокумент.{} не поддерживается",
+                                name
                             ))),
                         },
                         "хранилищеобщихнастроек" => {
@@ -9345,7 +9677,7 @@ impl Interp {
                     Ok(self.meta_marker_from_meta(&meta))
                 }
                 "получитьмакет" | "getlayout" => {
-                    Ok(Self::make_layout_marker(&arg(0).to_1c_string()))
+                    Ok(self.make_layout_marker(Some(catalog), &arg(0).to_1c_string()))
                 }
                 _ => self.call_manager_module_exported(
                     ObjectKind::Catalog,
@@ -9375,7 +9707,7 @@ impl Interp {
                     Ok(self.meta_marker_from_meta(&meta))
                 }
                 "получитьмакет" | "getlayout" => {
-                    Ok(Self::make_layout_marker(&arg(0).to_1c_string()))
+                    Ok(self.make_layout_marker(Some(doc_type), &arg(0).to_1c_string()))
                 }
                 _ => self.call_manager_module_exported(
                     ObjectKind::Document,

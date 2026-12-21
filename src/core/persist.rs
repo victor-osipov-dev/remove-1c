@@ -1162,6 +1162,7 @@ fn derive_object_mapping(
         metadata_refs: Vec::new(),
         object_extras: Default::default(),
         common_modules: Vec::new(),
+        templates: Vec::new(),
     };
     derive_physical_mapping(source, &config)
 }

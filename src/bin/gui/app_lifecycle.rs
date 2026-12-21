@@ -96,6 +96,7 @@ impl App {
             enterprise_shell_drawing: false,
             register_list: None,
             generic_field: None,
+            group_table_scroll: BTreeMap::new(),
             query_window_open: false,
             query_ctor: QueryConstructor::new(),
             query_from_input: String::new(),

@@ -636,6 +636,15 @@ impl Session {
         }
     }
 
+    pub fn item_run_change_handlers(&mut self, candidates: &[String]) -> Result<usize, String> {
+        let Some(item) = self.item.as_mut() else {
+            return Ok(0);
+        };
+        let db = &mut self.db;
+        item.run_change_handlers(db, candidates)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn write_item(&mut self) -> Result<(), String> {
         let item = self.item.as_mut().ok_or_else(|| "no open item".to_string())?;
         item.write(&mut self.db).map_err(|e| e.to_string())

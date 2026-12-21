@@ -1297,6 +1297,7 @@ fn test_enterprise_config() -> Configuration {
         metadata_refs: Vec::new(),
         object_extras: Default::default(),
         common_modules: Vec::new(),
+        templates: Vec::new(),
     }
 }
 
@@ -1741,6 +1742,7 @@ fn enterprise_sections_follow_child_guids_when_names_repeat() {
         metadata_refs: Vec::new(),
         object_extras: Default::default(),
         common_modules: Vec::new(),
+        templates: Vec::new(),
     };
     cfg.subsystem_defs[0].child_guids = vec!["c1".into()];
     cfg.subsystem_defs[1].child_guids = vec!["c2".into()];
@@ -4719,4 +4721,480 @@ fn report_processor_page_exposes_forms_module_and_runnable_procedure() {
         },
     );
     assert!(app.enterprise_shell.as_ref().unwrap().page.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Interactive group tables, change handlers and Ctrl+P print preview
+// ---------------------------------------------------------------------------
+
+fn group_layout_el(
+    kind: remove_1c::meta::form_layout::FormLayoutElementKind,
+    tag: i64,
+    name: &str,
+    parent: Option<usize>,
+    title: Option<&str>,
+    data_path: Option<&str>,
+) -> remove_1c::meta::form_layout::FormLayoutElement {
+    remove_1c::meta::form_layout::FormLayoutElement {
+        tag,
+        name: name.into(),
+        parent,
+        kind,
+        title: title.map(str::to_string),
+        data_path: data_path.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn app_with_doc_layout(
+    module: &str,
+    elements: Vec<remove_1c::meta::form_layout::FormLayoutElement>,
+) -> App {
+    let mut app = demo_app_with_list("Заказы");
+    let layout = remove_1c::meta::form_layout::FormLayout {
+        elements,
+        module: module.to_string(),
+        ..Default::default()
+    };
+    let meta = remove_1c::meta::FormMeta {
+        name: "ФормаДокумента".into(),
+        kind: FormKind::Item,
+        module: module.to_string(),
+        layout: Some(layout),
+    };
+    if let Some(obj) = app
+        .session
+        .db
+        .config
+        .objects
+        .iter_mut()
+        .find(|o| o.name == "Заказы")
+    {
+        obj.forms.retain(|f| f.kind != FormKind::Item);
+        obj.forms.push(meta);
+    }
+    app.activate_menu_item(MAct::EditDoc, 1.0);
+    assert!(app.session.item.is_some(), "document item must be open");
+    app
+}
+
+fn grouped_table_elements() -> Vec<remove_1c::meta::form_layout::FormLayoutElement> {
+    use remove_1c::meta::form_layout::FormLayoutElementKind as K;
+    vec![
+        group_layout_el(K::Group, 22, "ГруппаТовары", None, Some("Товары"), None),
+        group_layout_el(
+            K::Table,
+            55,
+            "ТаблицаТовары",
+            Some(0),
+            Some("Товары"),
+            Some("Товары"),
+        ),
+        group_layout_el(
+            K::Field,
+            37,
+            "ТоварыНоменклатура",
+            Some(1),
+            Some("Номенклатура"),
+            Some("Товары.Номенклатура"),
+        ),
+        group_layout_el(
+            K::Field,
+            37,
+            "ТоварыЦена",
+            Some(1),
+            Some("Цена"),
+            Some("Товары.Цена"),
+        ),
+    ]
+}
+
+/// Geometry of the group table in `draw_generic_item` for a document form
+/// with a single layout group (no top-level layout fields or buttons):
+/// toolbar content (90) + Номер/Дата (66) + top-level «Товары» section
+/// (label/add 32 + header 24 + 24 per row) + group header/title spacing (50).
+fn doc_group_table_rect(app: &App) -> egui::Rect {
+    let item = app.session.item.as_ref().expect("item");
+    let rows = item.table_rows("Товары").len();
+    let group_top = 90.0 + 66.0 + 8.0 + 24.0 + 24.0 + rows as f32 * 24.0;
+    let infos = generic_button_infos(&item.model);
+    let info_map: BTreeMap<String, (String, String)> = infos
+        .iter()
+        .map(|b| (b.name.to_lowercase(), (b.title.clone(), b.action.clone())))
+        .collect();
+    let panel = layout_group_panel(&item.model.groups[0], &info_map, 8.0, group_top, 784.0);
+    panel.tables[0].rect
+}
+
+fn item_key_event(key: egui::Key, ctrl: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            ctrl,
+            command: ctrl,
+            ..Default::default()
+        },
+    }
+}
+
+fn draw_item_pass_with_event(
+    app: &mut App,
+    pointer: Option<egui::Pos2>,
+    clicked: bool,
+    events: Vec<egui::Event>,
+    now: f64,
+) {
+    let ctx = egui::Context::default();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_generic_item(&p, egui::pos2(0.0, -CONTENT_Y), 800.0, pointer, clicked, now);
+            app.handle_keys(ctx, now);
+        },
+    );
+}
+
+#[test]
+fn grouped_table_edit_add_delete_and_rights_via_gui() {
+    let module = r#"
+        Процедура ТоварыПриИзмененииСтроки(Элемент)
+            Комментарий = "Строка изменена";
+        КонецПроцедуры
+    "#;
+    let mut app = app_with_doc_layout(module, grouped_table_elements());
+    {
+        let item = app.session.item.as_mut().unwrap();
+        item.tables.get_mut("Товары").unwrap().clear();
+        item.fields
+            .insert("Комментарий".into(), Value::String(String::new()));
+    }
+    app.session.item_add_row("Товары").unwrap();
+    app.session.item_add_row("Товары").unwrap();
+    app.session
+        .item_set_cell("Товары", 0, "Номенклатура", Value::String("Гвозди".into()))
+        .unwrap();
+    app.session
+        .item_set_cell("Товары", 0, "Цена", Value::Number(10.0))
+        .unwrap();
+    app.session
+        .item_set_cell("Товары", 1, "Номенклатура", Value::String("Шурупы".into()))
+        .unwrap();
+
+    // Click the first row's «Номенклатура» cell inside the group table.
+    let table = doc_group_table_rect(&app);
+    let cell_click = egui::pos2(table.left() + 50.0, table.top() + 22.0 + 11.0);
+    draw_item_pass_with_event(&mut app, Some(cell_click), true, vec![], 1.0);
+    assert_eq!(app.field_focus, 3);
+    assert_eq!(
+        app.generic_field.as_deref(),
+        Some("table:Товары:0:Номенклатура")
+    );
+    assert_eq!(app.field_buf, "Гвозди");
+
+    // Enter commits the edit and runs the row-change handler.
+    app.field_buf = "Молотки".into();
+    draw_item_pass_with_event(&mut app, None, false, vec![item_key_event(egui::Key::Enter, false)], 2.0);
+    assert_eq!(app.field_focus, 0);
+    {
+        let item = app.session.item.as_ref().unwrap();
+        assert_eq!(
+            item.table_rows("Товары")[0].get("Номенклатура"),
+            Some(&Value::String("Молотки".into()))
+        );
+        assert_eq!(
+            item.fields.get("Комментарий"),
+            Some(&Value::String("Строка изменена".into())),
+            "row change handler must run after cell edit"
+        );
+    }
+
+    // Footer «Добавить» adds a row to the same section.
+    let table = doc_group_table_rect(&app);
+    let add_click = egui::pos2(table.left() + 6.0 + 41.0, table.bottom() - 24.0 + 1.0 + 10.0);
+    draw_item_pass_with_event(&mut app, Some(add_click), true, vec![], 3.0);
+    assert_eq!(app.session.item.as_ref().unwrap().table_rows("Товары").len(), 3);
+
+    // Row «×» deletes that row.
+    let table = doc_group_table_rect(&app);
+    let del_click = egui::pos2(table.right() - 24.0 + 10.0, table.top() + 22.0 + 1.0 + 10.0);
+    draw_item_pass_with_event(&mut app, Some(del_click), true, vec![], 4.0);
+    assert_eq!(app.session.item.as_ref().unwrap().table_rows("Товары").len(), 2);
+
+    // Without rights («Гость» has no roles) adding and deleting are refused
+    // and the data stays unchanged.
+    use remove_1c::meta::rights::User;
+    app.session
+        .db
+        .rights_mut()
+        .add_user(User::new("Гость"))
+        .unwrap();
+    app.session.login("Гость").unwrap();
+    app.toast_lines = None;
+    let table = doc_group_table_rect(&app);
+    let add_click = egui::pos2(table.left() + 6.0 + 41.0, table.bottom() - 24.0 + 1.0 + 10.0);
+    draw_item_pass_with_event(&mut app, Some(add_click), true, vec![], 5.0);
+    assert_eq!(app.session.item.as_ref().unwrap().table_rows("Товары").len(), 2);
+    assert!(
+        app.toast_lines
+            .as_ref()
+            .map(|t| t.1.contains("Нет прав"))
+            .unwrap_or(false),
+        "rights refusal toast expected: {:?}",
+        app.toast_lines
+    );
+    app.toast_lines = None;
+    let table = doc_group_table_rect(&app);
+    let del_click = egui::pos2(table.right() - 24.0 + 10.0, table.top() + 22.0 + 1.0 + 10.0);
+    draw_item_pass_with_event(&mut app, Some(del_click), true, vec![], 6.0);
+    assert_eq!(app.session.item.as_ref().unwrap().table_rows("Товары").len(), 2);
+    assert!(
+        app.toast_lines
+            .as_ref()
+            .map(|t| t.1.contains("Нет прав"))
+            .unwrap_or(false),
+        "rights refusal toast expected: {:?}",
+        app.toast_lines
+    );
+}
+
+#[test]
+fn grouped_table_scroll_window_and_wheel() {
+    let mut app = app_with_doc_layout("", grouped_table_elements());
+    {
+        let item = app.session.item.as_mut().unwrap();
+        item.tables.get_mut("Товары").unwrap().clear();
+    }
+    for i in 0..12 {
+        let row = app.session.item_add_row("Товары").unwrap();
+        app.session
+            .item_set_cell(
+                "Товары",
+                row,
+                "Номенклатура",
+                Value::String(format!("Строка {}", i)),
+            )
+            .unwrap();
+    }
+
+    // With a scroll offset of 1 the first visible slot shows row 1.
+    app.group_table_scroll.insert("товары".into(), 1);
+    let table = doc_group_table_rect(&app);
+    let click = egui::pos2(table.left() + 50.0, table.top() + 22.0 + 11.0);
+    draw_item_pass_with_event(&mut app, Some(click), true, vec![], 1.0);
+    assert_eq!(
+        app.generic_field.as_deref(),
+        Some("table:Товары:1:Номенклатура"),
+        "visible window must start at the stored scroll offset"
+    );
+    assert_eq!(app.field_buf, "Строка 1");
+
+    // Wheel down inside the table advances the stored offset.
+    app.field_focus = 0;
+    let before = app.group_table_scroll.get("товары").copied().unwrap_or(0);
+    let table = doc_group_table_rect(&app);
+    let hover = table.center();
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -40.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::default(),
+    };
+    let ctx = egui::Context::default();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            events: vec![wheel],
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_generic_item(&p, egui::pos2(0.0, -CONTENT_Y), 800.0, Some(hover), false, 2.0);
+        },
+    );
+    let after = app.group_table_scroll.get("товары").copied().unwrap_or(0);
+    assert!(
+        after > before,
+        "wheel down over the table must advance scroll ({} -> {})",
+        before,
+        after
+    );
+}
+
+#[test]
+fn grouped_checkbox_and_field_change_handlers_run() {
+    use remove_1c::meta::form_layout::FormLayoutElementKind as K;
+    let module = r#"
+        Процедура ФлагПриИзменении(Элемент)
+            Наименование = "Флаг изменён";
+        КонецПроцедуры
+        Процедура НаименованиеПриИзменении(Элемент)
+            Цена = 99;
+        КонецПроцедуры
+    "#;
+    let elements = vec![
+        group_layout_el(K::Group, 22, "Группа", None, Some("Данные"), None),
+        group_layout_el(K::CheckBox, 37, "Флаг", Some(0), Some("Флаг"), Some("Флаг")),
+        group_layout_el(
+            K::Field,
+            37,
+            "Наименование",
+            Some(0),
+            Some("Наименование"),
+            Some("Наименование"),
+        ),
+    ];
+    let mut app = app_with_configured_item(module, elements);
+    {
+        let item = app.session.item.as_mut().unwrap();
+        item.fields.clear();
+        item.fields.insert("Флаг".into(), Value::Bool(false));
+        item.fields
+            .insert("Наименование".into(), Value::String("Старое".into()));
+        item.fields.insert("Цена".into(), Value::Number(1.0));
+    }
+    let model = app.session.item.as_ref().unwrap().model.clone();
+    let infos = generic_button_infos(&model);
+    let info_map: BTreeMap<String, (String, String)> = infos
+        .iter()
+        .map(|b| (b.name.to_lowercase(), (b.title.clone(), b.action.clone())))
+        .collect();
+    let panel = layout_group_panel(&model.groups[0], &info_map, 8.0, 90.0, 784.0);
+
+    // Click the checkbox: it toggles and «ФлагПриИзменении» sets Наименование.
+    let checkbox = panel
+        .fields
+        .iter()
+        .find(|f| f.checkbox)
+        .expect("checkbox")
+        .rect
+        .center();
+    draw_item_pass_with_event(&mut app, Some(checkbox), true, vec![], 1.0);
+    {
+        let item = app.session.item.as_ref().unwrap();
+        assert_eq!(item.fields.get("Флаг"), Some(&Value::Bool(true)));
+        assert_eq!(
+            item.fields.get("Наименование"),
+            Some(&Value::String("Флаг изменён".into()))
+        );
+    }
+
+    // Click the field, type a new value and commit with Enter: the
+    // «НаименованиеПриИзменении» handler sets Цена = 99.
+    let field = panel
+        .fields
+        .iter()
+        .find(|f| !f.checkbox && f.name == "Наименование")
+        .expect("name field")
+        .rect
+        .center();
+    draw_item_pass_with_event(&mut app, Some(field), true, vec![], 2.0);
+    assert_eq!(app.field_focus, 3);
+    assert_eq!(app.generic_field.as_deref(), Some("Наименование"));
+    app.field_buf = "Новое".into();
+    draw_item_pass_with_event(&mut app, None, false, vec![item_key_event(egui::Key::Enter, false)], 3.0);
+    let item = app.session.item.as_ref().unwrap();
+    assert_eq!(
+        item.fields.get("Наименование"),
+        Some(&Value::String("Новое".into()))
+    );
+    assert_eq!(item.fields.get("Цена"), Some(&Value::Number(99.0)));
+}
+
+#[test]
+fn form_change_handler_error_is_shown_as_toast() {
+    use remove_1c::meta::form_layout::FormLayoutElementKind as K;
+    let module = r#"
+        Процедура ФлагПриИзменении(Элемент)
+            ВызватьИсключение "сбой обработчика";
+        КонецПроцедуры
+    "#;
+    let elements = vec![
+        group_layout_el(K::Group, 22, "Группа", None, Some("Данные"), None),
+        group_layout_el(K::CheckBox, 37, "Флаг", Some(0), Some("Флаг"), Some("Флаг")),
+    ];
+    let mut app = app_with_configured_item(module, elements);
+    {
+        let item = app.session.item.as_mut().unwrap();
+        item.fields.clear();
+        item.fields.insert("Флаг".into(), Value::Bool(false));
+    }
+    let model = app.session.item.as_ref().unwrap().model.clone();
+    let infos = generic_button_infos(&model);
+    let info_map: BTreeMap<String, (String, String)> = infos
+        .iter()
+        .map(|b| (b.name.to_lowercase(), (b.title.clone(), b.action.clone())))
+        .collect();
+    let panel = layout_group_panel(&model.groups[0], &info_map, 8.0, 90.0, 784.0);
+    let checkbox = panel.fields.iter().find(|f| f.checkbox).unwrap().rect.center();
+    draw_item_pass_with_event(&mut app, Some(checkbox), true, vec![], 1.0);
+    let item = app.session.item.as_ref().unwrap();
+    assert_eq!(item.fields.get("Флаг"), Some(&Value::Bool(true)));
+    let toast = app.toast_lines.as_ref().expect("handler error toast");
+    assert!(
+        toast.1.contains("сбой обработчика") || toast.1.contains("Ошибка обработчика"),
+        "{:?}",
+        toast
+    );
+}
+
+#[test]
+fn ctrl_p_opens_print_preview_for_list_and_item() {
+    // List screen.
+    report_ui::close();
+    let mut app = demo_app_with_list("Заказы");
+    let ctx = egui::Context::default();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            events: vec![item_key_event(egui::Key::P, true)],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 1.0),
+    );
+    let (title, table) = report_ui::current().expect("list preview opened by Ctrl+P");
+    assert!(title.contains("Заказы"), "{}", title);
+    assert!(!table.rows.is_empty());
+    report_ui::close();
+
+    // Document item screen (tabular section).
+    app.activate_menu_item(MAct::EditDoc, 2.0);
+    assert!(app.session.item.is_some());
+    let ctx = egui::Context::default();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            events: vec![item_key_event(egui::Key::P, true)],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 3.0),
+    );
+    let (title, table) = report_ui::current().expect("item preview opened by Ctrl+P");
+    assert!(title.contains("Заказы") && title.contains("Товары"), "{}", title);
+    assert!(!table.rows.is_empty());
+    report_ui::close();
 }

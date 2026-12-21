@@ -43,7 +43,7 @@ use remove_1c::ui::kit::*;
 use remove_1c::ui::skin::*;
 use remove_1c::{fmt_money, fmt_num};
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod launcher;
@@ -2934,6 +2934,9 @@ struct App {
     register_list: Option<RegisterListForm>,
     /// Attribute edited in the generic item screen (field_focus == 3).
     generic_field: Option<String>,
+    /// First visible row of each interactive group table (key: lowercase
+    /// tabular section name). Absent means row 0.
+    group_table_scroll: BTreeMap<String, usize>,
     /// Query constructor window (F2): state and edit buffers.
     query_window_open: bool,
     query_ctor: QueryConstructor,

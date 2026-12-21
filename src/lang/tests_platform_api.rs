@@ -771,3 +771,137 @@ fn nested_structure_field_assignment_and_register_selection() {
     .output;
     assert_eq!(res, vec!["5", "глубоко", "0001"]);
 }
+
+fn config_with_mxl_template() -> crate::meta::Configuration {
+    let mut config = demo_configuration();
+    let text = concat!(
+        "{8,1,11,{0},0,1,2,4,0,0,1,0,",
+        "0,0,1,0,",
+        "{16,1,{1,1,{\"ru\",\"Организация: [Организация]\"}},0},",
+        "1,0,1,0,",
+        "{16,2,{1,1,{\"ru\",\"Товар: [Товар] Цена: [Цена]\"}},0},",
+        "2,0,1,0,",
+        "{24,3,\"Дата\",{1,1,{\"\",\"[Дата]\"}},0},",
+        "{3,\"Шапка\",{1,{1,-1,0,-1,0,00000000-0000-0000-0000-000000000000},0},",
+        "\"Строка\",{1,{1,-1,1,-1,1,00000000-0000-0000-0000-000000000000},0},",
+        "\"Дата\",{1,{1,-1,2,-1,2,00000000-0000-0000-0000-000000000000},0}},",
+        "\"\",{0}}"
+    );
+    let mxl = crate::meta::mxl::parse_mxl_text(text).expect("MXL fixture");
+    config.templates.push(crate::meta::PrintTemplateDef {
+        guid: "bbbbbbbb-0000-0000-0000-000000000002".into(),
+        name: "ПФ_MXL_Тест".into(),
+        synonym: "Тестовая печать".into(),
+        template: Some(mxl),
+    });
+    let extras = config
+        .object_extras
+        .entry("Номенклатура".to_string())
+        .or_default();
+    extras.templates.push(crate::meta::MetaTemplate {
+        name: "ПФ_MXL_Тест".into(),
+        synonym: "Тестовая печать".into(),
+    });
+    config
+}
+
+#[test]
+fn layout_templates_areas_parameters_and_spreadsheet() {
+    let config = config_with_mxl_template();
+    let db = Db::new(config);
+    let out = run_module_with_db(
+        &db,
+        r#"
+        Макет = Справочники.Номенклатура.ПолучитьМакет("ПФ_MXL_Тест");
+        Сообщить(Макет.Имя);
+        Область = Макет.ПолучитьОбласть("Шапка");
+        Область.Параметры.Организация = "ООО Ромашка";
+        Сообщить(Область.ПолучитьТекст());
+        Строка = Макет.ПолучитьОбласть("строка");
+        Строка.Параметры.Вставить("Товар", "Гвозди");
+        Строка.Параметры.Цена = 12.5;
+        Сообщить(Строка.ПолучитьТекст());
+        Сообщить(Строка(Макет.НайтиОбласть("НетТакой") = Неопределено));
+
+        Общий = ПолучитьОбщийМакет("Тестовая печать");
+        Сообщить(Общий.Имя);
+        Всего = Общий.ПолучитьОбласть("");
+        Всего.Параметры.Организация = "Фирма";
+        Всего.Параметры.Вставить("Товар", "Шурупы");
+        Всего.Параметры.Вставить("Цена", 7);
+        Сообщить(Всего.ПолучитьТекст());
+
+        ТД = Новый ТабличныйДокумент;
+        ТД.Вывести(Область);
+        ТД.Вывести(Строка);
+        ТД.Показать("Печать");
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(out[0], "ПФ_MXL_Тест");
+    assert_eq!(out[1], "Организация: ООО Ромашка");
+    assert_eq!(out[2], "Товар: Гвозди Цена: 12.5");
+    assert_eq!(out[3], "Да");
+    assert_eq!(out[4], "ПФ_MXL_Тест");
+    assert!(out[5].contains("Организация: Фирма"));
+    assert!(out[5].contains("Товар: Шурупы Цена: 7"));
+    // ТабличныйДокумент.Показать outputs all appended areas in order.
+    assert_eq!(
+        out[6],
+        "Организация: ООО Ромашка\r\nТовар: Гвозди Цена: 12.5"
+    );
+}
+
+#[test]
+fn layout_template_parameter_cell_and_missing_objects() {
+    let config = config_with_mxl_template();
+    let db = Db::new(config);
+    let out = run_module_with_db(
+        &db,
+        r#"
+        Макет = ПолучитьОбщийМакет("ПФ_MXL_Тест");
+        Дата = Макет.ПолучитьОбласть("Дата");
+        Дата.Параметры.Дата = "21.12.2026";
+        Сообщить(Дата.ПолучитьТекст());
+        Ошибка = "";
+        Попытка
+            Макет.ПолучитьОбласть("НетТакой");
+        Исключение
+            Ошибка = ОписаниеОшибки();
+        КонецПопытки;
+        Сообщить(Строка(СтрНайти(Ошибка, "область макета не найдена") > 0));
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(out[0], "21.12.2026");
+    assert_eq!(out[1], "Да");
+}
+
+#[test]
+fn spreadsheet_document_writes_text_and_html_files() {
+    let dir = TempDir::new("mxl_spreadsheet");
+    let txt = dir.0.join("print.txt");
+    let html = dir.0.join("print.html");
+    let config = config_with_mxl_template();
+    let db = Db::new(config);
+    let source = format!(
+        r#"
+        Макет = ПолучитьОбщийМакет("ПФ_MXL_Тест");
+        Область = Макет.ПолучитьОбласть("Шапка");
+        Область.Параметры.Организация = "ООО <Ромашка>";
+        ТД = Новый ТабличныйДокумент;
+        ТД.Вывести(Область);
+        ТД.Записать("{}");
+        ТД.Записать("{}");
+        "#,
+        bsl_path(&txt),
+        bsl_path(&html)
+    );
+    run_module_with_db(&db, &source).unwrap();
+    let text = std::fs::read_to_string(&txt).unwrap();
+    assert!(text.contains("Организация: ООО <Ромашка>"));
+    let html_text = std::fs::read_to_string(&html).unwrap();
+    assert!(html_text.contains("&lt;Ромашка&gt;"));
+}

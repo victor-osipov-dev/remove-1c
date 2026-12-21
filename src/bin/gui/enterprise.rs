@@ -146,6 +146,9 @@ pub(super) struct GroupFieldLayout {
     pub checkbox: bool,
 }
 
+/// Rows visible in an interactive group table before wheel scrolling.
+pub(super) const GROUP_TABLE_VISIBLE_ROWS: usize = 5;
+
 /// Planned table preview inside a group panel.
 #[derive(Clone, Debug)]
 pub(super) struct GroupTableLayout {
@@ -168,6 +171,39 @@ pub(super) struct GroupPanelLayout {
     pub nested: Vec<(egui::Rect, String)>,
     pub fields: Vec<GroupFieldLayout>,
     pub tables: Vec<GroupTableLayout>,
+}
+
+/// Candidate form-module handler names for a 1C change event
+/// (`ПриИзменении` / `OnChange`) of the given form element or attribute.
+fn change_event_candidates(names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let n = name.trim();
+        if n.is_empty() {
+            continue;
+        }
+        for suffix in ["ПриИзменении", "OnChange"] {
+            let c = format!("{}{}", n, suffix);
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Candidate handler names after a tabular-section cell edit: row-change
+/// handlers of the section/table element and change handlers of the column.
+fn row_change_event_candidates(section: &str, column: &str) -> Vec<String> {
+    let mut out = vec![
+        format!("{}ПриИзмененииСтроки", section),
+        format!("{}OnRowChange", section),
+        format!("{}ПриИзменении", section),
+    ];
+    if !column.trim().is_empty() {
+        out.extend(change_event_candidates(&[column]));
+    }
+    out
 }
 
 fn layout_group_children(
@@ -270,18 +306,30 @@ fn layout_group_children(
                 .iter()
                 .filter(|c| c.visible)
                 .map(|c| {
-                    (
-                        c.name.clone(),
-                        if c.title.trim().is_empty() {
-                            c.name.clone()
-                        } else {
-                            c.title.clone()
-                        },
-                    )
+                    // Layout column elements may be named after the element
+                    // (`ТоварыНоменклатура`) while the data path points to the
+                    // tabular-section attribute (`Товары.Номенклатура`). Use
+                    // the data-path tail as the row-map key.
+                    let name = c
+                        .data_path
+                        .rsplit('.')
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(c.name.as_str())
+                        .to_string();
+                    let title = if c.title.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        c.title.clone()
+                    };
+                    (name, title)
                 })
                 .collect();
             let table_top = y + 22.0;
-            let table_h = 22.0 + 22.0 * 2.0;
+            let table_h = 22.0
+                + 22.0 * GROUP_TABLE_VISIBLE_ROWS as f32
+                + 26.0;
             tables.push(GroupTableLayout {
                 rect: egui::Rect::from_min_size(
                     egui::pos2(left + 8.0, table_top),
@@ -1577,6 +1625,14 @@ impl App {
                         egui::Key::F5 if !self.doc_search_focus => {
                             self.reload_current_list();
                         }
+                        egui::Key::P
+                            if (modifiers.command || modifiers.ctrl)
+                                && !self.doc_search_focus =>
+                        {
+                            if !self.open_report_preview() {
+                                self.notify("Нет данных для печати", now);
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -1628,6 +1684,14 @@ impl App {
                         }
                         egui::Key::F5 if !self.doc_search_focus => {
                             self.activate_menu_item(MAct::RefreshList, now);
+                        }
+                        egui::Key::P
+                            if (modifiers.command || modifiers.ctrl)
+                                && !self.doc_search_focus =>
+                        {
+                            if !self.open_report_preview() {
+                                self.notify("Нет данных для печати", now);
+                            }
                         }
                         _ => {}
                     },
@@ -1711,12 +1775,30 @@ impl App {
                                 let _ = self
                                     .session
                                     .item_set_field("Номер", Value::String(buf));
+                                let candidates = change_event_candidates(&["Номер"]);
+                                if let Err(e) =
+                                    self.session.item_run_change_handlers(&candidates)
+                                {
+                                    self.show_error(
+                                        format!("Ошибка обработчика изменения: {}", e),
+                                        now,
+                                    );
+                                }
                                 self.sync_dirty();
                             } else if self.field_focus == 2 {
                                 let buf = self.field_buf.clone();
                                 let _ = self
                                     .session
                                     .item_set_field("Дата", Value::String(buf));
+                                let candidates = change_event_candidates(&["Дата"]);
+                                if let Err(e) =
+                                    self.session.item_run_change_handlers(&candidates)
+                                {
+                                    self.show_error(
+                                        format!("Ошибка обработчика изменения: {}", e),
+                                        now,
+                                    );
+                                }
                                 self.sync_dirty();
                             } else if self.field_focus == 3 {
                                 let buf = self.field_buf.clone();
@@ -1753,19 +1835,52 @@ impl App {
                                             )),
                                             _ => Value::String(buf),
                                         };
-                                        if let Err(e) = self.session.item_set_cell(
+                                        match self.session.item_set_cell(
                                             &section, row, &col, value,
                                         ) {
-                                            self.show_error(
-                                                format!("Не удалось изменить ячейку: {}", e),
-                                                now,
-                                            );
+                                            Ok(()) => {
+                                                let candidates =
+                                                    row_change_event_candidates(
+                                                        &section, &col,
+                                                    );
+                                                if let Err(e) = self
+                                                    .session
+                                                    .item_run_change_handlers(&candidates)
+                                                {
+                                                    self.show_error(
+                                                        format!(
+                                                            "Ошибка обработчика изменения: {}",
+                                                            e
+                                                        ),
+                                                        now,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                self.show_error(
+                                                    format!(
+                                                        "Не удалось изменить ячейку: {}",
+                                                        e
+                                                    ),
+                                                    now,
+                                                );
+                                            }
                                         }
                                     }
                                 } else {
                                     let _ = self
                                         .session
                                         .item_set_field(&field, Value::String(buf));
+                                    let candidates =
+                                        change_event_candidates(&[field.as_str()]);
+                                    if let Err(e) =
+                                        self.session.item_run_change_handlers(&candidates)
+                                    {
+                                        self.show_error(
+                                            format!("Ошибка обработчика изменения: {}", e),
+                                            now,
+                                        );
+                                    }
                                 }
                                 self.sync_dirty();
                             }
@@ -1782,6 +1897,29 @@ impl App {
                 }
             }
             return;
+        }
+        // Ctrl+P: печать/предпросмотр текущей формы (табличная часть, если
+        // она есть, иначе реквизиты формы).
+        if self.field_focus == 0 {
+            let ctrl_p = ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::P,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.command || modifiers.ctrl
+                    )
+                })
+            });
+            if ctrl_p {
+                if !self.open_table_report_preview() && !self.open_report_preview() {
+                    self.notify("Нет данных для печати", now);
+                }
+                return;
+            }
         }
         if kind != "docItem" {
             if !self.editing {
@@ -4659,7 +4797,7 @@ impl App {
         // form layout): panels with tabs, texts and clickable child buttons.
         let mut page_tab_rects: Vec<(egui::Rect, usize, String)> = Vec::new();
         let mut group_button_rects: Vec<(egui::Rect, String, String, String)> = Vec::new();
-        let mut checkbox_rects: Vec<(egui::Rect, String, bool)> = Vec::new();
+        let mut checkbox_rects: Vec<(egui::Rect, String, bool, String)> = Vec::new();
         for (gi, group) in groups.iter().enumerate() {
             if !group.visible {
                 continue;
@@ -4752,7 +4890,7 @@ impl App {
                         13.0,
                         appearance_text,
                     );
-                    checkbox_rects.push((field.rect, key, checked));
+                    checkbox_rects.push((field.rect, key, checked, field.name.clone()));
                 } else {
                     text(
                         &cp,
@@ -4787,6 +4925,97 @@ impl App {
                 }
             }
             for table in &panel.tables {
+                // Resolve the layout table element to a real tabular section
+                // of the open item form. The section may be referenced by the
+                // element name, the data path (`Товары` or `Товары.Колонка`)
+                // or be the only section of a one-table document.
+                let matched = tables
+                    .iter()
+                    .find(|(section, _, _, _)| {
+                        section.eq_ignore_ascii_case(&table.data_path)
+                            || section.eq_ignore_ascii_case(&table.name)
+                            || table
+                                .data_path
+                                .split('.')
+                                .next()
+                                .map(|p| section.eq_ignore_ascii_case(p))
+                                .unwrap_or(false)
+                    })
+                    .or_else(|| if tables.len() == 1 { tables.first() } else { None });
+                let section = matched
+                    .map(|(s, _, _, _)| s.clone())
+                    .unwrap_or_else(|| {
+                        table
+                            .data_path
+                            .split('.')
+                            .next()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(table.name.as_str())
+                            .to_string()
+                    });
+                let rows: &[remove_1c::core::TabularRow] = matched
+                    .map(|(_, _, r, _)| r.as_slice())
+                    .unwrap_or(&[]);
+                let meta_cols: &[String] = matched
+                    .map(|(_, _, _, c)| c.as_slice())
+                    .unwrap_or(&[]);
+                let layout_cols = &table.columns;
+                let layout_matches_rows = !layout_cols.is_empty()
+                    && (rows.is_empty()
+                        || layout_cols
+                            .iter()
+                            .any(|(c, _)| rows[0].contains_key(c)));
+                let cols: Vec<(String, String)> = if layout_matches_rows {
+                    layout_cols.clone()
+                } else if !meta_cols.is_empty() {
+                    meta_cols
+                        .iter()
+                        .map(|c| (c.clone(), c.clone()))
+                        .collect()
+                } else if !layout_cols.is_empty() {
+                    layout_cols.clone()
+                } else {
+                    vec![(table.name.clone(), table.name.clone())]
+                };
+
+                // Mouse wheel over the table scrolls its rows (and cancels
+                // the page scroll already applied for this frame).
+                let section_key = section.to_lowercase();
+                let total = rows.len();
+                let max_start = total.saturating_sub(GROUP_TABLE_VISIBLE_ROWS);
+                {
+                    let dy = p.ctx().input(|i| i.smooth_scroll_delta.y);
+                    if dy != 0.0 {
+                        if let Some(pt) = pointer {
+                            if table.rect.contains(pt) {
+                                let before = self
+                                    .group_table_scroll
+                                    .get(&section_key)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .min(max_start);
+                                let after = if dy < 0.0 {
+                                    (before + 1).min(max_start)
+                                } else {
+                                    before.saturating_sub(1)
+                                };
+                                if after != before {
+                                    self.group_table_scroll
+                                        .insert(section_key.clone(), after);
+                                    self.list_scroll =
+                                        (self.list_scroll + dy).clamp(0.0, max_scroll);
+                                }
+                            }
+                        }
+                    }
+                }
+                let start = self
+                    .group_table_scroll
+                    .get(&section_key)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(max_start);
+
                 cp.rect_filled(table.rect, 0.0, egui::Color32::WHITE);
                 cp.rect_stroke(
                     table.rect,
@@ -4794,12 +5023,9 @@ impl App {
                     egui::Stroke::new(1.0, BTN_BORDER_A0),
                     egui::StrokeKind::Inside,
                 );
-                let cols: Vec<(String, String)> = if table.columns.is_empty() {
-                    vec![(table.name.clone(), table.name.clone())]
-                } else {
-                    table.columns.clone()
-                };
-                let col_w = (table.rect.width() / cols.len().max(1) as f32).max(20.0);
+                let del_w = 26.0;
+                let usable_w = (table.rect.width() - del_w).max(40.0);
+                let col_w = (usable_w / cols.len().max(1) as f32).max(20.0);
                 let header = egui::Rect::from_min_size(
                     table.rect.min,
                     egui::vec2(table.rect.width(), 22.0),
@@ -4815,31 +5041,73 @@ impl App {
                         egui::Color32::BLACK,
                     );
                 }
-                let rows = tables
-                    .iter()
-                    .find(|(section, _, _, _)| {
-                        section.eq_ignore_ascii_case(&table.data_path)
-                            || section.eq_ignore_ascii_case(&table.name)
-                    })
-                    .map(|(_, _, rows, _)| rows.clone())
-                    .unwrap_or_default();
-                let max_rows = ((table.rect.height() - 22.0) / 22.0).floor().max(0.0) as usize;
-                for (ri, row) in rows.iter().take(max_rows).enumerate() {
-                    let ry = table.rect.top() + 22.0 + ri as f32 * 22.0;
+                let visible = GROUP_TABLE_VISIBLE_ROWS.min(total.saturating_sub(start));
+                for slot in 0..visible {
+                    let ri = start + slot;
+                    let Some(row) = rows.get(ri) else { continue };
+                    let ry = table.rect.top() + 22.0 + slot as f32 * 22.0;
                     for (ci, (col_name, _)) in cols.iter().enumerate() {
                         let value = row
                             .get(col_name)
                             .map(|v| v.to_1c_string())
                             .unwrap_or_default();
-                        text(
-                            &cp,
-                            table.rect.left() + ci as f32 * col_w + 6.0,
-                            ry + 4.0,
-                            &value,
-                            12.5,
-                            egui::Color32::BLACK,
+                        let cell = egui::Rect::from_min_size(
+                            egui::pos2(
+                                table.rect.left() + ci as f32 * col_w,
+                                ry,
+                            ),
+                            egui::vec2(col_w, 22.0),
                         );
+                        let key = format!("table:{}:{}:{}", section, ri, col_name);
+                        let focused = self.field_focus == 3
+                            && self.generic_field.as_deref() == Some(key.as_str());
+                        if focused {
+                            cp.rect_filled(cell, 0.0, egui::Color32::WHITE);
+                            cp.rect_stroke(
+                                cell,
+                                0.0,
+                                egui::Stroke::new(2.0, FOCUS_YELLOW),
+                                egui::StrokeKind::Inside,
+                            );
+                            text(
+                                &cp,
+                                cell.left() + 6.0,
+                                ry + 4.0,
+                                &self.field_buf,
+                                12.5,
+                                egui::Color32::BLACK,
+                            );
+                        } else {
+                            text(
+                                &cp,
+                                cell.left() + 6.0,
+                                ry + 4.0,
+                                &value,
+                                12.5,
+                                egui::Color32::BLACK,
+                            );
+                        }
+                        table_cell_rects.push((
+                            cell,
+                            section.clone(),
+                            ri,
+                            col_name.clone(),
+                            value,
+                        ));
                     }
+                    let del = egui::Rect::from_min_size(
+                        egui::pos2(table.rect.right() - 24.0, ry + 1.0),
+                        egui::vec2(20.0, 20.0),
+                    );
+                    btn(
+                        &cp,
+                        del,
+                        "×",
+                        egui::Color32::WHITE,
+                        BTN_BORDER,
+                        false,
+                    );
+                    table_del_rects.push((del, section.clone(), ri));
                     cp.line_segment(
                         [
                             egui::pos2(table.rect.left(), ry + 21.0),
@@ -4856,6 +5124,42 @@ impl App {
                         "нет данных",
                         12.0,
                         egui::Color32::from_gray(120),
+                    );
+                }
+                // Inline footer: «Добавить» plus a row-range hint when the
+                // section has more rows than the visible window.
+                let footer_y = table.rect.bottom() - 24.0;
+                let add_rect = egui::Rect::from_min_size(
+                    egui::pos2(table.rect.left() + 6.0, footer_y + 1.0),
+                    egui::vec2(82.0, 20.0),
+                );
+                btn(
+                    &cp,
+                    add_rect,
+                    "Добавить",
+                    egui::Color32::WHITE,
+                    BTN_BORDER,
+                    false,
+                );
+                table_add_rects.push((add_rect, section.clone()));
+                if total > 0 {
+                    let hint = if total > GROUP_TABLE_VISIBLE_ROWS {
+                        format!(
+                            "строки {}–{} из {} (колесо мыши)",
+                            start + 1,
+                            (start + GROUP_TABLE_VISIBLE_ROWS).min(total),
+                            total
+                        )
+                    } else {
+                        format!("строк: {}", total)
+                    };
+                    text(
+                        &cp,
+                        add_rect.right() + 8.0,
+                        footer_y + 4.0,
+                        &hint,
+                        12.0,
+                        egui::Color32::from_gray(110),
                     );
                 }
             }
@@ -5020,7 +5324,7 @@ impl App {
                         return;
                     }
                 }
-                for (r, key, checked) in &checkbox_rects {
+                for (r, key, checked, elem_name) in &checkbox_rects {
                     if r.contains(pos) {
                         if let Some(item_form) = self.session.item.as_mut() {
                             if item_form
@@ -5030,6 +5334,18 @@ impl App {
                                 item_form.fields.insert(key.clone(), Value::Bool(!checked));
                                 item_form.dirty = true;
                             }
+                        }
+                        let candidates = change_event_candidates(&[
+                            key.as_str(),
+                            elem_name.as_str(),
+                        ]);
+                        if let Err(e) =
+                            self.session.item_run_change_handlers(&candidates)
+                        {
+                            self.show_error(
+                                format!("Ошибка обработчика изменения: {}", e),
+                                now,
+                            );
                         }
                         self.sync_dirty();
                         return;

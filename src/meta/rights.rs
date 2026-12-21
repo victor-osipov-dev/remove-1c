@@ -626,6 +626,7 @@ mod tests {
             ],
             object_extras,
             common_modules: Vec::new(),
+            templates: Vec::new(),
         }
     }
 
@@ -879,6 +880,7 @@ mod tests {
             metadata_refs: Vec::new(),
             object_extras,
             common_modules: Vec::new(),
+            templates: Vec::new(),
         };
         let manager = RightsManager::from_configuration(&config);
         for name in ["полные права", "АДМИНИСТРАТОР", "Администратор_Системы"] {
@@ -1007,6 +1009,7 @@ mod tests {
             metadata_refs: Vec::new(),
             object_extras: HashMap::new(),
             common_modules: Vec::new(),
+            templates: Vec::new(),
         };
         let manager = RightsManager::from_configuration(&config);
         assert!(manager.role_names().is_empty());

@@ -954,6 +954,62 @@ impl ItemForm {
             }
         }
     }
+
+    /// Runs form-module change handlers after an interactive edit.
+    ///
+    /// `candidates` are handler/event names without the event suffix, e.g.
+    /// `["НоменклатураПриИзменении", "ТоварыПриИзмененииСтроки"]`. Handlers
+    /// are looked up both in the layout event map (`model.events`, matching
+    /// the event key or handler name, including `НаСервере`/`НаКлиенте`
+    /// variants) and among the module procedures with the same name. Every
+    /// matched handler runs once in metadata order. A module error is returned
+    /// as [`FormError::Module`] and the already-applied data edit is kept.
+    pub fn run_change_handlers(
+        &mut self,
+        db: &mut Db,
+        candidates: &[String],
+    ) -> Result<usize, FormError> {
+        if self.model.module.trim().is_empty() || candidates.is_empty() {
+            return Ok(0);
+        }
+        let want: Vec<String> = candidates
+            .iter()
+            .map(|c| c.trim().to_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let matches = |name: &str| -> bool {
+            let lower = name.trim().to_lowercase();
+            want.iter().any(|w| {
+                lower == *w
+                    || lower == format!("{}насервере", w)
+                    || lower == format!("{}наклиенте", w)
+            })
+        };
+        let mut handlers: Vec<String> = Vec::new();
+        for (event, handler) in &self.model.events {
+            if matches(event) || matches(handler) {
+                if !handlers.iter().any(|h| names_eq_ci(h, handler)) {
+                    handlers.push(handler.clone());
+                }
+            }
+        }
+        if let Ok(module) = crate::lang::parse_module(&self.model.module) {
+            for f in &module.functions {
+                if matches(&f.name) && !handlers.iter().any(|h| names_eq_ci(h, &f.name)) {
+                    handlers.push(f.name.clone());
+                }
+            }
+        }
+        let mut ran = 0usize;
+        for handler in handlers {
+            self.run_command_procedure(&handler, db)?;
+            ran += 1;
+        }
+        Ok(ran)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3010,6 +3066,7 @@ mod tests {
         metadata_refs: Vec::new(),
         object_extras: Default::default(),
         common_modules: Vec::new(),
+        templates: Vec::new(),
         }
     }
 

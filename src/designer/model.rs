@@ -3130,6 +3130,7 @@ impl ConfigModel {
             metadata_refs,
             object_extras,
             common_modules: self.common_modules.clone(),
+            templates: Vec::new(),
         }
     }
 
@@ -5018,6 +5019,7 @@ mod tests {
             metadata_refs: Vec::new(),
             object_extras: Default::default(),
             common_modules: Vec::new(),
+            templates: Vec::new(),
         };
         let model = ConfigModel::from_configuration(&config);
         assert!(model.catalogs.is_empty());
@@ -5086,6 +5088,7 @@ mod tests {
             metadata_refs: Vec::new(),
             object_extras: Default::default(),
             common_modules: Vec::new(),
+            templates: Vec::new(),
         };
         let model = ConfigModel::from_configuration(&config);
         assert_eq!(model.catalogs.len(), 1);
@@ -6677,6 +6680,7 @@ mod tests {
 
         let config = meta::Configuration {
             objects: vec![crate::meta::demo::demo_information_register()],
+            templates: Vec::new(),
             ..demo_configuration()
         };
         let model = ConfigModel::from_configuration(&config);
@@ -7184,6 +7188,7 @@ mod tests {
             }],
             object_extras,
             common_modules: Vec::new(),
+            templates: Vec::new(),
         };
 
         let model = ConfigModel::from_configuration(&config);

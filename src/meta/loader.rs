@@ -67,8 +67,8 @@ use crate::meta::config_headers::{
 };
 use crate::meta::{
     Attribute, AttributeRole, CommonModule, Configuration, FormKind, FormMeta, MetaCommand,
-    MetaTemplate, MetadataObject, MetadataRef, ObjectExtras, ObjectKind, RoleRights, Subsystem,
-    TabularSection, TypeDef,
+    MetaTemplate, MetadataObject, MetadataRef, ObjectExtras, ObjectKind, PrintTemplateDef,
+    RoleRights, Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
@@ -201,6 +201,26 @@ impl<'a> V8Parser<'a> {
             return Ok(V8Value::List(items));
         }
         loop {
+            self.skip_ws();
+            // V8 text may omit an element between commas (for example
+            // `{0,0,0,0},0,,60,` in real MXL style tables). Keep the position
+            // with an empty atom so later indices stay aligned.
+            if self.peek() == Some(b',') {
+                items.push(V8Value::Atom(String::new()));
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(V8Value::List(items));
+                }
+                continue;
+            }
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                self.depth -= 1;
+                return Ok(V8Value::List(items));
+            }
             let value = self.parse_value()?;
             items.push(value);
             self.skip_ws();
@@ -1574,7 +1594,14 @@ fn v8_payload_offset(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
+/// Reads every row of the `CONFIG` file store as `(filename, raw bytes)`.
+///
+/// Metadata files and resources (form layouts, modules, templates, role
+/// rights, ...) live in the same table; the raw bytes are kept compressed
+/// exactly as stored, matching the `.dt` `Config` folder representation.
+pub(crate) fn load_config_entries(
+    file: &Cd1File,
+) -> Result<Vec<crate::storage::dt::DtEntry>, String> {
     let table = match file.table("CONFIG") {
         Some(t) => t,
         None => return Ok(Vec::new()),
@@ -1607,11 +1634,20 @@ pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, Strin
             Some(Err(e)) => return Err(format!("CONFIG row {} BINARYDATA: {}", i, e)),
             None => Vec::new(),
         };
-        if let Some(cf) = decode_config_file(filename, &raw) {
-            out.push(cf);
-        }
+        out.push(crate::storage::dt::DtEntry {
+            name: filename,
+            data: raw,
+        });
     }
     Ok(out)
+}
+
+pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
+    let entries = load_config_entries(file)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| decode_config_file(entry.name, &entry.data))
+        .collect())
 }
 
 /// Decodes one CONFIG file-store payload: raw DEFLATE (or already-inflated
@@ -3892,6 +3928,9 @@ fn build_configuration_with_resources(
         metadata_refs,
         object_extras,
         common_modules,
+        templates: resources
+            .map(|r| r.templates.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -4045,6 +4084,60 @@ struct DecodedConfigResources {
     suffix_modules: BTreeMap<u32, HashMap<String, String>>,
     /// Form resources keyed by form descriptor GUID.
     form_resources: HashMap<String, FormResource>,
+    /// Templates (макеты) with decoded MXL payloads.
+    templates: Vec<PrintTemplateDef>,
+}
+
+/// Decodes template metadata (CONFIG class 2 `Template`) and the matching
+/// `<template_guid>.0` resources into [`PrintTemplateDef`]s.
+///
+/// The decoded `.0` payload starts with `MOXCEL` for real spreadsheet
+/// templates; other payloads (or malformed ones) leave `template = None`
+/// without failing the whole configuration load.
+fn decode_templates(
+    files: &[ConfigFile],
+    config_entries: &[crate::storage::dt::DtEntry],
+) -> Vec<PrintTemplateDef> {
+    let mut defs: Vec<PrintTemplateDef> = Vec::new();
+    let mut by_guid: HashMap<String, usize> = HashMap::new();
+    for cf in files {
+        let Some(Class2Header::Template(desc)) = Class2Header::decode(&cf.value) else {
+            continue;
+        };
+        let guid = desc.guid.to_ascii_lowercase();
+        if by_guid.contains_key(&guid) {
+            continue;
+        }
+        by_guid.insert(guid.clone(), defs.len());
+        defs.push(PrintTemplateDef {
+            guid,
+            name: desc.name,
+            synonym: desc.synonym,
+            template: None,
+        });
+    }
+    if defs.is_empty() {
+        return defs;
+    }
+    for entry in config_entries {
+        if !entry.name.ends_with(".0") {
+            continue;
+        }
+        let base = config_file_base_lower(&entry.name);
+        let Some(&index) = by_guid.get(&base) else {
+            continue;
+        };
+        if defs[index].template.is_some() {
+            continue;
+        }
+        let decoded = decode_config_resource(&entry.data);
+        if decoded.starts_with(b"MOXCEL") {
+            if let Ok(mxl) = crate::meta::mxl::parse_mxl(&decoded) {
+                defs[index].template = Some(mxl);
+            }
+        }
+    }
+    defs
 }
 
 /// Decode CONFIG resources: `.0` form layouts/modules and BSL object modules
@@ -4088,22 +4181,33 @@ fn decode_config_resources(
         object_modules,
         suffix_modules,
         form_resources,
+        templates: Vec::new(),
     }
 }
 
 /// Load the real configuration from `CONFIG` metadata files, using raw DEFLATE
 /// inflation and the PARAMS `.si` object-name mapping discovered by content.
 pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
-    let files = load_config_files(file)?;
+    let config_entries = load_config_entries(file)?;
+    let mut files: Vec<ConfigFile> = config_entries
+        .iter()
+        .filter(|entry| !entry.name.contains('.'))
+        .filter_map(|entry| decode_config_file(entry.name.clone(), &entry.data))
+        .collect();
     if files.is_empty() {
         return Err("CONFIG table has no metadata files".to_string());
     }
+    append_role_rights_files(&mut files, &config_entries);
+    let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
+    let mut resources =
+        decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
+    resources.templates = decode_templates(&files, &config_entries);
     let params = load_params(file)?;
     let mappings = extract_name_mappings(&params);
     let schema = load_dbschema(file)
         .ok()
         .and_then(|text| parse_db_schema(&text).ok());
-    build_configuration_from_files(&files, &mappings, schema.as_ref())
+    build_configuration_with_resources(&files, &mappings, schema.as_ref(), Some(&resources))
 }
 
 /// Loads the configuration from a `.dt` infobase dump (see
@@ -4147,7 +4251,8 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     }
     append_role_rights_files(&mut files, &config_entries);
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-    let resources = decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
+    let mut resources = decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
+    resources.templates = decode_templates(&files, &config_entries);
     let mut config = build_configuration_with_resources(
         &files,
         &mappings,
@@ -4416,10 +4521,22 @@ fn build_configuration_from_cf_entries(
         aux_count
     ));
     let started = std::time::Instant::now();
+    let templates = decode_templates(&files, &config_entries);
+    let decoded_templates = templates
+        .iter()
+        .filter(|t| t.template.is_some())
+        .count();
+    crate::core::dt_load::timing_log(&format!(
+        "timing cf.templates: {:.2}s ({} decoded of {})",
+        started.elapsed().as_secs_f64(),
+        decoded_templates,
+        templates.len()
+    ));
     let resources = DecodedConfigResources {
         object_modules,
         suffix_modules,
         form_resources,
+        templates,
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -4846,6 +4963,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         object_modules,
         suffix_modules,
         form_resources,
+        templates: decode_templates(&files, &config_entries),
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -5722,6 +5840,7 @@ mod tests {
             metadata_refs: Vec::new(),
             object_extras: Default::default(),
             common_modules: Vec::new(),
+            templates: Vec::new(),
         };
         apply_interface_panel(&mut config, &guids);
         assert_eq!(config.subsystems, vec!["Касса".to_string(), "Банк".to_string()]);
@@ -7566,6 +7685,40 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn decodes_moxcel_template_resources_for_class2_templates() {
+        let guid = "bbbbbbbb-0000-0000-0000-000000000002";
+        let files = vec![ConfigFile {
+            filename: guid.into(),
+            value: template_v8(guid, "ПФ_MXL_Тест", "Тестовая печать"),
+            has_config_name: false,
+        }];
+        let text = r#"{8,1,11,{0},0,1,2,1,0,0,1,0,{16,1,{1,1,{"ru","Заголовок [Дата]"}},0},0,{1,"Шапка",{1,{1,-1,0,-1,0,00000000-0000-0000-0000-000000000000},0}}}"#;
+        let mut bytes = b"MOXCEL".to_vec();
+        bytes.extend_from_slice(&[0, 8, 0, 1, 0, 11, 0]);
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        bytes.extend_from_slice(text.as_bytes());
+        let entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{}.0", guid),
+            data: crate::storage::deflate::encode(&bytes),
+        }];
+        let templates = decode_templates(&files, &entries);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].name, "ПФ_MXL_Тест");
+        let mxl = templates[0].template.as_ref().expect("decoded MXL");
+        assert_eq!(mxl.rows.len(), 1);
+        assert_eq!(mxl.area("Шапка").unwrap().row_start, 0);
+        assert_eq!(mxl.parameters("Шапка"), vec!["Дата"]);
+        // A non-MOXCEL payload keeps the metadata but leaves template empty.
+        let entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{}.0", guid),
+            data: crate::storage::deflate::encode(b"plain text resource"),
+        }];
+        let templates = decode_templates(&files, &entries);
+        assert_eq!(templates.len(), 1);
+        assert!(templates[0].template.is_none());
     }
 
     #[test]
