@@ -7,7 +7,7 @@ use super::parser::{
 };
 use super::{QueryError, QueryResult};
 use crate::core::raw_store::{hex_bytes, RawTable, RawValue};
-use crate::core::{Db, InformationRecord, Movement, Ref, Value};
+use crate::core::{AccountingEntry, Db, InformationRecord, Movement, Ref, Value};
 use crate::meta::{
     AttributeRole, MetadataObject, ObjectKind, ObjectTableMapping, TabularSection,
     TabularTableMapping, TypeDef,
@@ -564,6 +564,112 @@ fn register_fields(obj: &MetadataObject, m: &Movement) -> Vec<(String, Value)> {
         Value::Ref(m.registrar.clone()),
     );
     out
+}
+
+// ---- Accounting registers (typed storage) ---------------------------------
+
+/// Columns of a direct query over a typed accounting register: standard 1C
+/// accounting record fields followed by metadata dimensions/resources.
+fn accounting_register_names(obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    for n in [
+        "Период",
+        "Регистратор",
+        "НомерСтроки",
+        "СчетДт",
+        "СчетКт",
+        "СубконтоДт",
+        "СубконтоКт",
+    ] {
+        push_unique(&mut names, n);
+    }
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    names
+}
+
+fn accounting_entry_fields(obj: &MetadataObject, e: &AccountingEntry) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    push_field(
+        &mut out,
+        "Период",
+        e.period
+            .as_ref()
+            .map(|p| Value::Date(p.clone()))
+            .unwrap_or(Value::Null),
+    );
+    push_field(
+        &mut out,
+        "Регистратор",
+        e.recorder
+            .as_ref()
+            .map(|r| Value::Ref(r.clone()))
+            .unwrap_or(Value::Null),
+    );
+    push_field(&mut out, "НомерСтроки", Value::Number(e.line_no as f64));
+    push_field(&mut out, "СчетДт", e.debit_account.clone());
+    push_field(&mut out, "СчетКт", e.credit_account.clone());
+    let subconto = |items: &[Value]| {
+        if items.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(items.to_vec())
+        }
+    };
+    push_field(&mut out, "СубконтоДт", subconto(&e.debit_subconto));
+    push_field(&mut out, "СубконтоКт", subconto(&e.credit_subconto));
+    for a in &obj.attributes {
+        let value = if let Some((_, v)) = e
+            .dims
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else if let Some((_, v)) = e
+            .resources
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else {
+            a.ty.default_value()
+        };
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &e.dims {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    for (k, v) in &e.resources {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn build_accounting_source(db: &Db, obj: &MetadataObject, alias: Option<&str>) -> SourceData {
+    let ns_names = namespaces_for(&obj.name, alias);
+    let base_names = accounting_register_names(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for entry in db.accounting_entries(&obj.name) {
+        let fields = accounting_entry_fields(obj, entry);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
 }
 
 fn tabular_fields(ts: &TabularSection, row: &crate::core::TabularRow) -> Vec<(String, Value)> {
@@ -3129,6 +3235,9 @@ fn build_direct_source(
             ObjectKind::Document => Some(build_document_source(db, obj, alias)),
             ObjectKind::AccumulationRegister => Some(build_register_source(db, obj, alias)),
             ObjectKind::InformationRegister => Some(build_info_record_source(db, obj, alias)),
+            ObjectKind::AccountingRegister if !db.accounting_entries(&obj.name).is_empty() => {
+                Some(build_accounting_source(db, obj, alias))
+            }
             _ => None,
         }
     };

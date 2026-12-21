@@ -410,6 +410,101 @@ fn registers_constants_and_enumerations() {
 }
 
 #[test]
+fn accounting_register_manager_writes_and_selects_records() {
+    use crate::meta::{Attribute, AttributeRole, TypeDef};
+    let mut cfg = demo_configuration();
+    cfg.objects.push(MetadataObject {
+        name: "БухУчет".into(),
+        synonym: "Бухгалтерский учёт".into(),
+        kind: ObjectKind::AccountingRegister,
+        attributes: vec![
+            Attribute {
+                name: "Организация".into(),
+                synonym: "Организация".into(),
+                ty: TypeDef::String { length: 10 },
+                required: false,
+                role: AttributeRole::Dimension,
+            },
+            Attribute {
+                name: "Сумма".into(),
+                synonym: "Сумма".into(),
+                ty: TypeDef::Number {
+                    length: 15,
+                    precision: 2,
+                },
+                required: false,
+                role: AttributeRole::Resource,
+            },
+        ],
+        tabular_sections: Vec::new(),
+        forms: Vec::new(),
+        module: String::new(),
+        posting: false,
+        number_length: 0,
+        number_auto: false,
+        periodic: false,
+    });
+    let mut db = Db::new(cfg);
+    let res = run_module_with_db_mut(
+        &mut db,
+        r#"
+        Менеджер = РегистрыБухгалтерии.БухУчет.СоздатьМенеджерЗаписи();
+        Менеджер.Период = '20260115';
+        Менеджер.СчетДт = "41";
+        Менеджер.СчетКт = "60";
+        Суб = Новый Массив;
+        Суб.Добавить("Товар");
+        Менеджер.СубконтоДт = Суб;
+        Менеджер.Организация = "ООО";
+        Менеджер.Сумма = 120;
+        Менеджер.Записать();
+        Сообщить(Строка(РегистрыБухгалтерии.БухУчет.Выбрать().Количество()));
+        Запись = РегистрыБухгалтерии.БухУчет.Получить();
+        Сообщить(Запись.СчетДт + "-" + Запись.СчетКт + "/" + Строка(Запись.Сумма) + "/" + Запись.Организация);
+        Сообщить(Строка(Запись.СубконтоДт.Количество()) + ":" + Запись.СубконтоДт[0]);
+        Сообщить(Строка(Запись.НомерСтроки));
+        Набор = РегистрыБухгалтерии.БухУчет.СоздатьНаборЗаписей();
+        Набор.Записи.Добавить(Новый Структура("СчетДт,Сумма", "90", 50));
+        Набор.Записать();
+        Сообщить(Строка(РегистрыБухгалтерии.БухУчет.Выбрать().Количество()));
+        Сообщить(ТипЗнч(РегистрыБухгалтерии.БухУчет) = Тип("МенеджерРегистраБухгалтерии"));
+        Сообщить(РегистрыБухгалтерии.БухУчет.ПолноеИмя);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        res.output,
+        vec![
+            "1",
+            "41-60/120/ООО",
+            "1:Товар",
+            "1",
+            "2",
+            "Да",
+            "РегистрБухгалтерии.БухУчет",
+        ]
+    );
+    let entries = db.accounting_entries("БухУчет");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].period.as_deref(), Some("15.01.2026 0:00:00"));
+    assert_eq!(entries[0].debit_account, Value::String("41".into()));
+    assert_eq!(entries[0].credit_account, Value::String("60".into()));
+    assert_eq!(entries[0].debit_subconto, vec![Value::String("Товар".into())]);
+    assert_eq!(
+        entries[0].dims.get("Организация"),
+        Some(&Value::String("ООО".into()))
+    );
+    assert_eq!(
+        entries[0].resources.get("Сумма"),
+        Some(&Value::Number(120.0))
+    );
+    assert_eq!(entries[0].line_no, 1);
+    assert_eq!(entries[1].debit_account, Value::String("90".into()));
+    assert_eq!(entries[1].resources.get("Сумма"), Some(&Value::Number(50.0)));
+    assert_eq!(entries[1].line_no, 2);
+}
+
+#[test]
 fn document_event_smoke_with_bp_style_module() {
     let mut db = demo_db();
     let doc = db.new_document("Заказы").unwrap();

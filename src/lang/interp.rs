@@ -4622,6 +4622,7 @@ impl Interp {
                         "менеджерзаписи" => "МенеджерЗаписи".into(),
                         "менеджеррегистрасведений" => "МенеджерРегистраСведений".into(),
                         "менеджеррегистранакопления" => "МенеджерРегистраНакопления".into(),
+                        "менеджеррегистрабухгалтерии" => "МенеджерРегистраБухгалтерии".into(),
                         "константа" => "КонстантаМенеджерЗначения".into(),
                         "метаданные" | "метаданныеколлекция" | "объектметаданных" => {
                             "ОбъектМетаданных".into()
@@ -5296,13 +5297,15 @@ impl Interp {
                     )))
                 }
             }
-            "менеджеррегистрасведений" | "менеджеррегистранакопления" => {
+            "менеджеррегистрасведений"
+            | "менеджеррегистранакопления"
+            | "менеджеррегистрабухгалтерии" => {
+                let kind = match norm(kind).as_str() {
+                    "менеджеррегистрасведений" => ObjectKind::InformationRegister,
+                    "менеджеррегистранакопления" => ObjectKind::AccumulationRegister,
+                    _ => ObjectKind::AccountingRegister,
+                };
                 if matches!(norm(name).as_str(), "метаданные" | "metadata") {
-                    let kind = if matches!(norm(kind).as_str(), "менеджеррегистрасведений") {
-                        ObjectKind::InformationRegister
-                    } else {
-                        ObjectKind::AccumulationRegister
-                    };
                     if let Some(db) = &self.db {
                         if let Some(meta) = db
                             .config
@@ -5319,10 +5322,10 @@ impl Interp {
                     "имя" | "name" => Ok(Value::String(own_name.to_string())),
                     "полноеимя" | "fullname" => Ok(Value::String(format!(
                         "{}.{}",
-                        if matches!(norm(kind).as_str(), "менеджеррегистрасведений") {
-                            "РегистрСведений"
-                        } else {
-                            "РегистрНакопления"
+                        match kind {
+                            ObjectKind::InformationRegister => "РегистрСведений",
+                            ObjectKind::AccumulationRegister => "РегистрНакопления",
+                            _ => "РегистрБухгалтерии",
                         },
                         own_name
                     ))),
@@ -5352,7 +5355,7 @@ impl Interp {
                 Ok(Self::manager_marker(&ObjectKind::ExchangePlan, name))
             }
             "регистрыбухгалтерии" | "accountingregisters" => {
-                Ok(Self::manager_marker(&ObjectKind::AccountingRegister, name))
+                Ok(named_marker("МенеджерРегистраБухгалтерии", name))
             }
             "регистрырасчета" | "calculationregisters" => {
                 Ok(Self::manager_marker(&ObjectKind::CalculationRegister, name))
@@ -6380,6 +6383,65 @@ impl Interp {
         }
     }
 
+    /// Rows of an accounting register as structures with the standard fields
+    /// (`Период`, `Регистратор`, `НомерСтроки`, `СчетДт`, `СчетКт`,
+    /// `СубконтоДт`, `СубконтоКт`) plus metadata dimensions and resources.
+    fn accounting_register_choose(&self, register: &str) -> Result<Value, LangError> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?;
+        let mut rows = Vec::new();
+        if let Some(list) = db
+            .accounting_registers
+            .iter()
+            .find(|(k, _)| names_eq(k, register))
+            .map(|(_, v)| v)
+        {
+            for entry in list {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    "Период".to_string(),
+                    entry
+                        .period
+                        .as_ref()
+                        .map(|p| Value::Date(p.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                s.insert(
+                    "Регистратор".to_string(),
+                    entry
+                        .recorder
+                        .as_ref()
+                        .map(|r| Value::Ref(r.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                s.insert(
+                    "НомерСтроки".to_string(),
+                    Value::Number(entry.line_no as f64),
+                );
+                s.insert("СчетДт".to_string(), entry.debit_account.clone());
+                s.insert("СчетКт".to_string(), entry.credit_account.clone());
+                s.insert(
+                    "СубконтоДт".to_string(),
+                    Value::Array(entry.debit_subconto.clone()),
+                );
+                s.insert(
+                    "СубконтоКт".to_string(),
+                    Value::Array(entry.credit_subconto.clone()),
+                );
+                for (k, v) in &entry.dims {
+                    s.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                for (k, v) in &entry.resources {
+                    s.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                rows.push(Value::Structure(s));
+            }
+        }
+        Ok(Value::Array(rows))
+    }
+
     fn new_record_manager_marker(&self, register: &str, kind: ObjectKind) -> Value {
         let mut s = BTreeMap::new();
         s.insert(MARKER_KEY.to_string(), Value::String("МенеджерЗаписи".into()));
@@ -6388,6 +6450,7 @@ impl Interp {
             NAME_KEY.to_string() + "_kind",
             Value::String(match kind {
                 ObjectKind::AccumulationRegister => "accumulation".into(),
+                ObjectKind::AccountingRegister => "accounting".into(),
                 _ => "information".into(),
             }),
         );
@@ -6407,6 +6470,19 @@ impl Interp {
         if kind == ObjectKind::InformationRegister {
             s.entry("Период".to_string()).or_insert(Value::Undefined);
         }
+        if kind == ObjectKind::AccountingRegister {
+            for field in [
+                "Период",
+                "Регистратор",
+                "НомерСтроки",
+                "СчетДт",
+                "СчетКт",
+                "СубконтоДт",
+                "СубконтоКт",
+            ] {
+                s.entry(field.to_string()).or_insert(Value::Undefined);
+            }
+        }
         Value::Structure(s)
     }
 
@@ -6416,12 +6492,15 @@ impl Interp {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let is_acc = s
+        let kind_text = s
             .get(&(NAME_KEY.to_string() + "_kind"))
             .and_then(|v| v.as_str())
-            .map(|k| k == "accumulation")
-            .unwrap_or(false);
-        if is_acc {
+            .unwrap_or("information")
+            .to_string();
+        if kind_text == "accounting" {
+            return self.write_accounting_entry_marker(s, &register);
+        }
+        if kind_text == "accumulation" {
             // Minimal accumulation register record: modeled as no-op write
             // unless movements are supplied; keeps object modules running.
             return Ok(Value::Undefined);
@@ -6487,6 +6566,102 @@ impl Interp {
         };
         let db = self.require_db_mut()?;
         db.write_information_record(&register, record)
+            .map_err(|e| LangError::Runtime(e.to_string()))?;
+        Ok(Value::Undefined)
+    }
+
+    /// Writes one `МенеджерЗаписи` record of an accounting register.
+    fn write_accounting_entry_marker(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        register: &str,
+    ) -> Result<Value, LangError> {
+        let attrs: Vec<(String, crate::meta::AttributeRole)> = self
+            .db
+            .as_ref()
+            .and_then(|db| db.config.objects.iter().find(|o| names_eq(&o.name, register)))
+            .map(|o| {
+                o.attributes
+                    .iter()
+                    .map(|a| (a.name.clone(), a.role))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut entry = crate::core::AccountingEntry::default();
+        for (key, value) in s {
+            if key == MARKER_KEY || key == NAME_KEY || key.starts_with('\u{1}') {
+                continue;
+            }
+            match norm(key).as_str() {
+                "период" | "period" => {
+                    if !matches!(value, Value::Undefined | Value::Null) {
+                        let text = normalize_date_assignment(value.clone(), "Период")?;
+                        if !text.is_empty() {
+                            entry.period = Some(text);
+                        }
+                    }
+                    continue;
+                }
+                "регистратор" | "recorder" => {
+                    if let Value::Ref(r) = value {
+                        if !r.key.is_empty() {
+                            entry.recorder = Some(r.clone());
+                        }
+                    }
+                    continue;
+                }
+                "номерстроки" | "lineno" | "linenumber" => {
+                    if let Some(n) = value.as_number() {
+                        if n > 0.0 {
+                            entry.line_no = n as u32;
+                        }
+                    }
+                    continue;
+                }
+                "счетдт" | "debitaccount" | "accountdt" => {
+                    if !matches!(value, Value::Undefined) {
+                        entry.debit_account = value.clone();
+                    }
+                    continue;
+                }
+                "счеткт" | "creditaccount" | "accountct" => {
+                    if !matches!(value, Value::Undefined) {
+                        entry.credit_account = value.clone();
+                    }
+                    continue;
+                }
+                "субконтодт" | "debitsubconto" => {
+                    entry.debit_subconto = subconto_values(value);
+                    continue;
+                }
+                "субконтокт" | "creditsubconto" => {
+                    entry.credit_subconto = subconto_values(value);
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some((canonical, role)) = attrs
+                .iter()
+                .find(|(name, _)| names_eq(name, key))
+                .map(|(n, r)| (n.clone(), *r))
+            {
+                match role {
+                    crate::meta::AttributeRole::Resource => {
+                        entry.resources.insert(canonical, value.clone());
+                    }
+                    crate::meta::AttributeRole::Dimension => {
+                        entry.dims.insert(canonical, value.clone());
+                    }
+                    crate::meta::AttributeRole::Attribute => {
+                        entry.dims.insert(canonical, value.clone());
+                    }
+                }
+            } else {
+                entry.dims.insert(key.clone(), value.clone());
+            }
+        }
+        let db = self.require_db_mut()?;
+        db.write_accounting_entry(register, entry)
             .map_err(|e| LangError::Runtime(e.to_string()))?;
         Ok(Value::Undefined)
     }
@@ -8124,6 +8299,38 @@ impl Interp {
                                 args,
                             ),
                         },
+                        "менеджеррегистрабухгалтерии" => match m.as_str() {
+                            "создатьнаборзаписей" | "createrecordset" => {
+                                let mut set = BTreeMap::new();
+                                set.insert(MARKER_KEY.to_string(), Value::String("НаборЗаписей".into()));
+                                set.insert(NAME_KEY.to_string(), Value::String(own.clone()));
+                                set.insert(
+                                    NAME_KEY.to_string() + "_kind",
+                                    Value::String("accounting".into()),
+                                );
+                                set.insert(ITEMS_KEY.to_string(), Value::Array(Vec::new()));
+                                set.insert("Отбор".to_string(), Value::Structure(BTreeMap::new()));
+                                Ok(Value::Structure(set))
+                            }
+                            "создатьменеджерзаписи" | "createrecordmanager" => {
+                                Ok(self.new_record_manager_marker(&own, ObjectKind::AccountingRegister))
+                            }
+                            "выбрать" | "select" => self.accounting_register_choose(&own),
+                            "получить" | "get" => {
+                                let rows = self.accounting_register_choose(&own)?;
+                                if let Value::Array(items) = rows {
+                                    Ok(items.into_iter().next().unwrap_or(Value::Undefined))
+                                } else {
+                                    Ok(Value::Undefined)
+                                }
+                            }
+                            _ => self.call_manager_with_builtins(
+                                ObjectKind::AccountingRegister,
+                                &own,
+                                name,
+                                args,
+                            ),
+                        },
                         "менеджеробъекта" => {
                             let collection = s
                                 .get(OBJ_KIND_KEY)
@@ -9524,6 +9731,21 @@ fn normalize_date_assignment(value: Value, field: &str) -> Result<String, LangEr
             "{}: ожидалась дата или строка, получено {}",
             field, other
         ))),
+    }
+}
+
+/// Normalizes a `СубконтоДт`/`СубконтоКт` field value to a list of values:
+/// an array keeps its filled items, a single value becomes one item, and
+/// `Неопределено`/`Null`/empty arrays become an empty list.
+fn subconto_values(value: &Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter(|v| !matches!(v, Value::Undefined | Value::Null))
+            .cloned()
+            .collect(),
+        Value::Undefined | Value::Null => Vec::new(),
+        other => vec![other.clone()],
     }
 }
 

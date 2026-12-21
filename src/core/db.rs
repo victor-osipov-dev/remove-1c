@@ -135,6 +135,53 @@ pub struct InformationRecord {
     pub resources: BTreeMap<String, Value>,
 }
 
+/// Record of an accounting register (`РегистрБухгалтерии`).
+///
+/// Besides its metadata dimensions and resources every record carries the
+/// standard 1C accounting fields: `Период`, `Регистратор`, `НомерСтроки`,
+/// `СчетДт`, `СчетКт`, `СубконтоДт` and `СубконтоКт`. Accounts and subconto
+/// values are kept as [`Value`] because the modeled platform does not yet
+/// decode a chart of accounts into typed account references; explicit roles
+/// of the register attributes decide what goes to `dims`/`resources`, with
+/// the numeric-attribute fallback used for accumulation/information registers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountingEntry {
+    /// Registrar document reference ("Заказы.00000001") when known.
+    pub recorder: Option<Ref>,
+    /// Line number inside the registrar (`НомерСтроки`).
+    pub line_no: u32,
+    /// Movement date (`Период`) in the 1C display form when present.
+    pub period: Option<String>,
+    /// Debit account reference or code (`СчетДт`); `Null` when empty.
+    pub debit_account: Value,
+    /// Credit account reference or code (`СчетКт`); `Null` when empty.
+    pub credit_account: Value,
+    /// Debit subconto values (`СубконтоДт`), in subconto order.
+    pub debit_subconto: Vec<Value>,
+    /// Credit subconto values (`СубконтоКт`), in subconto order.
+    pub credit_subconto: Vec<Value>,
+    /// Register dimensions keyed by metadata attribute name.
+    pub dims: BTreeMap<String, Value>,
+    /// Register resources keyed by metadata attribute name.
+    pub resources: BTreeMap<String, Value>,
+}
+
+impl Default for AccountingEntry {
+    fn default() -> Self {
+        AccountingEntry {
+            recorder: None,
+            line_no: 0,
+            period: None,
+            debit_account: Value::Null,
+            credit_account: Value::Null,
+            debit_subconto: Vec::new(),
+            credit_subconto: Vec::new(),
+            dims: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        }
+    }
+}
+
 /// Data-driven posting rule: a document tabular section writes register
 /// movements. Field names map register attribute -> document tabular attribute.
 #[derive(Debug, Clone)]
@@ -154,6 +201,8 @@ pub struct Db {
     pub registers: BTreeMap<String, Vec<Movement>>,
     /// Records of information registers (`РегистрыСведений`).
     pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
+    /// Records of accounting registers (`РегистрыБухгалтерии`).
+    pub accounting_registers: BTreeMap<String, Vec<AccountingEntry>>,
     /// Values of constants (`Константы`). A non-periodic constant has a single
     /// value; the map is keyed by the constant name.
     pub constants: BTreeMap<String, Value>,
@@ -202,6 +251,7 @@ impl Db {
             documents: BTreeMap::new(),
             registers: BTreeMap::new(),
             information_registers: BTreeMap::new(),
+            accounting_registers: BTreeMap::new(),
             constants: BTreeMap::new(),
             enumerations: BTreeMap::new(),
             posting_rules: Vec::new(),
@@ -232,6 +282,10 @@ impl Db {
                 }
                 ObjectKind::InformationRegister => {
                     db.information_registers.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::AccountingRegister => {
+                    db.accounting_registers
+                        .insert(o.name.clone(), Vec::new());
                 }
                 ObjectKind::Constant => {
                     db.constants
@@ -1002,6 +1056,84 @@ impl Db {
         Ok(())
     }
 
+    // ---- Accounting registers -------------------------------------------
+
+    /// Records of an accounting register (empty when none were written).
+    pub fn accounting_entries(&self, register: &str) -> &[AccountingEntry] {
+        self.accounting_registers
+            .get(register)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Write an accounting register record.
+    ///
+    /// A record with a known registrar and non-zero line number replaces the
+    /// existing record with the same `(recorder, line_no)`; otherwise the
+    /// record is appended and, when `line_no` is `0`, gets the next line number
+    /// of the register. Returns [`DbError::ObjectNotFound`] /
+    /// [`DbError::NotARegister`] when the object is missing or is not an
+    /// accounting register.
+    pub fn write_accounting_entry(
+        &mut self,
+        register: &str,
+        mut entry: AccountingEntry,
+    ) -> Result<(), DbError> {
+        let meta = match self.config.object(register) {
+            Some(m) => m.clone(),
+            None => return Err(DbError::ObjectNotFound(register.into())),
+        };
+        if meta.kind != ObjectKind::AccountingRegister {
+            return Err(DbError::NotARegister(register.into()));
+        }
+        let existing = if entry.recorder.is_some() && entry.line_no > 0 {
+            self.accounting_registers
+                .get(register)
+                .and_then(|list| {
+                    list.iter().position(|e| {
+                        e.recorder == entry.recorder && e.line_no == entry.line_no
+                    })
+                })
+        } else {
+            None
+        };
+        self.check_right(
+            register,
+            if existing.is_some() {
+                Right::Update
+            } else {
+                Right::Insert
+            },
+        )?;
+        let data = entry.period.clone().unwrap_or_default();
+        let list = self
+            .accounting_registers
+            .entry(register.to_string())
+            .or_default();
+        match existing {
+            Some(index) => list[index] = entry,
+            None => {
+                if entry.line_no == 0 {
+                    entry.line_no = list
+                        .iter()
+                        .map(|e| e.line_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                }
+                list.push(entry);
+            }
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            register,
+            &data,
+            "Регистр бухгалтерии",
+        );
+        Ok(())
+    }
+
     /// Balance of an accumulation register grouped by its dimension values.
     /// Returns rows keyed by "dim1|dim2|..." in metadata attribute order, with
     /// the summed resources in the same order as the metadata attributes.
@@ -1186,6 +1318,103 @@ mod tests {
             db.information_registers
                 .insert("КурсыВалют".into(), Vec::new());
         }
+    }
+
+    fn accounting_register_metadata() -> crate::meta::MetadataObject {
+        use crate::meta::{Attribute, AttributeRole, MetadataObject, ObjectKind, TypeDef};
+        MetadataObject {
+            name: "БухУчет".into(),
+            synonym: "Бухгалтерский учёт".into(),
+            kind: ObjectKind::AccountingRegister,
+            attributes: vec![
+                Attribute {
+                    name: "Организация".into(),
+                    synonym: "Организация".into(),
+                    ty: TypeDef::String { length: 10 },
+                    required: false,
+                    role: AttributeRole::Dimension,
+                },
+                Attribute {
+                    name: "Сумма".into(),
+                    synonym: "Сумма".into(),
+                    ty: TypeDef::Number {
+                        length: 15,
+                        precision: 2,
+                    },
+                    required: false,
+                    role: AttributeRole::Resource,
+                },
+            ],
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        }
+    }
+
+    #[test]
+    fn accounting_register_entries_upsert_by_recorder_and_line() {
+        let mut cfg = demo_configuration();
+        cfg.objects.push(accounting_register_metadata());
+        let mut db = Db::new(cfg);
+        assert!(db.accounting_entries("БухУчет").is_empty());
+
+        let mut first = AccountingEntry::default();
+        first.period = Some("15.01.2026 00:00:00".into());
+        first.debit_account = Value::String("41".into());
+        first.credit_account = Value::String("60".into());
+        first.debit_subconto = vec![Value::String("Товар".into())];
+        first
+            .dims
+            .insert("Организация".into(), Value::String("ООО".into()));
+        first.resources.insert("Сумма".into(), Value::Number(120.0));
+        db.write_accounting_entry("БухУчет", first.clone()).unwrap();
+        let mut second = AccountingEntry::default();
+        second
+            .recorder
+            .replace(Ref::new("Заказы", "00000001"));
+        second.line_no = 2;
+        second.debit_account = Value::String("90".into());
+        db.write_accounting_entry("БухУчет", second).unwrap();
+
+        let entries = db.accounting_entries("БухУчет");
+        assert_eq!(entries.len(), 2);
+        let mut expected_first = first.clone();
+        expected_first.line_no = 1;
+        assert_eq!(entries[0], expected_first);
+        assert_eq!(entries[0].line_no, 1);
+        assert_eq!(entries[1].line_no, 2);
+        assert_eq!(entries[1].credit_account, Value::Null);
+
+        // Same registrar and line number replaces the record in place.
+        let mut replaced = AccountingEntry::default();
+        replaced
+            .recorder
+            .replace(Ref::new("Заказы", "00000001"));
+        replaced.line_no = 2;
+        replaced.debit_account = Value::String("91".into());
+        db.write_accounting_entry("БухУчет", replaced).unwrap();
+        let entries = db.accounting_entries("БухУчет");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].debit_account, Value::String("91".into()));
+
+        // New record without line number continues the register numbering.
+        db.write_accounting_entry("БухУчет", AccountingEntry::default())
+            .unwrap();
+        assert_eq!(db.accounting_entries("БухУчет").len(), 3);
+        assert_eq!(db.accounting_entries("БухУчет")[2].line_no, 3);
+
+        assert!(matches!(
+            db.write_accounting_entry("НетТакого", AccountingEntry::default()),
+            Err(DbError::ObjectNotFound(_))
+        ));
+        assert!(matches!(
+            db.write_accounting_entry("Номенклатура", AccountingEntry::default()),
+            Err(DbError::NotARegister(_))
+        ));
     }
 
     fn db_with_users() -> Db {

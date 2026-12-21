@@ -1,6 +1,8 @@
 use super::{execute, QueryError};
 use crate::core::raw_store::{RawRef, RawTable, RawTableStore, RawValue};
-use crate::core::{Db, DbError, InformationRecord, PostingRule, Ref, TabularRow, Value};
+use crate::core::{
+    AccountingEntry, Db, DbError, InformationRecord, PostingRule, Ref, TabularRow, Value,
+};
 use crate::lang::run_module_with_db;
 use crate::meta::demo::{demo_configuration, demo_information_register};
 use crate::meta::{
@@ -3702,6 +3704,77 @@ fn accounting_register_virtual_tables_and_direct_query() {
         &params(&[]),
     );
     assert!(matches!(periodicity, Err(QueryError::Unsupported(_))));
+}
+
+#[test]
+fn typed_accounting_register_direct_query_prefers_typed_rows() {
+    let mut db = accounting_db();
+    let acc41 = Value::Ref(Ref::new("Acc43", &"41".repeat(16)));
+    let acc60 = Value::Ref(Ref::new("Acc43", &"60".repeat(16)));
+    let org = Value::Ref(Ref::new("Reference1", &"11".repeat(16)));
+    let currency = Value::Ref(Ref::new("Reference2", &"22".repeat(16)));
+    let sub = Value::Ref(Ref::new("Chrc1", &"a1".repeat(16)));
+    let mut entry = AccountingEntry {
+        recorder: Some(Ref::new("Document56", &"01".repeat(16))),
+        line_no: 1,
+        period: Some("10.01.2026 00:00:00".into()),
+        debit_account: acc41.clone(),
+        credit_account: acc60.clone(),
+        debit_subconto: vec![sub.clone()],
+        credit_subconto: Vec::new(),
+        ..Default::default()
+    };
+    entry.dims.insert("Организация".into(), org.clone());
+    entry.dims.insert("Валюта".into(), currency.clone());
+    entry.resources.insert("Сумма".into(), Value::Number(150.0));
+    entry
+        .resources
+        .insert("ВалютнаяСумма".into(), Value::Number(150.0));
+    db.write_accounting_entry("БухУчет", entry).unwrap();
+
+    // Typed rows win over the raw mapped table when both exist.
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Период, Регистратор, НомерСтроки, СчетДт, СчетКт, Организация, Сумма, СубконтоДт \
+         ИЗ РегистрБухгалтерии.БухУчет ГДЕ СчетДт = &Сч",
+        &params(&[("Сч", acc41.clone())]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.columns,
+        vec![
+            "Период",
+            "Регистратор",
+            "НомерСтроки",
+            "СчетДт",
+            "СчетКт",
+            "Организация",
+            "Сумма",
+            "СубконтоДт"
+        ]
+    );
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Date("10.01.2026 00:00:00".into()),
+            Value::Ref(Ref::new("Document56", &"01".repeat(16))),
+            Value::Number(1.0),
+            acc41.clone(),
+            acc60.clone(),
+            org,
+            Value::Number(150.0),
+            Value::Array(vec![sub]),
+        ]]
+    );
+
+    // English prefix and alias namespaces resolve the typed fields too.
+    let aliased = execute(
+        &db,
+        "ВЫБРАТЬ Т.Сумма, Т.СчетКт ИЗ AccountingRegister.БухУчет КАК Т",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(aliased.rows, vec![vec![Value::Number(150.0), acc60]]);
 }
 
 fn calculation_db() -> Db {

@@ -117,6 +117,15 @@
 //! `Ссылка` (remaining prefixes stay `_PrefixN`). Typed document tabular
 //! storage still wins when it has rows.
 //!
+//! Accounting registers also have typed storage: when
+//! [`crate::core::Db::accounting_entries`] has records for the object, a
+//! direct query (`РегистрБухгалтерии.X`/`AccountingRegister.X`/bare name)
+//! reads them with the standard fields `Период`, `Регистратор`,
+//! `НомерСтроки`, `СчетДт`, `СчетКт`, `СубконтоДт` (array or `Null`),
+//! `СубконтоКт` and metadata dimensions/resources. With no typed records
+//! the mapped raw table is used as before; virtual accounting tables always
+//! read the raw mapped table.
+//!
 //! ## New virtual tables
 //!
 //! Accounting registers (`РегистрБухгалтерии.X`/`AccountingRegister.X`,

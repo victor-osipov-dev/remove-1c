@@ -12,6 +12,6 @@ pub mod dt_load;
 pub mod raw_store;
 pub mod snapshot;
 
-pub use db::{CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow};
+pub use db::{AccountingEntry, CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow};
 pub use persist::load_demo;
 pub use value::{Ref, Value};
