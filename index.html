@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Удаление 1С через — remove-1c</title>
+  <meta name="description" content="Обратный отсчёт до удаления 1С. remove-1c — независимый экспериментальный проект на Rust, совместимый с 1С:Предприятие 8.3.">
+  <meta name="theme-color" content="#0b0b12">
+  <meta property="og:title" content="Удаление 1С через">
+  <meta property="og:description" content="Обратный отсчёт до удаления 1С. remove-1c — экспериментальный клон 1С:Предприятие 8.3 на Rust.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      --bg: #0b0b12;
+      --bg-2: #12121d;
+      --fg: #f5f3ea;
+      --muted: #9a97a8;
+      --accent: #ffd60a;
+      --accent-2: #ff4d3d;
+      --card: rgba(255, 255, 255, 0.045);
+      --border: rgba(255, 255, 255, 0.1);
+      --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      --sans: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body { height: 100%; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: clamp(1.2rem, 3vw, 2.2rem);
+      padding: clamp(1.25rem, 4vw, 3rem);
+      font-family: var(--sans);
+      color: var(--fg);
+      background:
+        radial-gradient(1100px 600px at 15% -10%, rgba(255, 214, 10, 0.16), transparent 60%),
+        radial-gradient(900px 600px at 90% 110%, rgba(255, 77, 61, 0.18), transparent 60%),
+        linear-gradient(160deg, var(--bg) 0%, var(--bg-2) 100%);
+      background-attachment: fixed;
+      text-align: center;
+      overflow-x: hidden;
+    }
+
+    /* Лёгкая сетка на фоне */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+      background-size: 56px 56px;
+      mask-image: radial-gradient(circle at 50% 45%, black 0%, transparent 72%);
+      -webkit-mask-image: radial-gradient(circle at 50% 45%, black 0%, transparent 72%);
+    }
+
+    main {
+      position: relative;
+      width: min(920px, 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: clamp(1.1rem, 2.6vw, 2rem);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      padding: 0.4rem 0.85rem;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--card);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: clamp(0.7rem, 1.6vw, 0.82rem);
+      letter-spacing: 0.04em;
+      text-transform: lowercase;
+    }
+
+    .badge::before {
+      content: "";
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 4px rgba(255, 214, 10, 0.16);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(2rem, 7vw, 4.4rem);
+      line-height: 1.05;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      text-wrap: balance;
+    }
+
+    h1 .mark {
+      background: linear-gradient(92deg, var(--accent) 0%, #ffb703 45%, var(--accent-2) 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .countdown {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: clamp(0.45rem, 1.4vw, 0.9rem);
+      width: 100%;
+    }
+
+    .unit {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.35rem;
+      padding: clamp(0.7rem, 2vw, 1.15rem) clamp(0.25rem, 1vw, 0.9rem);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: var(--card);
+      backdrop-filter: blur(8px);
+      overflow: hidden;
+      transition: border-color 0.3s ease, transform 0.3s ease;
+    }
+
+    .unit::after {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, rgba(255, 214, 10, 0.7), transparent);
+      opacity: 0.55;
+    }
+
+    .unit .num {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: clamp(1.55rem, 6.2vw, 3.6rem);
+      font-weight: 700;
+      line-height: 1;
+      letter-spacing: -0.03em;
+      color: var(--fg);
+      text-shadow: 0 0 28px rgba(255, 214, 10, 0.18);
+    }
+
+    .unit .label {
+      font-size: clamp(0.62rem, 1.7vw, 0.82rem);
+      color: var(--muted);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .unit.lead .num { color: var(--accent); }
+
+    .caption {
+      margin: 0;
+      color: var(--muted);
+      font-size: clamp(0.9rem, 2.2vw, 1.05rem);
+      line-height: 1.5;
+      text-wrap: balance;
+    }
+
+    .caption strong { color: var(--fg); font-weight: 600; }
+
+    .progress {
+      width: 100%;
+      max-width: 560px;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .progress .bar {
+      height: 100%;
+      width: 0%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.6s linear;
+    }
+
+    footer {
+      position: relative;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.5rem 1.25rem;
+      color: var(--muted);
+      font-size: clamp(0.72rem, 1.8vw, 0.85rem);
+    }
+
+    footer a {
+      color: var(--fg);
+      text-decoration: none;
+      border-bottom: 1px dashed rgba(255, 214, 10, 0.5);
+      transition: color 0.2s ease, border-color 0.2s ease;
+    }
+
+    footer a:hover {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    /* Состояние «всё, приехали» */
+    body.done h1 .mark {
+      background: linear-gradient(92deg, #7bf1a8 0%, #22c55e 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    body.done .unit .num {
+      color: #7bf1a8;
+      text-shadow: 0 0 28px rgba(34, 197, 94, 0.25);
+    }
+
+    body.done .progress .bar {
+      background: linear-gradient(90deg, #7bf1a8, #22c55e);
+    }
+
+    @media (max-width: 560px) {
+      .countdown {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .unit .label { font-size: 0.6rem; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <span class="badge">remove-1c · предприятие 8.3 на rust</span>
+
+    <h1 id="title">Удаление 1С <span class="mark">через</span></h1>
+
+    <section class="countdown" id="countdown" aria-label="Осталось времени до удаления 1С">
+      <div class="unit" data-unit="months">
+        <span class="num" id="months">1</span>
+        <span class="label" id="months-label">месяц</span>
+      </div>
+      <div class="unit" data-unit="days">
+        <span class="num" id="days">0</span>
+        <span class="label" id="days-label">дней</span>
+      </div>
+      <div class="unit" data-unit="hours">
+        <span class="num" id="hours">0</span>
+        <span class="label" id="hours-label">часов</span>
+      </div>
+      <div class="unit" data-unit="minutes">
+        <span class="num" id="minutes">0</span>
+        <span class="label" id="minutes-label">минут</span>
+      </div>
+      <div class="unit" data-unit="seconds">
+        <span class="num" id="seconds">0</span>
+        <span class="label" id="seconds-label">секунд</span>
+      </div>
+    </section>
+
+    <div class="progress" aria-hidden="true">
+      <div class="bar" id="bar"></div>
+    </div>
+
+    <p class="caption" id="caption">
+      До <strong>21 января 2027, 00:00 МСК</strong> — и 1С можно будет удалить.
+      <noscript><br>Для обратного отсчёта нужен JavaScript.</noscript>
+    </p>
+  </main>
+
+  <footer>
+    <span><a href="https://github.com/victor-osipov-dev/remove-1c" target="_blank" rel="noopener">victor-osipov-dev/remove-1c</a></span>
+    <span>экспериментально · не аффилировано с «1С»</span>
+  </footer>
+
+  <script>
+    (function () {
+      "use strict";
+
+      // ── Настройки ─────────────────────────────────────────────────────────
+      var CONFIG = {
+        // Момент старта отсчёта (для полосы прогресса).
+        start: "2026-12-21T05:00:00Z",
+        // Момент, когда 1С будет «удалена». Ровно через месяц после старта.
+        target: "2027-01-21T00:00:00+03:00",
+        // Длина «месяца» в днях для разбиения счётчика.
+        monthDays: 30
+      };
+
+      var START_MS = Date.parse(CONFIG.start);
+      var TARGET_MS = Date.parse(CONFIG.target);
+      var TOTAL_MS = Math.max(1, TARGET_MS - START_MS);
+      var MONTH_SEC = CONFIG.monthDays * 86400;
+
+      var FORMS = {
+        months: ["месяц", "месяца", "месяцев"],
+        days: ["день", "дня", "дней"],
+        hours: ["час", "часа", "часов"],
+        minutes: ["минута", "минуты", "минут"],
+        seconds: ["секунда", "секунды", "секунд"]
+      };
+
+      var refs = {
+        months: document.getElementById("months"),
+        days: document.getElementById("days"),
+        hours: document.getElementById("hours"),
+        minutes: document.getElementById("minutes"),
+        seconds: document.getElementById("seconds"),
+        monthsLabel: document.getElementById("months-label"),
+        daysLabel: document.getElementById("days-label"),
+        hoursLabel: document.getElementById("hours-label"),
+        minutesLabel: document.getElementById("minutes-label"),
+        secondsLabel: document.getElementById("seconds-label"),
+        bar: document.getElementById("bar"),
+        caption: document.getElementById("caption"),
+        title: document.getElementById("title")
+      };
+
+      function plural(n, forms) {
+        var abs = Math.abs(n) % 100;
+        var last = abs % 10;
+        if (abs > 10 && abs < 20) return forms[2];
+        if (last > 1 && last < 5) return forms[1];
+        if (last === 1) return forms[0];
+        return forms[2];
+      }
+
+      function breakdown(ms) {
+        var total = Math.max(0, Math.floor(ms / 1000));
+        var months = Math.floor(total / MONTH_SEC);
+        total -= months * MONTH_SEC;
+        var days = Math.floor(total / 86400);
+        total -= days * 86400;
+        var hours = Math.floor(total / 3600);
+        total -= hours * 3600;
+        var minutes = Math.floor(total / 60);
+        var seconds = total - minutes * 60;
+        return { months: months, days: days, hours: hours, minutes: minutes, seconds: seconds };
+      }
+
+      function setUnit(key, value) {
+        refs[key].textContent = value;
+        refs[key + "Label"].textContent = plural(value, FORMS[key]);
+      }
+
+      function render() {
+        var now = Date.now();
+        var remaining = TARGET_MS - now;
+        var done = remaining <= 0;
+
+        if (done) {
+          document.body.classList.add("done");
+          refs.title.innerHTML = '1С <span class="mark">удалена</span>';
+          refs.caption.innerHTML = "Обратный отсчёт завершён. Можно выдохнуть — <strong>1С удалена</strong>.";
+        }
+
+        var p = breakdown(done ? 0 : remaining);
+        setUnit("months", p.months);
+        setUnit("days", p.days);
+        setUnit("hours", p.hours);
+        setUnit("minutes", p.minutes);
+        setUnit("seconds", p.seconds);
+
+        // Первый ненулевой блок подсвечиваем, чтобы взгляд цеплялся за главное.
+        Array.prototype.forEach.call(document.querySelectorAll(".unit"), function (el) {
+          el.classList.remove("lead");
+        });
+        var order = ["months", "days", "hours", "minutes", "seconds"];
+        for (var i = 0; i < order.length; i++) {
+          if (p[order[i]] > 0) {
+            var el = document.querySelector('.unit[data-unit="' + order[i] + '"]');
+            if (el) el.classList.add("lead");
+            break;
+          }
+        }
+
+        var progress = Math.min(1, Math.max(0, (now - START_MS) / TOTAL_MS));
+        refs.bar.style.width = (progress * 100).toFixed(3) + "%";
+
+        // Отрисовка каждые 250 мс, чтобы секунды не «дёргались».
+        return done;
+      }
+
+      var finished = render();
+      if (!finished) {
+        var timer = setInterval(function () {
+          if (render()) clearInterval(timer);
+        }, 250);
+      }
+    })();
+  </script>
+</body>
+</html>
