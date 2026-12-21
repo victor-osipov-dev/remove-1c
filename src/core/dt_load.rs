@@ -15,13 +15,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
-use super::db::{CatalogItem, Db, DocumentObject, InformationRecord, Movement, TabularRow};
+use super::db::{
+    AccountingEntry, CatalogItem, Db, DocumentObject, InformationRecord, Movement, TabularRow,
+};
 use super::raw_store::{field_row_width, RawTableCollector};
 use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField,
 };
-use crate::meta::{Configuration, ObjectKind, ObjectTableMapping, TabularTableMapping};
+use crate::meta::{
+    AttributeRole, Configuration, ObjectKind, ObjectTableMapping, TabularTableMapping,
+};
 use crate::storage::dt::{ticks_to_date, DtReader, DtValue};
 
 /// Appends a timing line to `DT_TIMING_LOG` (or `dt_timing.log`) when the
@@ -76,6 +80,275 @@ pub fn value_number(value: &Value) -> f64 {
             }
         }
         _ => 0.0,
+    }
+}
+
+/// Field name with separators and case removed, for matching standard
+/// register columns (`AccountDr`, `LineNo`, `СчетДт`).
+fn normalized_standard_field(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' ' | '.'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn standard_field_position(
+    plan: &DtObjectTable,
+    row_len: usize,
+    matches: impl Fn(&str) -> bool,
+) -> Option<(usize, usize)> {
+    let (index, name) = plan
+        .fields
+        .iter()
+        .enumerate()
+        .find_map(|(index, field)| {
+            matches(&normalized_standard_field(field)).then_some((index, field))
+        })?;
+    let width = plan
+        .field_widths
+        .get(index)
+        .copied()
+        .unwrap_or(1)
+        .max(1);
+    plan.field_position(name, row_len)
+        .map(|position| (position, width))
+}
+
+fn standard_field_named(
+    plan: &DtObjectTable,
+    row_len: usize,
+    aliases: &[&str],
+) -> Option<(usize, usize)> {
+    standard_field_position(plan, row_len, |name| aliases.contains(&name))
+}
+
+fn standard_field_matching(
+    plan: &DtObjectTable,
+    row_len: usize,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<(usize, usize)> {
+    standard_field_position(plan, row_len, predicate)
+}
+
+/// Resolves a binary object id from a row cell span and falls back to a
+/// string key when the id was not seen while building reference maps.
+fn resolve_row_reference(
+    id: &[u8],
+    ref_by_id: &HashMap<Vec<u8>, Ref>,
+    fallback_object: Option<&str>,
+) -> Value {
+    if let Some(found) = ref_by_id.get(id) {
+        return Value::Ref(found.clone());
+    }
+    if let Some(object) = fallback_object {
+        return Value::Ref(Ref::new(object, &hex(id)));
+    }
+    Value::String(hex(id))
+}
+
+fn row_cells(row: &[Option<DtValue>], position: usize, width: usize) -> Vec<&DtValue> {
+    let end = position.saturating_add(width).min(row.len());
+    (position..end).filter_map(|index| at(row, index)).collect()
+}
+
+fn decode_standard_scalar(
+    row: &[Option<DtValue>],
+    plan: &DtObjectTable,
+    aliases: &[&str],
+    ref_by_id: &HashMap<Vec<u8>, Ref>,
+    fallback_object: Option<&str>,
+) -> Option<Value> {
+    let (position, width) = standard_field_named(plan, row.len(), aliases)?;
+    let cells = row_cells(row, position, width);
+    if let Some(id) = cells.iter().find_map(|value| binary_key(value)) {
+        return Some(resolve_row_reference(&id, ref_by_id, fallback_object));
+    }
+    let value = cells.first()?;
+    match value {
+        DtValue::Str(text) if !text.is_empty() => Some(Value::String(text.clone())),
+        DtValue::Bin(bytes) => Some(Value::String(String::from_utf8_lossy(bytes).into_owned())),
+        DtValue::Num(number) => Some(Value::Number(*number as f64)),
+        DtValue::Guid(guid) => Some(resolve_row_reference(guid, ref_by_id, fallback_object)),
+        _ => None,
+    }
+}
+
+fn decode_standard_list(
+    row: &[Option<DtValue>],
+    plan: &DtObjectTable,
+    aliases: &[&str],
+    ref_by_id: &HashMap<Vec<u8>, Ref>,
+    fallback_object: Option<&str>,
+) -> Vec<Value> {
+    let Some((position, width)) = standard_field_named(plan, row.len(), aliases) else {
+        return Vec::new();
+    };
+    let cells = row_cells(row, position, width);
+    let ids: Vec<Vec<u8>> = cells
+        .iter()
+        .filter_map(|value| binary_key(value))
+        .collect();
+    if !ids.is_empty() {
+        return ids
+            .iter()
+            .map(|id| resolve_row_reference(id, ref_by_id, fallback_object))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for cell in cells {
+        match cell {
+            DtValue::Str(text) if !text.is_empty() => out.push(Value::String(text.clone())),
+            DtValue::Str(_) => {}
+            DtValue::Num(number) => out.push(Value::Number(*number as f64)),
+            DtValue::Bin(bytes) => {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                if !text.is_empty() {
+                    out.push(Value::String(text));
+                }
+            }
+            DtValue::Guid(guid) => {
+                out.push(resolve_row_reference(guid, ref_by_id, fallback_object))
+            }
+            DtValue::List(items) => {
+                if let Some(id) = binary_key(cell) {
+                    out.push(resolve_row_reference(&id, ref_by_id, fallback_object));
+                } else {
+                    for item in items {
+                        match item {
+                            DtValue::Str(text) if !text.is_empty() => {
+                                out.push(Value::String(text.clone()))
+                            }
+                            DtValue::Num(number) => out.push(Value::Number(*number as f64)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Real accounting-register tables store subconto slots as `ValueDt1..N`
+/// and `ValueCt1..N`; collect them in slot order.
+fn decode_indexed_subconto(
+    row: &[Option<DtValue>],
+    plan: &DtObjectTable,
+    prefixes: &[&str],
+    ref_by_id: &HashMap<Vec<u8>, Ref>,
+    fallback_object: Option<&str>,
+) -> Vec<Value> {
+    let mut fields: Vec<(u32, usize, usize)> = Vec::new();
+    for (index, name) in plan.fields.iter().enumerate() {
+        let normalized = normalized_standard_field(name);
+        let suffix = prefixes.iter().find_map(|prefix| {
+            normalized
+                .strip_prefix(prefix)
+                .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                .and_then(|rest| rest.parse::<u32>().ok())
+        });
+        let Some(order) = suffix else {
+            continue;
+        };
+        let width = plan
+            .field_widths
+            .get(index)
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        let Some(position) = plan.field_position(name, row.len()) else {
+            continue;
+        };
+        fields.push((order, position, width));
+    }
+    fields.sort_by_key(|(order, _, _)| *order);
+    fields.dedup_by_key(|(order, _, _)| *order);
+    let mut out = Vec::new();
+    for (_, position, width) in fields {
+        for cell in row_cells(row, position, width) {
+            if let Some(id) = binary_key(cell) {
+                out.push(resolve_row_reference(&id, ref_by_id, fallback_object));
+                continue;
+            }
+            match cell {
+                DtValue::Str(text) if !text.is_empty() => {
+                    out.push(Value::String(text.clone()))
+                }
+                DtValue::Bin(bytes) => {
+                    let text = String::from_utf8_lossy(bytes).into_owned();
+                    if !text.is_empty() {
+                        out.push(Value::String(text));
+                    }
+                }
+                DtValue::Num(number) => out.push(Value::Number(*number as f64)),
+                DtValue::Guid(guid) => {
+                    out.push(resolve_row_reference(guid, ref_by_id, fallback_object))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn value_is_nonzero(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => *number != 0.0,
+        Value::Bool(flag) => *flag,
+        Value::Null | Value::Undefined => false,
+        _ => true,
+    }
+}
+
+const PERIOD_FIELD_NAMES: &[&str] = &["period", "период"];
+const RECORDER_FIELD_NAMES: &[&str] = &["recorder", "registrar", "регистратор"];
+const ACTIVE_FIELD_NAMES: &[&str] = &["active", "активность"];
+const VALUE_DT_FIELD_PREFIXES: &[&str] = &["valuedt", "значениедт"];
+const VALUE_CT_FIELD_PREFIXES: &[&str] = &["valuect", "значениект"];
+const ACCOUNT_DR_FIELD_NAMES: &[&str] = &[
+    "accountdr",
+    "accountdt",
+    "accountd",
+    "счетдт",
+    "счетд",
+];
+const ACCOUNT_CR_FIELD_NAMES: &[&str] = &[
+    "accountcr",
+    "accountct",
+    "accountk",
+    "счеткт",
+    "счетк",
+];
+const SUBCONTO_DR_FIELD_NAMES: &[&str] = &[
+    "subcontodr",
+    "subcontodt",
+    "subcontod",
+    "субконтодт",
+    "субконтод",
+];
+const SUBCONTO_CR_FIELD_NAMES: &[&str] = &[
+    "subcontocr",
+    "subcontokt",
+    "subcontoct",
+    "subcontok",
+    "субконтокт",
+    "субконток",
+];
+
+fn attribute_is_resource(
+    meta: Option<&crate::meta::MetadataObject>,
+    attribute: &str,
+) -> bool {
+    let Some(attribute_meta) = meta.and_then(|m| m.attributes.iter().find(|a| a.name == attribute))
+    else {
+        return false;
+    };
+    match attribute_meta.role {
+        AttributeRole::Resource => true,
+        AttributeRole::Dimension => false,
+        AttributeRole::Attribute => {
+            matches!(attribute_meta.ty, crate::meta::TypeDef::Number { .. })
+        }
     }
 }
 
@@ -232,8 +505,12 @@ pub fn derive_dt_tables(
             ObjectKind::Task => "Task",
             ObjectKind::InformationRegister => "InformationRegister",
             ObjectKind::AccumulationRegister => "AccumulationRegister",
+            ObjectKind::AccountingRegister => "AccountingRegister",
             ObjectKind::Constant => "Constant",
             ObjectKind::Enumeration => "Enumeration",
+            ObjectKind::ChartOfAccounts => "ChartOfAccounts",
+            ObjectKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+            ObjectKind::ChartOfCalculationTypes => "ChartOfCalculationTypes",
             _ => continue,
         };
         let mapping = mapping_index
@@ -243,32 +520,34 @@ pub fn derive_dt_tables(
             .get(object.name.as_str())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let table_prefix = match object.kind {
-            ObjectKind::Catalog => "Reference",
-            ObjectKind::Document => "Document",
-            ObjectKind::DocumentJournal => "DocumentJournal",
-            ObjectKind::BusinessProcess => "BPr",
-            ObjectKind::Task => "Task",
-            ObjectKind::InformationRegister => "InfoRg",
-            ObjectKind::AccumulationRegister => "AccumRg",
-            ObjectKind::Constant => "Const",
-            ObjectKind::Enumeration => "Enum",
-            _ => continue,
-        };
+        let table_prefixes = object_table_prefixes(&object.kind);
         // Table name: the `.si` name map when present, otherwise `DBNames`
         // (object/type/file GUID -> table id).
-        let (table_name, table_id) = match mapping {
-            Some(m) => (Some(m.table_name.clone()), Some(m.table_id)),
+        let (table_name, table_id, table_prefix) = match mapping {
+            Some(m) => {
+                let prefix: String = m
+                    .table_name
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
+                (Some(m.table_name.clone()), Some(m.table_id), prefix)
+            }
             None => {
-                let found = candidates.iter().find_map(|g| {
-                    db_id(table_prefix, &g.object_guid)
-                        .or_else(|| db_id(table_prefix, &g.type_guid))
-                        .or_else(|| db_id(table_prefix, &g.file_guid))
-                        .map(|id| (id, *g))
-                });
+                let mut found = None;
+                for prefix in table_prefixes {
+                    if let Some((id, _)) = candidates.iter().find_map(|g| {
+                        db_id(prefix, &g.object_guid)
+                            .or_else(|| db_id(prefix, &g.type_guid))
+                            .or_else(|| db_id(prefix, &g.file_guid))
+                            .map(|id| (id, *g))
+                    }) {
+                        found = Some((format!("{}{}", prefix, id), id, prefix.to_string()));
+                        break;
+                    }
+                }
                 match found {
-                    Some((id, _)) => (Some(format!("{}{}", table_prefix, id)), Some(id)),
-                    None => (None, None),
+                    Some((name, id, prefix)) => (Some(name), Some(id), prefix),
+                    None => (None, None, String::new()),
                 }
             }
         };
@@ -279,7 +558,7 @@ pub fn derive_dt_tables(
             .and_then(|id| {
                 db_names
                     .iter()
-                    .find(|e| e.name.eq_ignore_ascii_case(table_prefix) && e.id == id)
+                    .find(|e| e.name.eq_ignore_ascii_case(&table_prefix) && e.id == id)
                     .map(|e| e.guid.to_ascii_lowercase())
             })
             .and_then(|table_guid| {
@@ -303,6 +582,7 @@ pub fn derive_dt_tables(
         let id_field = match object.kind {
             ObjectKind::InformationRegister
             | ObjectKind::AccumulationRegister
+            | ObjectKind::AccountingRegister
             | ObjectKind::Constant
             | ObjectKind::DocumentJournal
             | ObjectKind::BusinessProcess
@@ -329,10 +609,21 @@ pub fn derive_dt_tables(
                 continue;
             };
             let field_name = format!("Fld{}", id);
+            // Accounting-register resources can be stored as separate
+            // debit/credit columns (`FldNNNDt`/`FldNNNCt`).
+            let candidates = [
+                field_name.clone(),
+                format!("Fld{}Dt", id),
+                format!("Fld{}Ct", id),
+            ];
             if let Some(schema_field) = table
                 .fields
                 .iter()
-                .find(|f| f.name.eq_ignore_ascii_case(&field_name))
+                .find(|f| {
+                    candidates
+                        .iter()
+                        .any(|candidate| f.name.eq_ignore_ascii_case(candidate))
+                })
             {
                 attributes.push((attr.name.clone(), schema_field.clone()));
             }
@@ -931,7 +1222,10 @@ pub fn build_dt_db(
     let mut ref_by_id: HashMap<Vec<u8>, Ref> = HashMap::new();
     for (plan, rows) in tables.iter().zip(collected.iter()) {
         let key_field = match plan.kind {
-            ObjectKind::Catalog => plan.code_field.as_ref(),
+            ObjectKind::Catalog
+            | ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes => plan.code_field.as_ref(),
             ObjectKind::Document => plan.number_field.as_ref(),
             _ => None,
         };
@@ -1200,6 +1494,238 @@ pub fn build_dt_db(
                             dims,
                             resources,
                         });
+                }
+            }
+            ObjectKind::AccountingRegister => {
+                let meta = config.object(&plan.object);
+                let chart_fallback = config
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == ObjectKind::ChartOfAccounts)
+                    .map(|o| o.name.as_str());
+                let subconto_fallback = config
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == ObjectKind::ChartOfCharacteristicTypes)
+                    .map(|o| o.name.as_str());
+                let mut auto_line = db
+                    .accounting_registers
+                    .get(&plan.object)
+                    .map(|entries| entries.iter().map(|e| e.line_no).max().unwrap_or(0))
+                    .unwrap_or(0);
+                for row in rows {
+                    let inactive = standard_field_named(plan, row.len(), ACTIVE_FIELD_NAMES)
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width)
+                                .into_iter()
+                                .find_map(|value| match value {
+                                    DtValue::Num(number) => Some(*number == 0),
+                                    DtValue::Str(text) => {
+                                        Some(text == "0" || text.eq_ignore_ascii_case("false"))
+                                    }
+                                    _ => None,
+                                })
+                        })
+                        .unwrap_or(false);
+                    if inactive {
+                        continue;
+                    }
+                    let period = standard_field_named(plan, row.len(), PERIOD_FIELD_NAMES)
+                        .or_else(|| {
+                            plan.period_field.as_ref().and_then(|field| {
+                                plan.fields
+                                    .iter()
+                                    .position(|f| f.eq_ignore_ascii_case(field))
+                                    .map(|index| {
+                                        let width = plan
+                                            .field_widths
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(1)
+                                            .max(1);
+                                        (plan.field_position(&plan.fields[index], row.len())
+                                            .unwrap_or(0), width)
+                                    })
+                            })
+                        })
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width).first().copied().cloned()
+                        })
+                        .and_then(|value| match value {
+                            DtValue::Num(ticks) => Some(ticks_to_date(ticks)),
+                            other => {
+                                let text = dt_text(&other);
+                                (!text.is_empty()).then_some(text)
+                            }
+                        });
+                    let recorder = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width)
+                                .into_iter()
+                                .find_map(|value| binary_key(value).map(|id| (id, value.clone())))
+                        })
+                        .map(|(id, _)| {
+                            ref_by_id
+                                .get(&id)
+                                .cloned()
+                                .unwrap_or_else(|| Ref::new(&plan.object, &hex(&id)))
+                        })
+                        .or_else(|| {
+                            standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
+                                .and_then(|(position, width)| {
+                                    row_cells(row, position, width).into_iter().find_map(|value| {
+                                        match value {
+                                            DtValue::Str(text) if !text.is_empty() => {
+                                                Some(Ref::new(&plan.object, text))
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                })
+                        });
+                    let parsed_line =
+                        standard_field_matching(plan, row.len(), |name| {
+                            name == "lineno"
+                                || name == "номерстроки"
+                                || (name.starts_with("lineno")
+                                    && name[6..].chars().all(|c| c.is_ascii_digit()))
+                        })
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width).into_iter().find_map(|value| {
+                                match value {
+                                    DtValue::Num(number) if *number > 0 => {
+                                        Some(*number as u32)
+                                    }
+                                    DtValue::Str(text) => text.trim().parse::<u32>().ok(),
+                                    _ => None,
+                                }
+                            })
+                        });
+                    let line_no = parsed_line.unwrap_or_else(|| {
+                        auto_line = auto_line.saturating_add(1);
+                        auto_line
+                    });
+                    if line_no > auto_line {
+                        auto_line = line_no;
+                    }
+                    let debit_account = decode_standard_scalar(
+                        row,
+                        plan,
+                        ACCOUNT_DR_FIELD_NAMES,
+                        &ref_by_id,
+                        chart_fallback,
+                    )
+                    .unwrap_or(Value::Null);
+                    let credit_account = decode_standard_scalar(
+                        row,
+                        plan,
+                        ACCOUNT_CR_FIELD_NAMES,
+                        &ref_by_id,
+                        chart_fallback,
+                    )
+                    .unwrap_or(Value::Null);
+                    let mut debit_subconto = decode_indexed_subconto(
+                        row,
+                        plan,
+                        VALUE_DT_FIELD_PREFIXES,
+                        &ref_by_id,
+                        subconto_fallback,
+                    );
+                    if debit_subconto.is_empty() {
+                        debit_subconto = decode_standard_list(
+                            row,
+                            plan,
+                            SUBCONTO_DR_FIELD_NAMES,
+                            &ref_by_id,
+                            subconto_fallback,
+                        );
+                    }
+                    let mut credit_subconto = decode_indexed_subconto(
+                        row,
+                        plan,
+                        VALUE_CT_FIELD_PREFIXES,
+                        &ref_by_id,
+                        subconto_fallback,
+                    );
+                    if credit_subconto.is_empty() {
+                        credit_subconto = decode_standard_list(
+                            row,
+                            plan,
+                            SUBCONTO_CR_FIELD_NAMES,
+                            &ref_by_id,
+                            subconto_fallback,
+                        );
+                    }
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for (attr_name, field) in &plan.attributes {
+                        let is_resource = attribute_is_resource(meta, attr_name);
+                        let single = || {
+                            plan
+                                .field_position(&field.name, row.len())
+                                .and_then(|position| at(row, position))
+                                .map(|value| decode_with_refs(value, field, &ref_maps))
+                        };
+                        let mut value = None;
+                        if is_resource {
+                            let normalized = normalized_standard_field(&field.name);
+                            let base = normalized
+                                .strip_suffix("dt")
+                                .or_else(|| normalized.strip_suffix("ct"));
+                            if let Some(base) = base {
+                                let find_field = |suffix: &str| {
+                                    let target = format!("{}{}", base, suffix);
+                                    plan.fields.iter().find(|name| {
+                                        normalized_standard_field(name) == target
+                                    })
+                                };
+                                let decode_side = |name: Option<&String>| {
+                                    name.and_then(|name| {
+                                        plan.field_position(name, row.len())
+                                            .and_then(|position| at(row, position))
+                                            .map(|raw| decode_with_refs(raw, field, &ref_maps))
+                                    })
+                                };
+                                let debit = decode_side(find_field("dt"));
+                                let credit = decode_side(find_field("ct"));
+                                value = match (debit, credit) {
+                                    (Some(debit), Some(credit)) => {
+                                        if value_is_nonzero(&debit) {
+                                            Some(debit)
+                                        } else if value_is_nonzero(&credit) {
+                                            Some(credit)
+                                        } else {
+                                            Some(debit)
+                                        }
+                                    }
+                                    (Some(debit), None) => Some(debit),
+                                    (None, Some(credit)) => Some(credit),
+                                    (None, None) => None,
+                                };
+                            }
+                        }
+                        let value = value.or_else(single).unwrap_or(Value::Null);
+                        if is_resource {
+                            resources.insert(attr_name.clone(), value);
+                        } else {
+                            dims.insert(attr_name.clone(), value);
+                        }
+                    }
+                    let entry = AccountingEntry {
+                        recorder,
+                        line_no,
+                        period,
+                        debit_account,
+                        credit_account,
+                        debit_subconto,
+                        credit_subconto,
+                        dims,
+                        resources,
+                    };
+                    db.accounting_registers
+                        .entry(plan.object.clone())
+                        .or_default()
+                        .push(entry);
                 }
             }
             ObjectKind::Constant => {
@@ -2143,6 +2669,536 @@ mod tests {
             Some(&Value::String("Основной".into()))
         );
         assert_eq!(movements[0].resources.get("Количество"), Some(&7.0));
+    }
+
+    #[test]
+    fn loads_accounting_register_entries() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            object_tables: Vec::new(),
+            objects: vec![
+                MetadataObject {
+                    name: "Заказ".into(),
+                    synonym: "Заказ".into(),
+                    kind: ObjectKind::Document,
+                    attributes: Vec::new(),
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: true,
+                    number_length: 4,
+                    number_auto: false,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "БухУчет".into(),
+                    synonym: "Бухгалтерский учёт".into(),
+                    kind: ObjectKind::AccountingRegister,
+                    attributes: vec![
+                        Attribute {
+                            name: "Организация".into(),
+                            synonym: "Организация".into(),
+                            ty: TypeDef::String { length: 20 },
+                            required: false,
+                            role: AttributeRole::Dimension,
+                        },
+                        Attribute {
+                            name: "Сумма".into(),
+                            synonym: "Сумма".into(),
+                            ty: TypeDef::Number {
+                                length: 15,
+                                precision: 2,
+                            },
+                            required: false,
+                            role: AttributeRole::Resource,
+                        },
+                    ],
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: false,
+                    periodic: false,
+                },
+            ],
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+        };
+        let text_field = |name: &str| {
+            let mut field = schema_field(name);
+            field.types[0].code = "S".into();
+            field
+        };
+        let doc_id = DtValue::Guid([3u8; 16]);
+        let ticks = 719_162 * 86_400 * 10_000;
+        let tables = vec![
+            DtObjectTable {
+                object: "Заказ".into(),
+                kind: ObjectKind::Document,
+                table: "Document412".into(),
+                fields: ["ID", "Number", "Date_Time", "Posted", "Marked"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: Some("Marked".into()),
+                number_field: Some("Number".into()),
+                date_field: Some("Date_Time".into()),
+                posted_field: Some("Posted".into()),
+                period_field: None,
+                attributes: Vec::new(),
+                tabular: Vec::new(),
+            },
+            DtObjectTable {
+                object: "БухУчет".into(),
+                kind: ObjectKind::AccountingRegister,
+                table: "AccRg300".into(),
+                fields: [
+                    "ID",
+                    "Period",
+                    "Recorder",
+                    "LineNo",
+                    "AccountDr",
+                    "AccountCr",
+                    "SubcontoDr",
+                    "SubcontoCt",
+                    "Fld1",
+                    "Fld2",
+                ]
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: Some("Period".into()),
+                attributes: vec![
+                    ("Организация".into(), text_field("Fld1")),
+                    ("Сумма".into(), schema_field("Fld2")),
+                ],
+                tabular: Vec::new(),
+            },
+        ];
+        let doc_rows = vec![vec![
+            Some(doc_id.clone()),
+            Some(DtValue::Str("0001".into())),
+            Some(DtValue::Num(ticks)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(0)),
+        ]];
+        let entry_rows = vec![
+            vec![
+                Some(DtValue::Guid([7u8; 16])),
+                Some(DtValue::Num(ticks)),
+                Some(doc_id.clone()),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Str("41".into())),
+                Some(DtValue::Str("60".into())),
+                Some(DtValue::Str("Товар".into())),
+                Some(DtValue::Str("Поставщик".into())),
+                Some(DtValue::Str("ООО".into())),
+                Some(DtValue::Num(250)),
+            ],
+            // A row without an explicit line number gets the next one.
+            vec![
+                Some(DtValue::Guid([8u8; 16])),
+                Some(DtValue::Num(ticks)),
+                Some(doc_id.clone()),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Str("90.02".into())),
+                Some(DtValue::Str("41".into())),
+                None,
+                None,
+                Some(DtValue::Str("ООО".into())),
+                Some(DtValue::Num(50)),
+            ],
+        ];
+        let db =
+            build_dt_db(&config, &tables, vec![doc_rows, entry_rows], &HashMap::new()).unwrap();
+        let entries = db.accounting_entries("БухУчет");
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        assert_eq!(first.recorder, Some(Ref::new("Заказ", "0001")));
+        assert_eq!(first.line_no, 1);
+        assert_eq!(first.period.as_deref(), Some(ticks_to_date(ticks).as_str()));
+        assert_eq!(first.debit_account, Value::String("41".into()));
+        assert_eq!(first.credit_account, Value::String("60".into()));
+        assert_eq!(first.debit_subconto, vec![Value::String("Товар".into())]);
+        assert_eq!(
+            first.credit_subconto,
+            vec![Value::String("Поставщик".into())]
+        );
+        assert_eq!(
+            first.dims.get("Организация"),
+            Some(&Value::String("ООО".into()))
+        );
+        assert_eq!(first.resources.get("Сумма"), Some(&Value::Number(250.0)));
+        assert_eq!(entries[1].line_no, 2);
+        assert!(entries[1].debit_subconto.is_empty());
+    }
+
+    #[test]
+    fn loads_real_accounting_register_layout_into_typed_entries() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            object_tables: Vec::new(),
+            objects: vec![
+                MetadataObject {
+                    name: "Заказ".into(),
+                    synonym: "Заказ".into(),
+                    kind: ObjectKind::Document,
+                    attributes: Vec::new(),
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: true,
+                    number_length: 4,
+                    number_auto: false,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "ПланСчетов".into(),
+                    synonym: "План счетов".into(),
+                    kind: ObjectKind::ChartOfAccounts,
+                    attributes: Vec::new(),
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: false,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "БухУчет".into(),
+                    synonym: "Бухгалтерский учёт".into(),
+                    kind: ObjectKind::AccountingRegister,
+                    attributes: vec![
+                        Attribute {
+                            name: "Организация".into(),
+                            synonym: "Организация".into(),
+                            ty: TypeDef::String { length: 20 },
+                            required: false,
+                            role: AttributeRole::Dimension,
+                        },
+                        Attribute {
+                            name: "Сумма".into(),
+                            synonym: "Сумма".into(),
+                            ty: TypeDef::Number {
+                                length: 15,
+                                precision: 2,
+                            },
+                            required: false,
+                            role: AttributeRole::Resource,
+                        },
+                    ],
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: false,
+                    periodic: false,
+                },
+            ],
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+        };
+        let text_field = |name: &str| {
+            let mut field = schema_field(name);
+            field.types[0].code = "S".into();
+            field
+        };
+        let doc_id = DtValue::Guid([3u8; 16]);
+        let debit_account_id = DtValue::Guid([4u8; 16]);
+        let credit_account_id = DtValue::Guid([5u8; 16]);
+        let ticks = 719_162 * 86_400 * 10_000;
+        let tables = vec![
+            DtObjectTable {
+                object: "Заказ".into(),
+                kind: ObjectKind::Document,
+                table: "Document412".into(),
+                fields: ["ID", "Number", "Date_Time", "Posted", "Marked"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: Some("Marked".into()),
+                number_field: Some("Number".into()),
+                date_field: Some("Date_Time".into()),
+                posted_field: Some("Posted".into()),
+                period_field: None,
+                attributes: Vec::new(),
+                tabular: Vec::new(),
+            },
+            DtObjectTable {
+                object: "ПланСчетов".into(),
+                kind: ObjectKind::ChartOfAccounts,
+                table: "Acc200".into(),
+                fields: ["ID", "Code"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: Some("Code".into()),
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: None,
+                attributes: Vec::new(),
+                tabular: Vec::new(),
+            },
+            DtObjectTable {
+                object: "БухУчет".into(),
+                kind: ObjectKind::AccountingRegister,
+                table: "AccRg300".into(),
+                fields: [
+                    "ID",
+                    "Period",
+                    "Recorder",
+                    "LineNo",
+                    "Active",
+                    "AccountDt",
+                    "AccountCt",
+                    "ValueDt1",
+                    "ValueDt2",
+                    "ValueCt1",
+                    "ValueCt2",
+                    "Fld1",
+                    "Fld2Dt",
+                    "Fld2Ct",
+                ]
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: Some("Period".into()),
+                attributes: vec![
+                    ("Организация".into(), text_field("Fld1")),
+                    ("Сумма".into(), schema_field("Fld2Dt")),
+                ],
+                tabular: Vec::new(),
+            },
+        ];
+        let doc_rows = vec![vec![
+            Some(doc_id.clone()),
+            Some(DtValue::Str("0001".into())),
+            Some(DtValue::Num(ticks)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(0)),
+        ]];
+        let chart_rows = vec![
+            vec![
+                Some(debit_account_id.clone()),
+                Some(DtValue::Str("41".into())),
+            ],
+            vec![
+                Some(credit_account_id.clone()),
+                Some(DtValue::Str("60".into())),
+            ],
+        ];
+        let active_row = vec![
+            Some(DtValue::Guid([9u8; 16])),
+            Some(DtValue::Num(ticks)),
+            Some(doc_id.clone()),
+            Some(DtValue::Num(5)),
+            Some(DtValue::Num(1)),
+            Some(debit_account_id.clone()),
+            Some(credit_account_id.clone()),
+            Some(DtValue::Str("Товар".into())),
+            Some(DtValue::Str("Склад".into())),
+            Some(DtValue::Str("Поставщик".into())),
+            None,
+            Some(DtValue::Str("ООО".into())),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(100)),
+        ];
+        let mut inactive_row = active_row.clone();
+        inactive_row[0] = Some(DtValue::Guid([10u8; 16]));
+        inactive_row[4] = Some(DtValue::Num(0));
+        let entry_rows = vec![active_row, inactive_row];
+        let db = build_dt_db(
+            &config,
+            &tables,
+            vec![doc_rows, chart_rows, entry_rows],
+            &HashMap::new(),
+        )
+        .unwrap();
+        let entries = db.accounting_entries("БухУчет");
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.recorder, Some(Ref::new("Заказ", "0001")));
+        assert_eq!(entry.line_no, 5);
+        assert_eq!(entry.period.as_deref(), Some(ticks_to_date(ticks).as_str()));
+        assert_eq!(entry.debit_account, Value::Ref(Ref::new("ПланСчетов", "41")));
+        assert_eq!(entry.credit_account, Value::Ref(Ref::new("ПланСчетов", "60")));
+        assert_eq!(
+            entry.debit_subconto,
+            vec![
+                Value::String("Товар".into()),
+                Value::String("Склад".into())
+            ]
+        );
+        assert_eq!(
+            entry.credit_subconto,
+            vec![Value::String("Поставщик".into())]
+        );
+        assert_eq!(
+            entry.dims.get("Организация"),
+            Some(&Value::String("ООО".into()))
+        );
+        assert_eq!(entry.resources.get("Сумма"), Some(&Value::Number(100.0)));
+    }
+
+    #[test]
+    fn derives_accounting_register_dt_tables_with_resource_pairs() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            object_tables: Vec::new(),
+            objects: vec![MetadataObject {
+                name: "БухУчет".into(),
+                synonym: "Бухгалтерский учёт".into(),
+                kind: ObjectKind::AccountingRegister,
+                attributes: vec![
+                    Attribute {
+                        name: "Организация".into(),
+                        synonym: "Организация".into(),
+                        ty: TypeDef::String { length: 20 },
+                        required: false,
+                        role: AttributeRole::Dimension,
+                    },
+                    Attribute {
+                        name: "Сумма".into(),
+                        synonym: "Сумма".into(),
+                        ty: TypeDef::Number {
+                            length: 15,
+                            precision: 2,
+                        },
+                        required: false,
+                        role: AttributeRole::Resource,
+                    },
+                ],
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            }],
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+        };
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![crate::meta::loader::SchemaTable {
+                name: "AccRg300".into(),
+                kind: "N".into(),
+                id: 300,
+                owner: String::new(),
+                fields: [
+                    "Period",
+                    "Recorder",
+                    "LineNo",
+                    "Active",
+                    "AccountDt",
+                    "AccountCt",
+                    "ValueDt1",
+                    "Fld100",
+                    "Fld101Dt",
+                    "Fld101Ct",
+                ]
+                .iter()
+                .map(|f| schema_field(f))
+                .collect(),
+                sub_tables: Vec::new(),
+                indexes: Vec::new(),
+                category: "R".into(),
+                flags: 1,
+            }],
+        };
+        let db_names = vec![
+            DbNameEntry {
+                guid: "reg-guid".into(),
+                name: "AccRg".into(),
+                id: 300,
+            },
+            DbNameEntry {
+                guid: "org-guid".into(),
+                name: "Fld".into(),
+                id: 100,
+            },
+            DbNameEntry {
+                guid: "sum-guid".into(),
+                name: "Fld".into(),
+                id: 101,
+            },
+        ];
+        let config_guids = vec![ConfigObjectGuid {
+            object_name: "БухУчет".into(),
+            object_guid: "reg-guid".into(),
+            file_guid: String::new(),
+            type_guid: String::new(),
+            attributes: vec![
+                crate::meta::loader::ConfigNamedGuid {
+                    name: "Организация".into(),
+                    guid: "org-guid".into(),
+                },
+                crate::meta::loader::ConfigNamedGuid {
+                    name: "Сумма".into(),
+                    guid: "sum-guid".into(),
+                },
+            ],
+            tabular_sections: Vec::new(),
+        }];
+        let tables = derive_dt_tables(&config, &schema, &[], &db_names, &config_guids);
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!(table.kind, ObjectKind::AccountingRegister);
+        assert_eq!(table.table, "AccRg300");
+        assert_eq!(table.id_field, "");
+        assert_eq!(table.attributes.len(), 2);
+        assert_eq!(table.attributes[0].0, "Организация");
+        assert_eq!(table.attributes[0].1.name, "Fld100");
+        assert_eq!(table.attributes[1].0, "Сумма");
+        assert_eq!(table.attributes[1].1.name, "Fld101Dt");
     }
 
     #[test]

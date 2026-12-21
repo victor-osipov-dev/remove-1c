@@ -35,7 +35,7 @@
 
 - [~] W15c-raw `src/core/raw_store.rs`, `src/core/persist.rs`, `src/meta/loader.rs` — raw-store для 1CD: при загрузке `1Cv8.1CD` все таблицы `DBSCHEMA` с непустыми строками декодируются в `RawTableStore` (`raw_tables_from_cd1`: ссылки/бинарники/даты/версии/`NT`/`I`-blob, `VT*`-префиксы, пустые таблицы не материализуются). `[claimed by w15c-raw-1cd]`
 - [ ] W15c (остальное) — общие формы class 4/13, `posting`/`number_auto`, типизированный импорт строк новых видов.
-- [ ] W18+ (остальное) — макеты MXL и печатные формы, интерактивные таблицы/динамические списки, отчёты/обработки/СКД-объекты, загрузка строк учётных регистров из `.dt` в typed-хранилище, RLS/сервер; конфигуратор — по остаточному принципу.
+- [ ] W18+ (остальное) — макеты MXL и печатные формы, интерактивные таблицы/динамические списки, отчёты/обработки/СКД-объекты, RLS/сервер; конфигуратор — по остаточному принципу.
 
 ## Сделано в последних волнах
 
@@ -68,6 +68,7 @@
 - [x] **Проверка W17**: `cargo test --lib` — **898 passed, 8 ignored**; `cargo test --bin gui` — **88 passed**; `cargo check --bins` — ок.
 - [x] W18-учётные-регистры `src/core/db.rs`, `src/lang/interp.rs`, `src/query/exec.rs` — типизированные записи учётных регистров в `Db` (`AccountingEntry`, запись/чтение, права, журнал), BSL `РегистрыБухгалтерии.X.СоздатьМенеджерЗаписи/СоздатьНаборЗаписей/Выбрать/Получить`, прямые запросы по typed-записям; локальный `cargo test --lib` — 896 passed, 0 failed, 6 ignored (Linux, без GUI-модуля). `[done by w18-accounting-register]`
 - [x] W18-проведение `src/core/db.rs`, `src/core/migration.rs`, `src/designer/model.rs`, `src/apply_config.rs`, `src/core/snapshot.rs` — `posting_rule` для учётных регистров (`Период`/`СчетДт`/`СчетКт`/`СубконтоДт`/`СубконтоКт` из строки ТЧ или через карты правила), запись и отмена записей при проведении/отмене, поддержка целей-учётных регистров в модели и применении конфигурации, миграции и снимках данных; тесты `posting_writes_accounting_entries_and_unpost_removes_them`, `accounting_register_posting_rule_round_trip_and_posting`, snapshot round-trip; локальный `cargo test --lib` — 898 passed, 0 failed, 6 ignored. `[done by w18-accounting-register]`
+- [x] W18-.dt `src/core/dt_load.rs` — загрузка строк учётных регистров из `.dt` в typed `Db.accounting_registers`: `derive_dt_tables` покрывает `AccountingRegister` (`AccRg`) и таблицы планов счетов/ПВХ/ПВР (ссылки по коду), поля `FldNNN`/`FldNNNDt`/`FldNNNCt`; `build_dt_db` читает `Period`/`Recorder`/`LineNo` (автономер при отсутствии), пропускает `Active = Ложь`, `AccountDt`/`AccountCt` с алиасами, субконто `ValueDt1..N`/`ValueCt1..N` (и одиночные алиасы), пары ресурсов `...Dt`/`...Ct` (ненулевая сторона), измерения/ресурсы по явным ролям; ссылки счетов/регистраторов разрешаются через карты ID→ключ. Тесты `loads_accounting_register_entries`, `loads_real_accounting_register_layout_into_typed_entries`, `derives_accounting_register_dt_tables_with_resource_pairs`; локальный `cargo test --lib` — 901 passed, 0 failed, 6 ignored. `[done by w18-accounting-register]`
 
 ## Старые заявки (свободны)
 
