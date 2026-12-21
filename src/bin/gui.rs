@@ -30,7 +30,10 @@ use remove_1c::designer::model::{
 };
 use remove_1c::designer::project::{default_recent_path, Project, RecentProjects};
 use remove_1c::forms::managed::GroupKind;
-use remove_1c::forms::{ElementKind, FormModel, ItemForm, ListColumn, ListRow, RegisterListForm};
+use remove_1c::forms::{
+    CompareOp, ElementKind, FormModel, ItemForm, ListColumn, ListFilter, ListForm, ListRow,
+    ListSettings, RegisterListForm,
+};
 use remove_1c::lang::debug_session::{DebugEvent, DebugSession};
 use remove_1c::lang::DebugCommand;
 use remove_1c::meta::config_edit::rewrite_configuration_in_file;

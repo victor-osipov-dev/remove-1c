@@ -1350,6 +1350,36 @@ fn resolve_raw_table<'a>(db: &'a Db, path: &[String]) -> Option<&'a RawTable> {
 ///   without a target table) becomes `Value::Ref(Ref::new("", hex(id)))`;
 ///   otherwise the non-null items are joined with `", "` into a string.
 fn raw_value_to_value(raw: &RawValue) -> Value {
+    raw_value_to_value_with(raw, None)
+}
+
+/// Converts a raw cell using the configuration's object-table mappings so a
+/// reference hint like `Reference36` becomes the metadata name `Сотрудники`
+/// (a 1C query exposes references as `Справочник.Сотрудники`, not the
+/// physical table name).
+fn raw_value_to_value_named(db: &Db, raw: &RawValue) -> Value {
+    raw_value_to_value_with(raw, Some(db))
+}
+
+/// Maps a physical raw table name (`Reference36`, `_Acc49`, ...) used in a
+/// reference value hint to the configuration object name when known.
+fn ref_object_name(db: &Db, raw_table: &str) -> String {
+    let want = raw_table.trim_start_matches('_');
+    if want.is_empty() {
+        return String::new();
+    }
+    if let Some(mapping) = db
+        .config
+        .object_tables
+        .iter()
+        .find(|m| m.table.trim_start_matches('_').eq_ignore_ascii_case(want))
+    {
+        return mapping.object.clone();
+    }
+    raw_table.to_string()
+}
+
+fn raw_value_to_value_with(raw: &RawValue, db: Option<&Db>) -> Value {
     match raw {
         RawValue::Null => Value::Null,
         RawValue::Bool(b) => Value::Bool(*b),
@@ -1362,21 +1392,24 @@ fn raw_value_to_value(raw: &RawValue) -> Value {
             if r.id.is_empty() {
                 Value::Undefined
             } else {
-                Value::Ref(Ref::new(&r.table, &hex_bytes(&r.id)))
+                let name = db
+                    .map(|d| ref_object_name(d, &r.table))
+                    .unwrap_or_else(|| r.table.to_string());
+                Value::Ref(Ref::new(&name, &hex_bytes(&r.id)))
             }
         }
-        RawValue::List(items) => raw_list_to_value(items),
+        RawValue::List(items) => raw_list_to_value(items, db),
     }
 }
 
-fn raw_list_to_value(items: &[RawValue]) -> Value {
+fn raw_list_to_value(items: &[RawValue], db: Option<&Db>) -> Value {
     let present: Vec<&RawValue> = items
         .iter()
         .filter(|item| !matches!(item, RawValue::Null))
         .collect();
     match present.as_slice() {
         [] => Value::Null,
-        [one] => raw_value_to_value(one),
+        [one] => raw_value_to_value_with(one, db),
         [RawValue::Number(_), RawValue::Guid(g)] => Value::Ref(Ref::new("", &hex_bytes(g))),
         [RawValue::Number(_), RawValue::Bytes(b)] if !b.is_empty() => {
             Value::Ref(Ref::new("", &hex_bytes(b)))
@@ -1673,6 +1706,65 @@ fn apply_field_aliases(source: &mut SourceData, aliases: &[(&str, &str)]) {
     }
 }
 
+/// Index of raw document id (hex) -> typed document reference. Used to turn
+/// register `Регистратор` cells decoded from 1CD as bare GUID strings (or raw
+/// table hints) into the same document reference a 1C query returns.
+fn build_registrar_ref_index(db: &Db) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    for m in &db.config.object_tables {
+        if m.kind != ObjectKind::Document {
+            continue;
+        }
+        let (Some(id_field), Some(number_field)) =
+            (m.id_field.as_deref(), m.number_field.as_deref())
+        else {
+            continue;
+        };
+        let Some(table) = lookup_raw_table(db, &m.table) else {
+            continue;
+        };
+        for ri in 0..table.rows.len() {
+            let Some(id_raw) = row_raw_value(table, ri, id_field) else {
+                continue;
+            };
+            let Some(id_hex) = raw_ref_hex_key(&id_raw) else {
+                continue;
+            };
+            let Some(num_raw) = row_raw_value(table, ri, number_field) else {
+                continue;
+            };
+            let key = match raw_value_to_value(&num_raw) {
+                Value::Number(n) if n.fract() == 0.0 && n.abs() < 1e15 => {
+                    format!("{}", n as i64)
+                }
+                Value::Number(n) => format!("{}", n),
+                Value::String(s) => s,
+                _ => continue,
+            };
+            out.entry(id_hex.to_lowercase())
+                .or_insert_with(|| Value::Ref(Ref::new(&m.object, &key)));
+        }
+    }
+    out
+}
+
+fn resolve_registrar_value(value: Value, index: &HashMap<String, Value>) -> Value {
+    let key = match &value {
+        Value::String(s)
+            if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            s.to_lowercase()
+        }
+        Value::Ref(r)
+            if r.key.len() == 32 && r.key.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            r.key.to_lowercase()
+        }
+        _ => return value,
+    };
+    index.get(&key).cloned().unwrap_or(value)
+}
+
 /// Builds a query source for a metadata object from its raw table mapping:
 /// raw columns are exposed under metadata names (`Code` -> `Код`,
 /// `Description` -> `Наименование`, `Period` -> `Период`, `Recorder` ->
@@ -1701,8 +1793,63 @@ fn build_mapped_source(
     for (attr, field) in &mapping.fields {
         translations.push((field.clone(), attr.clone()));
     }
+    // Standard 1C field names for mapped registers: raw CD1/.dt schema names
+    // (`LineNo`, `AccountDt`, `CalcKind`, ...) are exposed under the names the
+    // 1C query language uses (`НомерСтроки`, `СчетДт`, `ВидРасчета`, ...).
+    // The raw names stay addressable as aliases for backwards compatibility.
+    let mut standard: Vec<(String, String)> = vec![("LineNo".into(), "НомерСтроки".into())];
+    match mapping.kind {
+        ObjectKind::AccountingRegister => {
+            standard.push(("AccountDt".into(), "СчетДт".into()));
+            standard.push(("AccountCt".into(), "СчетКт".into()));
+            for i in 1..=6 {
+                standard.push((format!("ValueDt{}", i), format!("СубконтоДт{}", i)));
+                standard.push((format!("ValueCt{}", i), format!("СубконтоКт{}", i)));
+            }
+        }
+        ObjectKind::CalculationRegister => {
+            for (raw, canon) in [
+                ("CalcKind", "ВидРасчета"),
+                ("ActionPeriod", "ПериодДействия"),
+                ("APDateFrom", "ПериодДействияНачало"),
+                ("APDateTill", "ПериодДействияКонец"),
+                ("BPDateFrom", "БазовыйПериодНачало"),
+                ("BPDateTill", "БазовыйПериодКонец"),
+                ("Storno", "Сторно"),
+            ] {
+                standard.push((raw.into(), canon.into()));
+            }
+        }
+        _ => {}
+    }
+    let mut aliases: Vec<(String, String)> = vec![
+        ("Recorder".into(), "Регистратор".into()),
+        ("Registrar".into(), "Регистратор".into()),
+        ("Active".into(), "Активность".into()),
+    ];
+    for (raw, canon) in &standard {
+        if raw_fields.is_empty()
+            || raw_fields
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(raw))
+        {
+            translations.push((raw.clone(), canon.clone()));
+            aliases.push((raw.clone(), canon.clone()));
+        }
+    }
     let (translate, mut columns) = mapped_plan(&raw_fields, &translations);
     let max_prefix = table.map(|t| t.prefixes.iter().map(Vec::len).max().unwrap_or(0)).unwrap_or(0);
+    let registrar_index = if matches!(
+        mapping.kind,
+        ObjectKind::AccumulationRegister
+            | ObjectKind::AccountingRegister
+            | ObjectKind::CalculationRegister
+            | ObjectKind::InformationRegister
+    ) {
+        Some(build_registrar_ref_index(db))
+    } else {
+        None
+    };
     let mut prefix_cols: Vec<String> = Vec::new();
     for index in 0..max_prefix {
         let mut name = format!("_Prefix{}", index + 1);
@@ -1750,28 +1897,36 @@ fn build_mapped_source(
                     .get(&fname.to_lowercase())
                     .cloned()
                     .unwrap_or_else(|| fname.clone());
-                let value = row.get(i).map(raw_value_to_value).unwrap_or(Value::Null);
+                let mut value = row
+                    .get(i)
+                    .map(|v| raw_value_to_value_named(db, v))
+                    .unwrap_or(Value::Null);
+                if canonical.eq_ignore_ascii_case("Регистратор")
+                    || canonical.eq_ignore_ascii_case("Recorder")
+                    || canonical.eq_ignore_ascii_case("Registrar")
+                {
+                    if let Some(index) = &registrar_index {
+                        value = resolve_registrar_value(value, index);
+                    }
+                }
                 push_field(&mut fields, &canonical, value);
             }
             for (pi, pname) in prefix_cols.iter().enumerate() {
                 let value = table
                     .prefix(row_index)
                     .get(pi)
-                    .map(raw_value_to_value)
+                    .map(|v| raw_value_to_value_named(db, v))
                     .unwrap_or(Value::Null);
                 push_field(&mut fields, pname, value);
             }
             build_normal_row(&mut source, fields, &ns_names);
         }
     }
-    apply_field_aliases(
-        &mut source,
-        &[
-            ("Recorder", "Регистратор"),
-            ("Registrar", "Регистратор"),
-            ("Active", "Активность"),
-        ],
-    );
+    let alias_refs: Vec<(&str, &str)> = aliases
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    apply_field_aliases(&mut source, &alias_refs);
     source
 }
 
@@ -1851,18 +2006,24 @@ fn build_mapped_tabular_source(
                     .get(&fname.to_lowercase())
                     .cloned()
                     .unwrap_or_else(|| fname.clone());
-                let value = row.get(i).map(raw_value_to_value).unwrap_or(Value::Null);
+                let value = row
+                    .get(i)
+                    .map(|v| raw_value_to_value_named(db, v))
+                    .unwrap_or(Value::Null);
                 push_field(&mut fields, &canonical, value);
             }
             let prefix = table.prefix(row_index);
             if prefix_parent {
-                let value = prefix.first().map(raw_value_to_value).unwrap_or(Value::Null);
+                let value = prefix
+                    .first()
+                    .map(|v| raw_value_to_value_named(db, v))
+                    .unwrap_or(Value::Null);
                 push_field(&mut fields, "Ссылка", value);
             }
             for (pi, pname) in prefix_cols.iter().enumerate() {
                 let value = prefix
                     .get(first_extra_prefix + pi)
-                    .map(raw_value_to_value)
+                    .map(|v| raw_value_to_value_named(db, v))
                     .unwrap_or(Value::Null);
                 push_field(&mut fields, pname, value);
             }
@@ -1927,9 +2088,9 @@ fn row_raw_value(table: &RawTable, row: usize, field: &str) -> Option<RawValue> 
     table.rows.get(row)?.get(col).cloned()
 }
 
-fn row_value_normalized(table: &RawTable, row: usize, field: &str) -> Value {
+fn row_value_normalized(db: &Db, table: &RawTable, row: usize, field: &str) -> Value {
     row_raw_value(table, row, field)
-        .map(|v| normalize_nullish(raw_value_to_value(&v)))
+        .map(|v| normalize_nullish(raw_value_to_value_named(db, &v)))
         .unwrap_or(Value::Null)
 }
 
@@ -2127,7 +2288,7 @@ struct AccMove {
     amounts: Vec<f64>,
 }
 
-fn accounting_movements(table: &RawTable, layout: &AccountingLayout) -> Vec<AccMove> {
+fn accounting_movements(db: &Db, table: &RawTable, layout: &AccountingLayout) -> Vec<AccMove> {
     let mut moves = Vec::new();
     let min_key = i64::MIN / 2;
     for (row_index, _) in table.rows.iter().enumerate() {
@@ -2142,13 +2303,13 @@ fn accounting_movements(table: &RawTable, layout: &AccountingLayout) -> Vec<AccM
             .and_then(|f| row_raw_value(table, row_index, f))
             .and_then(|v| raw_date_key(&v))
             .unwrap_or(min_key);
-        let account_dt = row_value_normalized(table, row_index, &layout.account_dt);
+        let account_dt = row_value_normalized(db, table, row_index, &layout.account_dt);
         if !matches!(account_dt, Value::Null) {
             let sub: Vec<Value> = layout
                 .sub_dt
                 .iter()
                 .map(|f| match f {
-                    Some(field) => row_value_normalized(table, row_index, field),
+                    Some(field) => row_value_normalized(db, table, row_index, field),
                     None => Value::Null,
                 })
                 .collect();
@@ -2169,13 +2330,13 @@ fn accounting_movements(table: &RawTable, layout: &AccountingLayout) -> Vec<AccM
                 amounts,
             });
         }
-        let account_ct = row_value_normalized(table, row_index, &layout.account_ct);
+        let account_ct = row_value_normalized(db, table, row_index, &layout.account_ct);
         if !matches!(account_ct, Value::Null) {
             let sub: Vec<Value> = layout
                 .sub_ct
                 .iter()
                 .map(|f| match f {
-                    Some(field) => row_value_normalized(table, row_index, field),
+                    Some(field) => row_value_normalized(db, table, row_index, field),
                     None => Value::Null,
                 })
                 .collect();
@@ -2296,8 +2457,8 @@ fn build_accounting_pair_source(
             if period < start || period > end {
                 continue;
             }
-            let account_dt = row_value_normalized(table, row_index, &layout.account_dt);
-            let account_ct = row_value_normalized(table, row_index, &layout.account_ct);
+            let account_dt = row_value_normalized(env.db, table, row_index, &layout.account_dt);
+            let account_ct = row_value_normalized(env.db, table, row_index, &layout.account_ct);
             if matches!(account_dt, Value::Null) && matches!(account_ct, Value::Null) {
                 continue;
             }
@@ -2305,7 +2466,7 @@ fn build_accounting_pair_source(
                 .sub_dt
                 .iter()
                 .map(|f| match f {
-                    Some(field) => row_value_normalized(table, row_index, field),
+                    Some(field) => row_value_normalized(env.db, table, row_index, field),
                     None => Value::Null,
                 })
                 .collect();
@@ -2313,7 +2474,7 @@ fn build_accounting_pair_source(
                 .sub_ct
                 .iter()
                 .map(|f| match f {
-                    Some(field) => row_value_normalized(table, row_index, field),
+                    Some(field) => row_value_normalized(env.db, table, row_index, field),
                     None => Value::Null,
                 })
                 .collect();
@@ -2398,7 +2559,7 @@ fn build_accounting_pair_source(
             ct: Vec<f64>,
         }
         let mut groups: Vec<SubGroup> = Vec::new();
-        for mv in accounting_movements(table, layout) {
+        for mv in accounting_movements(env.db, table, layout) {
             if mv.period < start || mv.period > end {
                 continue;
             }
@@ -2635,7 +2796,7 @@ fn build_accounting_virtual_source(
     let min_key = i64::MIN / 2;
     let mut groups: Vec<AccGroup> = Vec::new();
     let mut group_index: HashMap<String, usize> = HashMap::new();
-    let moves = accounting_movements(table, &layout);
+    let moves = accounting_movements(db, table, &layout);
     for mv in moves {
         let group_key = format!("{:?}|{:?}", mv.account, mv.sub);
         let need = match kind {
@@ -3026,7 +3187,7 @@ fn build_calculation_virtual_source(
         }
         let dim_values: Vec<Value> = dims_plan
             .iter()
-            .map(|(_, field)| row_value_normalized(table, row_index, field))
+            .map(|(_, field)| row_value_normalized(db, table, row_index, field))
             .collect();
         let group_key = format!("{:?}", dim_values);
         let idx = match group_index.get(&group_key) {
@@ -3792,12 +3953,29 @@ fn resolve_field_canonical(
             .collect::<Vec<_>>()
             .join(".");
         let field = path[path.len() - 1].to_lowercase();
-        schema
-            .namespaces
-            .get(&ns)
-            .and_then(|m| m.get(&field))
-            .cloned()
-            .ok_or_else(|| QueryError::UnknownField(path.join(".")))
+        if let Some(canonical) = schema.namespaces.get(&ns).and_then(|m| m.get(&field)) {
+            return Ok(canonical.clone());
+        }
+        // Dotted reference field (`Клиент.Наименование`) or alias-qualified
+        // reference field (`Т.Клиент.Наименование`): the prefix is a known
+        // column, the rest is resolved at run time against the referenced
+        // object.
+        if schema.bare.contains_key(&path[0].to_lowercase()) {
+            return Ok(path[path.len() - 1].clone());
+        }
+        if path.len() >= 3 {
+            let first_ns = path[0].to_lowercase();
+            let second = path[1].to_lowercase();
+            if schema
+                .namespaces
+                .get(&first_ns)
+                .map(|m| m.contains_key(&second))
+                .unwrap_or(false)
+            {
+                return Ok(path[path.len() - 1].clone());
+            }
+        }
+        Err(QueryError::UnknownField(path.join(".")))
     }
 }
 
@@ -4114,6 +4292,186 @@ fn lookup_field(row: &RowData, path: &[String]) -> Value {
     }
 }
 
+/// Hex key of a raw reference/id cell, used to match raw table rows.
+fn raw_ref_hex_key(raw: &RawValue) -> Option<String> {
+    match raw {
+        RawValue::Ref(r) if !r.id.is_empty() => Some(hex_bytes(&r.id)),
+        RawValue::Bytes(b) if !b.is_empty() => Some(hex_bytes(b)),
+        RawValue::Guid(g) => Some(hex_bytes(g)),
+        RawValue::List(items) => items.iter().find_map(raw_ref_hex_key),
+        _ => None,
+    }
+}
+
+fn attr_value(map: &BTreeMap<String, Value>, name: &str) -> Option<Value> {
+    map.get(name).cloned().or_else(|| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    })
+}
+
+fn raw_object_attribute(
+    db: &Db,
+    obj: &MetadataObject,
+    reference: &Ref,
+    want: &str,
+) -> Option<Value> {
+    let mapping = db.config.object_table_of_kind(&obj.name, &obj.kind)?;
+    let table = lookup_raw_table(db, &mapping.table)?;
+    let id_field = mapping.id_field.as_deref().unwrap_or("ID");
+    let row_idx = (0..table.rows.len()).find(|&ri| {
+        row_raw_value(table, ri, id_field)
+            .and_then(|v| raw_ref_hex_key(&v))
+            .map(|key| key == reference.key)
+            .unwrap_or(false)
+    })?;
+    let raw_field = match want {
+        "код" | "code" => mapping.code_field.clone(),
+        "наименование" | "description" => mapping.description_field.clone(),
+        "пометкаудаления" | "marked" => mapping.marked_field.clone(),
+        "номер" | "number" => mapping.number_field.clone(),
+        "дата" | "date" => mapping.date_field.clone(),
+        "проведен" | "posted" => mapping.posted_field.clone(),
+        "период" | "period" => mapping.period_field.clone(),
+        "регистратор" | "recorder" | "registrar" => mapping.recorder_field.clone(),
+        "активность" | "active" => mapping.active_field.clone(),
+        "ссылка" | "ref" | "reference" => return Some(Value::Ref(reference.clone())),
+        _ => mapping
+            .fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(want))
+            .map(|(_, f)| f.clone())
+            .or_else(|| {
+                if want == "родитель" || want == "parent" {
+                    table
+                        .field_index("ParentID")
+                        .or_else(|| table.field_index("Parent"))
+                        .map(|_| {
+                            if table.field_index("ParentID").is_some() {
+                                "ParentID".to_string()
+                            } else {
+                                "Parent".to_string()
+                            }
+                        })
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                table
+                    .fields
+                    .iter()
+                    .find(|f| f.eq_ignore_ascii_case(want))
+                    .cloned()
+            }),
+    }?;
+    let raw = row_raw_value(table, row_idx, &raw_field)?;
+    if raw.id_is_empty_ref() {
+        return Some(Value::Undefined);
+    }
+    Some(normalize_nullish(raw_value_to_value_named(db, &raw)))
+}
+
+impl RawValue {
+    fn id_is_empty_ref(&self) -> bool {
+        match self {
+            RawValue::Ref(r) => r.id.is_empty(),
+            RawValue::List(items) => {
+                items.iter().all(|i| matches!(i, RawValue::Null) || i.id_is_empty_ref())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Resolves one attribute of a reference value (`Ссылка.Код`,
+/// `Клиент.Наименование`, ...) against typed storage first and then the
+/// mapped raw table of the referenced object.
+fn ref_attribute(db: &Db, reference: &Ref, attr: &str) -> Option<Value> {
+    let want = attr.to_lowercase();
+    let obj = db
+        .config
+        .objects
+        .iter()
+        .find(|o| o.name.eq_ignore_ascii_case(&reference.object));
+    if let Some(obj) = obj {
+        match obj.kind {
+            ObjectKind::Catalog => {
+                if let Some(items) = db.catalogs.get(&obj.name) {
+                    if let Some(item) = items
+                        .iter()
+                        .find(|i| i.code.eq_ignore_ascii_case(&reference.key))
+                    {
+                        return Some(match want.as_str() {
+                            "код" | "code" => Value::String(item.code.clone()),
+                            "наименование" | "description" => {
+                                Value::String(item.description.clone())
+                            }
+                            "пометкаудаления" | "marked" => Value::Bool(item.marked),
+                            "ссылка" | "ref" | "reference" => Value::Ref(reference.clone()),
+                            _ => attr_value(&item.attrs, attr).unwrap_or(Value::Undefined),
+                        });
+                    }
+                }
+            }
+            ObjectKind::Document => {
+                if let Some(docs) = db.documents.get(&obj.name) {
+                    if let Some(doc) = docs
+                        .iter()
+                        .find(|d| d.number.eq_ignore_ascii_case(&reference.key))
+                    {
+                        return Some(match want.as_str() {
+                            "номер" | "number" => Value::String(doc.number.clone()),
+                            "дата" | "date" => Value::Date(doc.date.clone()),
+                            "проведен" | "posted" => Value::Bool(doc.posted),
+                            "пометкаудаления" | "marked" => Value::Bool(doc.marked),
+                            "ссылка" | "ref" | "reference" => Value::Ref(reference.clone()),
+                            _ => attr_value(&doc.attrs, attr).unwrap_or(Value::Undefined),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(v) = raw_object_attribute(db, obj, reference, &want) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Evaluates a field path, including 1C reference dereferencing
+/// (`Клиент.Наименование`, `СчетДт.Код`, `Т.Клиент.Наименование`).
+fn eval_field(path: &[String], row: &RowData, env: &EvalEnv) -> Result<Value, QueryError> {
+    let direct = lookup_field(row, path);
+    if !matches!(direct, Value::Undefined) || path.len() <= 1 {
+        return Ok(direct);
+    }
+    let (mut base, rest): (Value, &[String]) =
+        if let Some(v) = row.bare.get(&path[0].to_lowercase()) {
+            (v.clone(), &path[1..])
+        } else if path.len() >= 3 {
+            let ns = path[0].to_lowercase();
+            let field = path[1].to_lowercase();
+            match row.namespaces.get(&ns).and_then(|m| m.get(&field)) {
+                Some(v) => (v.clone(), &path[2..]),
+                None => return Ok(Value::Undefined),
+            }
+        } else {
+            return Ok(Value::Undefined);
+        };
+    for seg in rest {
+        match base {
+            Value::Ref(r) => {
+                base = ref_attribute(env.db, &r, seg).unwrap_or(Value::Undefined);
+            }
+            _ => return Ok(Value::Undefined),
+        }
+    }
+    Ok(base)
+}
+
 fn lookup_param<'a>(params: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
     params.get(name).or_else(|| {
         params
@@ -4243,7 +4601,7 @@ fn eval_expr(
         Expr::Bool(b) => Ok(Value::Bool(*b)),
         Expr::Undefined => Ok(Value::Undefined),
         Expr::Null => Ok(Value::Null),
-        Expr::Field(path) => Ok(lookup_field(row, path)),
+        Expr::Field(path) => eval_field(path, row, env),
         Expr::Param(name) => lookup_param(env.params, name)
             .cloned()
             .ok_or_else(|| QueryError::Unsupported(format!("parameter not found: &{}", name))),
@@ -4702,7 +5060,7 @@ fn eval_group_expr(
                 }
             }
             if let Some(&idx) = rows.first() {
-                Ok(lookup_field(&source.rows[idx], path))
+                eval_field(path, &source.rows[idx], env)
             } else {
                 Ok(Value::Undefined)
             }

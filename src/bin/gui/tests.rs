@@ -5531,3 +5531,511 @@ fn layout_catalog_list_sorts_by_layout_column_and_exports_it() {
         .iter()
         .any(|r| r[0].contains("Демо-товар") && r[1] == "000000001"));
 }
+
+// ---- W20-B: filter/settings panel GUI tests --------------------------------
+
+fn w20_base() -> egui::Pos2 {
+    egui::pos2(0.0, -CONTENT_Y)
+}
+
+fn w20_screen_input() -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(900.0, 700.0),
+        )),
+        ..Default::default()
+    }
+}
+
+fn w20_draw_doc(app: &mut App, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool) {
+    let input = w20_screen_input();
+    run_pass_clear(ctx, input, |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_doc_list(&p, w20_base(), 800.0, 650.0, pointer, clicked, false, 1.0);
+    });
+}
+
+fn w20_draw_catalog(app: &mut App, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool) {
+    let input = w20_screen_input();
+    run_pass_clear(ctx, input, |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_catalog_list(&p, w20_base(), 800.0, 650.0, pointer, clicked, false, 1.0);
+    });
+}
+
+fn w20_draw_register(app: &mut App, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool) {
+    let input = w20_screen_input();
+    run_pass_clear(ctx, input, |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_register_list(&p, w20_base(), 800.0, 650.0, pointer, clicked, 1.0);
+    });
+}
+
+fn w20_draw_panel(
+    app: &mut App,
+    ctx: &egui::Context,
+    pointer: Option<egui::Pos2>,
+    clicked: bool,
+) -> Option<FilterPanelLayout> {
+    let input = w20_screen_input();
+    run_pass_clear(ctx, input, |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_filter_menu(&p, w20_base(), 800.0, pointer, clicked);
+    });
+    filter_panel_layout()
+}
+
+fn w20_filter_btn_center() -> egui::Pos2 {
+    egui::pos2(800.0 - 131.0 + 20.5, 52.0 + 13.0)
+}
+
+#[test]
+fn w20_filter_panel_opens_types_and_applies_boolean_filter() {
+    reset_list_view_store();
+    report_ui::close();
+    let mut app = demo_app_with_list("Заказы");
+    let ctx = egui::Context::default();
+
+    // The «Отбор» (▽▾) button opens the panel.
+    w20_draw_doc(&mut app, &ctx, Some(w20_filter_btn_center()), true);
+    assert!(app.doc_filter_menu, "filter button opens the panel");
+
+    let cols = app.session.list.as_ref().unwrap().all_columns();
+    let field_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Проведен"))
+        .expect("document list has Проведен column");
+    set_filter_panel_draft(field_idx, 0, "");
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).expect("panel layout");
+    assert!(layout.rect.width() >= 360.0);
+    assert!(layout.rect.contains(layout.add.center()));
+
+    // Click the value field and type «Да» through the real key handler.
+    w20_draw_panel(&mut app, &ctx, Some(layout.value.center()), true);
+    assert!(filter_panel_state().value_focus);
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![egui::Event::Text("Да".into())],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 2.0),
+    );
+    assert_eq!(filter_panel_state().value, "Да");
+
+    // Click «Добавить»: filter applies live to the list and is saved.
+    w20_draw_panel(&mut app, &ctx, Some(layout.add.center()), true);
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.filters()[0].value, Value::Bool(true));
+        assert_eq!(list.filtered_rows().len(), 1);
+        assert!(list.rows[list.filtered_rows()[0]].posted);
+    }
+    assert!(filter_panel_state().error.is_none());
+    let stored = stored_list_settings(&app.current_user_key(), "Заказы").expect("saved");
+    assert_eq!(stored.filters.len(), 1);
+
+    // Remove the active filter with its ✕ button.
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).expect("panel layout");
+    assert_eq!(layout.filter_remove.len(), 1);
+    w20_draw_panel(
+        &mut app,
+        &ctx,
+        Some(layout.filter_remove[0].center()),
+        true,
+    );
+    assert!(app.session.list.as_ref().unwrap().filters().is_empty());
+    assert_eq!(app.session.list.as_ref().unwrap().filtered_rows().len(), 2);
+
+    // Esc closes the panel.
+    let esc = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![esc],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 3.0),
+    );
+    assert!(!app.doc_filter_menu);
+    assert!(filter_panel_layout().is_some());
+}
+
+#[test]
+fn w20_filter_panel_parses_numbers_dates_and_validates_input() {
+    reset_list_view_store();
+    report_ui::close();
+    let ctx = egui::Context::default();
+
+    // Catalog list: numeric column (Цена) validation + comma decimal.
+    let mut app = demo_app_with_list("Номенклатура");
+    for (key, price) in [("000000001", 5.0), ("000000002", 15.0)] {
+        if let Some(item) = app.session.db.catalog_item_mut("Номенклатура", key) {
+            item.attrs.insert("Цена".into(), Value::Number(price));
+        }
+    }
+    app.reload_current_list();
+    w20_draw_catalog(&mut app, &ctx, Some(w20_filter_btn_center()), true);
+    assert!(app.doc_filter_menu, "catalog filter button opens panel");
+    let cols = app.session.list.as_ref().unwrap().all_columns();
+    let price_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Цена"))
+        .expect("catalog has Цена column");
+    let op_more_eq = CompareOp::ALL
+        .iter()
+        .position(|op| *op == CompareOp::MoreEq)
+        .unwrap();
+
+    set_filter_panel_draft(price_idx, op_more_eq, "abc");
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.add.center()), true);
+    assert!(app.session.list.as_ref().unwrap().filters().is_empty());
+    assert!(filter_panel_state()
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("число"));
+
+    set_filter_panel_draft(price_idx, op_more_eq, "10,0");
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.add.center()), true);
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.filters()[0].value, Value::Number(10.0));
+        assert_eq!(list.filtered_rows(), vec![1]);
+    }
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.close.center()), true);
+    assert!(!app.doc_filter_menu);
+
+    // Document list: date validation + chronological comparison + bool error.
+    let mut docs = demo_app_with_list("Заказы");
+    w20_draw_doc(&mut docs, &ctx, Some(w20_filter_btn_center()), true);
+    let cols = docs.session.list.as_ref().unwrap().all_columns();
+    let date_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Дата"))
+        .expect("document has Дата column");
+    let op_less_eq = CompareOp::ALL
+        .iter()
+        .position(|op| *op == CompareOp::LessEq)
+        .unwrap();
+    set_filter_panel_draft(date_idx, op_less_eq, "99.99.2026");
+    let layout = w20_draw_panel(&mut docs, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut docs, &ctx, Some(layout.add.center()), true);
+    assert!(docs.session.list.as_ref().unwrap().filters().is_empty());
+    assert!(filter_panel_state()
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("дата"));
+
+    set_filter_panel_draft(date_idx, op_less_eq, "15.12.2026 13:20:00");
+    let layout = w20_draw_panel(&mut docs, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut docs, &ctx, Some(layout.add.center()), true);
+    {
+        let list = docs.session.list.as_ref().unwrap();
+        assert_eq!(list.filters().len(), 1);
+        assert!(matches!(list.filters()[0].value, Value::Date(_)));
+        assert_eq!(list.filtered_rows(), vec![0]); // 13:19:13 <= 13:20:00
+    }
+    let layout = w20_draw_panel(&mut docs, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut docs, &ctx, Some(layout.clear_filters.center()), true);
+    assert!(docs.session.list.as_ref().unwrap().filters().is_empty());
+
+    let cols = docs.session.list.as_ref().unwrap().all_columns();
+    let posted_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Проведен"))
+        .unwrap();
+    set_filter_panel_draft(posted_idx, 0, "может быть");
+    let layout = w20_draw_panel(&mut docs, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut docs, &ctx, Some(layout.add.center()), true);
+    assert!(docs.session.list.as_ref().unwrap().filters().is_empty());
+    assert!(filter_panel_state()
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("Да или Нет"));
+}
+
+#[test]
+fn w20_list_settings_persist_per_user_across_reopen() {
+    reset_list_view_store();
+    report_ui::close();
+    let ctx = egui::Context::default();
+    let mut app = demo_app_with_list("Заказы");
+    app.session.login("w20_anna").unwrap();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    assert!(stored_list_settings("w20_anna", "Заказы").is_none());
+
+    // Open panel and add a boolean filter.
+    w20_draw_doc(&mut app, &ctx, Some(w20_filter_btn_center()), true);
+    assert!(app.doc_filter_menu);
+    let cols = app.session.list.as_ref().unwrap().all_columns();
+    let posted_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Проведен"))
+        .unwrap();
+    set_filter_panel_draft(posted_idx, 0, "Да");
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.add.center()), true);
+    assert_eq!(app.session.list.as_ref().unwrap().filters().len(), 1);
+
+    // Hide «Комментарий» by clicking its checkbox.
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    let hide_rect = layout
+        .col_toggle
+        .iter()
+        .find(|(_, k)| k.eq_ignore_ascii_case("Комментарий"))
+        .map(|(r, _)| *r)
+        .expect("column toggle for Комментарий");
+    w20_draw_panel(&mut app, &ctx, Some(hide_rect.center()), true);
+    assert!(app
+        .session
+        .list
+        .as_ref()
+        .unwrap()
+        .columns()
+        .iter()
+        .all(|c| !c.key.eq_ignore_ascii_case("Комментарий")));
+
+    // Move «Дата» down with its ↓ button (layout order is Дата, Номер, …).
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    let down_rect = layout
+        .col_down
+        .iter()
+        .find(|(_, k)| k.eq_ignore_ascii_case("Дата"))
+        .map(|(r, _)| *r)
+        .expect("column down for Дата");
+    w20_draw_panel(&mut app, &ctx, Some(down_rect.center()), true);
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .columns()
+            .first()
+            .map(|c| c.key.as_str()),
+        Some("Номер")
+    );
+
+    // Close panel and sort by the Дата header (click).
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.close.center()), true);
+    assert!(!app.doc_filter_menu);
+    let (cols, widths) = {
+        let list = app.session.list.as_ref().unwrap();
+        let cols = list.columns();
+        let widths = list_column_widths(&cols, 800.0 - 16.0);
+        (cols, widths)
+    };
+    let date_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Дата"))
+        .unwrap();
+    let date_x: f32 = widths[..date_idx].iter().sum::<f32>() + widths[date_idx] / 2.0;
+    w20_draw_doc(
+        &mut app,
+        &ctx,
+        Some(egui::pos2(date_x, 52.0 + 30.0 + 14.0)),
+        true,
+    );
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Дата"),
+        Some(true)
+    );
+
+    // Search text is saved together with the view.
+    app.doc_search = "00000001".into();
+    app.save_current_list_settings();
+    let stored = stored_list_settings("w20_anna", "Заказы").expect("saved for anna");
+    assert_eq!(stored.filters.len(), 1);
+    assert_eq!(stored.sorts.len(), 1);
+    assert!(stored
+        .hidden_columns
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case("Комментарий")));
+    assert!(!stored.column_order.is_empty());
+    assert_eq!(stored.search, "00000001");
+
+    // Close and reopen the list for the same user: everything is restored.
+    app.session.list = None;
+    let (ok, _) = app.session.apply_op("enterprise.openSection", "", "Заказы");
+    assert!(ok);
+    app.doc_search.clear();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.sort_direction("Дата"), Some(true));
+        assert!(list
+            .columns()
+            .iter()
+            .all(|c| !c.key.eq_ignore_ascii_case("Комментарий")));
+        assert_eq!(
+            list.columns().first().map(|c| c.key.as_str()),
+            Some("Номер")
+        );
+        assert_eq!(list.filtered_rows(), vec![0]); // posted + number search
+    }
+    assert_eq!(app.doc_search, "00000001");
+
+    // Another user starts with default settings (no leakage).
+    app.session.logout();
+    app.session.login("w20_boris").unwrap();
+    app.session.list = None;
+    let (ok, _) = app.session.apply_op("enterprise.openSection", "", "Заказы");
+    assert!(ok);
+    app.doc_search.clear();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert!(list.filters().is_empty());
+        assert_eq!(list.sort_direction("Дата"), None);
+        assert!(list
+            .columns()
+            .iter()
+            .any(|c| c.key.eq_ignore_ascii_case("Комментарий")));
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+    }
+    assert!(stored_list_settings("w20_boris", "Заказы").is_none());
+
+    // Switching back restores Анна's settings.
+    app.session.logout();
+    app.session.login("w20_anna").unwrap();
+    app.session.list = None;
+    let (ok, _) = app.session.apply_op("enterprise.openSection", "", "Заказы");
+    assert!(ok);
+    app.doc_search.clear();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    assert_eq!(app.session.list.as_ref().unwrap().filters().len(), 1);
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Дата"),
+        Some(true)
+    );
+
+    // «Сбросить всё» in the panel clears filters, sort, columns and search.
+    w20_draw_doc(&mut app, &ctx, Some(w20_filter_btn_center()), true);
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.reset_all.center()), true);
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert!(list.filters().is_empty());
+        assert!(list.sort_keys().is_empty());
+        assert!(list
+            .columns()
+            .iter()
+            .any(|c| c.key.eq_ignore_ascii_case("Комментарий")));
+        assert_eq!(
+            list.columns().first().map(|c| c.key.as_str()),
+            Some("Дата")
+        );
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+    }
+    assert!(app.doc_search.is_empty());
+    assert!(app.catalog_filter_marked == false);
+}
+
+#[test]
+fn w20_register_list_filter_button_opens_panel_and_persists() {
+    reset_list_view_store();
+    report_ui::close();
+    let ctx = egui::Context::default();
+    let mut app = App::blank();
+    app.session = Session::new();
+    app.session.seed_gui_demo();
+    let nom = app
+        .session
+        .db
+        .create_catalog_item("Номенклатура", "", "Товар для регистра")
+        .unwrap();
+    let mut form = ItemForm::new_document(&app.session.db, "Заказы").unwrap();
+    form.set_field("Дата", Value::String("10.01.2026 10:00:00".into()))
+        .unwrap();
+    let row = form.add_table_row("Товары").unwrap();
+    form.set_cell("Товары", row, "Номенклатура", Value::Ref(nom))
+        .unwrap();
+    form.set_cell("Товары", row, "Количество", Value::Number(3.0))
+        .unwrap();
+    form.write(&mut app.session.db).unwrap();
+    form.post(&mut app.session.db).unwrap();
+    app.register_list = Some(RegisterListForm::open(&app.session.db, "ОстаткиТоваров").unwrap());
+
+    // Register command bar has an «Отбор» button; clicking it opens the panel.
+    let reg_filter_btn = egui::pos2(236.0 + 45.0, 52.0 + 13.0);
+    w20_draw_register(&mut app, &ctx, Some(reg_filter_btn), true);
+    assert!(app.doc_filter_menu);
+    let cols = app.register_list.as_ref().unwrap().all_columns();
+    let qty_idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case("Количество"))
+        .expect("register has Количество column");
+    let op_more_eq = CompareOp::ALL
+        .iter()
+        .position(|op| *op == CompareOp::MoreEq)
+        .unwrap();
+    set_filter_panel_draft(qty_idx, op_more_eq, "2");
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    w20_draw_panel(&mut app, &ctx, Some(layout.add.center()), true);
+    {
+        let reg = app.register_list.as_ref().unwrap();
+        assert_eq!(reg.filters().len(), 1);
+        assert_eq!(reg.filtered_rows(), vec![0]);
+    }
+    // Hide a register column through the panel.
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    let hide_rect = layout
+        .col_toggle
+        .iter()
+        .find(|(_, k)| k.eq_ignore_ascii_case("Регистратор"))
+        .map(|(r, _)| *r)
+        .expect("column toggle for Регистратор");
+    w20_draw_panel(&mut app, &ctx, Some(hide_rect.center()), true);
+    assert!(app
+        .register_list
+        .as_ref()
+        .unwrap()
+        .list
+        .columns()
+        .iter()
+        .all(|c| !c.key.eq_ignore_ascii_case("Регистратор")));
+    assert_eq!(
+        stored_list_settings(&app.current_user_key(), "ОстаткиТоваров")
+            .unwrap()
+            .filters
+            .len(),
+        1
+    );
+
+    // Reopen the register list: the stored settings are restored.
+    app.register_list = Some(RegisterListForm::open(&app.session.db, "ОстаткиТоваров").unwrap());
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).unwrap();
+    assert!(layout.rect.width() >= 360.0);
+    let reg = app.register_list.as_ref().unwrap();
+    assert_eq!(reg.filters().len(), 1);
+    assert_eq!(reg.filtered_rows(), vec![0]);
+    assert!(reg
+        .list
+        .columns()
+        .iter()
+        .all(|c| !c.key.eq_ignore_ascii_case("Регистратор")));
+}

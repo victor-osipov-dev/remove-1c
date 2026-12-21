@@ -3242,7 +3242,7 @@ fn mapped_objects_fields_prefixes_and_tabular_sections() {
             Value::String("Товары".into()),
             Value::Bool(true),
             Value::Bool(true),
-            Value::Ref(Ref::new("Acc43", &"41".repeat(16))),
+            Value::Ref(Ref::new("ПланСчетов1", &"41".repeat(16))),
             Value::String("raw1".into()),
         ]]
     );
@@ -3274,13 +3274,13 @@ fn mapped_objects_fields_prefixes_and_tabular_sections() {
         rows.rows,
         vec![
             vec![
-                Value::Ref(Ref::new("Chrc1", &"aa".repeat(16))),
+                Value::Ref(Ref::new("Характеристики", &"aa".repeat(16))),
                 Value::Number(1.0),
                 Value::String("10".into()),
                 Value::String("Подсказка1".into()),
             ],
             vec![
-                Value::Ref(Ref::new("Chrc1", &"aa".repeat(16))),
+                Value::Ref(Ref::new("Характеристики", &"aa".repeat(16))),
                 Value::Number(2.0),
                 Value::String("20".into()),
                 Value::String("Подсказка2".into()),
@@ -3385,7 +3385,7 @@ fn document_mapped_tabular_section_fallback_when_typed_storage_is_empty() {
         vec![vec![
             Value::Number(1.0),
             Value::String("Молоко".into()),
-            Value::Ref(Ref::new("Document56", &"44".repeat(16))),
+            Value::Ref(Ref::new("Заказ", &"44".repeat(16))),
         ]]
     );
 }
@@ -4492,4 +4492,304 @@ fn virtual_table_condition_arguments_and_accounting_subconto() {
     )
     .unwrap();
     assert_eq!(all_empty.rows, vec![vec![Value::Number(4.0)]]);
+}
+
+#[test]
+fn dotted_reference_fields_on_typed_documents_and_tabular_sections() {
+    let db = demo_db();
+    let tab = execute(
+        &db,
+        "ВЫБРАТЬ Т.Номенклатура.Код КАК Код, Т.Номенклатура.Наименование КАК Товар, \
+                Т.Номенклатура.Цена КАК Цена \
+         ИЗ Документ.Заказы.Товары КАК Т \
+         УПОРЯДОЧИТЬ ПО Код, Цена",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(tab.columns, vec!["Код", "Товар", "Цена"]);
+    assert_eq!(
+        tab.rows,
+        vec![
+            vec![
+                Value::String("000000001".into()),
+                Value::String("Демо-товар".into()),
+                Value::Number(100.0),
+            ],
+            vec![
+                Value::String("000000001".into()),
+                Value::String("Демо-товар".into()),
+                Value::Number(100.0),
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::String("ДТест-товар".into()),
+                Value::Number(250.0),
+            ],
+        ]
+    );
+    let plain = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура.Наименование КАК Имя ИЗ Номенклатура \
+         ГДЕ Номенклатура.Цена >= 200",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(plain.rows, vec![vec![Value::String("ДТест-товар".into())]]);
+}
+
+#[test]
+fn mapped_register_standard_names_and_dotted_raw_references() {
+    let mut cfg = demo_configuration();
+
+    cfg.objects
+        .push(meta_object("Основной", ObjectKind::ChartOfAccounts, &[]));
+    let mut acc = object_mapping("Основной", ObjectKind::ChartOfAccounts, "Acc49");
+    acc.id_field = Some("ID".into());
+    acc.code_field = Some("Code".into());
+    acc.description_field = Some("Description".into());
+    cfg.object_tables.push(acc);
+
+    cfg.objects
+        .push(meta_object("ОсновныеНачисления", ObjectKind::ChartOfCalculationTypes, &[]));
+    let mut ckind = object_mapping(
+        "ОсновныеНачисления",
+        ObjectKind::ChartOfCalculationTypes,
+        "CKinds62",
+    );
+    ckind.id_field = Some("ID".into());
+    ckind.code_field = Some("Code".into());
+    ckind.description_field = Some("Description".into());
+    cfg.object_tables.push(ckind);
+
+    cfg.objects
+        .push(meta_object("Управленческий", ObjectKind::AccountingRegister, &["Количество"]));
+    let mut ar = object_mapping("Управленческий", ObjectKind::AccountingRegister, "AccRg135");
+    ar.period_field = Some("Period".into());
+    ar.recorder_field = Some("Recorder".into());
+    ar.active_field = Some("Active".into());
+    ar.fields.insert("Количество".into(), "Fld137Dt".into());
+    ar.fields.insert("Сумма".into(), "Fld136".into());
+    cfg.object_tables.push(ar);
+
+    cfg.objects.push(meta_object(
+        "НачисленияСотрудникам",
+        ObjectKind::Document,
+        &[],
+    ));
+    let mut doc = object_mapping("НачисленияСотрудникам", ObjectKind::Document, "Document57");
+    doc.id_field = Some("ID".into());
+    doc.number_field = Some("Number".into());
+    doc.date_field = Some("Date_Time".into());
+    doc.posted_field = Some("Posted".into());
+    doc.marked_field = Some("Marked".into());
+    cfg.object_tables.push(doc);
+
+    cfg.objects
+        .push(meta_object("Начисления", ObjectKind::CalculationRegister, &["Результат"]));
+    let mut cr = object_mapping("Начисления", ObjectKind::CalculationRegister, "CRg152");
+    cr.period_field = Some("Period".into());
+    cr.recorder_field = Some("Recorder".into());
+    cr.active_field = Some("Active".into());
+    cr.fields.insert("Результат".into(), "Fld154".into());
+    cfg.object_tables.push(cr);
+
+    let mut db = Db::new(cfg);
+    let mut store = RawTableStore::new();
+    store.insert(raw_tbl_typed(
+        "Acc49",
+        "Acc49",
+        "",
+        &[("ID", "R"), ("Code", "S"), ("Description", "S")],
+        vec![
+            vec![
+                raw_ref("Acc49", [0xaa; 16]),
+                RawValue::String("41".into()),
+                RawValue::String("Товары".into()),
+            ],
+            vec![
+                raw_ref("Acc49", [0xbb; 16]),
+                RawValue::String("60".into()),
+                RawValue::String("Расчёты".into()),
+            ],
+        ],
+    ));
+    store.insert(raw_tbl_typed(
+        "CKinds62",
+        "CKinds62",
+        "",
+        &[("ID", "R"), ("Code", "S"), ("Description", "S")],
+        vec![vec![
+            raw_ref("CKinds62", [0xcc; 16]),
+            RawValue::String("1".into()),
+            RawValue::String("Оклад".into()),
+        ]],
+    ));
+    store.insert(raw_tbl_typed(
+        "AccRg135",
+        "AccRg135",
+        "",
+        &[
+            ("Period", "T"),
+            ("Recorder", "R"),
+            ("LineNo", "N"),
+            ("Active", "L"),
+            ("AccountDt", "R"),
+            ("AccountCt", "R"),
+            ("Fld136", "N"),
+            ("Fld137Dt", "N"),
+            ("Fld137Ct", "N"),
+            ("ValueDt1", "R"),
+            ("KindDt1", "R"),
+            ("ValueCt1", "R"),
+            ("KindCt1", "R"),
+        ],
+        vec![vec![
+            RawValue::Date("18.04.2023 19:28:33".into()),
+            raw_ref("Document56", [0x01; 16]),
+            RawValue::Number(1.0),
+            RawValue::Bool(true),
+            raw_ref("Acc49", [0xaa; 16]),
+            raw_ref("Acc49", [0xbb; 16]),
+            RawValue::Number(6000.0),
+            RawValue::Number(2.0),
+            RawValue::Null,
+            raw_ref("Acc49", [0xaa; 16]),
+            RawValue::Null,
+            RawValue::Null,
+            RawValue::Null,
+        ]],
+    ));
+    store.insert(raw_tbl_typed(
+        "Document57",
+        "Document57",
+        "",
+        &[
+            ("ID", "R"),
+            ("Number", "S"),
+            ("Date_Time", "T"),
+            ("Posted", "L"),
+            ("Marked", "L"),
+        ],
+        vec![vec![
+            raw_ref("Document57", [0x02; 16]),
+            RawValue::String("2".into()),
+            RawValue::Date("01.03.2023 0:00:00".into()),
+            RawValue::Bool(true),
+            RawValue::Bool(false),
+        ]],
+    ));
+    store.insert(raw_tbl_typed(
+        "CRg152",
+        "CRg152",
+        "",
+        &[
+            ("Period", "T"),
+            ("Recorder", "R"),
+            ("LineNo", "N"),
+            ("Active", "L"),
+            ("CalcKind", "R"),
+            ("ActionPeriod", "T"),
+            ("APDateFrom", "T"),
+            ("APDateTill", "T"),
+            ("BPDateFrom", "T"),
+            ("BPDateTill", "T"),
+            ("Storno", "L"),
+            ("Fld153", "R"),
+            ("Fld154", "N"),
+        ],
+        vec![vec![
+            RawValue::Date("01.03.2023 0:00:00".into()),
+            RawValue::Guid([0x02; 16]),
+            RawValue::Number(1.0),
+            RawValue::Bool(true),
+            raw_ref("CKinds62", [0xcc; 16]),
+            RawValue::Date("01.03.2023 0:00:00".into()),
+            RawValue::Date("01.03.2023 0:00:00".into()),
+            RawValue::Date("31.03.2023 23:59:59".into()),
+            RawValue::Date("01.03.2023 0:00:00".into()),
+            RawValue::Date("31.03.2023 23:59:59".into()),
+            RawValue::Bool(false),
+            raw_ref("Reference36", [0x03; 16]),
+            RawValue::Number(20000.0),
+        ]],
+    ));
+    db.set_raw_tables(store);
+
+    let acc = execute(
+        &db,
+        "ВЫБРАТЬ НомерСтроки, СчетДт.Код КАК Дебет, СчетДт.Наименование КАК ДебетНаим, \
+                СчетКт.Код КАК Кредит, СубконтоДт1, Сумма, Количество \
+         ИЗ РегистрБухгалтерии.Управленческий",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        acc.columns,
+        vec![
+            "НомерСтроки",
+            "Дебет",
+            "ДебетНаим",
+            "Кредит",
+            "СубконтоДт1",
+            "Сумма",
+            "Количество"
+        ]
+    );
+    assert_eq!(
+        acc.rows,
+        vec![vec![
+            Value::Number(1.0),
+            Value::String("41".into()),
+            Value::String("Товары".into()),
+            Value::String("60".into()),
+            Value::Ref(Ref::new("Основной", &"aa".repeat(16))),
+            Value::Number(6000.0),
+            Value::Number(2.0),
+        ]]
+    );
+    // Backwards-compatible raw schema aliases keep working.
+    let raw_alias = execute(
+        &db,
+        "ВЫБРАТЬ LineNo, AccountDt КАК Счет ИЗ РегистрБухгалтерии.Управленческий",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(raw_alias.columns, vec!["НомерСтроки", "Счет"]);
+    assert_eq!(
+        raw_alias.rows[0][1],
+        Value::Ref(Ref::new("Основной", &"aa".repeat(16)))
+    );
+
+    let calc = execute(
+        &db,
+        "ВЫБРАТЬ НомерСтроки, Регистратор, ВидРасчета.Код КАК КодВида, \
+                ВидРасчета.Наименование КАК Вид, ПериодДействияНачало, Сторно, Результат \
+         ИЗ РегистрРасчета.Начисления",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        calc.columns,
+        vec![
+            "НомерСтроки",
+            "Регистратор",
+            "КодВида",
+            "Вид",
+            "ПериодДействияНачало",
+            "Сторно",
+            "Результат"
+        ]
+    );
+    assert_eq!(
+        calc.rows,
+        vec![vec![
+            Value::Number(1.0),
+            Value::Ref(Ref::new("НачисленияСотрудникам", "2")),
+            Value::String("1".into()),
+            Value::String("Оклад".into()),
+            Value::Date("01.03.2023 0:00:00".into()),
+            Value::Bool(false),
+            Value::Number(20000.0),
+        ]]
+    );
 }

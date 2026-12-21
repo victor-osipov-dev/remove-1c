@@ -1308,6 +1308,12 @@ impl RightsManager {
     ///   «АдминистраторСистемы», «Администратор», case/space-insensitive)
     ///   receive the global [`Right::Administration`], which grants every
     ///   right on every object.
+    /// * Row-level restrictions decoded from CONFIG role resources
+    ///   (`object_extras[*].row_restrictions`, role name -> expressions) are
+    ///   attached to the role for that object as raw expressions. Expressions
+    ///   using 1C template scripts or `&Параметр` session parameters are
+    ///   preserved verbatim; [`CompiledRestriction::parse`] rejects them and
+    ///   evaluation stays fail-closed (no row matches).
     ///
     /// The configuration does not contain infobase users, so the returned
     /// manager has no users; register them with [`Self::add_user`] or
@@ -1333,6 +1339,32 @@ impl RightsManager {
                 for guid in &role_rights.granted_rights {
                     if let Some(right) = right_from_guid(guid) {
                         role.grant_object(object_name.clone(), right);
+                    }
+                }
+            }
+            for (role_name, expressions) in &object_extras.row_restrictions {
+                if role_name.trim().is_empty() || expressions.is_empty() {
+                    continue;
+                }
+                let object_name = object_name.trim();
+                if object_name.is_empty() {
+                    continue;
+                }
+                let role = manager.ensure_role(role_name);
+                let key = role
+                    .restrictions
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(object_name))
+                    .cloned()
+                    .unwrap_or_else(|| object_name.to_string());
+                let list = role.restrictions.entry(key).or_default();
+                for expression in expressions {
+                    let expression = expression.trim();
+                    if expression.is_empty() {
+                        continue;
+                    }
+                    if !list.iter().any(|existing| existing == expression) {
+                        list.push(expression.to_string());
                     }
                 }
             }
@@ -2533,4 +2565,69 @@ mod tests {
         assert!(!manager.has_any_restriction());
     }
 
+    #[test]
+    fn configuration_loads_role_row_restrictions_and_stays_fail_closed() {
+        let mut config = configuration_with_roles();
+        let orders = config.object_extras.get_mut("Заказы").expect("orders extras");
+        orders.row_restrictions.insert(
+            "МенеджерЗаказов".into(),
+            vec![
+                "ГДЕ Автор = &ТекущийПользователь".into(),
+                "Организация = 'Фирма1'".into(),
+            ],
+        );
+        orders.row_restrictions.insert(
+            "Наблюдатель".into(),
+            vec!["ГДЕ ЛОЖЬ".into(), "ГДЕ ЛОЖЬ".into(), "   ".into()],
+        );
+
+        let mut manager = RightsManager::from_configuration(&config);
+        assert_eq!(
+            manager.row_restrictions_for_role("МенеджерЗаказов", "Заказы"),
+            vec![
+                "ГДЕ Автор = &ТекущийПользователь".to_string(),
+                "Организация = 'Фирма1'".to_string(),
+            ]
+        );
+        // Empty/duplicate raw expressions are filtered out.
+        assert_eq!(
+            manager.row_restrictions_for_role("Наблюдатель", "ЗАКАЗЫ"),
+            vec!["ГДЕ ЛОЖЬ".to_string()]
+        );
+
+        // Unsupported expressions are preserved verbatim (including `&`
+        // session parameters and 1C template scripts) and never allow a row.
+        let row = BTreeMap::new();
+        assert!(!row_matches_restriction(
+            "ГДЕ Автор = &ТекущийПользователь",
+            &row
+        ));
+        assert!(!row_matches_restriction("ГДЕ ЛОЖЬ", &row));
+        assert!(!row_matches_any_restriction(
+            &manager.row_restrictions_for_role("Наблюдатель", "Заказы"),
+            &row
+        ));
+
+        manager
+            .add_user_with_roles("Петров", ["МенеджерЗаказов"])
+            .unwrap();
+        manager
+            .add_user_with_roles("Сидоров", ["Наблюдатель"])
+            .unwrap();
+        assert_eq!(
+            manager.row_restrictions_for("Петров", "ЗАКАЗЫ").len(),
+            2
+        );
+        assert!(manager.has_row_restrictions("Сидоров", "Заказы"));
+        // Valid expression still evaluates normally alongside raw ones.
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "организация".to_string(),
+            crate::core::Value::String("Фирма1".into()),
+        );
+        assert!(row_matches_any_restriction(
+            &manager.row_restrictions_for("Петров", "Заказы"),
+            &fields
+        ));
+    }
 }

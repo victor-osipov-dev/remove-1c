@@ -239,6 +239,11 @@ pub struct ObjectExtras {
     pub sequences: Vec<MetadataRef>,
     /// «Права»: roles with granted rights on the object.
     pub rights: Vec<RoleRights>,
+    /// Row-level restrictions (RLS) decoded from role rights files:
+    /// role name -> raw restriction expressions for this object. Template
+    /// scripts and session parameters are preserved as stored; evaluation of
+    /// unsupported expressions stays fail-closed.
+    pub row_restrictions: BTreeMap<String, Vec<String>>,
     /// BSL source of the object manager module (Модуль менеджера / для
     /// констант — модуль менеджера значения), decoded from the CONFIG
     /// resource (`<guid>.2`/`<guid>.3` depending on the object kind, `.0`

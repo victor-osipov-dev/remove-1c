@@ -633,9 +633,21 @@ pub fn tokenize_with_context(
             }
             let mut comma_raw = None;
             // Decimal part: '.' or ',' followed by a digit.
+            // A comma is not a decimal separator when the digits after it are
+            // immediately followed by a dotted fractional part: in
+            // `?(Условие = 365,30.4,30.5)` the first comma separates the
+            // condition from the literal `30.4` (found in УПП 1.3).
+            let comma_starts_dotted_number = i + 1 < n && chars[i] == ',' && {
+                let mut j = i + 1;
+                while j < n && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit()
+            };
             if i + 1 < n
                 && (chars[i] == '.' || chars[i] == ',')
                 && chars[i + 1].is_ascii_digit()
+                && !comma_starts_dotted_number
             {
                 let sep = chars[i];
                 s.push('.');
@@ -754,5 +766,22 @@ mod tests {
         let t = tokenize("Д = '20261215131913'; /* a\nb */").unwrap();
         assert_eq!(t[2].tok, Tok::DateLit("20261215131913".into()));
         assert_eq!(t.last().unwrap().tok, Tok::Eof);
+    }
+
+    #[test]
+    fn comma_before_dotted_decimal_is_argument_separator() {
+        let t = tokenize("?(У = 365,30.4,30.5);").unwrap();
+        // `365`, then comma, then `30.4`, then comma, then `30.5`.
+        let toks: Vec<&Tok> = t.iter().map(|t| &t.tok).collect();
+        assert_eq!(toks[0], &Tok::Question);
+        assert_eq!(toks[1], &Tok::LParen);
+        assert_eq!(toks[2], &Tok::Ident("У".into()));
+        assert_eq!(toks[3], &Tok::Assign);
+        assert_eq!(toks[4], &Tok::Number(365.0));
+        assert_eq!(toks[5], &Tok::Comma);
+        assert_eq!(toks[6], &Tok::Number(30.4));
+        assert_eq!(toks[7], &Tok::Comma);
+        assert_eq!(toks[8], &Tok::Number(30.5));
+        assert_eq!(toks[9], &Tok::RParen);
     }
 }

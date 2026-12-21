@@ -1429,9 +1429,18 @@ impl Interp {
                 }
                 Err(e) => Err(e),
             },
-            Stmt::Raise(expr) => {
-                let msg = match expr {
-                    Some(e) => self.eval(e)?.to_1c_string(),
+            Stmt::Raise(args) => {
+                // Evaluate all arguments left-to-right (they may have side
+                // effects); the first one carries the error text.
+                let mut message = None;
+                for (idx, e) in args.iter().enumerate() {
+                    let value = self.eval(e)?;
+                    if idx == 0 {
+                        message = Some(value.to_1c_string());
+                    }
+                }
+                let msg = match message {
+                    Some(m) => m,
                     None => self
                         .last_error
                         .clone()
@@ -1627,6 +1636,10 @@ impl Interp {
                     "способкодированиястроки" | "stringencodingmethod" => Ok(named_marker(
                         "Перечисление",
                         "СпособКодированияСтроки",
+                    )),
+                    "категорияошибки" | "errorcategory" => Ok(named_marker(
+                        "Перечисление",
+                        "КатегорияОшибки",
                     )),
                     "видсравнения" | "comparisontype" => {
                         Ok(named_marker("Перечисление", "ВидСравнения"))

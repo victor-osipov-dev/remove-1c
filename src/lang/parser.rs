@@ -294,7 +294,12 @@ impl Parser {
             return Ok(Stmt::Try { body, handler });
         }
         if self.eat_kw(Kw::Raise) {
-            let expr = if matches!(
+            let args = if self.peek() == &Tok::LParen {
+                // Extended form `ВызватьИсключение(Текст, Категория, ...)`
+                // (or a parenthesized single expression) uses the same
+                // argument list syntax as a call, including omitted arguments.
+                self.parse_args()?
+            } else if matches!(
                 self.peek(),
                 Tok::Semicolon
                     | Tok::Eof
@@ -307,12 +312,12 @@ impl Parser {
                     | Tok::Kw(Kw::Else)
                     | Tok::Kw(Kw::EndDo)
             ) {
-                None
+                Vec::new()
             } else {
-                Some(self.parse_expr()?)
+                vec![self.parse_expr()?]
             };
             self.eat(&Tok::Semicolon);
-            return Ok(Stmt::Raise(expr));
+            return Ok(Stmt::Raise(args));
         }
 
         // Assignment or expression statement. A leading postfix chain followed

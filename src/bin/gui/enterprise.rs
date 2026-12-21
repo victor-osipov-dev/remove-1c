@@ -2,6 +2,376 @@ use super::*;
 use remove_1c::forms::managed::FormGroup;
 use std::collections::BTreeMap;
 
+// ---- User list-view settings & filter panel state -------------------------
+//
+// Kept in a thread-local (same approach as `report_ui`) so the shared
+// `App::blank` initializer in `app_lifecycle.rs` does not have to change.
+// Settings are keyed by `(current user, metadata object)` and survive closing
+// and reopening a list within the session; different users never see each
+// other's filters/sorts/columns.
+
+#[derive(Debug, Clone)]
+pub(super) struct FilterPanelUi {
+    pub field_idx: usize,
+    pub op_idx: usize,
+    pub value: String,
+    pub value_focus: bool,
+    pub error: Option<String>,
+    pub filter_scroll: usize,
+    pub col_scroll: usize,
+}
+
+impl Default for FilterPanelUi {
+    fn default() -> Self {
+        FilterPanelUi {
+            field_idx: 0,
+            op_idx: 0,
+            value: String::new(),
+            value_focus: true,
+            error: None,
+            filter_scroll: 0,
+            col_scroll: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ListViewStore {
+    settings: std::collections::HashMap<(String, String), ListSettings>,
+    applied: std::collections::HashMap<(String, String), u64>,
+    panel: FilterPanelUi,
+}
+
+thread_local! {
+    static LIST_VIEW_STORE: std::cell::RefCell<ListViewStore> =
+        std::cell::RefCell::new(ListViewStore::default());
+    static LAST_FILTER_PANEL_LAYOUT: std::cell::RefCell<Option<FilterPanelLayout>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FilterPanelLayout {
+    pub rect: egui::Rect,
+    pub close: egui::Rect,
+    pub field: egui::Rect,
+    pub op: egui::Rect,
+    pub value: egui::Rect,
+    pub add: egui::Rect,
+    pub filter_remove: Vec<egui::Rect>,
+    pub filters_prev: Option<egui::Rect>,
+    pub filters_next: Option<egui::Rect>,
+    pub col_toggle: Vec<(egui::Rect, String)>,
+    pub col_up: Vec<(egui::Rect, String)>,
+    pub col_down: Vec<(egui::Rect, String)>,
+    pub cols_prev: Option<egui::Rect>,
+    pub cols_next: Option<egui::Rect>,
+    pub clear_filters: egui::Rect,
+    pub reset_sort: egui::Rect,
+    pub reset_all: egui::Rect,
+}
+
+const FILTER_PANEL_ROWS: usize = 4;
+const FILTER_PANEL_ROW_H: f32 = 23.0;
+
+pub(super) fn filter_panel_rect(base: egui::Pos2, w: f32) -> egui::Rect {
+    let cmd_y = base.y + CONTENT_Y + 52.0;
+    let panel_w = (w - 24.0).clamp(360.0, 560.0);
+    let x = base.x + (w - panel_w - 12.0).max(12.0);
+    egui::Rect::from_min_size(egui::pos2(x, cmd_y + 34.0), egui::vec2(panel_w, 410.0))
+}
+
+fn build_filter_panel_layout(
+    base: egui::Pos2,
+    w: f32,
+    filters_len: usize,
+    cols_len: usize,
+    filter_scroll: usize,
+    col_scroll: usize,
+    visible_cols: &[String],
+) -> FilterPanelLayout {
+    let rect = filter_panel_rect(base, w);
+    let inner_l = rect.left() + 10.0;
+    let inner_r = rect.right() - 10.0;
+    let inner_w = (inner_r - inner_l).max(20.0);
+    let top = rect.top();
+    let close = egui::Rect::from_min_size(
+        egui::pos2(inner_r - 22.0, top + 6.0),
+        egui::vec2(22.0, 20.0),
+    );
+    let field_w = ((inner_w - 6.0) / 2.0).max(20.0);
+    let field = egui::Rect::from_min_size(egui::pos2(inner_l, top + 38.0), egui::vec2(field_w, 26.0));
+    let op = egui::Rect::from_min_size(
+        egui::pos2(inner_l + field_w + 6.0, top + 38.0),
+        egui::vec2(field_w, 26.0),
+    );
+    let add_w = 88.0;
+    let add = egui::Rect::from_min_size(
+        egui::pos2(inner_r - add_w, top + 70.0),
+        egui::vec2(add_w, 26.0),
+    );
+    let value = egui::Rect::from_min_size(
+        egui::pos2(inner_l, top + 70.0),
+        egui::vec2((inner_r - add_w - 6.0 - inner_l).max(20.0), 26.0),
+    );
+    // active filters section
+    let mut filters_prev = None;
+    let mut filters_next = None;
+    if filters_len > FILTER_PANEL_ROWS {
+        filters_prev = Some(egui::Rect::from_min_size(
+            egui::pos2(inner_r - 48.0, top + 121.0),
+            egui::vec2(22.0, 18.0),
+        ));
+        filters_next = Some(egui::Rect::from_min_size(
+            egui::pos2(inner_r - 24.0, top + 121.0),
+            egui::vec2(22.0, 18.0),
+        ));
+    }
+    let mut filter_remove = Vec::new();
+    let shown_filters = filters_len
+        .saturating_sub(filter_scroll)
+        .min(FILTER_PANEL_ROWS);
+    for row in 0..shown_filters {
+        let y = top + 143.0 + row as f32 * FILTER_PANEL_ROW_H;
+        filter_remove.push(egui::Rect::from_min_size(
+            egui::pos2(inner_r - 20.0, y + 1.0),
+            egui::vec2(20.0, 20.0),
+        ));
+    }
+    // columns section
+    let mut cols_prev = None;
+    let mut cols_next = None;
+    if cols_len > FILTER_PANEL_ROWS {
+        cols_prev = Some(egui::Rect::from_min_size(
+            egui::pos2(inner_r - 48.0, top + 241.0),
+            egui::vec2(22.0, 18.0),
+        ));
+        cols_next = Some(egui::Rect::from_min_size(
+            egui::pos2(inner_r - 24.0, top + 241.0),
+            egui::vec2(22.0, 18.0),
+        ));
+    }
+    let mut col_toggle = Vec::new();
+    let mut col_up = Vec::new();
+    let mut col_down = Vec::new();
+    let shown_cols = cols_len
+        .saturating_sub(col_scroll)
+        .min(FILTER_PANEL_ROWS);
+    for row in 0..shown_cols {
+        let y = top + 262.0 + row as f32 * FILTER_PANEL_ROW_H;
+        if let Some(key) = visible_cols.get(col_scroll + row) {
+            let down = egui::Rect::from_min_size(
+                egui::pos2(inner_r - 22.0, y + 1.0),
+                egui::vec2(21.0, 20.0),
+            );
+            let up = egui::Rect::from_min_size(
+                egui::pos2(inner_r - 46.0, y + 1.0),
+                egui::vec2(21.0, 20.0),
+            );
+            let toggle = egui::Rect::from_min_size(
+                egui::pos2(inner_l, y),
+                egui::vec2((inner_r - 50.0 - inner_l).max(20.0), 22.0),
+            );
+            col_toggle.push((toggle, key.clone()));
+            col_up.push((up, key.clone()));
+            col_down.push((down, key.clone()));
+        }
+    }
+    // footer buttons
+    let btn_w = ((inner_w - 12.0) / 3.0).max(20.0);
+    let fy = top + 368.0;
+    let clear_filters =
+        egui::Rect::from_min_size(egui::pos2(inner_l, fy), egui::vec2(btn_w, 26.0));
+    let reset_sort = egui::Rect::from_min_size(
+        egui::pos2(inner_l + btn_w + 6.0, fy),
+        egui::vec2(btn_w, 26.0),
+    );
+    let reset_all = egui::Rect::from_min_size(
+        egui::pos2(inner_l + 2.0 * (btn_w + 6.0), fy),
+        egui::vec2(btn_w, 26.0),
+    );
+    FilterPanelLayout {
+        rect,
+        close,
+        field,
+        op,
+        value,
+        add,
+        filter_remove,
+        filters_prev,
+        filters_next,
+        col_toggle,
+        col_up,
+        col_down,
+        cols_prev,
+        cols_next,
+        clear_filters,
+        reset_sort,
+        reset_all,
+    }
+}
+
+/// Layout computed by the last filter-panel frame (tests use it to click).
+#[allow(dead_code)]
+pub(super) fn filter_panel_layout() -> Option<FilterPanelLayout> {
+    LAST_FILTER_PANEL_LAYOUT.with(|cell| cell.borrow().clone())
+}
+
+/// Current draft state of the filter panel.
+#[allow(dead_code)]
+pub(super) fn filter_panel_state() -> FilterPanelUi {
+    LIST_VIEW_STORE.with(|cell| cell.borrow().panel.clone())
+}
+
+/// Test/helper API: set the draft field/operator/value of the filter panel.
+#[allow(dead_code)]
+pub(super) fn set_filter_panel_draft(field_idx: usize, op_idx: usize, value: &str) {
+    LIST_VIEW_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        store.panel.field_idx = field_idx;
+        store.panel.op_idx = op_idx;
+        store.panel.value = value.to_string();
+        store.panel.error = None;
+    });
+}
+
+/// Stored settings for a `(user, object)` pair (tests / inspection).
+#[allow(dead_code)]
+pub(super) fn stored_list_settings(user: &str, object: &str) -> Option<ListSettings> {
+    LIST_VIEW_STORE.with(|cell| {
+        cell.borrow()
+            .settings
+            .get(&(user.to_string(), object.to_string()))
+            .cloned()
+    })
+}
+
+/// Clear all in-memory settings and panel state (test isolation helper).
+#[allow(dead_code)]
+pub(super) fn reset_list_view_store() {
+    LIST_VIEW_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        store.settings.clear();
+        store.applied.clear();
+        store.panel = FilterPanelUi::default();
+    });
+    LAST_FILTER_PANEL_LAYOUT.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+fn name_eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+fn column_matches_key(column: &ListColumn, key: &str) -> bool {
+    name_eq_ci(&column.key, key)
+        || name_eq_ci(&column.name, key)
+        || name_eq_ci(&column.title, key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterFieldKind {
+    Bool,
+    Number,
+    Date,
+    String,
+}
+
+fn gui_parse_bool(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "да" | "истина" | "true" | "1" | "yes" | "+" => Some(true),
+        "нет" | "ложь" | "false" | "0" | "no" | "-" => Some(false),
+        _ => None,
+    }
+}
+
+fn gui_date_valid(text: &str) -> bool {
+    let s = text.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let (date_part, time_part) = if let Some((d, t)) = s.split_once(' ') {
+        (d, t)
+    } else if let Some((d, t)) = s.split_once('T') {
+        (d, t)
+    } else {
+        (s, "")
+    };
+    let (day, month, year) = if date_part.contains('.') {
+        let mut parts = date_part.split('.');
+        let (Some(d), Some(m), Some(y)) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        if parts.next().is_some() {
+            return false;
+        }
+        let (Ok(d), Ok(m), Ok(y)) = (
+            d.parse::<u32>(),
+            m.parse::<u32>(),
+            y.parse::<u32>(),
+        ) else {
+            return false;
+        };
+        (d, m, y)
+    } else if date_part.contains('-') {
+        let mut parts = date_part.split('-');
+        let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        if parts.next().is_some() {
+            return false;
+        }
+        let (Ok(y), Ok(m), Ok(d)) = (
+            y.parse::<u32>(),
+            m.parse::<u32>(),
+            d.parse::<u32>(),
+        ) else {
+            return false;
+        };
+        (d, m, y)
+    } else {
+        return false;
+    };
+    if !(1..=31).contains(&day) || !(1..=12).contains(&month) || year == 0 {
+        return false;
+    }
+    if !time_part.trim().is_empty() {
+        let mut parts = time_part.trim().split(':');
+        let h = parts.next().and_then(|p| p.parse::<u32>().ok());
+        let m = parts.next().map(|p| p.parse::<u32>().ok()).unwrap_or(Some(0));
+        let sec = parts.next().map(|p| p.parse::<u32>().ok()).unwrap_or(Some(0));
+        let (Some(h), Some(m), Some(sec)) = (h, m, sec) else {
+            return false;
+        };
+        if parts.next().is_some() || h > 23 || m > 59 || sec > 59 {
+            return false;
+        }
+    }
+    true
+}
+
+fn filter_field_kind(list: &ListForm, column: &ListColumn) -> FilterFieldKind {
+    if column.checkbox {
+        return FilterFieldKind::Bool;
+    }
+    for idx in 0..list.rows.len().min(8) {
+        match list.field_value(idx, &column.key) {
+            Some(Value::Number(_)) => return FilterFieldKind::Number,
+            Some(Value::Date(_)) => return FilterFieldKind::Date,
+            Some(Value::Bool(_)) => return FilterFieldKind::Bool,
+            Some(Value::String(_)) | Some(Value::Ref(_)) => return FilterFieldKind::String,
+            _ => {}
+        }
+    }
+    match column.key.to_lowercase().as_str() {
+        "проведен" | "posted" | "пометкаудаления" | "deletionmark" | "marked" => {
+            FilterFieldKind::Bool
+        }
+        "дата" | "date" | "период" => FilterFieldKind::Date,
+        _ => FilterFieldKind::String,
+    }
+}
+
 /// One command button of a generic (layout-driven) item form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GenericButton {
@@ -897,6 +1267,7 @@ impl App {
     pub(super) fn current_report_table(
         &mut self,
     ) -> Option<(String, remove_1c::report::ReportTable)> {
+        self.sync_current_list_settings();
         if let Some(reg) = self.register_list.as_ref() {
             let object = reg.list.object.clone();
             let indices: Vec<usize> = (*reg.list.filtered_indices()).clone();
@@ -993,6 +1364,10 @@ impl App {
     /// Open one command of the interface: catalog/document list through the
     /// forms runtime, registers as a read-only register list.
     pub(super) fn open_enterprise_object(&mut self, cmd: &EnterpriseCommand) {
+        self.doc_filter_menu = false;
+        LIST_VIEW_STORE.with(|cell| {
+            cell.borrow_mut().panel.value_focus = false;
+        });
         self.editing = false;
         self.picker_open = false;
         self.close_confirm = false;
@@ -1519,13 +1894,8 @@ impl App {
             return;
         }
         if self.doc_filter_menu {
-            // filter dropdown is modal: only Esc (close) is handled
-            let events = ctx.input(|i| i.events.clone());
-            for ev in events {
-                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
-                    self.doc_filter_menu = false;
-                }
-            }
+            // filter/settings panel is modal: it owns the keyboard while open
+            self.handle_filter_panel_keys(ctx);
             return;
         }
         if self.close_confirm {
@@ -1634,6 +2004,7 @@ impl App {
                     _ => {}
                 }
             }
+            self.save_current_list_settings();
             return;
         }
         if kind == "docList" {
@@ -1694,6 +2065,7 @@ impl App {
                     _ => {}
                 }
             }
+            self.save_current_list_settings();
             return;
         }
         if kind != "docItem" && kind != "catalogItem" {
@@ -2158,6 +2530,7 @@ impl App {
     }
 
     pub(super) fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, bottom: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
+        self.sync_current_list_settings();
         let x = base.x;
         let top = base.y + CONTENT_Y;
         let model_title = self
@@ -2192,7 +2565,23 @@ impl App {
         let search_clear = search_field(p, search_rect, &self.doc_search, "поиск (Ctrl+F)");
         btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 162.0, cmd_y), egui::vec2(21.0, 26.0)), "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
         let filter_btn = egui::Rect::from_min_size(egui::pos2(x + w - 131.0, cmd_y), egui::vec2(41.0, 26.0));
-        btn(p, filter_btn, "▽▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let filter_active = self.doc_filter_menu
+            || self
+                .current_list_ref()
+                .map(|l| !l.filters.is_empty())
+                .unwrap_or(false);
+        btn(
+            p,
+            filter_btn,
+            "▽▾",
+            if filter_active {
+                SEL_FILL
+            } else {
+                egui::Color32::WHITE
+            },
+            BTN_BORDER_A0,
+            false,
+        );
         let more = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, cmd_y), egui::vec2(60.0, 26.0));
         btn(p, more, "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
 
@@ -2360,11 +2749,15 @@ impl App {
             );
         }
         if visible.is_empty() {
+            let has_filters = self
+                .current_list_ref()
+                .map(|l| !l.filters.is_empty())
+                .unwrap_or(false);
             text(
                 p,
                 x + 12.0,
                 visible_top + 8.0,
-                if self.doc_search.trim().is_empty() {
+                if self.doc_search.trim().is_empty() && !has_filters {
                     "Список пуст"
                 } else {
                     "Ничего не найдено"
@@ -2391,6 +2784,7 @@ impl App {
                         if let Some(list) = self.session.list.as_mut() {
                             list.toggle_sort(key);
                         }
+                        self.save_current_list_settings();
                         self.list_scroll = 0.0;
                         return;
                     }
@@ -2399,6 +2793,7 @@ impl App {
                     if cr.contains(pos) {
                         self.doc_search.clear();
                         self.doc_search_focus = true;
+                        self.save_current_list_settings();
                         return;
                     }
                 }
@@ -2408,8 +2803,7 @@ impl App {
                 }
                 self.doc_search_focus = false;
                 if filter_btn.contains(pos) {
-                    self.doc_filter_menu = true;
-                    self.menu = None;
+                    self.open_filter_panel();
                     return;
                 }
                 if more.contains(pos) {
@@ -3520,6 +3914,7 @@ impl App {
     }
 
     pub(super) fn draw_catalog_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, bottom: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
+        self.sync_current_list_settings();
         let x = base.x;
         let top = base.y + CONTENT_Y;
         let title = self.list_display_title(&self.session.title());
@@ -3543,11 +3938,17 @@ impl App {
         let find_btn = egui::Rect::from_min_size(egui::pos2(x + w - 162.0, cmd_y), egui::vec2(21.0, 26.0));
         btn(p, find_btn, "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
         let filter_btn = egui::Rect::from_min_size(egui::pos2(x + w - 131.0, cmd_y), egui::vec2(41.0, 26.0));
+        let filter_active = self.catalog_filter_marked
+            || self.doc_filter_menu
+            || self
+                .current_list_ref()
+                .map(|l| !l.filters.is_empty())
+                .unwrap_or(false);
         btn(
             p,
             filter_btn,
             "▽▾",
-            if self.catalog_filter_marked {
+            if filter_active {
                 SEL_FILL
             } else {
                 egui::Color32::WHITE
@@ -3713,11 +4114,18 @@ impl App {
             }
         }
         if total == 0 {
+            let has_filters = self
+                .current_list_ref()
+                .map(|l| !l.filters.is_empty())
+                .unwrap_or(false);
             text(
                 p,
                 x + 12.0,
                 visible_top + 8.0,
-                if self.doc_search.trim().is_empty() && !self.catalog_filter_marked {
+                if self.doc_search.trim().is_empty()
+                    && !self.catalog_filter_marked
+                    && !has_filters
+                {
                     "Список пуст"
                 } else {
                     "Ничего не найдено"
@@ -3746,6 +4154,7 @@ impl App {
                         if let Some(list) = self.session.list.as_mut() {
                             list.toggle_sort(key);
                         }
+                        self.save_current_list_settings();
                         self.list_scroll = 0.0;
                         return;
                     }
@@ -3754,6 +4163,7 @@ impl App {
                     if cr.contains(pos) {
                         self.doc_search.clear();
                         self.doc_search_focus = true;
+                        self.save_current_list_settings();
                         return;
                     }
                 }
@@ -3763,8 +4173,7 @@ impl App {
                 }
                 self.doc_search_focus = false;
                 if filter_btn.contains(pos) {
-                    self.catalog_filter_marked = !self.catalog_filter_marked;
-                    self.list_scroll = 0.0;
+                    self.open_filter_panel();
                     return;
                 }
                 if more_btn.contains(pos) {
@@ -4064,6 +4473,7 @@ impl App {
         clicked: bool,
         _now: f64,
     ) {
+        self.sync_current_list_settings();
         let Some(reg) = self.register_list.as_ref() else {
             return;
         };
@@ -4085,9 +4495,26 @@ impl App {
             BTN_BORDER_A0,
             false,
         );
+        let filter_btn = egui::Rect::from_min_size(
+            egui::pos2(x + 236.0, top + 52.0),
+            egui::vec2(90.0, 26.0),
+        );
+        let reg_filter_active = self.doc_filter_menu || !reg.list.filters.is_empty();
+        btn(
+            p,
+            filter_btn,
+            "Отбор",
+            if reg_filter_active {
+                SEL_FILL
+            } else {
+                egui::Color32::WHITE
+            },
+            BTN_BORDER_A0,
+            false,
+        );
         text(
             p,
-            x + 236.0,
+            x + 336.0,
             top + 59.0,
             "только просмотр",
             13.0,
@@ -4197,6 +4624,7 @@ impl App {
                         if let Some(reg) = self.register_list.as_mut() {
                             reg.list.toggle_sort(key);
                         }
+                        self.save_current_list_settings();
                         self.list_scroll = 0.0;
                         return;
                     }
@@ -4209,6 +4637,10 @@ impl App {
                     if !self.open_report_preview() {
                         self.notify("Нет данных для вывода списка", _now);
                     }
+                    return;
+                }
+                if filter_btn.contains(pos) {
+                    self.open_filter_panel();
                     return;
                 }
                 if pos.y >= rows_top && pos.y < view_bottom {
@@ -5484,80 +5916,861 @@ impl App {
         }
     }
 
-    // ---- docList filter dropdown (▽▾) --------------------------------------
-    // Measured live by agent-b @1024x768: x 680-1022 (right-aligned, width 343),
-    // y 223-383. White fill, 1px #A0A0A0 border, first row highlighted #FACC1F
-    // (h30), row pitch 31, no checkmarks; items 3 and 5 carry magnifier icons.
+    // ---- list filter / settings panel ---------------------------------------
+    // Opened by the «Отбор» (▽▾) button of document, catalog and register
+    // lists. Replaces the old measured stub dropdown with a working panel:
+    // add/remove structured filters, hide/show and reorder columns, reset
+    // filters/sort/view. Every change is applied live to the open list and
+    // saved per (current user, metadata object) for the session.
 
-    pub(super) fn draw_filter_menu(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool) {
-        let cmd_y = base.y + CONTENT_Y + 52.0;
-        // y=223 relative to cmd_y=204 as measured; right edge at window right - 1
-        let mr = egui::Rect::from_min_size(
-            egui::pos2(base.x + w - 1.0 - 343.0, cmd_y + 19.0),
-            egui::vec2(343.0, 161.0),
-        );
-        p.rect_filled(mr, 0.0, egui::Color32::WHITE);
-        p.rect_stroke(mr, 0.0, egui::Stroke::new(1.0, MENU_BORDER), egui::StrokeKind::Inside);
-        let l = mr.left();
-        let r = mr.right();
-        let black = egui::Color32::BLACK;
-        let mut y = mr.top() + 1.0;
-        let mut enabled_rows: Vec<egui::Rect> = Vec::new();
-        // 1: counter at left, text after (highlighted on open, h30)
-        let r1 = egui::Rect::from_min_size(egui::pos2(l + 1.0, y), egui::vec2(mr.width() - 2.0, 30.0));
-        p.rect_filled(r1, 0.0, FOCUS_YELLOW);
-        text(p, l + 8.0, y + 7.0, "(0)", 13.0, black);
-        text(p, l + 34.0, y + 7.0, "Установить период…", 13.0, black);
-        enabled_rows.push(r1);
-        y += 30.0;
-        // 2
-        let r2 = egui::Rect::from_min_size(egui::pos2(l + 1.0, y), egui::vec2(mr.width() - 2.0, 31.0));
-        text(p, l + 8.0, y + 8.0, "Найти: дата", 13.0, black);
-        enabled_rows.push(r2);
-        y += 31.0;
-        // 3: magnifier icon in the left gutter
-        let r3 = egui::Rect::from_min_size(egui::pos2(l + 1.0, y), egui::vec2(mr.width() - 2.0, 31.0));
-        menu_icon(p, egui::Rect::from_min_size(egui::pos2(l + 7.0, y + 8.0), egui::vec2(16.0, 16.0)), Icon::Search, black);
-        text(p, l + 30.0, y + 8.0, "Расширенный поиск", 13.0, black);
-        enabled_rows.push(r3);
-        y += 31.0;
-        // separator
-        p.line_segment([egui::pos2(l + 1.0, y + 1.0), egui::pos2(r - 1.0, y + 1.0)], egui::Stroke::new(1.0, MENU_SEP));
-        y += 3.0;
-        // 4: history (disabled)
-        text(p, l + 8.0, y + 8.0, "История поиска: Пока история пустая", 13.0, egui::Color32::from_rgb(0xA6, 0xA6, 0xA6));
-        y += 31.0;
-        // separator
-        p.line_segment([egui::pos2(l + 1.0, y + 1.0), egui::pos2(r - 1.0, y + 1.0)], egui::Stroke::new(1.0, MENU_SEP));
-        y += 3.0;
-        // 5: cancel search (disabled, magnifier icon, right-aligned shortcut)
-        let gray = egui::Color32::from_rgb(0x99, 0x99, 0x99);
-        menu_icon(p, egui::Rect::from_min_size(egui::pos2(l + 7.0, y + 8.0), egui::vec2(16.0, 16.0)), Icon::Search, gray);
-        text(p, l + 30.0, y + 8.0, "Отменить поиск", 13.0, gray);
-        p.text(
-            egui::pos2(r - 8.0, y + 8.0),
-            egui::Align2::RIGHT_TOP,
-            "Ctrl+Q",
-            egui::FontId::proportional(12.0),
-            gray,
-        );
+    pub(super) fn current_list_ref(&self) -> Option<&ListForm> {
+        if let Some(reg) = self.register_list.as_ref() {
+            Some(&reg.list)
+        } else {
+            self.session.list.as_ref()
+        }
+    }
 
-        if clicked {
-            if let Some(pt) = pointer {
-                // click outside (incl. the ▽▾ button itself -> toggle) closes
-                if !mr.contains(pt) {
-                    self.doc_filter_menu = false;
+    pub(super) fn current_list_mut(&mut self) -> Option<&mut ListForm> {
+        if let Some(reg) = self.register_list.as_mut() {
+            Some(&mut reg.list)
+        } else {
+            self.session.list.as_mut()
+        }
+    }
+
+    fn current_list_settings_object(&self) -> Option<String> {
+        self.current_list_ref().map(|l| l.object.clone())
+    }
+
+    pub(super) fn current_user_key(&self) -> String {
+        self.session
+            .current_user()
+            .map(str::to_string)
+            .or_else(|| {
+                self.enterprise_shell
+                    .as_ref()
+                    .and_then(|s| s.user.clone())
+            })
+            .unwrap_or_else(|| "anonymous".to_string())
+    }
+
+    fn current_list_instance(&self) -> Option<u64> {
+        self.current_list_ref().map(|l| l.instance_id())
+    }
+
+    /// Apply the stored settings of `(current user, current object)` to a
+    /// freshly opened list screen (once per opened list instance). Changes
+    /// made later by the user are never overwritten on subsequent frames.
+    pub(super) fn sync_current_list_settings(&mut self) {
+        let Some(object) = self.current_list_settings_object() else {
+            return;
+        };
+        let Some(instance) = self.current_list_instance() else {
+            return;
+        };
+        let user = self.current_user_key();
+        let key = (user, object);
+        let need = LIST_VIEW_STORE.with(|cell| {
+            cell.borrow().applied.get(&key).copied() != Some(instance)
+        });
+        if !need {
+            return;
+        }
+        let stored = LIST_VIEW_STORE.with(|cell| {
+            cell.borrow().settings.get(&key).cloned()
+        });
+        let settings = stored.clone().unwrap_or_default();
+        if let Some(reg) = self.register_list.as_mut() {
+            reg.list.apply_settings(&settings);
+        } else if let Some(list) = self.session.list.as_mut() {
+            list.apply_settings(&settings);
+        }
+        if stored.is_some() {
+            self.doc_search = settings.search.clone();
+        }
+        LIST_VIEW_STORE.with(|cell| {
+            cell.borrow_mut().applied.insert(key, instance);
+        });
+    }
+
+    /// Store the current list view under `(current user, object)`.
+    pub(super) fn save_current_list_settings(&mut self) {
+        let Some(object) = self.current_list_settings_object() else {
+            return;
+        };
+        let user = self.current_user_key();
+        if self.register_list.is_none() {
+            let search = self.doc_search.clone();
+            if let Some(list) = self.session.list.as_mut() {
+                list.search = search;
+            }
+        }
+        let settings = match self.current_list_ref() {
+            Some(list) => list.settings(),
+            None => return,
+        };
+        LIST_VIEW_STORE.with(|cell| {
+            cell.borrow_mut()
+                .settings
+                .insert((user, object), settings);
+        });
+    }
+
+    pub(super) fn open_filter_panel(&mut self) {
+        self.sync_current_list_settings();
+        self.doc_filter_menu = true;
+        self.menu = None;
+        self.doc_search_focus = false;
+        LIST_VIEW_STORE.with(|cell| {
+            let mut store = cell.borrow_mut();
+            store.panel.value.clear();
+            store.panel.error = None;
+            store.panel.value_focus = true;
+            store.panel.filter_scroll = 0;
+            store.panel.col_scroll = 0;
+        });
+    }
+
+    fn close_filter_panel(&mut self) {
+        self.doc_filter_menu = false;
+        LIST_VIEW_STORE.with(|cell| {
+            cell.borrow_mut().panel.value_focus = false;
+        });
+    }
+
+    fn handle_filter_panel_keys(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        let mut close = false;
+        let mut submit = false;
+        LIST_VIEW_STORE.with(|cell| {
+            let mut store = cell.borrow_mut();
+            let panel = &mut store.panel;
+            for ev in events {
+                match ev {
+                    egui::Event::Text(t) => {
+                        if panel.value_focus && !t.chars().any(|c| c.is_control()) {
+                            panel.value.push_str(&t);
+                            panel.error = None;
+                        }
+                    }
+                    egui::Event::Paste(t) => {
+                        if panel.value_focus {
+                            panel.value.push_str(&t);
+                            panel.error = None;
+                        }
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    } => {
+                        close = true;
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        ..
+                    } => {
+                        if panel.value_focus {
+                            submit = true;
+                        }
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        pressed: true,
+                        ..
+                    } => {
+                        if panel.value_focus {
+                            panel.value.pop();
+                            panel.error = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if close {
+            self.close_filter_panel();
+            return;
+        }
+        if submit {
+            self.commit_filter_panel_value();
+        }
+    }
+
+    fn set_filter_panel_error(&self, message: &str) {
+        LIST_VIEW_STORE.with(|cell| {
+            let mut store = cell.borrow_mut();
+            store.panel.error = Some(message.to_string());
+            store.panel.value_focus = true;
+        });
+    }
+
+    /// Parse the panel's value according to the selected column type and add
+    /// the resulting filter to the open list (live) + save the settings.
+    pub(super) fn commit_filter_panel_value(&mut self) {
+        let columns = match self.current_list_ref() {
+            Some(list) => {
+                let cols = list.all_columns();
+                if cols.is_empty() {
+                    standard_list_column_specs()
+                } else {
+                    cols
+                }
+            }
+            None => standard_list_column_specs(),
+        };
+        if columns.is_empty() {
+            self.set_filter_panel_error("Нет колонок для отбора");
+            return;
+        }
+        let state = filter_panel_state();
+        let raw = state.value.clone();
+        if raw.trim().is_empty() {
+            self.set_filter_panel_error("Введите значение");
+            return;
+        }
+        let col = columns[state.field_idx % columns.len()].clone();
+        let op = CompareOp::ALL[state.op_idx % CompareOp::ALL.len()];
+        let kind = match self.current_list_ref() {
+            Some(list) => filter_field_kind(list, &col),
+            None => FilterFieldKind::String,
+        };
+        let value = match kind {
+            FilterFieldKind::Bool => match gui_parse_bool(&raw) {
+                Some(b) => Value::Bool(b),
+                None => {
+                    self.set_filter_panel_error("Укажите Да или Нет");
                     return;
                 }
-                // enabled item: just closes (no action measured in live)
-                for rr in enabled_rows {
-                    if rr.contains(pt) {
-                        self.doc_filter_menu = false;
+            },
+            FilterFieldKind::Number => {
+                let parsed = raw.trim().replace(',', ".").parse::<f64>();
+                match parsed {
+                    Ok(n) if n.is_finite() => Value::Number(n),
+                    _ => {
+                        self.set_filter_panel_error("Некорректное число");
                         return;
                     }
                 }
-                // disabled rows / padding: no action, menu stays open
             }
+            FilterFieldKind::Date => {
+                if !gui_date_valid(&raw) {
+                    self.set_filter_panel_error("Некорректная дата (ДД.ММ.ГГГГ)");
+                    return;
+                }
+                Value::Date(raw.trim().to_string())
+            }
+            FilterFieldKind::String => Value::String(raw.trim().to_string()),
+        };
+        let field = col.key.clone();
+        if let Some(list) = self.current_list_mut() {
+            list.add_filter(&field, value, op);
+        }
+        LIST_VIEW_STORE.with(|cell| {
+            let mut store = cell.borrow_mut();
+            store.panel.value.clear();
+            store.panel.error = None;
+            store.panel.value_focus = true;
+            store.panel.filter_scroll = 0;
+        });
+        self.save_current_list_settings();
+    }
+
+    fn toggle_panel_column(&mut self, key: &str) {
+        let Some(list) = self.current_list_mut() else {
+            return;
+        };
+        let mut settings = list.settings();
+        let currently_hidden = list
+            .all_columns()
+            .iter()
+            .find(|c| column_matches_key(c, key))
+            .map(|c| !c.visible)
+            .unwrap_or(false);
+        if currently_hidden {
+            settings
+                .hidden_columns
+                .retain(|h| !name_eq_ci(h, key));
+            // Also handle a hidden entry stored under another alias of the column.
+            let aliases: Vec<String> = list
+                .all_columns()
+                .iter()
+                .filter(|c| column_matches_key(c, key))
+                .flat_map(|c| [c.key.clone(), c.name.clone()])
+                .collect();
+            settings
+                .hidden_columns
+                .retain(|h| !aliases.iter().any(|a| name_eq_ci(a, h)));
+        } else {
+            let col = list
+                .all_columns()
+                .into_iter()
+                .find(|c| column_matches_key(c, key));
+            if let Some(col) = col {
+                if !settings.hidden_columns.iter().any(|h| name_eq_ci(h, &col.key)) {
+                    settings.hidden_columns.push(col.key);
+                }
+            }
+        }
+        list.apply_settings(&settings);
+        self.save_current_list_settings();
+    }
+
+    fn move_panel_column(&mut self, key: &str, delta: i32) {
+        let Some(list) = self.current_list_mut() else {
+            return;
+        };
+        let mut settings = list.settings();
+        let all = list.all_columns();
+        let mut order: Vec<String> = if settings.column_order.is_empty() {
+            all.iter().map(|c| c.key.clone()).collect()
+        } else {
+            settings.column_order.clone()
+        };
+        for col in &all {
+            if !order.iter().any(|k| column_matches_key(col, k)) {
+                order.push(col.key.clone());
+            }
+        }
+        let Some(pos) = order
+            .iter()
+            .position(|k| {
+                all.iter()
+                    .find(|c| name_eq_ci(&c.key, k))
+                    .map(|c| column_matches_key(c, key))
+                    .unwrap_or_else(|| name_eq_ci(k, key))
+            })
+        else {
+            return;
+        };
+        let target = pos as i32 + delta;
+        if target < 0 || target as usize >= order.len() {
+            return;
+        }
+        order.swap(pos, target as usize);
+        settings.column_order = order;
+        list.apply_settings(&settings);
+        self.save_current_list_settings();
+    }
+
+    fn reset_list_view_settings(&mut self) {
+        if let Some(list) = self.current_list_mut() {
+            list.reset_settings();
+            list.search.clear();
+        }
+        self.doc_search.clear();
+        self.doc_search_focus = false;
+        self.catalog_filter_marked = false;
+        self.list_scroll = 0.0;
+        LIST_VIEW_STORE.with(|cell| {
+            let mut store = cell.borrow_mut();
+            store.panel.value.clear();
+            store.panel.error = None;
+            store.panel.filter_scroll = 0;
+            store.panel.col_scroll = 0;
+        });
+        self.save_current_list_settings();
+    }
+
+    pub(super) fn draw_filter_menu(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+    ) {
+        self.sync_current_list_settings();
+        let Some(list) = self.current_list_ref() else {
+            self.close_filter_panel();
+            return;
+        };
+        let all_columns = list.all_columns();
+        let filters = list.filters.clone();
+        let sorts = list.sort_keys();
+        let user = self.current_user_key();
+        let obj_title = self.list_display_title(&list.model.title);
+        let columns: Vec<ListColumn> = if all_columns.is_empty() {
+            standard_list_column_specs()
+        } else {
+            all_columns
+        };
+        let column_keys: Vec<String> = columns.iter().map(|c| c.key.clone()).collect();
+
+        let (field_idx, op_idx, draft, value_focus, error, filter_scroll, col_scroll) =
+            LIST_VIEW_STORE.with(|cell| {
+                let mut store = cell.borrow_mut();
+                let panel = &mut store.panel;
+                panel.field_idx %= columns.len().max(1);
+                panel.op_idx %= CompareOp::ALL.len();
+                let max_f = filters.len().saturating_sub(FILTER_PANEL_ROWS);
+                if panel.filter_scroll > max_f {
+                    panel.filter_scroll = max_f;
+                }
+                let max_c = columns.len().saturating_sub(FILTER_PANEL_ROWS);
+                if panel.col_scroll > max_c {
+                    panel.col_scroll = max_c;
+                }
+                (
+                    panel.field_idx,
+                    panel.op_idx,
+                    panel.value.clone(),
+                    panel.value_focus,
+                    panel.error.clone(),
+                    panel.filter_scroll,
+                    panel.col_scroll,
+                )
+            });
+        let layout = build_filter_panel_layout(
+            base,
+            w,
+            filters.len(),
+            columns.len(),
+            filter_scroll,
+            col_scroll,
+            &column_keys,
+        );
+        LAST_FILTER_PANEL_LAYOUT.with(|cell| {
+            *cell.borrow_mut() = Some(layout.clone());
+        });
+
+        let mr = layout.rect;
+        let inner_l = mr.left() + 10.0;
+        let inner_r = mr.right() - 10.0;
+        let inner_w = (inner_r - inner_l).max(20.0);
+        let top = mr.top();
+        p.rect_filled(mr, 0.0, egui::Color32::WHITE);
+        // subtle shadow line + border so the panel reads as a floating popup
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(mr.left() + 3.0, mr.bottom()),
+                egui::vec2(mr.width(), 2.0),
+            ),
+            0.0,
+            egui::Color32::from_rgb(0xD0, 0xD0, 0xD0),
+        );
+        p.rect_stroke(mr, 0.0, egui::Stroke::new(1.0, MENU_BORDER), egui::StrokeKind::Inside);
+        let black = egui::Color32::BLACK;
+        let gray = egui::Color32::from_rgb(0x80, 0x80, 0x80);
+        let title = format!("Отбор и настройки: {}", obj_title);
+        let label = fit_text_ellipsis(p, &title, (inner_w - 30.0).max(20.0));
+        text(p, inner_l, top + 9.0, &label, 13.0, black);
+        btn(p, layout.close, "✕", egui::Color32::WHITE, BTN_BORDER_A0, false);
+
+        // condition builder: field / operator / value / add
+        let field_col = columns.get(field_idx);
+        let field_label = field_col
+            .map(|c| format!("Поле: {}", c.header()))
+            .unwrap_or_else(|| "Поле: —".to_string());
+        let field_label = fit_text_ellipsis(p, &field_label, (layout.field.width() - 8.0).max(8.0));
+        btn(p, layout.field, &field_label, egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let op = CompareOp::ALL[op_idx % CompareOp::ALL.len()];
+        let op_label = format!("Условие: {}", op.label_ru());
+        let op_label = fit_text_ellipsis(p, &op_label, (layout.op.width() - 8.0).max(8.0));
+        btn(p, layout.op, &op_label, egui::Color32::WHITE, BTN_BORDER_A0, false);
+        p.rect_filled(layout.value, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            layout.value,
+            0.0,
+            egui::Stroke::new(
+                if value_focus { 2.0 } else { 1.0 },
+                if value_focus { FOCUS_YELLOW } else { BTN_BORDER_A0 },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if draft.is_empty() {
+            text(
+                p,
+                layout.value.left() + 6.0,
+                layout.value.top() + 6.0,
+                "Значение",
+                13.0,
+                egui::Color32::from_rgb(0xA6, 0xA6, 0xA6),
+            );
+        } else {
+            let shown = fit_text_ellipsis(
+                p,
+                &draft,
+                (layout.value.width() - 12.0).max(8.0),
+            );
+            let shown = if value_focus {
+                format!("{}|", shown)
+            } else {
+                shown
+            };
+            text(
+                p,
+                layout.value.left() + 6.0,
+                layout.value.top() + 6.0,
+                &shown,
+                13.0,
+                black,
+            );
+        }
+        btn(
+            p,
+            layout.add,
+            "Добавить",
+            PRIMARY_YELLOW,
+            PRIMARY_BORDER,
+            false,
+        );
+        // status / validation line
+        if let Some(err) = &error {
+            let msg = fit_text_ellipsis(p, err, inner_w);
+            text(p, inner_l, top + 102.0, &msg, 12.0, egui::Color32::from_rgb(0xC0, 0x20, 0x20));
+        } else {
+            let status = format!("Сохраняется для пользователя: {}", user);
+            let shown = fit_text_ellipsis(p, &status, inner_w);
+            text(p, inner_l, top + 102.0, &shown, 12.0, gray);
+        }
+
+        // active filters
+        let filters_title = if sorts.is_empty() {
+            format!("Активные отборы ({})", filters.len())
+        } else {
+            let parts: Vec<String> = sorts
+                .iter()
+                .map(|s| format!("{}{}", s.field, if s.ascending { "↑" } else { "↓" }))
+                .collect();
+            format!("Активные отборы ({})   Сортировка: {}", filters.len(), parts.join(", "))
+        };
+        let filters_title = fit_text_ellipsis(
+            p,
+            &filters_title,
+            if layout.filters_prev.is_some() {
+                inner_w - 56.0
+            } else {
+                inner_w
+            },
+        );
+        text(p, inner_l, top + 122.0, &filters_title, 12.0, black);
+        if layout.filters_prev.is_some() {
+            btn(
+                p,
+                layout.filters_prev.unwrap(),
+                "▲",
+                egui::Color32::WHITE,
+                BTN_BORDER_A0,
+                false,
+            );
+            btn(
+                p,
+                layout.filters_next.unwrap(),
+                "▼",
+                egui::Color32::WHITE,
+                BTN_BORDER_A0,
+                false,
+            );
+        }
+        let shown_filters = filters
+            .len()
+            .saturating_sub(filter_scroll)
+            .min(FILTER_PANEL_ROWS);
+        if filters.is_empty() {
+            text(p, inner_l + 2.0, top + 146.0, "Нет отборов", 12.0, gray);
+        } else {
+            for row in 0..shown_filters {
+                let fi = filter_scroll + row;
+                let Some(filter) = filters.get(fi) else {
+                    continue;
+                };
+                let y = top + 143.0 + row as f32 * FILTER_PANEL_ROW_H;
+                let col_title = columns
+                    .iter()
+                    .find(|c| column_matches_key(c, &filter.field))
+                    .map(|c| c.header().to_string())
+                    .unwrap_or_else(|| filter.field.clone());
+                let summary = format!(
+                    "{} {} {}",
+                    col_title,
+                    filter.cmp.label_ru(),
+                    filter.value.to_1c_string()
+                );
+                let remove = layout.filter_remove.get(row).copied();
+                let max_w = remove
+                    .map(|r| r.left() - inner_l - 6.0)
+                    .unwrap_or(inner_w);
+                let shown = fit_text_ellipsis(p, &summary, max_w.max(8.0));
+                text(p, inner_l, y + 3.0, &shown, 12.0, black);
+                if let Some(rr) = remove {
+                    btn(p, rr, "✕", egui::Color32::WHITE, BTN_BORDER_A0, false);
+                }
+            }
+        }
+
+        // columns visibility / order
+        let visible_count = columns.iter().filter(|c| c.visible).count();
+        let cols_title = format!("Колонки ({} из {})", visible_count, columns.len());
+        let cols_title = fit_text_ellipsis(
+            p,
+            &cols_title,
+            if layout.cols_prev.is_some() {
+                inner_w - 56.0
+            } else {
+                inner_w
+            },
+        );
+        text(p, inner_l, top + 242.0, &cols_title, 12.0, black);
+        if layout.cols_prev.is_some() {
+            btn(
+                p,
+                layout.cols_prev.unwrap(),
+                "▲",
+                egui::Color32::WHITE,
+                BTN_BORDER_A0,
+                false,
+            );
+            btn(
+                p,
+                layout.cols_next.unwrap(),
+                "▼",
+                egui::Color32::WHITE,
+                BTN_BORDER_A0,
+                false,
+            );
+        }
+        let shown_cols = columns
+            .len()
+            .saturating_sub(col_scroll)
+            .min(FILTER_PANEL_ROWS);
+        for row in 0..shown_cols {
+            let ci = col_scroll + row;
+            let Some(col) = columns.get(ci) else {
+                continue;
+            };
+            let y = top + 262.0 + row as f32 * FILTER_PANEL_ROW_H;
+            let Some((toggle_rect, _)) = layout.col_toggle.get(row) else {
+                continue;
+            };
+            let cb = egui::Rect::from_min_size(
+                egui::pos2(toggle_rect.left() + 2.0, y + 4.0),
+                egui::vec2(14.0, 14.0),
+            );
+            p.rect_filled(cb, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(
+                cb,
+                0.0,
+                egui::Stroke::new(1.0, BTN_BORDER_A0),
+                egui::StrokeKind::Inside,
+            );
+            if col.visible {
+                p.line_segment(
+                    [egui::pos2(cb.left() + 3.0, cb.center().y), egui::pos2(cb.left() + 6.0, cb.bottom() - 3.0)],
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(0x2E, 0x7D, 0x32)),
+                );
+                p.line_segment(
+                    [egui::pos2(cb.left() + 6.0, cb.bottom() - 3.0), egui::pos2(cb.right() - 2.0, cb.top() + 3.0)],
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(0x2E, 0x7D, 0x32)),
+                );
+            }
+            let col_label = fit_text_ellipsis(p, col.header(), (toggle_rect.width() - 26.0).max(8.0));
+            text(
+                p,
+                toggle_rect.left() + 22.0,
+                y + 3.0,
+                &col_label,
+                12.0,
+                if col.visible { black } else { gray },
+            );
+            if let Some((r, _)) = layout.col_up.get(row) {
+                btn(p, *r, "↑", egui::Color32::WHITE, BTN_BORDER_A0, false);
+            }
+            if let Some((r, _)) = layout.col_down.get(row) {
+                btn(p, *r, "↓", egui::Color32::WHITE, BTN_BORDER_A0, false);
+            }
+        }
+
+        // footer actions
+        btn(
+            p,
+            layout.clear_filters,
+            "Очистить отбор",
+            egui::Color32::WHITE,
+            BTN_BORDER_A0,
+            false,
+        );
+        btn(
+            p,
+            layout.reset_sort,
+            "Сбросить сорт.",
+            egui::Color32::WHITE,
+            BTN_BORDER_A0,
+            false,
+        );
+        btn(
+            p,
+            layout.reset_all,
+            "Сбросить всё",
+            egui::Color32::WHITE,
+            BTN_BORDER_A0,
+            false,
+        );
+
+        if clicked {
+            let Some(pt) = pointer else {
+                return;
+            };
+            if !mr.contains(pt) || layout.close.contains(pt) {
+                self.close_filter_panel();
+                return;
+            }
+            if layout.field.contains(pt) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    let panel = &mut store.panel;
+                    if !columns.is_empty() {
+                        panel.field_idx = (panel.field_idx + 1) % columns.len();
+                    }
+                    panel.value_focus = false;
+                    panel.error = None;
+                });
+                return;
+            }
+            if layout.op.contains(pt) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    let panel = &mut store.panel;
+                    panel.op_idx = (panel.op_idx + 1) % CompareOp::ALL.len();
+                    panel.value_focus = false;
+                    panel.error = None;
+                });
+                return;
+            }
+            if layout.value.contains(pt) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    store.panel.value_focus = true;
+                    store.panel.error = None;
+                });
+                return;
+            }
+            if layout.add.contains(pt) {
+                LIST_VIEW_STORE.with(|cell| {
+                    cell.borrow_mut().panel.value_focus = false;
+                });
+                self.commit_filter_panel_value();
+                return;
+            }
+            if layout.filters_prev.map(|r| r.contains(pt)).unwrap_or(false) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    let panel = &mut store.panel;
+                    panel.filter_scroll = panel.filter_scroll.saturating_sub(1);
+                    panel.value_focus = false;
+                });
+                return;
+            }
+            if layout.filters_next.map(|r| r.contains(pt)).unwrap_or(false) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    let panel = &mut store.panel;
+                    let max_f = filters.len().saturating_sub(FILTER_PANEL_ROWS);
+                    panel.filter_scroll = (panel.filter_scroll + 1).min(max_f);
+                    panel.value_focus = false;
+                });
+                return;
+            }
+            if layout.cols_prev.map(|r| r.contains(pt)).unwrap_or(false) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    let panel = &mut store.panel;
+                    panel.col_scroll = panel.col_scroll.saturating_sub(1);
+                    panel.value_focus = false;
+                });
+                return;
+            }
+            if layout.cols_next.map(|r| r.contains(pt)).unwrap_or(false) {
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    let panel = &mut store.panel;
+                    let max_c = columns.len().saturating_sub(FILTER_PANEL_ROWS);
+                    panel.col_scroll = (panel.col_scroll + 1).min(max_c);
+                    panel.value_focus = false;
+                });
+                return;
+            }
+            for (row, rr) in layout.filter_remove.iter().enumerate() {
+                if rr.contains(pt) {
+                    let fi = filter_scroll + row;
+                    if let Some(list) = self.current_list_mut() {
+                        list.remove_filter(fi);
+                    }
+                    LIST_VIEW_STORE.with(|cell| {
+                        let mut store = cell.borrow_mut();
+                        store.panel.value_focus = false;
+                        store.panel.error = None;
+                        let max_f = filters.len().saturating_sub(1).saturating_sub(FILTER_PANEL_ROWS);
+                        if store.panel.filter_scroll > max_f {
+                            store.panel.filter_scroll = max_f;
+                        }
+                    });
+                    self.save_current_list_settings();
+                    return;
+                }
+            }
+            for (r, key) in &layout.col_toggle {
+                if r.contains(pt) {
+                    LIST_VIEW_STORE.with(|cell| {
+                        cell.borrow_mut().panel.value_focus = false;
+                    });
+                    self.toggle_panel_column(key);
+                    return;
+                }
+            }
+            for (r, key) in &layout.col_up {
+                if r.contains(pt) {
+                    LIST_VIEW_STORE.with(|cell| {
+                        cell.borrow_mut().panel.value_focus = false;
+                    });
+                    self.move_panel_column(key, -1);
+                    return;
+                }
+            }
+            for (r, key) in &layout.col_down {
+                if r.contains(pt) {
+                    LIST_VIEW_STORE.with(|cell| {
+                        cell.borrow_mut().panel.value_focus = false;
+                    });
+                    self.move_panel_column(key, 1);
+                    return;
+                }
+            }
+            if layout.clear_filters.contains(pt) {
+                if let Some(list) = self.current_list_mut() {
+                    list.clear_filters();
+                }
+                LIST_VIEW_STORE.with(|cell| {
+                    let mut store = cell.borrow_mut();
+                    store.panel.value_focus = false;
+                    store.panel.filter_scroll = 0;
+                    store.panel.error = None;
+                });
+                self.save_current_list_settings();
+                return;
+            }
+            if layout.reset_sort.contains(pt) {
+                if let Some(list) = self.current_list_mut() {
+                    list.clear_sort();
+                }
+                LIST_VIEW_STORE.with(|cell| {
+                    cell.borrow_mut().panel.value_focus = false;
+                });
+                self.save_current_list_settings();
+                return;
+            }
+            if layout.reset_all.contains(pt) {
+                LIST_VIEW_STORE.with(|cell| {
+                    cell.borrow_mut().panel.value_focus = false;
+                });
+                self.reset_list_view_settings();
+                return;
+            }
+            LIST_VIEW_STORE.with(|cell| {
+                cell.borrow_mut().panel.value_focus = false;
+            });
         }
     }
 
@@ -5714,6 +6927,11 @@ impl App {
             .as_ref()
             .map(|l| l.sorts.clone())
             .unwrap_or_default();
+        let prior_settings = self.session.list.as_ref().map(|l| {
+            let mut st = l.settings();
+            st.search = search.clone();
+            st
+        });
         let (ok, detail) = self.session.apply_op("enterprise.openSection", "", &name);
         if !ok {
             self.report_error(format!("Не удалось открыть список «{}»: {}", name, detail), None);
@@ -5721,19 +6939,21 @@ impl App {
         }
         if let Some(list) = self.session.list.as_mut() {
             list.search = search;
-            list.sort = sort;
-            list.sorts = sorts;
-            if list.rows.is_empty() {
-                return;
+            if let Some(settings) = prior_settings {
+                list.apply_settings(&settings);
+            } else {
+                list.sort = sort;
+                list.sorts = sorts;
             }
             if kind == ObjectKind::Document {
-                let idx = self.doc_sel.min(list.rows.len() - 1);
+                let idx = self.doc_sel.min(list.rows.len().saturating_sub(1));
                 list.select(idx);
             } else {
-                let idx = self.cat_sel.min(list.rows.len() - 1);
+                let idx = self.cat_sel.min(list.rows.len().saturating_sub(1));
                 list.select(idx);
             }
         }
+        self.save_current_list_settings();
     }
 
     pub(super) fn activate_menu_item(&mut self, action: MAct, now: f64) {

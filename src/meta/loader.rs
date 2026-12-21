@@ -2374,6 +2374,8 @@ fn collect_object_extras(
         })
         .collect();
     let mut rights_by_object: HashMap<String, Vec<RoleRights>> = HashMap::new();
+    let mut row_restrictions_by_object: HashMap<String, BTreeMap<String, Vec<String>>> =
+        HashMap::new();
     for cf in files {
         let Some((base, suffix)) = cf.filename.rsplit_once('.') else {
             continue;
@@ -2403,6 +2405,23 @@ fn collect_object_extras(
                 });
             }
         }
+        // Row-level restrictions decoded from the same role resource: attach
+        // them to the object under the role name used by RightsManager.
+        for restriction in rights_file.restrictions() {
+            if !guid_to_name.contains_key(&restriction.object_guid) {
+                continue;
+            }
+            let per_role = row_restrictions_by_object
+                .entry(restriction.object_guid.clone())
+                .or_default();
+            let expressions = per_role.entry(role_name.clone()).or_default();
+            if !expressions
+                .iter()
+                .any(|existing| existing == &restriction.expression)
+            {
+                expressions.push(restriction.expression.clone());
+            }
+        }
     }
     let mut rights_objects: Vec<(String, Vec<RoleRights>)> = rights_by_object.into_iter().collect();
     rights_objects.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2416,6 +2435,23 @@ fn collect_object_extras(
                 .then_with(|| a.role_guid.cmp(&b.role_guid))
         });
         extras.entry(name.clone()).or_default().rights = roles;
+    }
+    let mut restriction_objects: Vec<(String, BTreeMap<String, Vec<String>>)> =
+        row_restrictions_by_object.into_iter().collect();
+    restriction_objects.sort_by(|a, b| a.0.cmp(&b.0));
+    for (obj_guid, roles) in restriction_objects {
+        let Some(name) = guid_to_name.get(&obj_guid) else {
+            continue;
+        };
+        let entry = extras.entry(name.clone()).or_default();
+        for (role_name, expressions) in roles {
+            let list = entry.row_restrictions.entry(role_name).or_default();
+            for expression in expressions {
+                if !list.iter().any(|existing| existing == &expression) {
+                    list.push(expression);
+                }
+            }
+        }
     }
 
     // Exchange plans (class 35 in some bases, 36 in the new numbering): the
@@ -5602,6 +5638,11 @@ pub(crate) fn resolve_physical_column(
         candidates.push(format!("_{}RREF", upper));
     }
     candidates.push(format!("_{}", upper));
+    // Composite/generated 1CD columns: a field such as `Fld88` may exist only
+    // as `_FLD88_TYPE`, `_FLD88_RTREF`, `_FLD88_RRREF`; the RRREF column holds
+    // the target id (enumeration or reference value).
+    candidates.push(format!("_{}_RRREF", upper));
+    candidates.push(format!("_{}_RREF", upper));
     for candidate in candidates {
         if let Some(field) = file_table.field(&candidate) {
             return Some(field.name.clone());
@@ -8395,6 +8436,96 @@ mod tests {
         assert!(collect_object_extras(&short_files, &short_objects, &guid_to_name, &[]).is_empty());
     }
 
+    #[test]
+    fn role_rights_rls_is_mapped_to_object_extras_by_guid_and_role_name() {
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let role_guid = "10000000-0000-0000-0000-00000000000a";
+        let rights_group = "30000000-0000-0000-0000-000000000001";
+        let right_read = "20000000-0000-0000-0000-000000000001";
+        let rls_read = "1c87578f-9e09-4ec0-a991-5629c87b1588";
+        let expiration = "ГДЕ Автор = &ТекущийПользователь";
+
+        let doc_value = parse_v8_json(&format!(
+            r#"{{1,{{40,{}}},0}}"#,
+            desc_v8(doc_guid, "ДокументТест", "Документ тест")
+        ))
+        .unwrap();
+        let role_value = parse_v8_json(&format!(
+            r#"{{1,{{6,{}}},0}}"#,
+            desc_v8(role_guid, "РольТест", "Роль тест")
+        ))
+        .unwrap();
+        let rights_value = parse_v8_json(&format!(
+            r#"{{10,{{1,{{{{1,{doc_guid},0,0}},{{1,2,{rights_group},1,{right_read},1,2,{{ {rls_read},{{1,{{1,"{expiration}",0}}}} }},{{ {rls_read},{{1,{{1,"{expiration}",0}}}} }} }}}}}},{{0}},4294967295,1,0,4294967295}}"#
+        ))
+        .unwrap();
+        // Another role whose RLS targets an object absent from the model.
+        let other_role_guid = "10000000-0000-0000-0000-00000000000b";
+        let other_role_value = parse_v8_json(&format!(
+            r#"{{1,{{6,{}}},0}}"#,
+            desc_v8(other_role_guid, "ДругаяРоль", "Другая роль")
+        ))
+        .unwrap();
+        let unknown_guid = "99999999-9999-9999-9999-999999999999";
+        let unknown_rights = parse_v8_json(&format!(
+            r#"{{10,{{1,{{{{1,{unknown_guid},0,0}},{{1,2,{rights_group},1,{right_read},1,1,{{ {rls_read},{{1,{{1,"ГДЕ ЛОЖЬ",0}}}} }}}}}}}},{{0}},4294967295,1,0,4294967295}}"#
+        ))
+        .unwrap();
+
+        let files = vec![
+            ConfigFile {
+                filename: doc_guid.into(),
+                value: doc_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: role_guid.into(),
+                value: role_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: format!("{role_guid}.0"),
+                value: rights_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: other_role_guid.into(),
+                value: other_role_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: format!("{other_role_guid}.0"),
+                value: unknown_rights,
+                has_config_name: false,
+            },
+        ];
+        let guid_to_name = HashMap::from([(doc_guid.to_string(), "ДокументТест".to_string())]);
+        let objects = [ExtrasObject {
+            guid: doc_guid,
+            kind: ObjectKind::Document,
+            value: &files[0].value,
+        }];
+        let extras = collect_object_extras(&files, &objects, &guid_to_name, &[]);
+        let doc = extras.get("ДокументТест").expect("document extras");
+        assert_eq!(
+            doc.rights
+                .iter()
+                .map(|r| (r.role_name.as_str(), r.granted_rights.len()))
+                .collect::<Vec<_>>(),
+            vec![("РольТест", 1)]
+        );
+        assert_eq!(
+            doc.row_restrictions
+                .get("РольТест")
+                .cloned()
+                .unwrap_or_default(),
+            vec![expiration.to_string()]
+        );
+        // The unknown object is ignored and no synthetic extras entry appears.
+        assert_eq!(extras.len(), 1);
+        assert!(extras.values().all(|e| !e.row_restrictions.contains_key("ДругаяРоль")));
+    }
+
     fn print_config_summary(tag: &str, config: &Configuration) {
         use std::collections::BTreeMap;
         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -8843,7 +8974,8 @@ mod tests {
         assert_eq!(config.subsystem_defs.len(), 274);
         assert_eq!(config.subsystems.len(), 18);
         assert_eq!(config.metadata_refs.len(), 10211);
-        assert_eq!(config.object_extras.len(), 1688);
+        // Objects with any decoded extras, including role RLS-only extras.
+        assert_eq!(config.object_extras.len(), 1756);
         let rights_objs = config.object_extras.values().filter(|e| !e.rights.is_empty()).count();
         let rights_pairs: usize = config.object_extras.values().map(|e| e.rights.len()).sum();
         let rights_total: usize = config
@@ -8855,6 +8987,26 @@ mod tests {
         assert_eq!(rights_objs, 1557);
         assert_eq!(rights_pairs, 6213);
         assert_eq!(rights_total, 19944);
+        // Row-level security decoded from the 160 role resources with RLS:
+        // 266 objects, 160 roles, 1722 role/object restriction rows.
+        let rls_objects = config
+            .object_extras
+            .values()
+            .filter(|e| !e.row_restrictions.is_empty())
+            .count();
+        assert_eq!(rls_objects, 266);
+        let mut rls_roles: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut rls_rows = 0usize;
+        for (role, expressions) in config
+            .object_extras
+            .values()
+            .flat_map(|e| e.row_restrictions.iter())
+        {
+            rls_roles.insert(role.as_str());
+            rls_rows += expressions.len();
+        }
+        assert_eq!(rls_roles.len(), 160);
+        assert_eq!(rls_rows, 1722);
         let seq_pairs: usize = config.object_extras.values().map(|e| e.sequences.len()).sum();
         assert_eq!(seq_pairs, 4);
     }

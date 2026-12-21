@@ -19,7 +19,14 @@ use crate::meta::ObjectKind;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+static NEXT_LIST_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_list_instance() -> u64 {
+    NEXT_LIST_INSTANCE.fetch_add(1, AtomicOrdering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormError {
@@ -110,6 +117,13 @@ pub struct ItemForm {
 
 fn names_eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+fn column_matches_name(column: &super::ListColumn, name: &str) -> bool {
+    names_eq_ci(&column.key, name)
+        || names_eq_ci(&column.name, name)
+        || names_eq_ci(&column.title, name)
+        || names_eq_ci(&column.data_path, name)
 }
 
 fn require_kind(db: &Db, name: &str, kind: ObjectKind) -> Result<(), FormError> {
@@ -1029,6 +1043,70 @@ pub enum CompareOp {
     Eq,
     NotEq,
     Contains,
+    StartsWith,
+    More,
+    MoreEq,
+    Less,
+    LessEq,
+}
+
+impl CompareOp {
+    /// All comparison operators in the order offered by the GUI selector.
+    pub const ALL: [CompareOp; 8] = [
+        CompareOp::Eq,
+        CompareOp::NotEq,
+        CompareOp::Contains,
+        CompareOp::StartsWith,
+        CompareOp::More,
+        CompareOp::MoreEq,
+        CompareOp::Less,
+        CompareOp::LessEq,
+    ];
+
+    /// Stable short identifier (used for serialization / GUI state).
+    pub fn key(self) -> &'static str {
+        match self {
+            CompareOp::Eq => "eq",
+            CompareOp::NotEq => "ne",
+            CompareOp::Contains => "contains",
+            CompareOp::StartsWith => "starts_with",
+            CompareOp::More => "gt",
+            CompareOp::MoreEq => "gte",
+            CompareOp::Less => "lt",
+            CompareOp::LessEq => "lte",
+        }
+    }
+
+    /// Human-readable Russian label shown in the filter panel.
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            CompareOp::Eq => "=",
+            CompareOp::NotEq => "<>",
+            CompareOp::Contains => "содержит",
+            CompareOp::StartsWith => "начинается с",
+            CompareOp::More => ">",
+            CompareOp::MoreEq => ">=",
+            CompareOp::Less => "<",
+            CompareOp::LessEq => "<=",
+        }
+    }
+
+    /// Parse an operator from its [`CompareOp::key`] or common aliases.
+    pub fn from_key(text: &str) -> Option<CompareOp> {
+        match text.trim().to_lowercase().as_str() {
+            "eq" | "=" | "==" | "равно" => Some(CompareOp::Eq),
+            "ne" | "!=" | "<>" | "не равно" => Some(CompareOp::NotEq),
+            "contains" | "like" | "содержит" => Some(CompareOp::Contains),
+            "starts_with" | "startswith" | "starts" | "начинается с" | "начинается" => {
+                Some(CompareOp::StartsWith)
+            }
+            "gt" | "more" | ">" | "больше" => Some(CompareOp::More),
+            "gte" | "moreeq" | "more_eq" | ">=" | "больше или равно" => Some(CompareOp::MoreEq),
+            "lt" | "less" | "<" | "меньше" => Some(CompareOp::Less),
+            "lte" | "lesseq" | "less_eq" | "<=" | "меньше или равно" => Some(CompareOp::LessEq),
+            _ => None,
+        }
+    }
 }
 
 /// One list filter: `field <cmp> value`. Filters are combined with AND.
@@ -1044,6 +1122,39 @@ pub struct ListFilter {
 pub struct ListSort {
     pub field: String,
     pub ascending: bool,
+}
+
+/// Saved/persisted view settings of a list form: structured filters,
+/// multi-column sort, hidden/reordered columns, global search and the legacy
+/// quick filter text.
+///
+/// The struct is independent of the database and can be stored per user and
+/// per metadata object (the GUI keeps an in-memory map keyed by
+/// `(user, object)`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListSettings {
+    pub filters: Vec<ListFilter>,
+    pub sorts: Vec<ListSort>,
+    /// Column keys/names hidden by the user.
+    pub hidden_columns: Vec<String>,
+    /// Explicit column order (column keys/names). Empty = layout order.
+    pub column_order: Vec<String>,
+    /// Global search text.
+    pub search: String,
+    /// Legacy quick filter (`ListForm::filter`).
+    pub quick_filter: String,
+}
+
+impl ListSettings {
+    /// True when the settings do not change the default list view.
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty()
+            && self.sorts.is_empty()
+            && self.hidden_columns.is_empty()
+            && self.column_order.is_empty()
+            && self.search.trim().is_empty()
+            && self.quick_filter.trim().is_empty()
+    }
 }
 
 /// Memoized result of [`ListForm::filtered_rows`] / [`ListForm::filtered_indices`].
@@ -1087,6 +1198,8 @@ impl Clone for ListForm {
             sort: self.sort.clone(),
             sorts: self.sorts.clone(),
             cache: Mutex::new(FilterCache::default()),
+            instance_id: self.instance_id,
+            base_columns: self.base_columns.clone(),
         }
     }
 }
@@ -1127,6 +1240,12 @@ pub struct ListForm {
     /// Additional sort keys applied after [`Self::sort`] (multi-column sort).
     pub sorts: Vec<ListSort>,
     cache: Mutex<FilterCache>,
+    /// Unique id of this opened list instance (used by the GUI to apply saved
+    /// settings once per open without overwriting live edits).
+    instance_id: u64,
+    /// Original list columns captured before the first [`Self::apply_settings`],
+    /// so hidden/reordered columns can always be restored.
+    base_columns: Option<Vec<super::ListColumn>>,
 }
 
 impl ListForm {
@@ -1154,10 +1273,133 @@ impl ListForm {
             sort: None,
             sorts: Vec::new(),
             cache: Mutex::new(FilterCache::default()),
+            instance_id: next_list_instance(),
+            base_columns: None,
         };
         form.run_initial_events(db)?;
         form.refresh(db);
         Ok(form)
+    }
+
+    /// Unique identifier of this opened list instance.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Current view settings of the list (filters, sorts, hidden/reordered
+    /// columns, search).
+    pub fn settings(&self) -> ListSettings {
+        let base = self
+            .base_columns
+            .clone()
+            .unwrap_or_else(|| self.model.list_columns());
+        let current: Vec<super::ListColumn> = if self.model.list_columns.is_empty() {
+            base.clone()
+        } else {
+            self.model.list_columns.clone()
+        };
+        let base_order: Vec<String> = base.iter().map(|c| c.key.to_lowercase()).collect();
+        let current_order: Vec<String> = current.iter().map(|c| c.key.to_lowercase()).collect();
+        let column_order = if base.is_empty() || base_order == current_order {
+            Vec::new()
+        } else {
+            current.iter().map(|c| c.key.clone()).collect()
+        };
+        let mut hidden_columns = Vec::new();
+        for col in &base {
+            if !col.visible {
+                continue;
+            }
+            if let Some(cur) = current
+                .iter()
+                .find(|c| names_eq_ci(&c.key, &col.key))
+            {
+                if !cur.visible {
+                    hidden_columns.push(col.key.clone());
+                }
+            }
+        }
+        ListSettings {
+            filters: self.filters.clone(),
+            sorts: self.sort_keys(),
+            hidden_columns,
+            column_order,
+            search: self.search.clone(),
+            quick_filter: self.filter.clone(),
+        }
+    }
+
+    /// Replace the current view settings with `settings` (live: filters,
+    /// sorts, search, column visibility and column order are updated and the
+    /// filter cache is invalidated on the next access because its key includes
+    /// filters/sorts/search/display columns).
+    pub fn apply_settings(&mut self, settings: &ListSettings) {
+        self.filters = settings.filters.clone();
+        self.set_sorts(settings.sorts.clone());
+        self.search = settings.search.clone();
+        self.filter = settings.quick_filter.clone();
+
+        let base = self
+            .base_columns
+            .clone()
+            .unwrap_or_else(|| self.model.list_columns());
+        if base.is_empty() {
+            self.base_columns = Some(Vec::new());
+            return;
+        }
+        let mut ordered: Vec<super::ListColumn> = Vec::with_capacity(base.len());
+        let mut used = vec![false; base.len()];
+        for name in &settings.column_order {
+            for (idx, col) in base.iter().enumerate() {
+                if !used[idx] && column_matches_name(col, name) {
+                    used[idx] = true;
+                    ordered.push(col.clone());
+                    break;
+                }
+            }
+        }
+        for (idx, col) in base.iter().enumerate() {
+            if !used[idx] {
+                ordered.push(col.clone());
+            }
+        }
+        for col in &mut ordered {
+            let hidden = settings
+                .hidden_columns
+                .iter()
+                .any(|name| column_matches_name(col, name));
+            col.visible = col.visible && !hidden;
+        }
+        self.base_columns = Some(base);
+        self.model.list_columns = ordered;
+    }
+
+    /// Restore the default view (no filters, no sorts, all columns visible in
+    /// layout order, empty search).
+    pub fn reset_settings(&mut self) {
+        self.apply_settings(&ListSettings::default());
+    }
+
+    pub fn remove_filter(&mut self, index: usize) -> Option<ListFilter> {
+        if index < self.filters.len() {
+            Some(self.filters.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// All list columns including hidden ones, in current display order.
+    pub fn all_columns(&self) -> Vec<super::ListColumn> {
+        if !self.model.list_columns.is_empty() {
+            return self.model.list_columns.clone();
+        }
+        self.model.list_columns()
+    }
+
+    /// Value of `field` in row `row_index` (same lookup as filters/search).
+    pub fn field_value(&self, row_index: usize, field: &str) -> Option<Value> {
+        let row = self.rows.get(row_index)?;
+        column_value_lower(row, &field.to_lowercase())
     }
 
     fn module_input(&self) -> FormEventInput {
@@ -1800,10 +2042,40 @@ impl RegisterListForm {
                 sort: None,
                 sorts: Vec::new(),
                 cache: Mutex::new(FilterCache::default()),
+                instance_id: next_list_instance(),
+                base_columns: None,
             },
         };
         form.refresh(db);
         Ok(form)
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.list.instance_id()
+    }
+
+    pub fn settings(&self) -> ListSettings {
+        self.list.settings()
+    }
+
+    pub fn apply_settings(&mut self, settings: &ListSettings) {
+        self.list.apply_settings(settings);
+    }
+
+    pub fn reset_settings(&mut self) {
+        self.list.reset_settings();
+    }
+
+    pub fn all_columns(&self) -> Vec<super::ListColumn> {
+        self.list.all_columns()
+    }
+
+    pub fn remove_filter(&mut self, index: usize) -> Option<ListFilter> {
+        self.list.remove_filter(index)
+    }
+
+    pub fn field_value(&self, row_index: usize, field: &str) -> Option<Value> {
+        self.list.field_value(row_index, field)
     }
 
     pub fn title(&self) -> &str {
@@ -1977,9 +2249,172 @@ fn column_value_lower(row: &ListRow, lower: &str) -> Option<Value> {
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
+    if is_empty_value(a) && is_empty_value(b) {
+        return true;
+    }
+    if let Some((x, y)) = numeric_pair(a, b) {
+        return (x - y).abs() < f64::EPSILON.max(1e-9 * x.abs().max(y.abs()));
+    }
+    if let Some((x, y)) = bool_pair(a, b) {
+        return x == y;
+    }
+    if let Some((x, y)) = date_pair(a, b) {
+        return x == y;
+    }
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => (x - y).abs() < f64::EPSILON,
+        (Value::Ref(x), Value::Ref(y)) => {
+            names_eq_ci(&x.object, &y.object) && names_eq_ci(&x.key, &y.key)
+        }
+        (Value::Ref(x), Value::String(s)) | (Value::String(s), Value::Ref(x)) => {
+            names_eq_ci(&x.key, s.trim())
+        }
         _ => a.to_1c_string().to_lowercase() == b.to_1c_string().to_lowercase(),
+    }
+}
+
+fn is_empty_value(v: &Value) -> bool {
+    match v {
+        Value::Undefined | Value::Null => true,
+        Value::String(s) | Value::Date(s) => s.trim().is_empty(),
+        Value::Ref(r) => r.key.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn parse_bool_text(s: &str) -> Option<bool> {
+    match s.trim().to_lowercase().as_str() {
+        "да" | "истина" | "true" | "1" | "yes" | "+" => Some(true),
+        "нет" | "ложь" | "false" | "0" | "no" | "-" => Some(false),
+        _ => None,
+    }
+}
+
+fn numeric_pair(a: &Value, b: &Value) -> Option<(f64, f64)> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => Some((*x, *y)),
+        (Value::Number(x), Value::String(s)) => parse_number(s).map(|y| (*x, y)),
+        (Value::String(s), Value::Number(y)) => parse_number(s).map(|x| (x, *y)),
+        _ => None,
+    }
+}
+
+fn bool_pair(a: &Value, b: &Value) -> Option<(bool, bool)> {
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => Some((*x, *y)),
+        (Value::Bool(x), Value::String(s)) => parse_bool_text(s).map(|y| (*x, y)),
+        (Value::String(s), Value::Bool(y)) => parse_bool_text(s).map(|x| (x, *y)),
+        _ => None,
+    }
+}
+
+/// Parsed date/time tuple `(year, month, day, hour, minute, second)`.
+/// Accepts `DD.MM.YYYY [H:MM:SS]` and ISO `YYYY-MM-DD[ T]HH:MM[:SS]`.
+fn parse_date_tuple(text: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = if let Some((d, t)) = s.split_once(' ') {
+        (d, t)
+    } else if let Some((d, t)) = s.split_once('T') {
+        (d, t)
+    } else {
+        (s, "")
+    };
+    let (day, month, year) = if date_part.contains('.') {
+        let mut parts = date_part.split('.');
+        let day = parts.next()?.parse::<u32>().ok()?;
+        let month = parts.next()?.parse::<u32>().ok()?;
+        let year = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (day, month, year)
+    } else if date_part.contains('-') {
+        let mut parts = date_part.split('-');
+        let year = parts.next()?.parse::<u32>().ok()?;
+        let month = parts.next()?.parse::<u32>().ok()?;
+        let day = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (day, month, year)
+    } else {
+        return None;
+    };
+    if !(1..=31).contains(&day) || !(1..=12).contains(&month) || year == 0 {
+        return None;
+    }
+    let (mut hour, mut minute, mut second) = (0u32, 0u32, 0u32);
+    if !time_part.trim().is_empty() {
+        let mut parts = time_part.trim().split(':');
+        hour = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        minute = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        second = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
+fn date_pair(
+    a: &Value,
+    b: &Value,
+) -> Option<((u32, u32, u32, u32, u32, u32), (u32, u32, u32, u32, u32, u32))> {
+    match (a, b) {
+        (Value::Date(x), Value::Date(y)) => {
+            let x = parse_date_tuple(x)?;
+            let y = parse_date_tuple(y)?;
+            Some((x, y))
+        }
+        (Value::Date(x), Value::String(y)) => {
+            let x = parse_date_tuple(x)?;
+            let y = parse_date_tuple(y)?;
+            Some((x, y))
+        }
+        (Value::String(x), Value::Date(y)) => {
+            let x = parse_date_tuple(x)?;
+            let y = parse_date_tuple(y)?;
+            Some((x, y))
+        }
+        _ => None,
+    }
+}
+
+/// Ordering comparison of two non-empty values. Numbers and dates compare
+/// numerically/chronologically, booleans false < true, strings and references
+/// case-insensitively. Returns `None` when either side is empty or the values
+/// are not comparable.
+fn compare_filter_values(a: &Value, b: &Value) -> Option<Ordering> {
+    if is_empty_value(a) || is_empty_value(b) {
+        return None;
+    }
+    if let Some((x, y)) = numeric_pair(a, b) {
+        return x.partial_cmp(&y);
+    }
+    if let Some((x, y)) = bool_pair(a, b) {
+        return Some(x.cmp(&y));
+    }
+    if let Some((x, y)) = date_pair(a, b) {
+        return Some(x.cmp(&y));
+    }
+    match (a, b) {
+        (Value::Ref(x), Value::Ref(y)) => {
+            let xo = x.object.to_lowercase();
+            let yo = y.object.to_lowercase();
+            Some(
+                xo.cmp(&yo)
+                    .then_with(|| x.key.to_lowercase().cmp(&y.key.to_lowercase())),
+            )
+        }
+        (Value::Ref(x), Value::String(s)) => Some(x.key.to_lowercase().cmp(&s.to_lowercase())),
+        (Value::String(s), Value::Ref(x)) => Some(s.to_lowercase().cmp(&x.key.to_lowercase())),
+        _ => Some(
+            a.to_1c_string()
+                .to_lowercase()
+                .cmp(&b.to_1c_string().to_lowercase()),
+        ),
     }
 }
 
@@ -2003,6 +2438,22 @@ fn filter_matches_prepared(row: &ListRow, filter: &PreparedFilter<'_>) -> bool {
             .to_1c_string()
             .to_lowercase()
             .contains(&filter.value_lower),
+        CompareOp::StartsWith => actual
+            .to_1c_string()
+            .to_lowercase()
+            .starts_with(&filter.value_lower),
+        CompareOp::More => {
+            compare_filter_values(&actual, filter.value) == Some(Ordering::Greater)
+        }
+        CompareOp::MoreEq => matches!(
+            compare_filter_values(&actual, filter.value),
+            Some(Ordering::Greater) | Some(Ordering::Equal)
+        ),
+        CompareOp::Less => compare_filter_values(&actual, filter.value) == Some(Ordering::Less),
+        CompareOp::LessEq => matches!(
+            compare_filter_values(&actual, filter.value),
+            Some(Ordering::Less) | Some(Ordering::Equal)
+        ),
     }
 }
 
@@ -2210,8 +2661,28 @@ impl ChoiceForm {
         self.list.refresh(db);
     }
 
+    pub fn settings(&self) -> ListSettings {
+        self.list.settings()
+    }
+
+    pub fn apply_settings(&mut self, settings: &ListSettings) {
+        self.list.apply_settings(settings);
+    }
+
+    pub fn reset_settings(&mut self) {
+        self.list.reset_settings();
+    }
+
+    pub fn all_columns(&self) -> Vec<super::ListColumn> {
+        self.list.all_columns()
+    }
+
     pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
         self.list.add_filter(field, value, cmp);
+    }
+
+    pub fn remove_filter(&mut self, index: usize) -> Option<ListFilter> {
+        self.list.remove_filter(index)
     }
 
     pub fn clear_filters(&mut self) {
@@ -2220,6 +2691,18 @@ impl ChoiceForm {
 
     pub fn filters(&self) -> &[ListFilter] {
         self.list.filters()
+    }
+
+    pub fn filtered_rows(&self) -> Vec<usize> {
+        self.list.filtered_rows()
+    }
+
+    pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
+        self.list.filtered_indices()
+    }
+
+    pub fn field_value(&self, row_index: usize, field: &str) -> Option<Value> {
+        self.list.field_value(row_index, field)
     }
 
     pub fn set_sort(&mut self, field: &str, ascending: bool) {
@@ -4308,5 +4791,293 @@ mod tests {
         list.clear_filters();
         list.set_search("");
         assert_eq!(list.filtered_rows(), vec![0, 1, 2, 3]);
+    }
+
+    // ---- W20-B: extended comparisons, list settings, filter panel ---------
+
+    #[test]
+    fn compare_op_keys_and_labels_cover_extended_operators() {
+        assert_eq!(CompareOp::ALL.len(), 8);
+        for op in CompareOp::ALL {
+            assert_eq!(CompareOp::from_key(op.key()), Some(op));
+            assert!(!op.label_ru().is_empty());
+        }
+        assert_eq!(CompareOp::from_key(">"), Some(CompareOp::More));
+        assert_eq!(CompareOp::from_key("starts_with"), Some(CompareOp::StartsWith));
+        assert_eq!(CompareOp::from_key("неизвестно"), None);
+    }
+
+    #[test]
+    fn list_extended_filters_compare_numbers_strings_booleans_and_dates() {
+        let mut db = demo_db();
+        for (name, price) in [("Яблоко", 10.0), ("Банан", 5.0), ("Яблочный сок", 20.0), ("Апельсин", 5.5)] {
+            let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String(name.into()))
+                .unwrap();
+            form.set_field("Цена", Value::Number(price)).unwrap();
+            form.write(&mut db).unwrap();
+        }
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        // Strings: case-insensitive starts-with / contains.
+        list.add_filter("Наименование", Value::String("ябло".into()), CompareOp::StartsWith);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        list.clear_filters();
+        list.add_filter("Наименование", Value::String("СОК".into()), CompareOp::Contains);
+        assert_eq!(list.filtered_rows(), vec![2]);
+
+        // Numbers: greater / greater-or-equal / less / less-or-equal.
+        list.clear_filters();
+        list.add_filter("Цена", Value::Number(10.0), CompareOp::More);
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.clear_filters();
+        list.add_filter("Цена", Value::Number(10.0), CompareOp::MoreEq);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        list.clear_filters();
+        list.add_filter("Цена", Value::Number(10.0), CompareOp::Less);
+        assert_eq!(list.filtered_rows(), vec![1, 3]);
+        list.clear_filters();
+        list.add_filter("Цена", Value::Number(5.5), CompareOp::LessEq);
+        assert_eq!(list.filtered_rows(), vec![1, 3]);
+
+        // Mixed types: numeric string with comma compares numerically.
+        list.clear_filters();
+        list.add_filter("Цена", Value::String("10,0".into()), CompareOp::Eq);
+        assert_eq!(list.filtered_rows(), vec![0]);
+        list.clear_filters();
+        list.add_filter("Цена", Value::String("5,5".into()), CompareOp::MoreEq);
+        assert_eq!(list.filtered_rows(), vec![0, 2, 3]);
+
+        // Empty actual values never pass ordering comparisons.
+        list.rows[0].values.insert("Цена".into(), Value::Undefined);
+        list.rows[1].values.insert("Цена".into(), Value::String(String::new()));
+        list.clear_filters();
+        list.add_filter("Цена", Value::Number(0.0), CompareOp::MoreEq);
+        assert_eq!(list.filtered_rows(), vec![2, 3]);
+        list.clear_filters();
+        list.add_filter("Цена", Value::Number(100.0), CompareOp::Less);
+        assert_eq!(list.filtered_rows(), vec![2, 3]);
+
+        // Booleans and dates on a document list.
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        for (date, posted) in [
+            ("10.01.2026 10:00:00", true),
+            ("05.02.2026 12:00:00", false),
+            ("20.01.2026 08:30:00", true),
+        ] {
+            let mut doc = ItemForm::new_document(&db, "Заказы").unwrap();
+            doc.set_field("Дата", Value::String(date.into())).unwrap();
+            fill_document(&mut doc, &nom);
+            doc.write(&mut db).unwrap();
+            if posted {
+                doc.post(&mut db).unwrap();
+            }
+        }
+        let mut docs = ListForm::open(&db, "Заказы").unwrap();
+        docs.add_filter("Проведен", Value::Bool(true), CompareOp::Eq);
+        assert_eq!(docs.filtered_rows(), vec![0, 2]);
+        docs.clear_filters();
+        docs.add_filter("Проведен", Value::Bool(true), CompareOp::Less);
+        assert_eq!(docs.filtered_rows(), vec![1]); // false < true
+        docs.clear_filters();
+        docs.add_filter(
+            "Дата",
+            Value::Date("15.01.2026".into()),
+            CompareOp::More,
+        );
+        assert_eq!(docs.filtered_rows(), vec![1, 2]);
+        docs.clear_filters();
+        // Date column compared with a string filter value (mixed types).
+        docs.add_filter(
+            "Дата",
+            Value::String("15.01.2026 00:00:00".into()),
+            CompareOp::LessEq,
+        );
+        assert_eq!(docs.filtered_rows(), vec![0]);
+        docs.clear_filters();
+        docs.add_filter(
+            "Дата",
+            Value::String("20.01.2026 08:30:00".into()),
+            CompareOp::Eq,
+        );
+        assert_eq!(docs.filtered_rows(), vec![2]);
+
+        // NotEq / Contains / StartsWith still work on booleans via text.
+        docs.clear_filters();
+        docs.add_filter("Проведен", Value::Bool(true), CompareOp::NotEq);
+        assert_eq!(docs.filtered_rows(), vec![1]);
+        docs.clear_filters();
+        docs.add_filter("Проведен", Value::Bool(true), CompareOp::Eq);
+        docs.add_filter("Номер", Value::String("0000000".into()), CompareOp::StartsWith);
+        assert!(docs.filtered_rows().iter().all(|&i| docs.rows[i].posted));
+    }
+
+    #[test]
+    fn register_and_choice_forms_support_extended_filters_and_settings() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &nom, 2.0);
+        post_order(&mut db, "12.01.2026 10:00:00", &nom, 5.0);
+
+        let mut reg = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        reg.add_filter("Количество", Value::Number(2.0), CompareOp::MoreEq);
+        assert_eq!(reg.filtered_rows(), vec![1, 2]);
+        reg.clear_filters();
+        reg.add_filter("Количество", Value::Number(2.0), CompareOp::Less);
+        assert_eq!(reg.filtered_rows(), vec![0]);
+        let mut settings = reg.settings();
+        assert_eq!(settings.filters.len(), 1);
+        settings.filters.clear();
+        settings.sorts = vec![ListSort {
+            field: "Количество".into(),
+            ascending: false,
+        }];
+        settings.hidden_columns = vec!["Период".into()];
+        reg.apply_settings(&settings);
+        assert_eq!(reg.filtered_rows(), vec![2, 1, 0]); // 5, 2, 1 descending
+        assert!(Arc::ptr_eq(&reg.filtered_indices(), &reg.filtered_indices()));
+        assert_eq!(reg.sort_keys().len(), 1);
+        assert!(reg.list.columns().iter().all(|c| c.key != "Период"));
+        let roundtrip = reg.settings();
+        assert_eq!(roundtrip.hidden_columns, vec!["Период".to_string()]);
+        assert_eq!(roundtrip.sorts, settings.sorts);
+        reg.reset_settings();
+        assert!(reg.filters().is_empty());
+        assert!(reg.sort_keys().is_empty());
+        assert!(reg.list.columns().iter().any(|c| c.key == "Период"));
+
+        let mut choice = ChoiceForm::open(&db, "Номенклатура").unwrap();
+        for (name, price) in [("Дешёвый", 3.0), ("Дорогой", 30.0), ("Средний", 12.0)] {
+            let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String(name.into()))
+                .unwrap();
+            form.set_field("Цена", Value::Number(price)).unwrap();
+            form.write(&mut db).unwrap();
+        }
+        choice.refresh(&db);
+        choice.add_filter("Цена", Value::Number(10.0), CompareOp::More);
+        assert_eq!(choice.filters().len(), 1);
+        let rows: Vec<&str> = choice
+            .visible_rows()
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&"Дорогой") && rows.contains(&"Средний"));
+        choice.clear_filters();
+        let mut cs = choice.settings();
+        cs.search = "Дорог".into();
+        cs.sorts = vec![ListSort {
+            field: "Цена".into(),
+            ascending: true,
+        }];
+        choice.apply_settings(&cs);
+        assert_eq!(choice.visible_rows().len(), 1);
+        assert_eq!(choice.visible_rows()[0].description, "Дорогой");
+        assert_eq!(choice.settings().search, "Дорог");
+    }
+
+    #[test]
+    fn list_settings_roundtrip_columns_search_and_cache_invalidation() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        let default_settings = list.settings();
+        assert!(default_settings.is_empty());
+        let base_columns: Vec<String> = list.columns().iter().map(|c| c.key.clone()).collect();
+        assert!(base_columns.len() >= 2);
+
+        // Add filters, multi-sort, hide + reorder columns, search.
+        list.add_filter("Наименование", Value::String("ябло".into()), CompareOp::StartsWith);
+        list.add_filter("Наименование", Value::String("сок".into()), CompareOp::Contains);
+        list.set_sorts(vec![
+            ListSort {
+                field: "Наименование".into(),
+                ascending: false,
+            },
+            ListSort {
+                field: "Код".into(),
+                ascending: true,
+            },
+        ]);
+        let hidden_key = base_columns
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case("Наименование"))
+            .cloned()
+            .expect("catalog has Наименование column");
+        let last_key = base_columns
+            .iter()
+            .rev()
+            .find(|k| !k.eq_ignore_ascii_case(&hidden_key))
+            .cloned()
+            .expect("catalog has another column");
+        list.apply_settings(&ListSettings {
+            filters: list.filters().to_vec(),
+            sorts: list.sort_keys(),
+            hidden_columns: vec![hidden_key.clone()],
+            column_order: vec![last_key.clone(), hidden_key.clone()],
+            search: "000000003".into(),
+            quick_filter: String::new(),
+        });
+        let saved = list.settings();
+        assert_eq!(saved.filters.len(), 2);
+        assert_eq!(saved.sorts.len(), 2);
+        assert_eq!(saved.hidden_columns, vec![hidden_key.clone()]);
+        assert_eq!(saved.column_order.first(), Some(&last_key));
+        assert_eq!(saved.search, "000000003");
+        assert_eq!(list.filtered_rows(), vec![2]);
+        let cols = list.columns();
+        assert!(cols.iter().all(|c| c.key != hidden_key));
+        assert_eq!(cols[0].key, last_key);
+
+        // Cache invalidation after apply_settings on a fresh list instance.
+        let mut restored = ListForm::open(&db, "Номенклатура").unwrap();
+        let identity = restored.filtered_indices();
+        assert_eq!(*identity, vec![0, 1, 2]);
+        restored.apply_settings(&saved);
+        let after = restored.filtered_indices();
+        assert!(!Arc::ptr_eq(&identity, &after));
+        assert_eq!(*after, vec![2]);
+        assert_eq!(restored.settings(), saved);
+        let cols2 = restored.columns();
+        assert!(cols2.iter().all(|c| c.key != hidden_key));
+        assert_eq!(cols2[0].key, last_key);
+
+        // Search only looks at visible columns (hidden Наименование excluded).
+        restored.reset_settings();
+        let all_visible = restored.columns();
+        assert_eq!(
+            all_visible.iter().map(|c| c.key.clone()).collect::<Vec<_>>(),
+            base_columns
+        );
+        restored.apply_settings(&ListSettings {
+            hidden_columns: vec!["Наименование".into()],
+            ..Default::default()
+        });
+        restored.set_search("ябло");
+        assert!(restored.filtered_rows().is_empty());
+        assert!(restored.select_by_key("000000001"));
+        restored.set_search("000000001");
+        assert_eq!(restored.filtered_rows(), vec![0]);
+        restored.apply_settings(&ListSettings::default());
+        assert!(restored.settings().is_empty());
+        assert_eq!(
+            restored.columns().iter().map(|c| c.key.clone()).collect::<Vec<_>>(),
+            base_columns
+        );
+        restored.set_search("ябло");
+        assert_eq!(restored.filtered_rows(), vec![0, 2]);
+
+        // Paths/names matching works for hidden columns and order entries.
+        restored.apply_settings(&ListSettings {
+            hidden_columns: vec!["наименование".into()],
+            ..Default::default()
+        });
+        assert!(restored.columns().iter().all(|c| c.key != "Наименование"));
     }
 }

@@ -158,6 +158,7 @@ fn read_typed_value(
     column: &str,
     ty: &TypeDef,
     ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+    any_refs: &HashMap<Vec<u8>, Value>,
 ) -> Result<Value, DbError> {
     let raw = read_field(file, table, row, column)?;
     match ty {
@@ -183,6 +184,7 @@ fn read_typed_value(
             Cd1Value::Number(n) => Value::Number(n),
             Cd1Value::Bool(b) => Value::Bool(b),
             Cd1Value::DateTime(d) => Value::Date(d.to_string()),
+            Cd1Value::Binary(b) => any_refs.get(&b).cloned().unwrap_or(Value::Undefined),
             _ => Value::Undefined,
         }),
     }
@@ -262,6 +264,78 @@ fn load_with_mapping(
     let mut ref_maps: HashMap<String, HashMap<Vec<u8>, String>> = HashMap::new();
     // Reverse of the above: raw id bytes -> typed reference (register registrars).
     let mut ref_by_id: HashMap<Vec<u8>, Ref> = HashMap::new();
+    // Any-typed 1CD fields keep only a binary id; this map resolves them to
+    // the typed Value (enumeration/catalog/document reference) by raw id.
+    let mut any_refs: HashMap<Vec<u8>, Value> = HashMap::new();
+
+    // ---- Enumerations ------------------------------------------------------
+    // 1CD keeps enumeration rows in `Enum<N>` (`_IDRREF`, `_ENUMORDER`).
+    // Metadata value names live in the enumeration's attributes in order, so
+    // the Nth row (by EnumOrder) becomes `Ref("<EnumName>", "<ValueName>")`.
+    for obj in &config.objects {
+        if obj.kind != ObjectKind::Enumeration {
+            continue;
+        }
+        let Some(mapping) = config.object_table_of_kind(&obj.name, &ObjectKind::Enumeration)
+        else {
+            continue;
+        };
+        let table = file.table(&mapping.table).or_else(|| {
+            file.table(&format!("_{}", mapping.table.trim_start_matches('_')))
+        });
+        let Some(table) = table else {
+            continue;
+        };
+        let id_col = table
+            .fields
+            .iter()
+            .find(|f| {
+                f.name.eq_ignore_ascii_case("_IDRREF") || f.name.eq_ignore_ascii_case("_ID")
+            })
+            .map(|f| f.name.clone());
+        let order_col = table
+            .fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("_ENUMORDER"))
+            .map(|f| f.name.clone());
+        let (Some(id_col), Some(order_col)) = (id_col, order_col) else {
+            continue;
+        };
+        let Ok(rows) = file.table_rows(table) else {
+            continue;
+        };
+        let mut items: Vec<(f64, Vec<u8>)> = Vec::new();
+        for row in rows.iter().filter(|r| !r.is_empty()) {
+            let Ok(Cd1Value::Binary(id)) = file.value(table, row, &id_col) else {
+                continue;
+            };
+            let order = match file.value(table, row, &order_col) {
+                Ok(Cd1Value::Number(n)) => n,
+                _ => 0.0,
+            };
+            items.push((order, id));
+        }
+        items.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let names: Vec<String> = obj.attributes.iter().map(|a| a.name.clone()).collect();
+        let mut ids = HashMap::new();
+        let mut values = Vec::new();
+        for (index, (_, id)) in items.into_iter().enumerate() {
+            let key = names.get(index).cloned().unwrap_or_else(|| {
+                id.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+            });
+            let enum_ref = Value::Ref(Ref::new(&obj.name, &key));
+            any_refs.insert(id.clone(), enum_ref.clone());
+            ids.insert(id, key);
+            values.push(enum_ref);
+        }
+        if !ids.is_empty() {
+            ref_maps.insert(obj.name.to_lowercase(), ids);
+        }
+        db.enumerations.insert(obj.name.clone(), values);
+    }
 
     // ---- Catalogs ----------------------------------------------------------
     for cat in &mapping.catalogs {
@@ -285,6 +359,7 @@ fn load_with_mapping(
                 &read_field(file, table, row, &cat.marked_column)?,
                 &cat.marked_column,
             )?;
+            any_refs.insert(id.clone(), Value::Ref(Ref::new(&cat.object_name, &code)));
             let mut attrs = BTreeMap::new();
             for col in &cat.columns {
                 let value = read_typed_value(
@@ -294,6 +369,7 @@ fn load_with_mapping(
                     &col.physical_column,
                     &col.ty,
                     &ref_maps,
+                    &any_refs,
                 )?;
                 attrs.insert(col.attribute_name.clone(), value);
             }
@@ -344,6 +420,10 @@ fn load_with_mapping(
                 &doc_map.marked_column,
             )?;
             max_width = max_width.max(number.chars().count());
+            any_refs.insert(
+                id.clone(),
+                Value::Ref(Ref::new(&doc_map.object_name, &number)),
+            );
             let mut attrs = BTreeMap::new();
             for col in &doc_map.columns {
                 let value = read_typed_value(
@@ -353,6 +433,7 @@ fn load_with_mapping(
                     &col.physical_column,
                     &col.ty,
                     &ref_maps,
+                    &any_refs,
                 )?;
                 attrs.insert(col.attribute_name.clone(), value);
             }
@@ -420,6 +501,7 @@ fn load_with_mapping(
                         &col.physical_column,
                         &col.ty,
                         &ref_maps,
+                        &any_refs,
                     )?;
                     tab_row.insert(col.attribute_name.clone(), value);
                 }
@@ -439,7 +521,7 @@ fn load_with_mapping(
 
     // ---- Registers ---------------------------------------------------------
     let register_maps = derive_register_mappings(file, config);
-    load_registers(file, &mut db, &register_maps, &ref_by_id, &ref_maps)?;
+    load_registers(file, &mut db, &register_maps, &ref_by_id, &ref_maps, &any_refs)?;
 
     // ---- Raw store ---------------------------------------------------------
     // Every DBSCHEMA table in the file (modeled or not) is also kept in the
@@ -1787,6 +1869,11 @@ fn resolve_register_column(file_table: &Cd1Table, schema_field: &SchemaField) ->
         candidates.push(format!("_{}RREF", upper));
     }
     candidates.push(format!("_{}", upper));
+    // Composite/generated 1CD columns: `Fld88` may be stored only as
+    // `_FLD88_TYPE`, `_FLD88_RTREF`, `_FLD88_RRREF` (enumeration/reference
+    // value); the RRREF column carries the target id.
+    candidates.push(format!("_{}_RRREF", upper));
+    candidates.push(format!("_{}_RREF", upper));
     candidates
         .into_iter()
         .find_map(|candidate| file_table.field(&candidate).map(|f| f.name.clone()))
@@ -2593,6 +2680,7 @@ fn load_registers(
     mappings: &[RegisterMapping],
     ref_by_id: &HashMap<Vec<u8>, Ref>,
     ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+    any_refs: &HashMap<Vec<u8>, Value>,
 ) -> Result<(), DbError> {
     for map in mappings {
         let Some(table) = file.table(&map.physical_table) else {
@@ -2623,6 +2711,7 @@ fn load_registers(
                             &column.physical_column,
                             &column.ty,
                             ref_maps,
+                            any_refs,
                         )?;
                         if column.is_dimension {
                             dims.insert(column.attribute_name.clone(), value);
@@ -2662,6 +2751,7 @@ fn load_registers(
                             &column.physical_column,
                             &column.ty,
                             ref_maps,
+                            any_refs,
                         )?;
                         if column.is_dimension {
                             dims.insert(column.attribute_name.clone(), value);
@@ -3672,7 +3762,7 @@ mod tests {
             (doc_id.clone(), Ref::new("Заказы", &number)),
             (item_id.clone(), item.clone()),
         ]);
-        load_registers(&saved, &mut reloaded, &[mapping], &ref_by_id, &ref_maps_for(&item, &item_id)).unwrap();
+        load_registers(&saved, &mut reloaded, &[mapping], &ref_by_id, &ref_maps_for(&item, &item_id), &HashMap::new()).unwrap();
 
         let movements = reloaded.register_movements("ОстаткиТоваров");
         assert_eq!(movements.len(), 1);
@@ -3829,7 +3919,7 @@ mod tests {
 
         let saved = Cd1File::open(&target).unwrap();
         let mut reloaded = Db::new(config);
-        load_registers(&saved, &mut reloaded, &[mapping], &HashMap::new(), &HashMap::new()).unwrap();
+        load_registers(&saved, &mut reloaded, &[mapping], &HashMap::new(), &HashMap::new(), &HashMap::new()).unwrap();
         let records = reloaded.information_records("КурсыВалют");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].period.as_deref(), Some("01.02.2026 12:30:00"));
@@ -3879,7 +3969,7 @@ mod tests {
             (doc_id.clone(), Ref::new("Заказы", &number)),
             (item_id.clone(), item.clone()),
         ]);
-        load_registers(&first_file, &mut reloaded, &[mapping.clone()], &ref_by_id, &ref_maps_for(&item, &item_id)).unwrap();
+        load_registers(&first_file, &mut reloaded, &[mapping.clone()], &ref_by_id, &ref_maps_for(&item, &item_id), &HashMap::new()).unwrap();
         // A full reload also restores document headers; the movement period is
         // derived from the registrar date, so add it before saving again.
         reloaded
@@ -3906,7 +3996,7 @@ mod tests {
             assert_eq!(a.bytes, b.bytes);
         }
         let mut reloaded_again = Db::new(crate::meta::demo::demo_configuration());
-        load_registers(&second_file, &mut reloaded_again, &[mapping], &ref_by_id, &ref_maps_for(&item, &item_id)).unwrap();
+        load_registers(&second_file, &mut reloaded_again, &[mapping], &ref_by_id, &ref_maps_for(&item, &item_id), &HashMap::new()).unwrap();
         assert_eq!(
             reloaded_again.register_movements("ОстаткиТоваров").len(),
             reloaded.register_movements("ОстаткиТоваров").len()
@@ -4602,6 +4692,50 @@ mod tests {
         let store = raw_tables_from_cd1(&file, &raw_cd1_schema());
         assert!(store.is_empty());
         assert_eq!(store.total_rows(), 0);
+    }
+
+    #[test]
+    fn register_composite_columns_resolve_rrref() {
+        let table = Cd1Table::from_schema(
+            "_InfoRg84",
+            &[
+                FieldSpec::new("_FLD88_TYPE", FieldType::Binary, 1, 0),
+                FieldSpec::new("_FLD88_RTREF", FieldType::Binary, 4, 0),
+                FieldSpec::new("_FLD88_RRREF", FieldType::Binary, 16, 0),
+                FieldSpec::new("_FLD89RREF", FieldType::Binary, 16, 0),
+                FieldSpec::new("_FLD87", FieldType::Numeric, 2, 0),
+            ],
+        )
+        .unwrap();
+        let field = |name: &str, code: &str| SchemaField {
+            name: name.into(),
+            nullable: false,
+            types: vec![crate::meta::loader::SchemaType {
+                code: code.into(),
+                size_raw: 0,
+                length: 0,
+                precision: 0,
+                ref_table: String::new(),
+                ref_kind: 0,
+            }],
+            default_value: String::new(),
+            extra: 0,
+        };
+        // Composite enum/reference field stored as TYPE/RTREF/RRREF.
+        assert_eq!(
+            resolve_register_column(&table, &field("Fld88", "E")).as_deref(),
+            Some("_FLD88_RRREF")
+        );
+        // Plain reference column keeps using the RREF suffix.
+        assert_eq!(
+            resolve_register_column(&table, &field("Fld89", "R")).as_deref(),
+            Some("_FLD89RREF")
+        );
+        // Plain scalar column.
+        assert_eq!(
+            resolve_register_column(&table, &field("Fld87", "N")).as_deref(),
+            Some("_FLD87")
+        );
     }
 
     #[test]

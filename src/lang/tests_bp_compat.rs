@@ -6,7 +6,7 @@
 //! All module texts here are short synthetic snippets, not real dump content.
 
 use super::{
-    run_module, run_module_with_db, run_module_with_db_mut, DocumentEvent, FormEvent,
+    parse_module, run_module, run_module_with_db, run_module_with_db_mut, DocumentEvent, FormEvent,
     FormEventInput, Interp,
 };
 use crate::core::{CatalogItem, Db, DocumentObject, TabularRow, Value};
@@ -588,6 +588,101 @@ fn form_event_smoke_with_bp_style_module() {
         outcome.variables.get("текст"),
         Some(&Value::String("Строк:1".into()))
     );
+}
+
+#[test]
+fn raise_extended_argument_list_parses_and_executes() {
+    // 1C 8.3.10+ allows the extended `ВызватьИсключение(Текст, Категория,
+    // Уточнение, АдресМодуля, ИнформацияОбОшибке)` form with omitted
+    // arguments, used extensively by ZUP 3.1 modules.
+    let module = parse_module(
+        r#"
+        Процедура Тест()
+            Попытка
+                ВызватьИсключение("первое", КатегорияОшибки.ОшибкаКонфигурации, , , Неопределено);
+            Исключение
+                Сообщить(ОписаниеОшибки());
+            КонецПопытки;
+            Попытка
+                ВызватьИсключение("второе", , 42);
+            Исключение
+                Сообщить(ОписаниеОшибки());
+            КонецПопытки;
+            Попытка
+                ВызватьИсключение("третье", "категория");
+            Исключение
+                Сообщить(ОписаниеОшибки());
+            КонецПопытки;
+        КонецПроцедуры
+        Тест();
+        "#,
+    )
+    .unwrap();
+    assert_eq!(module.functions.len(), 1);
+    let res = run_module(
+        r#"
+        Попытка
+            ВызватьИсключение("первое", КатегорияОшибки.ОшибкаКонфигурации, , , Неопределено);
+        Исключение
+            Сообщить(ОписаниеОшибки());
+        КонецПопытки;
+        Попытка
+            ВызватьИсключение("второе", , 42);
+        Исключение
+            Сообщить(ОписаниеОшибки());
+        КонецПопытки;
+        Попытка
+            Попытка
+                ВызватьИсключение "внутреннее";
+            Исключение
+                ВызватьИсключение();
+            КонецПопытки;
+        Исключение
+            Сообщить(ОписаниеОшибки());
+        КонецПопытки;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["первое", "второе", "внутреннее"]);
+}
+
+#[test]
+fn raise_evaluates_all_arguments_for_side_effects() {
+    let res = run_module(
+        r#"
+        Перем ПобочныйЭффект;
+        Функция Побочный()
+            ПобочныйЭффект = "вызван";
+            Возврат "уточнение";
+        КонецФункции
+        Попытка
+            ВызватьИсключение("ошибка", КатегорияОшибки.ОшибкаКонфигурации, Побочный());
+        Исключение
+            Сообщить(ОписаниеОшибки() + ":" + ПобочныйЭффект);
+        КонецПопытки;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["ошибка:вызван"]);
+}
+
+#[test]
+fn ternary_after_comma_before_dotted_decimal() {
+    // Real УПП 1.3 pattern: the comma after `365` separates the condition
+    // from the dotted literal `30.4`, not a decimal comma in `365,30`.
+    let res = run_module(
+        r#"
+        Перем Р;
+        Р = ?(1 = 1,30.4,30.5);
+        Сообщить(?(Р = 30.4, "ok", "bad"));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["ok"]);
+    assert!(parse_module(
+        "Р = ?(ДеньГода(КонецГода(ИсходныеДанные.ПериодДействияНачало)) = 365,30.4,30.5);"
+    )
+    .is_ok());
 }
 
 #[test]

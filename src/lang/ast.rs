@@ -122,9 +122,11 @@ pub enum Stmt {
         body: Vec<Stmt>,
         handler: Vec<Stmt>,
     },
-    /// `ВызватьИсключение [Выражение]` — without an expression re-raises the
-    /// exception currently being handled.
-    Raise(Option<Expr>),
+    /// `ВызватьИсключение [Выражение]` — without any argument re-raises the
+    /// exception currently being handled. The extended form
+    /// `ВызватьИсключение(Текст, Категория, ...)` is stored as its argument
+    /// list; the first argument is the error text.
+    Raise(Vec<Expr>),
 }
 
 /// Compilation directive of a procedure/function (`&НаКлиенте`, ...).

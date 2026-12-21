@@ -255,8 +255,8 @@ impl CallStats {
                 self.visit_expr(value);
             }
             Stmt::ExprStmt(e) => self.visit_expr(e),
-            Stmt::Raise(e) => {
-                if let Some(e) = e {
+            Stmt::Raise(args) => {
+                for e in args {
                     self.visit_expr(e);
                 }
             }
@@ -558,6 +558,7 @@ fn main() {
     let mut fail_dir: Option<PathBuf> = None;
     let mut limit: Option<usize> = None;
     let mut common_only = false;
+    let mut parse_file: Option<PathBuf> = None;
     let mut smoke: Option<usize> = None;
     let mut smoke_min_weight = 0usize;
     let mut i = 0;
@@ -577,6 +578,12 @@ fn main() {
             }
             "--common-only" => {
                 common_only = true;
+            }
+            "--parse-file" => {
+                i += 1;
+                if i < args.len() {
+                    parse_file = Some(PathBuf::from(&args[i]));
+                }
             }
             "--smoke" => {
                 if i + 1 < args.len() {
@@ -606,6 +613,30 @@ fn main() {
             }
         }
         i += 1;
+    }
+    if let Some(path) = parse_file {
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path.display(), e);
+                std::process::exit(1);
+            }
+        };
+        match parse_module(&source) {
+            Ok(ast) => {
+                println!(
+                    "parsed ok: {} functions, {} module vars, {} top-level statements",
+                    ast.functions.len(),
+                    ast.vars.len(),
+                    ast.body.len()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("parse failed: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
     let dt_path = match dt_path.or_else(|| std::env::var("REMOVE1C_DT").ok()) {
         Some(p) if !p.trim().is_empty() => p,

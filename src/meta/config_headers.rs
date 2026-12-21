@@ -743,12 +743,218 @@ pub struct RoleRightsEntry {
     pub granted_rights: Vec<RightGuid>,
 }
 
+/// One row-level restriction (RLS) expression decoded from a role rights file,
+/// attached to an object and (in the source data) to one right GUID.
+///
+/// The expression text is preserved as stored in CONFIG: it may be a plain
+/// predicate (`ГДЕ Автор = &ТекущийПользователь`) or a 1C access-restriction
+/// template script (`#Если ... #Тогда #ДляОбъекта("") ... #КонецЕсли`).
+/// Template scripts are not expanded by the parser (they reference session
+/// parameters and configuration metadata); [`rls_template_refs`] extracts the
+/// template names they call.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RoleRightsRestriction {
+    /// Object (metadata descriptor) GUID, lower-case.
+    pub object_guid: String,
+    /// Right GUID the restriction was stored on, lower-case.
+    pub right_guid: String,
+    /// Raw restriction expression text, trimmed.
+    pub expression: String,
+}
+
+/// Access-restriction template declared in a role rights file (the `top[2]`
+/// collection): `[signature, body]`, for example
+/// `"ДляОбъекта(ПолеОбъекта)"` with the template source as its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRlsTemplate {
+    /// Full signature as stored, including the parameter list.
+    pub signature: String,
+    /// Template name without the parameter list (`ДляОбъекта`).
+    pub name: String,
+    /// Parameter names from the signature (`ПолеОбъекта`).
+    pub params: Vec<String>,
+    /// Template source text (preprocessor/query script).
+    pub body: String,
+}
+
+/// Extract `#TemplateName(...)` calls from an RLS expression. Preprocessor
+/// directives without an argument list (`#Если`, `#Тогда`, `#КонецЕсли`, ...)
+/// are not template calls and are skipped. Result keeps first-seen order and
+/// is deduplicated.
+pub fn rls_template_refs(expression: &str) -> Vec<String> {
+    let chars: Vec<char> = expression.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '#' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        if i == start {
+            continue;
+        }
+        let name: String = chars[start..i].iter().collect();
+        let mut j = i;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if chars.get(j) == Some(&'(') && !out.iter().any(|existing| existing == &name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn split_template_signature(signature: &str) -> (String, Vec<String>) {
+    let trimmed = signature.trim();
+    if let Some(open) = trimmed.find('(') {
+        let name = trimmed[..open].trim().to_string();
+        let rest = trimmed[open + 1..]
+            .trim_end()
+            .trim_end_matches(')')
+            .trim();
+        let params = if rest.is_empty() {
+            Vec::new()
+        } else {
+            rest.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        };
+        (name, params)
+    } else {
+        (trimmed.to_string(), Vec::new())
+    }
+}
+
+fn parse_rls_record(record: &V8Value) -> Option<String> {
+    let list = record.as_list()?;
+    // Observed record shape: `[1, "<expression>", 0]` with an optional
+    // trailing parameter list for parameterised template calls. Take the
+    // string before any nested parameter list (or at index 1).
+    if let Some(text) = list
+        .iter()
+        .take_while(|v| !matches!(v, V8Value::List(_)))
+        .skip(1)
+        .find_map(V8Value::as_str)
+    {
+        return Some(text.to_string());
+    }
+    list.get(1).and_then(V8Value::as_str).map(str::to_string)
+}
+
+fn parse_rls_item(item: &V8Value, object_guid: &str, out: &mut Vec<RoleRightsRestriction>) {
+    let Some(list) = item.as_list() else {
+        return;
+    };
+    if list.len() < 2 {
+        return;
+    }
+    let Some(right_guid) = value_token(&list[0]) else {
+        return;
+    };
+    if !is_guid_token(right_guid) {
+        return;
+    }
+    let Some(inner) = list[1].as_list() else {
+        return;
+    };
+    // `[count, record...]`; tolerate a missing count by scanning every list.
+    let records: &[V8Value] = if inner.first().map(|v| v.as_f64().is_some()).unwrap_or(false) {
+        &inner[1..]
+    } else {
+        inner
+    };
+    let right_guid = right_guid.to_ascii_lowercase();
+    for record in records {
+        let Some(expression) = parse_rls_record(record) else {
+            continue;
+        };
+        let expression = expression.trim();
+        if expression.is_empty() {
+            continue;
+        }
+        let restriction = RoleRightsRestriction {
+            object_guid: object_guid.to_string(),
+            right_guid: right_guid.clone(),
+            expression: expression.to_string(),
+        };
+        if !out.iter().any(|existing| existing == &restriction) {
+            out.push(restriction);
+        }
+    }
+}
+
+fn parse_rls_tail(rights_block: &[V8Value], object_guid: &str, out: &mut Vec<RoleRightsRestriction>) {
+    if rights_block.is_empty() {
+        return;
+    }
+    let flag = rights_block[0].as_f64().unwrap_or(0.0) as i64;
+    // Format observed on real configurations:
+    //   flag 0: `[0, right_guid, value, ...]` (no RLS)
+    //   flag 1: `[1, right_count, right_guid, value, ..., rls_count,
+    //            [right_guid, [expr_count, [1, "expr", ...], ...]], ...]`
+    // Locate where the right pairs end and the RLS tail begins.
+    let mut tail_start = None;
+    if flag == 1 {
+        if let Some(count) = rights_block.get(1).and_then(V8Value::as_f64) {
+            if count.is_finite() && count >= 0.0 {
+                let count = count as usize;
+                if let Some(start) = 2usize.checked_add(count.saturating_mul(2)) {
+                    if start <= rights_block.len() {
+                        tail_start = Some(start);
+                    }
+                }
+            }
+        }
+    }
+    let tail_start = match tail_start {
+        Some(start) => start,
+        None => {
+            let mut j = 1usize;
+            while j + 1 < rights_block.len()
+                && value_token(&rights_block[j])
+                    .map(is_guid_token)
+                    .unwrap_or(false)
+                && rights_block[j + 1].as_f64().is_some()
+            {
+                j += 2;
+            }
+            j
+        }
+    };
+    if tail_start >= rights_block.len() {
+        return;
+    }
+    let tail = &rights_block[tail_start..];
+    // The tail begins with the RLS item count; tolerate a missing/wrong count
+    // by scanning every remaining list-shaped item that looks like an RLS
+    // item (`[guid, [records...]]`).
+    let has_count = tail.first().and_then(V8Value::as_f64).is_some();
+    let items: &[V8Value] = if has_count { &tail[1..] } else { tail };
+    for item in items {
+        parse_rls_item(item, object_guid, out);
+    }
+}
+
 /// Decoded CONFIG `<role_guid>.0` role rights file:
 /// `[version, [count, [[1, object_guid, 0, 0], [0, group_guid, 1,
-/// right_guid, value, ...]], ...], ...]`.
+/// right_guid, value, ...]], ...], [template_count, [signature, body], ...],
+/// ...]`. Each object's rights block may end with a row-level security (RLS)
+/// tail `[rls_count, [right_guid, [expr_count, [1, expression, ...], ...]],
+/// ...]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleRightsFile {
     pub entries: Vec<RoleRightsEntry>,
+    /// Row-level restriction expressions decoded from the rights blocks.
+    pub restrictions: Vec<RoleRightsRestriction>,
+    /// Access-restriction templates declared at `top[2]`.
+    pub templates: Vec<RoleRlsTemplate>,
 }
 
 impl RoleRightsFile {
@@ -769,6 +975,7 @@ impl RoleRightsFile {
             .unwrap_or(0.0)
             .max(0.0) as usize;
         let mut entries = Vec::new();
+        let mut restrictions = Vec::new();
         for item in block.iter().skip(1).take(count) {
             let Some(pair) = item.as_list() else {
                 continue;
@@ -785,9 +992,11 @@ impl RoleRightsFile {
             if !is_guid_token(obj_guid) {
                 continue;
             }
+            let object_guid = obj_guid.to_ascii_lowercase();
             let Some(rights_block) = pair[1].as_list() else {
                 continue;
             };
+            parse_rls_tail(rights_block, &object_guid, &mut restrictions);
             let mut granted: Vec<RightGuid> = Vec::new();
             let mut i = 3usize;
             while i + 1 < rights_block.len() {
@@ -809,20 +1018,79 @@ impl RoleRightsFile {
             }
             if !granted.is_empty() {
                 entries.push(RoleRightsEntry {
-                    object_guid: obj_guid.to_ascii_lowercase(),
+                    object_guid,
                     granted_rights: granted,
                 });
             }
         }
-        Self { entries }
+        let mut templates = Vec::new();
+        if let Some(template_block) = top.get(2).and_then(V8Value::as_list) {
+            let template_count = template_block
+                .first()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .max(0.0) as usize;
+            for item in template_block.iter().skip(1).take(template_count) {
+                let Some(pair) = item.as_list() else {
+                    continue;
+                };
+                if pair.len() < 2 {
+                    continue;
+                }
+                let Some(signature) = value_token(&pair[0]) else {
+                    continue;
+                };
+                let Some(body) = value_token(&pair[1]) else {
+                    continue;
+                };
+                let signature = signature.trim();
+                if signature.is_empty() {
+                    continue;
+                }
+                let (name, params) = split_template_signature(signature);
+                if name.is_empty() {
+                    continue;
+                }
+                templates.push(RoleRlsTemplate {
+                    signature: signature.to_string(),
+                    name,
+                    params,
+                    body: body.to_string(),
+                });
+            }
+        }
+        Self {
+            entries,
+            restrictions,
+            templates,
+        }
     }
 
     pub fn entries(&self) -> &[RoleRightsEntry] {
         &self.entries
     }
 
+    /// Row-level restriction expressions decoded from the file, in file order.
+    pub fn restrictions(&self) -> &[RoleRightsRestriction] {
+        &self.restrictions
+    }
+
+    /// Restrictions attached to one object GUID (case-insensitive).
+    pub fn restrictions_for_object(&self, object_guid: &str) -> Vec<&RoleRightsRestriction> {
+        let wanted = object_guid.trim().to_ascii_lowercase();
+        self.restrictions
+            .iter()
+            .filter(|r| r.object_guid == wanted)
+            .collect()
+    }
+
+    /// Access-restriction templates declared in the file.
+    pub fn templates(&self) -> &[RoleRlsTemplate] {
+        &self.templates
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.restrictions.is_empty() && self.templates.is_empty()
     }
 }
 
@@ -1271,6 +1539,128 @@ mod tests {
             r#"{{10,{{1,{{{{1,{doc_guid},0,0}},{{0,{rights_group},1,{right_read},-1}}}}}},{{0}},4294967295}}"#
         ));
         assert!(RoleRightsFile::parse(&none_granted).is_empty());
+    }
+
+    #[test]
+    fn decodes_role_rights_rls_expressions_and_templates() {
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let right_read = "20000000-0000-0000-0000-000000000001";
+        let rights_group = "30000000-0000-0000-0000-000000000001";
+        let rls_read = "1c87578f-9e09-4ec0-a991-5629c87b1588";
+        let rls_update = "287b74b8-3a66-4a76-ba27-4f1f6a93770e";
+        let rls_insert = "33200740-82b0-4de7-8556-d3fb25ca4328";
+        let param_guid = "d0634a8e-676f-4f49-9a38-7cb80cfa9fdf";
+        let subst = |text: &str| {
+            text.replace("@DOC@", doc_guid)
+                .replace("@READ@", right_read)
+                .replace("@GROUP@", rights_group)
+                .replace("@RLSREAD@", rls_read)
+                .replace("@RLSUPDATE@", rls_update)
+                .replace("@RLSINSERT@", rls_insert)
+                .replace("@PARAM@", param_guid)
+                .replace("@BAD@", "not-a-guid")
+        };
+        // Right pairs start at index 2 when the RLS flag (index 0) is 1 and
+        // index 1 carries the pair count; old grant extraction starts at
+        // index 3, so the leading group/right pair is skipped as before.
+        let value = parse(&subst(
+            r#"{10,{1,{{1,@DOC@,0,0},{1,2,@GROUP@,1,@READ@,1,3,{@RLSREAD@,{1,{1,"ГДЕ Автор = &ТекущийПользователь",0}}},{@RLSUPDATE@,{2,{1,"",0},{1,"ГДЕ ЛОЖЬ",1,{{0},{0,@PARAM@}}}}},{@RLSINSERT@,{0}}}}},{2,{"ДляОбъекта(ПолеОбъекта)","// template body"},{"ПоЗначениям","// values body"}},4294967295,1,0,4294967295}"#,
+        ));
+
+        let file = parse_role_rights(&value);
+        assert_eq!(
+            file.entries(),
+            &[RoleRightsEntry {
+                object_guid: doc_guid.into(),
+                granted_rights: vec![RightGuid::new(right_read)],
+            }]
+        );
+        assert_eq!(
+            file.restrictions(),
+            &[
+                RoleRightsRestriction {
+                    object_guid: doc_guid.into(),
+                    right_guid: rls_read.into(),
+                    expression: "ГДЕ Автор = &ТекущийПользователь".into(),
+                },
+                RoleRightsRestriction {
+                    object_guid: doc_guid.into(),
+                    right_guid: rls_update.into(),
+                    expression: "ГДЕ ЛОЖЬ".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            file.restrictions_for_object(&doc_guid.to_uppercase()).len(),
+            2
+        );
+        assert!(file
+            .restrictions_for_object("99999999-9999-9999-9999-999999999999")
+            .is_empty());
+        assert_eq!(
+            file.templates(),
+            &[
+                RoleRlsTemplate {
+                    signature: "ДляОбъекта(ПолеОбъекта)".into(),
+                    name: "ДляОбъекта".into(),
+                    params: vec!["ПолеОбъекта".into()],
+                    body: "// template body".into(),
+                },
+                RoleRlsTemplate {
+                    signature: "ПоЗначениям".into(),
+                    name: "ПоЗначениям".into(),
+                    params: Vec::new(),
+                    body: "// values body".into(),
+                },
+            ]
+        );
+
+        assert_eq!(
+            rls_template_refs(
+                "#Если &Условие #Тогда\r\n#ДляОбъекта(\"\")\r\n#ПоЗначениям(\"x\")\r\n#ОграничениеRLSЧтение()\r\n#ПоЗначениям(\"y\")\r\n#КонецЕсли"
+            ),
+            vec![
+                "ДляОбъекта".to_string(),
+                "ПоЗначениям".to_string(),
+                "ОграничениеRLSЧтение".to_string(),
+            ]
+        );
+        assert!(rls_template_refs("ГДЕ Автор = &ТекущийПользователь").is_empty());
+
+        // Malformed RLS tails are tolerated: wrong counts, non-GUID keys,
+        // non-list records and truncated expressions never panic.
+        for text in [
+            // Flag 1 with no tail at all.
+            r#"{10,{1,{{1,@DOC@,0,0},{1,1,@GROUP@,1}}}}"#.to_string(),
+            // Flag 0 with an odd trailing right GUID.
+            r#"{10,{1,{{1,@DOC@,0,0},{0,@GROUP@,1,@RLSREAD@}}}}"#.to_string(),
+            // Count larger than the block and garbage tail items.
+            r#"{10,{1,{{1,@DOC@,0,0},{1,99,@GROUP@,1,3,{@BAD@,{1,{1,"x",0}}},{@RLSREAD@,"not-a-list"},{@RLSREAD@,{1,42}}}}}}"#
+                .to_string(),
+            // Non-numeric tail count and truncated nested records.
+            r#"{10,{1,{{1,@DOC@,0,0},{1,1,@GROUP@,1,"junk",{@RLSREAD@,{1,{1,"ok",0}}}}}}}"#
+                .to_string(),
+        ] {
+            let text = subst(&text);
+            let parsed = RoleRightsFile::parse(&parse(&text));
+            assert!(
+                parsed.restrictions().iter().all(|r| r.expression == "ok"),
+                "text: {text}"
+            );
+        }
+        let malformed_templates = parse(
+            r#"{10,{1,{{1,00000000-0000-0000-0000-000000000004},{0}}},{1,{42,"body"},{"OnlyName"}}}"#,
+        );
+        assert!(RoleRightsFile::parse(&malformed_templates)
+            .templates()
+            .is_empty());
+        let wrong_shape_rls = parse(&subst(
+            r#"{10,{1,{{1,@DOC@,0,0},{1,1,@GROUP@,1,2,{@RLSREAD@,{1,{1,"x",0}}},{@RLSUPDATE@,{1,{"no-first-number","y"}}}}}},{0}}"#,
+        ));
+        let wrong = RoleRightsFile::parse(&wrong_shape_rls);
+        assert_eq!(wrong.restrictions().len(), 2);
+        assert_eq!(wrong.restrictions()[0].expression, "x");
+        assert_eq!(wrong.restrictions()[1].expression, "y");
     }
 
     #[test]
