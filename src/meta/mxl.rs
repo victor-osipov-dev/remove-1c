@@ -5,18 +5,25 @@
 //! text used by other 1C metadata. The root value is a flat structure:
 //!
 //! * document settings (version, locale, page size, ...);
-//! * a flat stream of *row records*: four integers
-//!   `(row coordinate, first column, cell count, flags)`, then the cell of the
-//!   first column and `count - 1` `(column index, cell)` pairs;
+//! * a flat stream of *row records*: three integers `(row, flags, count)`
+//!   followed by `count` `(column, cell)` pairs (empty rows have `count = 0`
+//!   and no pairs);
 //! * a list of named areas `{count, name, spec, name, spec, ...}`, where the
 //!   spec references a row range (and optionally a column range);
-//! * trailing settings (column widths, formats, ...).
+//! * immediately before the area list three range lists; the first one is the
+//!   list of merged cells `{count, {col1, row1, col2, row2, flags}, ...}`
+//!   (the other two encode row/column groups and are kept opaque);
+//! * trailing tables: a bitmask-encoded cell format table (format index `f`
+//!   in a cell refers to record `f - 1`; index `0` is the default format),
+//!   the font table, number-format patterns, a colour palette and the
+//!   default page/border settings.
 //!
 //! A cell is a list `{type, format_index, value, ...}`. Types observed in real
 //! configurations (UATPro 2.2):
 //!
 //! * `0` — empty cell (`{0, format}`);
 //! * `2` — literal number or boolean (`{"N", 12}`, `{"B", 0}`);
+//! * `4` / `28` — field / data-path cell;
 //! * `8` — plain single-language string;
 //! * `16` — localized string(s) `{1, n, {"ru", "..."}, ...}` (the common form
 //!   used by printed forms, including `[Параметр]` placeholders);
@@ -25,9 +32,34 @@
 //! * `48` / `56` — active field / lookup cell with a localized title;
 //! * `64` — picture.
 //!
-//! The decoder is intentionally tolerant: unknown cell types and area shapes
-//! are skipped rather than causing panics, while non-MOXCEL or malformed
-//! payloads return a readable error.
+//! Format records are a bitmask followed by one integer per set bit (in
+//! ascending bit order). Observed fields (real УАТ 2.2.31.1 data):
+//!
+//! * bit 0 — font index in the font table;
+//! * bits 1..4 — left/top/right/bottom border (0 = none, >0 = line thickness);
+//! * bit 5 — border colour index in the palette;
+//! * bit 6 — row height in 0.1 mm;
+//! * bit 7 — column width in 0.1 mm;
+//! * bit 8 — horizontal alignment (`0` left, `2` centre, `4` right, `5`
+//!   justify, `6` auto);
+//! * bit 9 — vertical alignment (`0` top, `8` centre, `24` bottom);
+//! * bit 10 — text colour index in the palette;
+//! * bit 11 — background colour index in the palette;
+//! * bit 23 — number-format pattern index;
+//! * remaining bits (12..43) are preserved raw; their semantics are not
+//!   fully proven and are not rendered.
+//!
+//! Palette entries are `{3, kind, [args]}`: `kind = 0` is an RGB/COLORREF
+//! colour (`R = v & 0xFF, G = (v >> 8) & 0xFF, B = (v >> 16) & 0xFF`),
+//! `kind = 2` is a 1C palette index, `kind = 3` is a theme/system colour
+//! (optionally with a style GUID). Only explicit RGB colours are resolved to
+//! CSS; palette/theme colours stay unresolvable (`Option`) rather than being
+//! guessed.
+//!
+//! The decoder is intentionally tolerant: unknown cell types, unknown format
+//! bits and malformed trailing tables are skipped rather than causing panics,
+//! while non-MOXCEL or malformed payloads return a readable error. All
+//! decoded tables and counts are bounded.
 
 use crate::meta::loader::{parse_v8_json, V8Value};
 use crate::report::{escape_html, ReportTable};
@@ -36,11 +68,43 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Parameter values for template rendering (name -> presentation string).
 pub type MxlParams = BTreeMap<String, String>;
 
+/// Maximum number of format records accepted from a template.
+const MAX_FORMATS: usize = 100_000;
+/// Maximum number of fonts accepted from a template.
+const MAX_FONTS: usize = 10_000;
+/// Maximum number of palette entries accepted from a template.
+const MAX_COLORS: usize = 10_000;
+/// Maximum number of number-format patterns accepted from a template.
+const MAX_PATTERNS: usize = 10_000;
+/// Maximum number of cells accepted from a template.
+const MAX_CELLS: usize = 2_000_000;
+/// Maximum number of rendered columns in an HTML table.
+const MAX_HTML_COLS: usize = 2_000;
+/// Maximum number of rendered cells in an HTML table.
+const MAX_HTML_CELLS: usize = 2_000_000;
+
 /// A decoded spreadsheet template.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MxlTemplate {
     pub areas: Vec<MxlArea>,
     pub rows: Vec<MxlRow>,
+    /// Cell format table; a cell format index `f >= 1` refers to
+    /// `formats[f - 1]`. Index `0` means the default format.
+    pub formats: Vec<MxlFormat>,
+    /// Font table referenced by format bit 0.
+    pub fonts: Vec<MxlFont>,
+    /// Colour palette referenced by format bits 5 (border), 10 (text) and
+    /// 11 (background).
+    pub colors: Vec<MxlColor>,
+    /// Number-format patterns (bit 23 indexes this table). Kept as readable
+    /// descriptors, not converted back to 1C format strings.
+    pub number_formats: Vec<String>,
+    /// Merged cell ranges (from the merge list before the named areas).
+    pub merges: Vec<MergedRange>,
+    /// Column widths in 0.1 mm recovered from cell formats (mode per column).
+    pub column_widths: BTreeMap<usize, i64>,
+    /// Row heights in 0.1 mm recovered from cell formats (mode per row).
+    pub row_heights: BTreeMap<usize, i64>,
 }
 
 /// A named area (область макета): an inclusive range of rows and/or columns.
@@ -85,7 +149,7 @@ pub struct MxlCell {
     /// Presentation text; parameter placeholders stay as `[ИмяПараметра]`.
     pub text: String,
     pub kind: MxlCellKind,
-    /// Format record index referenced by the cell.
+    /// Format record index referenced by the cell (`0` = default).
     pub format: usize,
     /// Parameter name for `Parameter` cells (type 24/20), if any.
     pub parameter: Option<String>,
@@ -120,6 +184,291 @@ impl MxlCell {
     }
 }
 
+/// One decoded font record: `{7, 0, 575, size*10, 0, 0, 0, weight,
+/// italic, underline, strikeout, 0..., name, 1, 100}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MxlFont {
+    pub name: String,
+    /// Font size in tenths of a point (e.g. `90` = 9 pt).
+    pub size_tenths: i64,
+    /// Font weight (400 normal, 700 bold).
+    pub weight: i64,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+}
+
+impl MxlFont {
+    /// Font size in points.
+    pub fn size_pt(&self) -> f64 {
+        self.size_tenths as f64 / 10.0
+    }
+
+    pub fn bold(&self) -> bool {
+        self.weight >= 600
+    }
+}
+
+/// One entry of the template colour palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MxlColor {
+    /// Explicit colour (byte order decoded from 1C's COLORREF-like integer).
+    Rgb(u8, u8, u8),
+    /// Fixed 1C palette index (not resolved to RGB here).
+    Palette(i64),
+    /// Theme/system colour code with optional style GUID.
+    Theme(i64, Option<String>),
+    /// Unrecognised palette entry shape (kept raw).
+    Unknown(Vec<i64>),
+}
+
+impl MxlColor {
+    /// Explicit RGB value, if the entry is a concrete colour.
+    pub fn rgb(&self) -> Option<[u8; 3]> {
+        match self {
+            MxlColor::Rgb(r, g, b) => Some([*r, *g, *b]),
+            _ => None,
+        }
+    }
+
+    /// CSS colour string for concrete RGB colours.
+    pub fn css(&self) -> Option<String> {
+        self.rgb().map(|[r, g, b]| format!("#{:02x}{:02x}{:02x}", r, g, b))
+    }
+}
+
+/// Horizontal alignment decoded from format bit 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MxlHAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl MxlHAlign {
+    pub fn from_raw(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Left),
+            2 => Some(Self::Center),
+            4 => Some(Self::Right),
+            5 => Some(Self::Justify),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "justify",
+        }
+    }
+}
+
+/// Vertical alignment decoded from format bit 9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MxlVAlign {
+    Top,
+    Center,
+    Bottom,
+}
+
+impl MxlVAlign {
+    pub fn from_raw(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Top),
+            8 => Some(Self::Center),
+            24 => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Center => "middle",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+/// One decoded format record (bitmask properties).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MxlFormat {
+    pub mask: u64,
+    /// All present `(bit, value)` pairs in ascending bit order.
+    pub values: Vec<(u8, i64)>,
+    /// Bit 0: font index.
+    pub font: Option<usize>,
+    /// Bits 1..4: border thickness/style per side.
+    pub border_left: Option<i64>,
+    pub border_top: Option<i64>,
+    pub border_right: Option<i64>,
+    pub border_bottom: Option<i64>,
+    /// Bit 5: border colour palette index.
+    pub border_color: Option<usize>,
+    /// Bit 6: row height in 0.1 mm.
+    pub row_height: Option<i64>,
+    /// Bit 7: column width in 0.1 mm.
+    pub column_width: Option<i64>,
+    /// Bit 8: horizontal alignment (raw enum value).
+    pub horizontal: Option<i64>,
+    /// Bit 9: vertical alignment (raw enum value).
+    pub vertical: Option<i64>,
+    /// Bit 10: text colour palette index.
+    pub text_color: Option<usize>,
+    /// Bit 11: background colour palette index.
+    pub background: Option<usize>,
+    /// Bit 23: number-format pattern index.
+    pub number_format: Option<usize>,
+}
+
+impl MxlFormat {
+    /// Raw value of an arbitrary format bit.
+    pub fn raw(&self, bit: u8) -> Option<i64> {
+        self.values
+            .iter()
+            .find(|(b, _)| *b == bit)
+            .map(|(_, v)| *v)
+    }
+}
+
+/// A merged cell range (inclusive coordinates, 0-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergedRange {
+    pub col_start: usize,
+    pub row_start: usize,
+    pub col_end: usize,
+    pub row_end: usize,
+    /// Raw merge flags from the template (`0`, `1`, `2` observed).
+    pub flags: i64,
+}
+
+impl MergedRange {
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        row >= self.row_start
+            && row <= self.row_end
+            && col >= self.col_start
+            && col <= self.col_end
+    }
+
+    pub fn row_span(&self) -> usize {
+        self.row_end.saturating_sub(self.row_start) + 1
+    }
+
+    pub fn col_span(&self) -> usize {
+        self.col_end.saturating_sub(self.col_start) + 1
+    }
+}
+
+/// Resolved style of a cell (font/colours/borders/alignment).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MxlCellStyle {
+    pub font_index: Option<usize>,
+    pub font_name: Option<String>,
+    /// Font size in tenths of a point.
+    pub font_size_tenths: i64,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    pub text_color: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
+    pub border_left: bool,
+    pub border_top: bool,
+    pub border_right: bool,
+    pub border_bottom: bool,
+    pub border_color: Option<[u8; 3]>,
+    pub horizontal: Option<MxlHAlign>,
+    pub vertical: Option<MxlVAlign>,
+    pub number_format: Option<usize>,
+    pub row_height: Option<i64>,
+    pub column_width: Option<i64>,
+}
+
+impl MxlCellStyle {
+    /// Inline CSS for this style (empty string if nothing is resolved).
+    pub fn css(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(name) = self.font_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            parts.push(format!("font-family:{}", css_font_family(name)));
+        }
+        if self.font_size_tenths > 0 {
+            parts.push(format!("font-size:{}pt", fmt_mm(self.font_size_tenths)));
+        }
+        if self.bold {
+            parts.push("font-weight:700".to_string());
+        }
+        if self.italic {
+            parts.push("font-style:italic".to_string());
+        }
+        if self.underline || self.strikeout {
+            let mut deco: Vec<&str> = Vec::new();
+            if self.underline {
+                deco.push("underline");
+            }
+            if self.strikeout {
+                deco.push("line-through");
+            }
+            parts.push(format!("text-decoration:{}", deco.join(" ")));
+        }
+        if let Some([r, g, b]) = self.text_color {
+            parts.push(format!("color:#{:02x}{:02x}{:02x}", r, g, b));
+        }
+        if let Some([r, g, b]) = self.background {
+            parts.push(format!("background-color:#{:02x}{:02x}{:02x}", r, g, b));
+        }
+        if let Some(h) = self.horizontal {
+            parts.push(format!("text-align:{}", h.css()));
+        }
+        if let Some(v) = self.vertical {
+            parts.push(format!("vertical-align:{}", v.css()));
+        }
+        let [br, bg, bb] = self.border_color.unwrap_or([0, 0, 0]);
+        let border_css = format!("1px solid #{:02x}{:02x}{:02x}", br, bg, bb);
+        if self.border_left {
+            parts.push(format!("border-left:{}", border_css));
+        }
+        if self.border_top {
+            parts.push(format!("border-top:{}", border_css));
+        }
+        if self.border_right {
+            parts.push(format!("border-right:{}", border_css));
+        }
+        if self.border_bottom {
+            parts.push(format!("border-bottom:{}", border_css));
+        }
+        parts.join(";")
+    }
+}
+
+fn css_font_family(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| !matches!(c, ';' | ':' | '{' | '}' | '<' | '>' | '"' | '\'' | '\\'))
+        .collect();
+    let clean = clean.trim();
+    if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+        format!("'{}', sans-serif", clean)
+    } else {
+        "sans-serif".to_string()
+    }
+}
+
+/// Formats a decimal value with up to two fractional digits (no trailing 0s).
+fn fmt_mm(value_tenths: i64) -> String {
+    let v = value_tenths as f64 / 10.0;
+    let s = format!("{:.2}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Parses a decoded `CONFIG` template resource (`MOXCEL...BOM...V8 text`).
 pub fn parse_mxl(bytes: &[u8]) -> Result<MxlTemplate, String> {
     if !bytes.starts_with(b"MOXCEL") {
@@ -150,35 +499,65 @@ pub fn parse_mxl_value(value: &V8Value) -> Result<MxlTemplate, String> {
     let mut template = MxlTemplate::default();
     if let Some((start, end)) = detect_row_stream(root) {
         let mut pos = start;
-        while pos < end {
+        let mut total_cells = 0usize;
+        while pos < end && pos + 3 <= root.len() {
             let coord = int_of(&root[pos]).unwrap_or(0).max(0) as usize;
             let count = int_of(&root[pos + 2]).unwrap_or(0).max(0) as usize;
-            let rec_len = 2 * count + 3;
-            let mut cells = Vec::with_capacity(count);
-            if let Some(cell) = parse_cell(0, &root[pos + 4]) {
-                cells.push(cell);
+            let Some(rec_len) = count.checked_mul(2).and_then(|n| n.checked_add(3)) else {
+                break;
+            };
+            let Some(rec_end) = pos.checked_add(rec_len) else {
+                break;
+            };
+            if rec_end > end || total_cells.saturating_add(count) > MAX_CELLS {
+                break;
             }
-            let mut p = pos + 5;
-            let mut col_hint = 1usize;
-            while p + 1 < pos + rec_len && p + 1 < root.len() {
-                let col = int_of(&root[p])
+            let mut cells = Vec::with_capacity(count.min(4096));
+            for k in 0..count {
+                let col = int_of(&root[pos + 3 + 2 * k])
                     .filter(|c| *c >= 0)
                     .map(|c| c as usize)
-                    .unwrap_or(col_hint);
-                col_hint = col.saturating_add(1);
-                if let Some(cell) = parse_cell(col, &root[p + 1]) {
+                    .unwrap_or(0);
+                if let Some(cell) = parse_cell(col, &root[pos + 4 + 2 * k]) {
                     cells.push(cell);
                 }
-                p += 2;
             }
+            total_cells += count;
             cells.sort_by_key(|c| c.col);
-            template.rows.push(MxlRow { index: coord, cells });
-            pos += rec_len;
+            template.rows.push(MxlRow {
+                index: coord,
+                cells,
+            });
+            pos = rec_end;
         }
         template.rows.sort_by_key(|r| r.index);
     }
     template.areas = parse_areas(root);
+    template.merges = parse_merges(root);
+    parse_settings(root, &mut template);
+    let (cols, heights) = collect_dimensions(&template.rows, &template.formats);
+    template.column_widths = cols;
+    template.row_heights = heights;
     Ok(template)
+}
+
+/// Returns true when `list` has the `{count, name, spec, ...}` shape of the
+/// named-area metadata list.
+fn is_area_list(list: &[V8Value]) -> bool {
+    let Some(count) = list.first().and_then(int_of) else {
+        return false;
+    };
+    if count < 1 || list.len() != (1 + 2 * count as usize) {
+        return false;
+    }
+    for i in 0..count as usize {
+        if !matches!(list.get(1 + 2 * i), Some(V8Value::Str(_)))
+            || !matches!(list.get(2 + 2 * i), Some(V8Value::List(_)))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Extracts named areas from the root lists `{count, name, spec, ...}`.
@@ -188,37 +567,432 @@ fn parse_areas(root: &[V8Value]) -> Vec<MxlArea> {
         let Some(list) = item.as_list() else {
             continue;
         };
-        let Some(count) = list.first().and_then(int_of) else {
-            continue;
-        };
-        if count < 1 || list.len() != (1 + 2 * count as usize) {
+        if !is_area_list(list) {
             continue;
         }
-        let mut valid = true;
-        for i in 0..count as usize {
-            if !matches!(list.get(1 + 2 * i), Some(V8Value::Str(_)))
-                || !matches!(list.get(2 + 2 * i), Some(V8Value::List(_)))
-            {
-                valid = false;
-                break;
-            }
-        }
-        if !valid {
-            continue;
-        }
-        for i in 0..count as usize {
+        let count = int_of(&list[0]).unwrap_or(0).max(0) as usize;
+        for i in 0..count {
             let name = list[1 + 2 * i].as_str().unwrap_or("").trim().to_string();
             if name.is_empty() {
                 continue;
             }
             if let Some(area) = parse_area_spec(&name, &list[2 + 2 * i]) {
-                if !areas.iter().any(|a: &MxlArea| a.name.to_lowercase() == area.name.to_lowercase()) {
+                if !areas
+                    .iter()
+                    .any(|a: &MxlArea| a.name.to_lowercase() == area.name.to_lowercase())
+                {
                     areas.push(area);
                 }
             }
         }
     }
     areas
+}
+
+/// Decodes palette colour entries (`{3, kind, [args]}`) from the trailing
+/// settings and returns the palette plus the next unread index.
+fn parse_colors(root: &[V8Value], start: usize) -> Option<(Vec<MxlColor>, usize)> {
+    let count = int_of(root.get(start)?)?;
+    if count < 0 || count as usize > MAX_COLORS {
+        return None;
+    }
+    let count = count as usize;
+    let end = start.checked_add(1)?.checked_add(count)?;
+    if end > root.len() {
+        return None;
+    }
+    let mut colors = Vec::with_capacity(count);
+    for item in &root[start + 1..end] {
+        let list = item.as_list();
+        let parsed = list.and_then(|l| {
+            let kind = int_of(l.first()?)?;
+            let sub = int_of(l.get(1)?)?;
+            let args: Vec<i64> = l
+                .get(2)
+                .and_then(|v| v.as_list())
+                .map(|a| {
+                    a.iter()
+                        .map(|v| int_of(v).unwrap_or(0))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if kind != 3 {
+                return Some(MxlColor::Unknown(args));
+            }
+            match sub {
+                0 => {
+                    let v = *args.first()? as i64;
+                    let u = (v as u64) & 0xFFFF_FFFF;
+                    if u <= 0x00FF_FFFF {
+                        Some(MxlColor::Rgb(
+                            (u & 0xFF) as u8,
+                            ((u >> 8) & 0xFF) as u8,
+                            ((u >> 16) & 0xFF) as u8,
+                        ))
+                    } else {
+                        Some(MxlColor::Unknown(args))
+                    }
+                }
+                2 => Some(MxlColor::Palette(*args.first()?)),
+                3 => {
+                    let code = *args.first()?;
+                    let guid = l
+                        .get(2)
+                        .and_then(|v| v.as_list())
+                        .and_then(|a| a.get(1))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    Some(MxlColor::Theme(code, guid))
+                }
+                _ => Some(MxlColor::Unknown(args)),
+            }
+        });
+        colors.push(parsed.unwrap_or(MxlColor::Unknown(Vec::new())));
+    }
+    Some((colors, end))
+}
+
+/// Finds and decodes the trailing format table, fonts, number-format patterns
+/// and colour palette. Malformed/truncated tails are skipped safely.
+fn parse_settings(root: &[V8Value], template: &mut MxlTemplate) {
+    let mut table: Option<usize> = None;
+    if root.len() >= 6 {
+        for k in 0..root.len().saturating_sub(5) {
+            if int_of(&root[k]) != Some(1)
+                || int_of(&root[k + 1]) != Some(0)
+                || int_of(&root[k + 2]) != Some(1)
+            {
+                continue;
+            }
+            let Some(n_raw) = int_of(&root[k + 3]) else {
+                continue;
+            };
+            if n_raw < 0 || n_raw as usize > MAX_FORMATS {
+                continue;
+            }
+            let n = n_raw as usize;
+            let Some(rec_start) = k.checked_add(4) else {
+                continue;
+            };
+            let Some(rec_end) = rec_start.checked_add(n) else {
+                continue;
+            };
+            if rec_end >= root.len() {
+                continue;
+            }
+            let mut records_ok = true;
+            for item in &root[rec_start..rec_end] {
+                let Some(list) = item.as_list() else {
+                    records_ok = false;
+                    break;
+                };
+                if list.is_empty() || list.len() > 66 {
+                    records_ok = false;
+                    break;
+                }
+                let Some(mask) = mask_of(&list[0]) else {
+                    records_ok = false;
+                    break;
+                };
+                if mask.count_ones() as usize != list.len() - 1 {
+                    records_ok = false;
+                    break;
+                }
+                if list.iter().skip(1).any(|v| int_of(v).is_none() && num_of(v).is_none()) {
+                    records_ok = false;
+                    break;
+                }
+            }
+            if !records_ok {
+                continue;
+            }
+            let Some(font_count) = int_of(&root[rec_end]) else {
+                continue;
+            };
+            if font_count < 0 || font_count as usize > MAX_FONTS {
+                continue;
+            }
+            let f = font_count as usize;
+            let Some(font_end) = rec_end.checked_add(1).and_then(|x| x.checked_add(f)) else {
+                continue;
+            };
+            if font_end > root.len() {
+                continue;
+            }
+            if f > 0 {
+                let fonts_ok = root[rec_end + 1..font_end].iter().all(|v| {
+                    v.as_list()
+                        .map(|l| l.first().and_then(int_of) == Some(7))
+                        .unwrap_or(false)
+                });
+                if !fonts_ok {
+                    continue;
+                }
+            }
+            table = Some(k);
+            break;
+        }
+    }
+    let Some(k) = table else {
+        return;
+    };
+    let n = int_of(&root[k + 3]).unwrap_or(0).max(0) as usize;
+    let rec_start = k + 4;
+    let rec_end = rec_start + n;
+    let font_count = int_of(&root[rec_end]).unwrap_or(0).max(0) as usize;
+    let font_start = rec_end + 1;
+    let font_end = font_start + font_count;
+
+    let mut formats = Vec::with_capacity(n);
+    for item in &root[rec_start..rec_end] {
+        let Some(list) = item.as_list() else {
+            break;
+        };
+        let Some(mask) = mask_of(&list[0]) else {
+            break;
+        };
+        let mut values: Vec<(u8, i64)> = Vec::new();
+        let mut bit = 0u8;
+        for value in list.iter().skip(1) {
+            while bit < 64 && (mask & (1u64 << bit)) == 0 {
+                bit += 1;
+            }
+            if bit >= 64 {
+                break;
+            }
+            let v = int_of(value)
+                .or_else(|| num_of(value).map(|f| f as i64))
+                .unwrap_or(0);
+            values.push((bit, v));
+            bit += 1;
+        }
+        let get = |b: u8| -> Option<i64> {
+            values.iter().find(|(x, _)| *x == b).map(|(_, v)| *v)
+        };
+        let index = |b: u8| -> Option<usize> { get(b).filter(|v| *v >= 0).map(|v| v as usize) };
+        formats.push(MxlFormat {
+            mask,
+            font: index(0),
+            border_left: get(1),
+            border_top: get(2),
+            border_right: get(3),
+            border_bottom: get(4),
+            border_color: index(5),
+            row_height: get(6),
+            column_width: get(7),
+            horizontal: get(8),
+            vertical: get(9),
+            text_color: index(10),
+            background: index(11),
+            number_format: index(23),
+            values,
+        });
+    }
+
+    let mut fonts = Vec::with_capacity(font_count);
+    for item in &root[font_start..font_end] {
+        let Some(l) = item.as_list() else {
+            continue;
+        };
+        let size_tenths = int_of(l.get(3).unwrap_or(&V8Value::Num(0.0))).unwrap_or(0);
+        let weight = int_of(l.get(7).unwrap_or(&V8Value::Num(400.0))).unwrap_or(400);
+        let italic = int_of(l.get(8).unwrap_or(&V8Value::Num(0.0))).unwrap_or(0) != 0;
+        let underline = int_of(l.get(9).unwrap_or(&V8Value::Num(0.0))).unwrap_or(0) != 0;
+        let strikeout = int_of(l.get(10).unwrap_or(&V8Value::Num(0.0))).unwrap_or(0) != 0;
+        let name = l
+            .iter()
+            .skip(4)
+            .find_map(|v| match v {
+                V8Value::Str(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        fonts.push(MxlFont {
+            name,
+            size_tenths,
+            weight,
+            italic,
+            underline,
+            strikeout,
+        });
+    }
+
+    let mut colors = Vec::new();
+    let mut number_formats = Vec::new();
+    let pos = font_end;
+    // Trailing layout after fonts: A, pattern_count + patterns,
+    // style_guid_count + guids, palette_count + colours.
+    if let Some(a) = root.get(pos) {
+        if int_of(a).is_some() {
+            if let Some(patterns_count) = root.get(pos + 1).and_then(int_of) {
+                if (0..=MAX_PATTERNS as i64).contains(&patterns_count) {
+                    let patterns_count = patterns_count as usize;
+                    let patterns_start = pos + 2;
+                    let Some(patterns_end) = patterns_start.checked_add(patterns_count) else {
+                        return;
+                    };
+                    if patterns_end < root.len() {
+                        for item in &root[patterns_start..patterns_end] {
+                            number_formats.push(pattern_desc(item));
+                        }
+                        if let Some(guid_count) = root.get(patterns_end).and_then(int_of) {
+                            if (0..=MAX_COLORS as i64).contains(&guid_count) {
+                                let post_guids = patterns_end + 1 + guid_count as usize;
+                                if let Some((palette, _)) = parse_colors(root, post_guids) {
+                                    colors = palette;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    template.formats = formats;
+    template.fonts = fonts;
+    template.colors = colors;
+    template.number_formats = number_formats;
+}
+
+/// Readable descriptor for a `["Pattern", [...]]` number-format entry.
+fn pattern_desc(value: &V8Value) -> String {
+    let Some(list) = value.as_list() else {
+        return scalar_text(value);
+    };
+    let inner = list
+        .iter()
+        .find_map(|v| v.as_list())
+        .or_else(|| if list.len() == 2 { list.get(1).and_then(|v| v.as_list()) } else { None });
+    let Some(parts) = inner else {
+        return scalar_text(value);
+    };
+    let tokens: Vec<String> = parts
+        .iter()
+        .map(|v| match v {
+            V8Value::Str(s) | V8Value::Atom(s) => s.clone(),
+            other => scalar_text(other),
+        })
+        .collect();
+    tokens.join(":")
+}
+
+/// Parses the merged-cell range list located three entries before the named
+/// area list. Each range is `{col1, row1, col2, row2, flags}`.
+fn parse_merges(root: &[V8Value]) -> Vec<MergedRange> {
+    let Some(area_i) = root.iter().position(|v| {
+        v.as_list()
+            .map(|l| is_area_list(l))
+            .unwrap_or(false)
+    }) else {
+        return Vec::new();
+    };
+    let mut candidate_indices: Vec<usize> = Vec::new();
+    if let Some(i) = area_i.checked_sub(3) {
+        candidate_indices.push(i);
+    }
+    for back in 1..=5usize {
+        if let Some(i) = area_i.checked_sub(back) {
+            if !candidate_indices.contains(&i) {
+                candidate_indices.push(i);
+            }
+        }
+    }
+    for i in candidate_indices {
+        let Some(list) = root.get(i).and_then(|v| v.as_list()) else {
+            continue;
+        };
+        let Some(n_raw) = list.first().and_then(int_of) else {
+            continue;
+        };
+        if n_raw < 0 || n_raw as usize > MAX_CELLS {
+            continue;
+        }
+        let n = n_raw as usize;
+        if list.len() != n + 1 {
+            continue;
+        }
+        let mut merges = Vec::new();
+        let mut ok = true;
+        for item in &list[1..] {
+            let Some(entry) = item.as_list() else {
+                ok = false;
+                break;
+            };
+            if entry.len() != 5 {
+                ok = false;
+                break;
+            }
+            let vals: Option<Vec<i64>> = entry.iter().map(int_of).collect();
+            let Some(vals) = vals else {
+                ok = false;
+                break;
+            };
+            let (c1, r1, c2, r2) = (vals[0], vals[1], vals[2], vals[3]);
+            if c1 < 0 || r1 < 0 || c2 < 0 || r2 < 0 {
+                ok = false;
+                break;
+            }
+            let (c1, c2) = (c1 as usize, c2 as usize);
+            let (r1, r2) = (r1 as usize, r2 as usize);
+            merges.push(MergedRange {
+                col_start: c1.min(c2),
+                row_start: r1.min(r2),
+                col_end: c1.max(c2),
+                row_end: r1.max(r2),
+                flags: vals[4],
+            });
+        }
+        if ok && (n == 0 || !merges.is_empty()) {
+            return merges;
+        }
+    }
+    Vec::new()
+}
+
+/// Computes per-column widths and per-row heights (0.1 mm) as the most
+/// frequent bit 7 / bit 6 value among the cells of that column/row.
+fn collect_dimensions(
+    rows: &[MxlRow],
+    formats: &[MxlFormat],
+) -> (BTreeMap<usize, i64>, BTreeMap<usize, i64>) {
+    let mut col_counts: BTreeMap<usize, BTreeMap<i64, usize>> = BTreeMap::new();
+    let mut row_counts: BTreeMap<usize, BTreeMap<i64, usize>> = BTreeMap::new();
+    for row in rows {
+        for cell in &row.cells {
+            if cell.format == 0 {
+                continue;
+            }
+            let Some(fmt) = formats.get(cell.format - 1) else {
+                continue;
+            };
+            if let Some(w) = fmt.column_width.filter(|v| *v > 0) {
+                *col_counts
+                    .entry(cell.col)
+                    .or_default()
+                    .entry(w)
+                    .or_insert(0) += 1;
+            }
+            if let Some(h) = fmt.row_height.filter(|v| *v > 0) {
+                *row_counts
+                    .entry(row.index)
+                    .or_default()
+                    .entry(h)
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    let finish = |counts: BTreeMap<usize, BTreeMap<i64, usize>>| -> BTreeMap<usize, i64> {
+        counts
+            .into_iter()
+            .filter_map(|(k, c)| {
+                c.into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|(v, _)| (k, v))
+            })
+            .collect()
+    };
+    (finish(col_counts), finish(row_counts))
 }
 
 /// Decodes one area specification. Real specs have the shape
@@ -267,13 +1041,21 @@ fn parse_area_spec(name: &str, spec: &V8Value) -> Option<MxlArea> {
     })
 }
 
+/// Explicit inclusive column range of a named area, if it has one.
+fn area_col_bounds(area: &MxlArea) -> Option<(usize, usize)> {
+    match (area.col_start, area.col_end) {
+        (Some(lo), Some(hi)) => Some((lo, hi)),
+        _ => None,
+    }
+}
+
 /// Finds the longest valid flat row-record stream in the root list.
 fn detect_row_stream(root: &[V8Value]) -> Option<(usize, usize)> {
-    if root.len() < 5 {
+    if root.len() < 4 {
         return None;
     }
     let mut best: Option<(usize, usize, usize)> = None;
-    for candidate in 0..root.len().saturating_sub(4) {
+    for candidate in 0..root.len().saturating_sub(3) {
         let Some(coord) = int_of(&root[candidate]) else {
             continue;
         };
@@ -283,30 +1065,41 @@ fn detect_row_stream(root: &[V8Value]) -> Option<(usize, usize)> {
         let mut rows = 0usize;
         let mut previous = -1i64;
         let mut pos = candidate;
-        while pos + 4 <= root.len() {
+        while pos + 3 <= root.len() {
             let Some(row_coord) = int_of(&root[pos]) else { break };
-            let Some(_first_col) = int_of(&root[pos + 1]) else { break };
+            let Some(_flags) = int_of(&root[pos + 1]) else { break };
             let Some(cell_count) = int_of(&root[pos + 2]) else { break };
-            let Some(_flags) = int_of(&root[pos + 3]) else { break };
-            if row_coord <= previous || cell_count < 1 || cell_count > 1_000_000 {
+            if row_coord <= previous || cell_count < 0 || cell_count > 1_000_000 {
                 break;
             }
-            let rec_len = 2 * cell_count as usize + 3;
+            let Some(rec_len) = (cell_count as usize)
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(3))
+            else {
+                break;
+            };
             let Some(end) = pos.checked_add(rec_len) else { break };
-            if end > root.len() || !matches!(root[pos + 4], V8Value::List(_)) {
+            if end > root.len() {
                 break;
             }
+            let count = cell_count as usize;
             let mut valid = true;
-            for offset in 1..(rec_len - 4) {
-                let expects_index = offset % 2 == 1;
-                let is_list = matches!(root[pos + 4 + offset], V8Value::List(_));
-                if expects_index == is_list {
+            if count > 0 {
+                if !matches!(root[pos + 4], V8Value::List(_)) {
                     valid = false;
-                    break;
                 }
-                if expects_index && int_of(&root[pos + 4 + offset]).is_none() {
+                for k in 1..count {
+                    let col_idx = pos + 3 + 2 * k;
+                    let cell_idx = pos + 4 + 2 * k;
+                    if int_of(&root[col_idx]).is_none()
+                        || !matches!(root[cell_idx], V8Value::List(_))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if int_of(&root[pos + 3]).is_none() {
                     valid = false;
-                    break;
                 }
             }
             if !valid {
@@ -317,9 +1110,6 @@ fn detect_row_stream(root: &[V8Value]) -> Option<(usize, usize)> {
             pos = end;
         }
         if rows >= 1 && best.map(|(_, _, r)| rows > r).unwrap_or(true) {
-            // Prefer a multi-row stream (the real data region) over an
-            // accidental single record in the document settings; a single
-            // valid row is still accepted for one-row templates.
             if rows >= 2 || best.is_none() {
                 best = Some((candidate, pos, rows));
             }
@@ -373,6 +1163,14 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
             cell.kind = if text.is_empty() { MxlCellKind::Empty } else { kind };
             cell.text = text;
         }
+        4 => {
+            cell.kind = MxlCellKind::Picture;
+            cell.text = list
+                .get(2)
+                .map(scalar_text)
+                .filter(|t| !t.trim_start().starts_with('#'))
+                .unwrap_or_default();
+        }
         8 => {
             cell.kind = MxlCellKind::Text;
             cell.text = list.get(2).map(scalar_text).unwrap_or_default();
@@ -412,6 +1210,12 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
             if !param.trim().is_empty() {
                 cell.parameter = Some(param.trim().to_string());
             }
+        }
+        28 => {
+            cell.kind = MxlCellKind::Field;
+            let title = list.get(3).map(scalar_text).unwrap_or_default();
+            let note = list.get(4).map(localized_text).unwrap_or_default();
+            cell.text = if note.trim().is_empty() { title } else { note };
         }
         48 | 56 => {
             cell.kind = MxlCellKind::Field;
@@ -522,6 +1326,18 @@ fn num_of(value: &V8Value) -> Option<f64> {
     }
 }
 
+/// Converts a non-negative numeric value into a 64-bit mask.
+fn mask_of(value: &V8Value) -> Option<u64> {
+    match value {
+        V8Value::Num(n) if n.is_finite() && *n >= 0.0 && *n <= 9_007_199_254_740_991.0 => {
+            Some(*n as u64)
+        }
+        V8Value::Atom(a) => a.trim().parse::<u64>().ok(),
+        V8Value::Str(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
 /// Whether `candidate` looks like a 1C template parameter name (ignoring
 /// numeric-looking bracket expressions such as `A[1]` or array indexes).
 pub fn is_parameter_name(candidate: &str) -> bool {
@@ -626,6 +1442,55 @@ impl MxlTemplate {
         self.rows.iter().map(|r| r.index).max().unwrap_or(0)
     }
 
+    /// Decoded format record for a cell (`None` for default format 0 or an
+    /// out-of-range index).
+    pub fn cell_format(&self, cell: &MxlCell) -> Option<&MxlFormat> {
+        if cell.format == 0 {
+            return None;
+        }
+        self.formats.get(cell.format - 1)
+    }
+
+    /// Resolved style of a cell (font, colours, borders, alignment).
+    pub fn cell_style(&self, cell: &MxlCell) -> Option<MxlCellStyle> {
+        let fmt = self.cell_format(cell)?;
+        let font = fmt.font.and_then(|i| self.fonts.get(i));
+        let color_at = |idx: Option<usize>| -> Option<[u8; 3]> {
+            idx.and_then(|i| self.colors.get(i)).and_then(|c| c.rgb())
+        };
+        Some(MxlCellStyle {
+            font_index: fmt.font,
+            font_name: font.map(|f| f.name.clone()),
+            font_size_tenths: font.map(|f| f.size_tenths).unwrap_or(0),
+            bold: font.map(|f| f.bold()).unwrap_or(false),
+            italic: font.map(|f| f.italic).unwrap_or(false),
+            underline: font.map(|f| f.underline).unwrap_or(false),
+            strikeout: font.map(|f| f.strikeout).unwrap_or(false),
+            text_color: color_at(fmt.text_color),
+            background: color_at(fmt.background),
+            border_left: fmt.border_left.map(|v| v != 0).unwrap_or(false),
+            border_top: fmt.border_top.map(|v| v != 0).unwrap_or(false),
+            border_right: fmt.border_right.map(|v| v != 0).unwrap_or(false),
+            border_bottom: fmt.border_bottom.map(|v| v != 0).unwrap_or(false),
+            border_color: color_at(fmt.border_color),
+            horizontal: fmt.horizontal.and_then(MxlHAlign::from_raw),
+            vertical: fmt.vertical.and_then(MxlVAlign::from_raw),
+            number_format: fmt.number_format,
+            row_height: fmt.row_height,
+            column_width: fmt.column_width,
+        })
+    }
+
+    /// Merged cell ranges decoded from the template.
+    pub fn merged_ranges(&self) -> &[MergedRange] {
+        &self.merges
+    }
+
+    /// Merge range covering `(row, col)`, if any.
+    pub fn merge_at(&self, row: usize, col: usize) -> Option<&MergedRange> {
+        self.merges.iter().find(|m| m.contains(row, col))
+    }
+
     /// Parameter names referenced in the whole template (or one named area).
     pub fn parameters(&self, area: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -667,6 +1532,7 @@ impl MxlTemplate {
         area: Option<&MxlArea>,
         params: &MxlParams,
     ) -> Vec<Vec<String>> {
+        let col_bounds = area.and_then(area_col_bounds);
         // Render every cell first, then collect the columns that actually
         // contain something (plus an explicit area column range when present).
         let rendered: Vec<BTreeMap<usize, String>> = rows
@@ -675,6 +1541,11 @@ impl MxlTemplate {
                 row.cells
                     .iter()
                     .filter_map(|cell| {
+                        if let Some((lo, hi)) = col_bounds {
+                            if cell.col < lo || cell.col > hi {
+                                return None;
+                            }
+                        }
                         let text = cell.render(params);
                         if text.is_empty() {
                             None
@@ -737,20 +1608,211 @@ impl MxlTemplate {
         grid_to_text(&self.render_all(params))
     }
 
-    /// Renders a named area as a standalone HTML document.
+    /// Renders a named area as a standalone HTML document, including merged
+    /// cells (`rowspan`/`colspan`), fonts (bold/italic/underline/size/family),
+    /// alignment, explicit RGB colours, borders and column widths/row heights.
     pub fn render_html(
         &self,
         area: &str,
         params: &MxlParams,
         title: &str,
     ) -> Result<String, String> {
-        let grid = self.render_rows(area, params)?;
-        Ok(grid_to_html(&grid, title))
+        self.render_area_html(area, params, title)
     }
 
     /// Renders the whole template as a standalone HTML document.
     pub fn render_all_html(&self, params: &MxlParams, title: &str) -> String {
-        grid_to_html(&self.render_all(params), title)
+        self.render_area_html("", params, title)
+            .unwrap_or_else(|_| grid_to_html(&self.render_all(params), title))
+    }
+
+    /// HTML renderer shared by `render_html` and `render_all_html`.
+    fn render_area_html(
+        &self,
+        area: &str,
+        params: &MxlParams,
+        title: &str,
+    ) -> Result<String, String> {
+        let rows = self.rows_in_area(area)?;
+        let a = if area.trim().is_empty() { None } else { self.area(area) };
+        let col_bounds = a.and_then(area_col_bounds);
+        let row_coords: Vec<usize> = rows.iter().map(|r| r.index).collect();
+        let mut col_set: BTreeSet<usize> = BTreeSet::new();
+        for row in &rows {
+            for cell in &row.cells {
+                if let Some((lo, hi)) = col_bounds {
+                    if cell.col < lo || cell.col > hi {
+                        continue;
+                    }
+                }
+                if cell.col <= 100_000 {
+                    col_set.insert(cell.col);
+                }
+            }
+        }
+        if let Some(a) = a {
+            if let (Some(lo), Some(hi)) = (a.col_start, a.col_end) {
+                let lo = lo.min(10_000);
+                let hi = hi.min(lo.saturating_add(MAX_HTML_COLS));
+                for col in lo..=hi {
+                    col_set.insert(col);
+                }
+            }
+        }
+        for m in &self.merges {
+            if let Some((lo, hi)) = col_bounds {
+                if m.col_start < lo || m.col_start > hi {
+                    continue;
+                }
+            }
+            if row_coords.iter().any(|r| *r >= m.row_start && *r <= m.row_end) {
+                let lo = m.col_start.min(100_000);
+                let hi = m.col_end.min(lo.saturating_add(MAX_HTML_COLS));
+                for col in lo..=hi {
+                    if let Some((blo, bhi)) = col_bounds {
+                        if col < blo || col > bhi {
+                            continue;
+                        }
+                    }
+                    col_set.insert(col);
+                }
+            }
+        }
+        if col_set.len() > MAX_HTML_COLS {
+            return Err(format!(
+                "область макета {} слишком широкая ({} колонок)",
+                area,
+                col_set.len()
+            ));
+        }
+        let cols: Vec<usize> = col_set.into_iter().collect();
+        if rows.len().saturating_mul(cols.len()) > MAX_HTML_CELLS {
+            return Err(format!(
+                "область макета {} слишком большая ({} строк x {} колонок)",
+                area,
+                rows.len(),
+                cols.len()
+            ));
+        }
+        let row_pos: BTreeMap<usize, usize> = row_coords
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (*r, i))
+            .collect();
+        let col_pos: BTreeMap<usize, usize> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (*c, i))
+            .collect();
+
+        let mut merges_at: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+        let mut covered: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for m in &self.merges {
+            if let Some((lo, hi)) = col_bounds {
+                if m.col_start < lo || m.col_start > hi {
+                    continue;
+                }
+            }
+            let (Some(&ri), Some(&ci)) = (row_pos.get(&m.row_start), col_pos.get(&m.col_start))
+            else {
+                continue;
+            };
+            if covered.contains(&(ri, ci)) {
+                continue;
+            }
+            let r_end = row_coords.partition_point(|x| *x <= m.row_end);
+            let c_end = cols.partition_point(|x| *x <= m.col_end);
+            let rspan = r_end.saturating_sub(ri).max(1).min(rows.len() - ri);
+            let cspan = c_end.saturating_sub(ci).max(1).min(cols.len() - ci);
+            if rspan == 1 && cspan == 1 {
+                continue;
+            }
+            let mut conflict = false;
+            'check: for dr in 0..rspan {
+                for dc in 0..cspan {
+                    let pos = (ri + dr, ci + dc);
+                    if covered.contains(&pos) || merges_at.contains_key(&pos) {
+                        conflict = true;
+                        break 'check;
+                    }
+                }
+            }
+            if conflict {
+                continue;
+            }
+            for dr in 0..rspan {
+                for dc in 0..cspan {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    covered.insert((ri + dr, ci + dc));
+                }
+            }
+            merges_at.insert((ri, ci), (rspan, cspan));
+        }
+
+        let mut out = String::new();
+        out.push_str("<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n<meta charset=\"utf-8\">\n");
+        out.push_str(&format!("<title>{}</title>\n", escape_html(title)));
+        out.push_str(
+            "<style>table{border-collapse:collapse;table-layout:auto}td{padding:2px 4px;vertical-align:top;white-space:pre-wrap}body{font-family:Arial,sans-serif}</style>\n",
+        );
+        out.push_str("</head>\n<body>\n");
+        if !title.is_empty() {
+            out.push_str(&format!("<h1>{}</h1>\n", escape_html(title)));
+        }
+        out.push_str("<table>\n");
+        if !self.column_widths.is_empty() && !cols.is_empty() {
+            out.push_str("<colgroup>");
+            for c in &cols {
+                if let Some(w) = self.column_widths.get(c) {
+                    out.push_str(&format!("<col style=\"width:{}mm\">", fmt_mm(*w)));
+                } else {
+                    out.push_str("<col>");
+                }
+            }
+            out.push_str("</colgroup>\n");
+        }
+        for (ri, row) in rows.iter().enumerate() {
+            out.push_str("<tr");
+            if let Some(h) = self.row_heights.get(&row.index) {
+                out.push_str(&format!(" style=\"height:{}mm\"", fmt_mm(*h)));
+            }
+            out.push('>');
+            for (ci, col) in cols.iter().enumerate() {
+                if covered.contains(&(ri, ci)) {
+                    continue;
+                }
+                let cell = row.cells.iter().find(|c| {
+                    c.col == *col
+                        && col_bounds
+                            .map(|(lo, hi)| c.col >= lo && c.col <= hi)
+                            .unwrap_or(true)
+                });
+                let text = cell.map(|c| c.render(params)).unwrap_or_default();
+                let css = cell
+                    .and_then(|c| self.cell_style(c))
+                    .map(|s| s.css())
+                    .unwrap_or_default();
+                let (rs, cs) = merges_at.get(&(ri, ci)).copied().unwrap_or((1, 1));
+                out.push_str("<td");
+                if cs > 1 {
+                    out.push_str(&format!(" colspan=\"{}\"", cs));
+                }
+                if rs > 1 {
+                    out.push_str(&format!(" rowspan=\"{}\"", rs));
+                }
+                if !css.is_empty() {
+                    out.push_str(&format!(" style=\"{}\"", escape_html(&css)));
+                }
+                out.push('>');
+                out.push_str(&escape_html(&text));
+                out.push_str("</td>");
+            }
+            out.push_str("</tr>\n");
+        }
+        out.push_str("</table>\n</body>\n</html>\n");
+        Ok(out)
     }
 
     /// Converts a named area into a [`ReportTable`] (no synthetic header row;
@@ -816,6 +1878,7 @@ fn grid_to_text(grid: &[Vec<String>]) -> String {
     out
 }
 
+/// Plain grid-to-HTML fallback (no styles or merges).
 fn grid_to_html(grid: &[Vec<String>], title: &str) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n<meta charset=\"utf-8\">\n");
@@ -972,4 +2035,231 @@ mod tests {
         assert_eq!(single.rows.len(), 1);
         assert_eq!(single.rows[0].cells[0].text, "Одна строка");
     }
+
+    /// Synthetic template with fonts, palette, formats, a merge, widths and
+    /// heights. Layout mirrors the real tail:
+    /// rows, `[merges],[0],[0]`, areas, "", patterns, border/color settings,
+    /// `1,0,1,<formats>`, `<fonts>`, `0,<patterns>,0,<colors>`, tail.
+    fn styled_text() -> String {
+        // Format 1 (mask 4095 = bits 0..11):
+        // font 0, 4 borders, border color 2, height 54, width 72,
+        // horizontal 2 (centre), vertical 8 (centre), text color 0 (theme),
+        // background 3 (red).
+        // Format 2 (mask 1 = bit 0): font 1.
+        let rows = concat!(
+            "0,0,2,0,\r\n",
+            "{16,1,{1,1,{\"ru\",\"Заголовок\"}},0},1,\r\n",
+            "{0,1},\r\n",
+            "1,0,1,0,\r\n",
+            "{8,2,\"Текст\"},\r\n",
+        );
+        let pre_areas = concat!(
+            "{1,{0,0,1,0,0}},\r\n",
+            "{0},\r\n",
+            "{0},\r\n",
+            "{1,\"Шапка\",{1,{1,-1,0,-1,0,00000000-0000-0000-0000-000000000000},0}},\r\n",
+        );
+        let formats = concat!(
+            "1,0,1,2,\r\n",
+            "{4095,0,1,1,1,1,2,54,72,2,8,0,3},\r\n",
+            "{1,1},\r\n",
+        );
+        let fonts = concat!(
+            "2,\r\n",
+            "{7,0,575,100,0,0,0,700,0,0,0,0,0,0,0,0,\"Arial\",1,100},\r\n",
+            "{7,0,575,90,0,0,0,400,1,1,0,0,0,0,0,0,\"Times New Roman\",1,100},\r\n",
+        );
+        let tail = concat!(
+            "0,0,0,4,\r\n",
+            "{3,3,{-1}},{3,3,{-3}},{3,0,{65280}},{3,0,{255}},\r\n",
+            "0,0,0,\"\",0,\r\n",
+            "{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0},\r\n",
+            "{0},0,0,0,1,0,0\r\n",
+        );
+        format!("{{{}{}{}{}{}}}", rows, pre_areas, formats, fonts, tail)
+    }
+
+    #[test]
+    fn parses_formats_fonts_colors_merges_and_dimensions() {
+        let tpl = parse_mxl_text(&styled_text()).expect("parse styled");
+        assert_eq!(tpl.rows.len(), 2);
+        assert_eq!(tpl.rows[0].cells.len(), 2);
+        // First cell column comes from the pair, not hard-coded 0.
+        assert_eq!(tpl.rows[0].cells[0].col, 0);
+        assert_eq!(tpl.rows[0].cells[1].col, 1);
+        assert_eq!(tpl.rows[1].cells[0].col, 0);
+
+        // Formats.
+        assert_eq!(tpl.formats.len(), 2);
+        let f1 = &tpl.formats[0];
+        assert_eq!(f1.mask, 4095);
+        assert_eq!(f1.font, Some(0));
+        assert_eq!((f1.border_left, f1.border_top, f1.border_right, f1.border_bottom), (Some(1), Some(1), Some(1), Some(1)));
+        assert_eq!(f1.border_color, Some(2));
+        assert_eq!(f1.row_height, Some(54));
+        assert_eq!(f1.column_width, Some(72));
+        assert_eq!(f1.horizontal, Some(2));
+        assert_eq!(f1.vertical, Some(8));
+        assert_eq!(f1.text_color, Some(0));
+        assert_eq!(f1.background, Some(3));
+        assert_eq!(f1.raw(23), None);
+
+        // Fonts.
+        assert_eq!(tpl.fonts.len(), 2);
+        assert_eq!(tpl.fonts[0].name, "Arial");
+        assert_eq!(tpl.fonts[0].size_pt(), 10.0);
+        assert!(tpl.fonts[0].bold());
+        assert!(!tpl.fonts[0].italic);
+        assert_eq!(tpl.fonts[1].name, "Times New Roman");
+        assert!(!tpl.fonts[1].bold());
+        assert!(tpl.fonts[1].italic);
+        assert!(tpl.fonts[1].underline);
+
+        // Palette: index 0/1 are theme colours, 2 is green, 3 is red.
+        assert_eq!(tpl.colors.len(), 4);
+        assert_eq!(tpl.colors[2].rgb(), Some([0, 255, 0]));
+        assert_eq!(tpl.colors[3].rgb(), Some([255, 0, 0]));
+        assert_eq!(tpl.colors[3].css().as_deref(), Some("#ff0000"));
+        assert!(tpl.colors[0].rgb().is_none());
+
+        // Merged range and dimensions.
+        assert_eq!(tpl.merged_ranges().len(), 1);
+        let m = tpl.merged_ranges()[0];
+        assert_eq!((m.col_start, m.row_start, m.col_end, m.row_end), (0, 0, 1, 0));
+        assert!(tpl.merge_at(0, 1).is_some());
+        assert!(tpl.merge_at(1, 0).is_none());
+        assert_eq!(tpl.column_widths.get(&0), Some(&72));
+        assert_eq!(tpl.row_heights.get(&0), Some(&54));
+
+        // Resolved cell style.
+        let style = tpl.cell_style(&tpl.rows[0].cells[0]).expect("style");
+        assert_eq!(style.font_name.as_deref(), Some("Arial"));
+        assert!(style.bold);
+        assert_eq!(style.text_color, None); // theme colour stays unresolved
+        assert_eq!(style.background, Some([255, 0, 0]));
+        assert_eq!(style.border_color, Some([0, 255, 0]));
+        assert_eq!(style.horizontal, Some(MxlHAlign::Center));
+        assert_eq!(style.vertical, Some(MxlVAlign::Center));
+        let css = style.css();
+        assert!(css.contains("font-family:'Arial', sans-serif"));
+        assert!(css.contains("font-size:10pt"));
+        assert!(css.contains("font-weight:700"));
+        assert!(css.contains("background-color:#ff0000"));
+        assert!(css.contains("text-align:center"));
+        assert!(css.contains("border-left:1px solid #00ff00"));
+
+        let second = tpl.cell_style(&tpl.rows[1].cells[0]).expect("style 2");
+        let css2 = second.css();
+        assert!(css2.contains("font-style:italic"));
+        assert!(css2.contains("text-decoration:underline"));
+        assert!(!css2.contains("font-weight:700"));
+    }
+
+    #[test]
+    fn html_renders_merges_styles_and_dimensions() {
+        let tpl = parse_mxl_text(&styled_text()).expect("parse styled");
+        let mut params = MxlParams::new();
+        params.insert("X".into(), "Y".into());
+        let html = tpl.render_html("Шапка", &params, "Печать").unwrap();
+        assert!(html.contains("<title>Печать</title>"));
+        assert!(html.contains("colspan=\"2\""));
+        assert!(html.contains("background-color:#ff0000"));
+        assert!(html.contains("font-weight:700"));
+        assert!(html.contains("text-align:center"));
+        assert!(html.contains("width:7.2mm"));
+        assert!(html.contains("height:5.4mm"));
+        // Merged cell text appears once; the covered cell is not emitted.
+        assert_eq!(html.matches("Заголовок").count(), 1);
+
+        // Whole-template render works too.
+        let all = tpl.render_all_html(&params, "Всё");
+        assert!(all.contains("Текст"));
+        assert!(all.contains("font-style:italic"));
+    }
+
+    #[test]
+    fn first_cell_column_is_not_forced_to_zero() {
+        let text = concat!(
+            "{0,0,2,3,\r\n",
+            "{8,1,\"A\"},5,\r\n",
+            "{8,1,\"B\"}}\r\n",
+        );
+        let tpl = parse_mxl_text(text).expect("parse");
+        assert_eq!(tpl.rows.len(), 1);
+        assert_eq!(tpl.rows[0].cells.iter().map(|c| c.col).collect::<Vec<_>>(), vec![3, 5]);
+        // render_text compacts empty columns (existing behaviour).
+        let rendered = tpl.render_text("", &MxlParams::new()).unwrap();
+        assert_eq!(rendered, "A\tB");
+    }
+
+    #[test]
+    fn empty_rows_inside_stream_are_preserved() {
+        // Row 0 has one cell, row 1 is empty (count 0), row 2 has a cell.
+        let text = concat!(
+            "{0,0,1,0,\r\n{8,1,\"Верх\"},\r\n",
+            "1,0,0,\r\n",
+            "2,0,1,0,\r\n{8,1,\"Низ\"}}\r\n",
+        );
+        let tpl = parse_mxl_text(text).expect("parse");
+        assert_eq!(tpl.rows.len(), 3);
+        assert_eq!(tpl.rows[1].index, 1);
+        assert!(tpl.rows[1].cells.is_empty());
+        let rendered = tpl.render_text("", &MxlParams::new()).unwrap();
+        assert_eq!(rendered, "Верх\r\n\r\nНиз");
+    }
+
+    #[test]
+    fn malformed_or_truncated_format_tables_do_not_panic() {
+        // Format count promises more records than exist.
+        let truncated = concat!(
+            "{0,0,1,0,\r\n{8,1,\"Текст\"},\r\n",
+            "{0},\r\n",
+            "1,0,1,5,\r\n{1,0}}\r\n"
+        );
+        let tpl = parse_mxl_text(truncated).expect("tolerant parse");
+        assert_eq!(tpl.rows.len(), 1);
+        assert!(tpl.formats.is_empty());
+        assert!(tpl.merged_ranges().is_empty());
+
+        // Garbage palette entries and a malformed font record.
+        let garbage = concat!(
+            "{0,0,1,0,\r\n{8,1,\"Текст\"},\r\n",
+            "{0},\r\n",
+            "1,0,1,1,\r\n{1,0},\r\n",
+            "1,\r\n{7},\r\n",
+            "0,1,\r\n{\"bad\"},0,2,\r\n{3,0,{\"x\"}},{3,7,{1}}}\r\n"
+        );
+        let tpl = parse_mxl_text(garbage).expect("tolerant parse");
+        assert_eq!(tpl.rows.len(), 1);
+        assert_eq!(tpl.formats.len(), 1);
+        assert_eq!(tpl.fonts.len(), 1);
+        assert_eq!(tpl.number_formats, vec!["bad".to_string()]);
+        assert_eq!(tpl.colors.len(), 2);
+        assert!(tpl.colors.iter().any(|c| c.rgb().is_none()));
+        // HTML render must not panic either.
+        let html = tpl.render_html("", &MxlParams::new(), "x").unwrap();
+        assert!(html.contains("Текст"));
+    }
+
+    #[test]
+    fn column_area_limits_cells_and_html() {
+        let text = concat!(
+            "{0,0,3,0,\r\n",
+            "{8,1,\"A\"},1,\r\n",
+            "{8,1,\"B\"},2,\r\n",
+            "{8,1,\"C\"},\r\n",
+            "{0},{0},{0},\r\n",
+            "{2,\"Колонка1\",{1,{1,1,-1,1,-1,00000000-0000-0000-0000-000000000000},0},",
+            "\"Колонка2\",{1,{1,2,-1,2,-1,00000000-0000-0000-0000-000000000000},0}}}\r\n",
+        );
+        let tpl = parse_mxl_text(text).expect("parse");
+        assert_eq!(tpl.area_names(), vec!["Колонка1", "Колонка2"]);
+        assert_eq!(tpl.render_text("Колонка1", &MxlParams::new()).unwrap(), "B");
+        assert_eq!(tpl.render_text("Колонка2", &MxlParams::new()).unwrap(), "C");
+        let html = tpl.render_html("Колонка1", &MxlParams::new(), "").unwrap();
+        assert!(html.contains(">B</td>"));
+        assert!(!html.contains(">A</td>"));
+        assert!(!html.contains(">C</td>"));
+    }
+
 }

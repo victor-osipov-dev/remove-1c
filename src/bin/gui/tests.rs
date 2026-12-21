@@ -5198,3 +5198,336 @@ fn ctrl_p_opens_print_preview_for_list_and_item() {
     assert!(!table.rows.is_empty());
     report_ui::close();
 }
+
+fn app_with_layout_list(
+    object: &str,
+    form_title: &str,
+    columns: &[(&str, &str)],
+) -> App {
+    use remove_1c::meta::form_layout::{
+        FormLayout, FormLayoutAttribute, FormLayoutElement, FormLayoutElementKind as K,
+    };
+    use remove_1c::meta::{FormKind as MetaFormKind, FormMeta};
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::new();
+    app.session.seed_gui_demo();
+    let el = |tag: i64,
+              name: &str,
+              parent: Option<usize>,
+              kind: K,
+              title: Option<&str>,
+              path: Option<&str>| FormLayoutElement {
+        tag,
+        name: name.into(),
+        parent,
+        kind,
+        title: title.map(str::to_string),
+        data_path: path.map(str::to_string),
+        ..Default::default()
+    };
+    let mut elements = vec![el(
+        55,
+        "Список",
+        None,
+        K::Table,
+        None,
+        Some("Список"),
+    )];
+    for (key, title) in columns {
+        elements.push(el(
+            37,
+            key,
+            Some(0),
+            K::Field,
+            Some(title),
+            Some(&format!("Список.{}", key)),
+        ));
+    }
+    let layout = FormLayout {
+        title: Some(form_title.into()),
+        attributes: vec![FormLayoutAttribute {
+            id: 1,
+            name: "Список".into(),
+            title: None,
+            ty_hint: Some("DynamicList".into()),
+            main: true,
+            columns: Vec::new(),
+        }],
+        elements,
+        ..Default::default()
+    };
+    let meta = FormMeta {
+        name: "ФормаСписка".into(),
+        kind: MetaFormKind::List,
+        module: String::new(),
+        layout: Some(layout),
+    };
+    if let Some(obj) = app
+        .session
+        .db
+        .config
+        .objects
+        .iter_mut()
+        .find(|o| o.name == object)
+    {
+        obj.forms.retain(|f| f.kind != MetaFormKind::List);
+        obj.forms.push(meta);
+    }
+    let (ok, detail) = app
+        .session
+        .apply_op("enterprise.openSection", "", object);
+    assert!(ok, "openSection {} failed: {}", object, detail);
+    app.doc_sel = 0;
+    app.cat_sel = 0;
+    app
+}
+
+#[test]
+fn layout_doc_list_draws_columns_sorts_on_header_click_and_exports_them() {
+    report_ui::close();
+    let mut app = app_with_layout_list(
+        "Заказы",
+        "Реестр заказов",
+        &[("Номер", "Номер заказа"), ("Дата", "Дата заказа"), ("Проведен", "Проведён")],
+    );
+    let model = app.session.list.as_ref().unwrap().model.clone();
+    assert_eq!(model.title, "Реестр заказов");
+    assert_eq!(
+        list_columns(&model),
+        vec!["Номер заказа", "Дата заказа", "Проведён"]
+    );
+    let specs = list_column_specs(&model);
+    assert_eq!(
+        specs.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),
+        vec!["Номер", "Дата", "Проведен"]
+    );
+    let widths = list_column_widths(&specs, 800.0 - 16.0);
+    let date_header_x = widths[0] + widths[1] / 2.0;
+    let pos = egui::pos2(date_header_x, 82.0 + 14.0);
+    let ctx = egui::Context::default();
+    // First click: ascending by Дата (13:19 before 13:28).
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_doc_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                Some(pos),
+                true,
+                false,
+                1.0,
+            );
+        },
+    );
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Дата"),
+        Some(true)
+    );
+    let asc = app.session.list.as_ref().unwrap().filtered_rows();
+    assert_eq!(asc, vec![0, 1]);
+
+    // Second click: descending.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_doc_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                Some(pos),
+                true,
+                false,
+                2.0,
+            );
+        },
+    );
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Дата"),
+        Some(false)
+    );
+    let desc = app.session.list.as_ref().unwrap().filtered_rows();
+    assert_eq!(desc, vec![1, 0]);
+    assert_ne!(asc, desc);
+
+    // Third click: unsorted.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_doc_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                Some(pos),
+                true,
+                false,
+                3.0,
+            );
+        },
+    );
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Дата"),
+        None
+    );
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filtered_rows(),
+        vec![0, 1]
+    );
+
+    // Preview / CSV / HTML use layout columns and layout titles.
+    let (title, table) = app.current_report_table().expect("doc list report");
+    assert_eq!(table.columns, vec!["Номер заказа", "Дата заказа", "Проведён"]);
+    assert_eq!(table.row_count(), 2);
+    assert!(table.rows.iter().any(|r| r[0] == "00000001" && r[2] == "Да"));
+    let dir = std::env::temp_dir().join(format!(
+        "remove1c-layout-list-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    report_ui::open_with_dir(title.clone(), table.clone(), dir.clone());
+    let csv_path = report_ui::save_current_csv().expect("csv");
+    let csv = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv.starts_with("\u{feff}Номер заказа,Дата заказа,Проведён\r\n"));
+    let html_path = report_ui::save_current_html().expect("html");
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("<th>Номер заказа</th>"));
+    assert!(html.contains("<th>Дата заказа</th>"));
+    assert!(html.contains("<th>Проведён</th>"));
+    report_ui::close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn layout_catalog_list_sorts_by_layout_column_and_exports_it() {
+    let mut app = app_with_layout_list(
+        "Номенклатура",
+        "Список товаров",
+        &[("Наименование", "Товар"), ("Код", "Артикул")],
+    );
+    let model = app.session.list.as_ref().unwrap().model.clone();
+    assert_eq!(list_columns(&model), vec!["Товар", "Артикул"]);
+    let specs = list_column_specs(&model);
+    let widths = list_column_widths(&specs, 800.0 - 16.0);
+    let code_header_x = widths[0] + widths[1] / 2.0;
+    let pos = egui::pos2(code_header_x, 82.0 + 14.0);
+    let ctx = egui::Context::default();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_catalog_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                Some(pos),
+                true,
+                false,
+                1.0,
+            );
+        },
+    );
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Код"),
+        Some(true)
+    );
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filtered_rows(),
+        vec![0, 1]
+    );
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_catalog_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                Some(pos),
+                true,
+                false,
+                2.0,
+            );
+        },
+    );
+    assert_eq!(
+        app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .sort_direction("Код"),
+        Some(false)
+    );
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filtered_rows(),
+        vec![1, 0]
+    );
+    let (_, table) = app.current_report_table().expect("catalog report");
+    assert_eq!(table.columns, vec!["Товар", "Артикул"]);
+    assert!(table
+        .rows
+        .iter()
+        .any(|r| r[0].contains("Демо-товар") && r[1] == "000000001"));
+}

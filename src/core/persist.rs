@@ -16,7 +16,8 @@ use crate::meta::loader::{
     ParamPayload, PhysicalMapping, SchemaField, SchemaTable, TabularSectionMapping,
 };
 use crate::meta::{
-    Attribute, AttributeRole, Configuration, MetadataObject, ObjectKind, TypeDef,
+    Attribute, AttributeRole, Configuration, MetadataObject, ObjectKind, ObjectTableMapping,
+    TypeDef,
 };
 use crate::storage::cd1::{FieldSpec, FieldType};
 use crate::storage::{
@@ -59,6 +60,22 @@ fn expect_text(v: &Cd1Value, what: &str) -> Result<String, DbError> {
             "{}: expected text, got {:?}",
             what, other
         ))),
+    }
+}
+
+/// Text value for codes/document numbers: real 1CD infobases sometimes store
+/// `_NUMBER`/`_CODE` in a numeric physical column (e.g. `Number(2.0)`), so
+/// numbers are formatted like 1C does when the DBSCHEMA type is numeric.
+fn expect_text_or_number(v: &Cd1Value, what: &str) -> Result<String, DbError> {
+    match v {
+        Cd1Value::Number(n) => {
+            if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e15 {
+                Ok(format!("{}", *n as i64))
+            } else {
+                Ok(format!("{}", n))
+            }
+        }
+        other => expect_text(other, what),
     }
 }
 
@@ -186,6 +203,55 @@ fn sort_lines(mut lines: Vec<(i64, TabularRow)>) -> Vec<TabularRow> {
     lines.into_iter().map(|(_, row)| row).collect()
 }
 
+/// Derives `Configuration.object_tables` for a `1Cv8.1CD` source from CONFIG
+/// GUID descriptors, PARAMS `.si`/`DBNames` mappings and `DBSCHEMA`, using the
+/// same algorithm as the `.dt` loader so 1C-name queries work on 1CD bases.
+fn derive_cd1_object_tables(
+    file: &Cd1File,
+    config: &Configuration,
+    schema: &DbSchema,
+) -> Vec<ObjectTableMapping> {
+    let params = load_params(file).unwrap_or_default();
+    let mut name_mappings: Vec<MetaObjectMapping> = Vec::new();
+    for param in &params {
+        if !param.filename.to_ascii_lowercase().ends_with(".si") {
+            continue;
+        }
+        if let ParamPayload::V8(value) = &param.payload {
+            name_mappings.extend(parse_name_mapping(&param.filename, value));
+        }
+    }
+    let db_names = params
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case("DBNames"))
+        .and_then(|p| match &p.payload {
+            ParamPayload::V8(value) => parse_db_names(value).ok(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let config_guids = load_config_object_guids(file).unwrap_or_default();
+    crate::core::dt_load::derive_object_table_mappings(
+        config,
+        schema,
+        &name_mappings,
+        &db_names,
+        &config_guids,
+    )
+}
+
+/// Fills `config.object_tables` for a 1CD configuration when still empty.
+fn fill_cd1_object_tables(file: &Cd1File, config: &mut Configuration) {
+    if !config.object_tables.is_empty() {
+        return;
+    }
+    if let Ok(text) = load_dbschema(file) {
+        if let Ok(schema) = parse_db_schema(&text) {
+            let tables = derive_cd1_object_tables(file, config, &schema);
+            config.object_tables = tables;
+        }
+    }
+}
+
 fn load_with_mapping(
     file: &Cd1File,
     config: &Configuration,
@@ -207,7 +273,7 @@ fn load_with_mapping(
                 &read_field(file, table, row, &cat.id_column)?,
                 &cat.id_column,
             )?;
-            let code = expect_text(
+            let code = expect_text_or_number(
                 &read_field(file, table, row, &cat.code_column)?,
                 &cat.code_column,
             )?;
@@ -261,7 +327,7 @@ fn load_with_mapping(
                 &read_field(file, table, row, &doc_map.id_column)?,
                 &doc_map.id_column,
             )?;
-            let number = expect_text(
+            let number = expect_text_or_number(
                 &read_field(file, table, row, &doc_map.number_column)?,
                 &doc_map.number_column,
             )?;
@@ -299,7 +365,7 @@ fn load_with_mapping(
                 attrs,
                 tabular: BTreeMap::new(),
             };
-            db.save_document(&doc_map.object_name, doc)?;
+            db.push_loaded_document(&doc_map.object_name, doc)?;
             ref_by_id.insert(id.clone(), Ref::new(&doc_map.object_name, &number));
             ids.insert(id, number);
         }
@@ -380,6 +446,10 @@ fn load_with_mapping(
     // typed raw store, exactly like the `.dt` loader does for dump rows.
     if let Ok(text) = load_dbschema(file) {
         if let Ok(schema) = parse_db_schema(&text) {
+            if db.config.object_tables.is_empty() {
+                let tables = derive_cd1_object_tables(file, &db.config, &schema);
+                db.config.object_tables = tables;
+            }
             db.set_raw_tables(super::raw_store::raw_tables_from_cd1(file, &schema));
         }
     }
@@ -396,7 +466,8 @@ pub fn load_demo(file: &Cd1File, config: &Configuration) -> Result<Db, DbError> 
 
 /// Load the real configuration and its data from `file`.
 pub fn load_from_cd1(file: &Cd1File) -> Result<(Configuration, Db), DbError> {
-    let config = load_configuration(file).map_err(DbError::Storage)?;
+    let mut config = load_configuration(file).map_err(DbError::Storage)?;
+    fill_cd1_object_tables(file, &mut config);
     let mapping = derive_physical_mapping(file, &config).map_err(DbError::Storage)?;
     let db = load_with_mapping(file, &config, &mapping)?;
     Ok((config, db))
@@ -556,7 +627,7 @@ fn build_ref_ids(
                 &read_field(file, table, &row, &cat.id_column)?,
                 &cat.id_column,
             )?;
-            let code = expect_text(
+            let code = expect_text_or_number(
                 &read_field(file, table, &row, &cat.code_column)?,
                 &cat.code_column,
             )?;
@@ -572,7 +643,7 @@ fn build_ref_ids(
                 &read_field(file, table, &row, &doc.id_column)?,
                 &doc.id_column,
             )?;
-            let number = expect_text(
+            let number = expect_text_or_number(
                 &read_field(file, table, &row, &doc.number_column)?,
                 &doc.number_column,
             )?;
@@ -599,7 +670,7 @@ fn save_catalog(
         if row.is_empty() {
             continue;
         }
-        let code = expect_text(
+        let code = expect_text_or_number(
             &read_field(file, table, row, &map.code_column)?,
             &map.code_column,
         )?;
@@ -4531,5 +4602,25 @@ mod tests {
         let store = raw_tables_from_cd1(&file, &raw_cd1_schema());
         assert!(store.is_empty());
         assert_eq!(store.total_rows(), 0);
+    }
+
+    #[test]
+    fn expect_text_formats_numeric_codes_and_numbers() {
+        // Some real 1CD infobases store document numbers / codes in numeric
+        // physical columns (`_NUMBER` decoded as Number(2.0)).
+        assert!(expect_text(&Cd1Value::Number(2.0), "_NUMBER").is_err());
+        assert_eq!(
+            expect_text_or_number(&Cd1Value::Number(2.0), "_NUMBER").unwrap(),
+            "2"
+        );
+        assert_eq!(
+            expect_text_or_number(&Cd1Value::Number(12.5), "_NUMBER").unwrap(),
+            "12.5"
+        );
+        assert_eq!(
+            expect_text_or_number(&Cd1Value::Text("0007".into()), "_CODE").unwrap(),
+            "0007"
+        );
+        assert_eq!(expect_text_or_number(&Cd1Value::Null, "_CODE").unwrap(), "");
     }
 }

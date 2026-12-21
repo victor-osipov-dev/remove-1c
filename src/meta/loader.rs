@@ -2781,15 +2781,17 @@ pub(crate) fn kind_from_header_code(code: Option<i64>) -> Option<ObjectKind> {
     // 35 ExchangePlan/ChartOfCalculationTypes) are resolved by header shape in
     // `object_kind_from_header`.
     match code {
-        Some(16) => Some(ObjectKind::Constant),
-        Some(14) => Some(ObjectKind::Constant),
+        Some(16) | Some(15) | Some(14) => Some(ObjectKind::Constant),
         Some(20) => Some(ObjectKind::Enumeration),
+        Some(25) => Some(ObjectKind::DocumentJournal),
+        Some(27) | Some(29) => Some(ObjectKind::InformationRegister),
         Some(28) => Some(ObjectKind::AccumulationRegister),
         Some(26) => Some(ObjectKind::AccumulationRegister),
         Some(30) => Some(ObjectKind::InformationRegister),
         Some(33) => Some(ObjectKind::InformationRegister),
-        Some(38) | Some(40) => Some(ObjectKind::Document),
-        Some(54) | Some(56) | Some(57) => Some(ObjectKind::Catalog),
+        Some(38) | Some(39) | Some(40) => Some(ObjectKind::Document),
+        Some(47) | Some(51) | Some(52) | Some(53) | Some(54) | Some(55) | Some(56)
+        | Some(57) => Some(ObjectKind::Catalog),
         Some(19) => Some(ObjectKind::Report),
         Some(17) => Some(ObjectKind::DataProcessor),
         Some(32) => Some(ObjectKind::ChartOfAccounts),
@@ -2901,14 +2903,254 @@ fn is_exchange_plan_header(value: &V8Value) -> bool {
 /// Resolve an object kind from the CONFIG header code using the header shape
 /// to disambiguate class codes shared by two kinds (6, 14, 21, 22, 26, 30, 33,
 /// 35).
+fn header_shape(value: &V8Value) -> (usize, usize) {
+    let top_len = value.as_list().map(|t| t.len()).unwrap_or(0);
+    let hlen = value
+        .as_list()
+        .and_then(|t| t.get(1))
+        .and_then(V8Value::as_list)
+        .map(|h| h.len())
+        .unwrap_or(0);
+    (top_len, hlen)
+}
+
+fn header_h1_is_guid(value: &V8Value) -> bool {
+    value
+        .as_list()
+        .and_then(|t| t.get(1))
+        .and_then(V8Value::as_list)
+        .and_then(|h| h.get(1))
+        .and_then(value_token)
+        .map(is_guid_token)
+        .unwrap_or(false)
+}
+
+fn header_h1_is_list(value: &V8Value) -> bool {
+    value
+        .as_list()
+        .and_then(|t| t.get(1))
+        .and_then(V8Value::as_list)
+        .and_then(|h| h.get(1))
+        .and_then(V8Value::as_list)
+        .is_some()
+}
+
+/// Class 19 is shared between Enumeration (old numbering: 7-element top list,
+/// 20 header fields, observed on HRM 3.1 / UPP 1.3 `.cf`) and Report
+/// (8-element top list, 18 header fields on BP/UAT/HRM/UPP). Shape decides;
+/// small synthetic headers keep the new-numbering Report meaning.
+fn is_old_enumeration_code19(value: &V8Value) -> bool {
+    let (top_len, hlen) = header_shape(value);
+    (top_len == 7 && hlen >= 19) || hlen == 20
+}
+
+/// Old-numbering class 16 is shared by Constant (3-element top list),
+/// Enumeration (7-element top list) and DataProcessor (8-element top list,
+/// 12 header fields) on HRM 3.1 / UPP 1.3 `.cf`.
+fn kind_for_code16(value: &V8Value) -> ObjectKind {
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 8 && hlen >= 10 && hlen <= 14 {
+        ObjectKind::DataProcessor
+    } else if top_len == 7 {
+        ObjectKind::Enumeration
+    } else {
+        ObjectKind::Constant
+    }
+}
+
+/// Old-numbering class 20 is shared by Enumeration (7-element top list),
+/// AccountingRegister (9-element top list, 29 header fields on UPP),
+/// Report (8-element top list, 19 header fields on HRM 3.1) and non-object
+/// subsystem/common-command metadata (4-element top list). `None` means the
+/// file is not a configuration object.
+fn kind_for_code20(value: &V8Value) -> Option<ObjectKind> {
+    let (top_len, hlen) = header_shape(value);
+    match top_len {
+        4 => None,
+        9 if hlen >= 27 => Some(ObjectKind::AccountingRegister),
+        8 if hlen >= 17 => Some(ObjectKind::Report),
+        7 => Some(ObjectKind::Enumeration),
+        _ => Some(ObjectKind::Enumeration),
+    }
+}
+
+/// Old-numbering class 21 shares Subsystem (4-element top list, descriptor at
+/// header[1], handled by `is_subsystem_metadata`), AccountingRegister
+/// (9-element top list, 30 header fields on UPP) and CalculationRegister
+/// (10-element top list, 33 header fields).
+fn kind_for_code21(value: &V8Value) -> Option<ObjectKind> {
+    if is_subsystem_metadata(value) {
+        return None;
+    }
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 9 && hlen <= 32 {
+        Some(ObjectKind::AccountingRegister)
+    } else {
+        Some(ObjectKind::CalculationRegister)
+    }
+}
+
+/// Old-numbering classes 24/25 carry DocumentJournal (7-element top list),
+/// BusinessProcess (8-element top list, 41/42 header fields on UPP) and
+/// ChartOfAccounts (10-element top list, 48/49 header fields).
+fn kind_for_code24_25(value: &V8Value) -> ObjectKind {
+    let (top_len, _) = header_shape(value);
+    if top_len == 10 {
+        ObjectKind::ChartOfAccounts
+    } else if top_len == 8 {
+        ObjectKind::BusinessProcess
+    } else {
+        ObjectKind::DocumentJournal
+    }
+}
+
+/// Old-numbering class 26 carries AccumulationRegister (9-element top list,
+/// 26 header fields), DocumentJournal (7-element top list), ExchangePlan
+/// (8-element top list, 40 fields) and ChartOfCharacteristicTypes (8-element
+/// top list, 50 fields on UPP).
+fn kind_for_code26(value: &V8Value) -> ObjectKind {
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 8 {
+        if hlen >= 50 {
+            ObjectKind::ChartOfCharacteristicTypes
+        } else {
+            ObjectKind::ExchangePlan
+        }
+    } else if top_len == 7 {
+        ObjectKind::DocumentJournal
+    } else if top_len == 9 {
+        ObjectKind::AccumulationRegister
+    } else if hlen >= 22 {
+        ObjectKind::AccumulationRegister
+    } else {
+        ObjectKind::DocumentJournal
+    }
+}
+
+/// Old-numbering class 27: InformationRegister (9-element top list) or
+/// ChartOfCharacteristicTypes (8-element top list, 51 fields on UPP).
+fn kind_for_code27(value: &V8Value) -> ObjectKind {
+    let (top_len, _) = header_shape(value);
+    if top_len == 9 {
+        ObjectKind::InformationRegister
+    } else {
+        ObjectKind::ChartOfCharacteristicTypes
+    }
+}
+
+/// Old-numbering class 28: AccumulationRegister (9-element top list, 26
+/// fields), ExchangePlan (8-element top list, 41 fields) or Task (9-element
+/// top list, 45 fields on UPP).
+fn kind_for_code28(value: &V8Value) -> ObjectKind {
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 8 {
+        ObjectKind::ExchangePlan
+    } else if top_len == 9 && hlen >= 45 {
+        ObjectKind::Task
+    } else {
+        ObjectKind::AccumulationRegister
+    }
+}
+
+/// Class 32 is shared by InformationRegister (old numbering: 9-element top
+/// list, 37 header fields on HRM/UPP `.cf`), Task (9-element top list, 50
+/// fields, descriptor at header[1] on UPP), ChartOfAccounts (new numbering:
+/// 10-element top list, ~57 header fields on UAT/UPP) and
+/// ChartOfCharacteristicTypes (old HRM entry with 8-element top list, 56
+/// header fields). Unknown shapes default to ChartOfAccounts.
+fn kind_for_code32(value: &V8Value) -> ObjectKind {
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 9 {
+        if hlen >= 45 && header_h1_is_list(value) {
+            ObjectKind::Task
+        } else {
+            ObjectKind::InformationRegister
+        }
+    } else if top_len <= 8 && hlen >= 50 {
+        ObjectKind::ChartOfCharacteristicTypes
+    } else {
+        ObjectKind::ChartOfAccounts
+    }
+}
+
+/// Old-numbering class 33 (UPP 1.3 `.cf`) mixes InformationRegister
+/// (9-element top list, 39 fields), Document (8-element top list, 45 fields),
+/// ExchangePlan (46 fields), ChartOfCharacteristicTypes (57 fields) and
+/// ChartOfCalculationTypes (60 fields), plus the new-numbering Task shape.
+/// Small synthetic headers keep the new-numbering InformationRegister meaning.
+fn kind_for_code33(value: &V8Value) -> Option<ObjectKind> {
+    if is_task_header(value) {
+        return Some(ObjectKind::Task);
+    }
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 8 && hlen >= 40 && hlen != 39 {
+        Some(if hlen >= 60 {
+            ObjectKind::ChartOfCalculationTypes
+        } else if hlen >= 55 {
+            ObjectKind::ChartOfCharacteristicTypes
+        } else if hlen == 46 {
+            ObjectKind::ExchangePlan
+        } else if hlen <= 45 {
+            ObjectKind::Document
+        } else {
+            ObjectKind::InformationRegister
+        })
+    } else {
+        Some(ObjectKind::InformationRegister)
+    }
+}
+
+/// Old-numbering class 34 (UPP 1.3 `.cf`) mixes Document (8-element top list,
+/// 46 header fields) and ChartOfCharacteristicTypes (8-element top list, 59
+/// fields); HRM 3.1/UAT class-34 entries are ChartOfCharacteristicTypes.
+fn kind_for_code34(value: &V8Value) -> ObjectKind {
+    let (top_len, hlen) = header_shape(value);
+    if top_len == 8 && hlen <= 50 {
+        ObjectKind::Document
+    } else {
+        ObjectKind::ChartOfCharacteristicTypes
+    }
+}
+
+/// Old-numbering classes 36/37 carry both Documents and ExchangePlans; the
+/// exchange-content collection or the longer ExchangePlan header (50 vs 49
+/// fields for class 36, 51 vs 50 for class 37) distinguishes them. Small
+/// synthetic headers keep the new-numbering ExchangePlan meaning for 36.
+fn kind_for_document_or_exchange_plan(value: &V8Value, code: i64) -> ObjectKind {
+    if is_exchange_plan_header(value) {
+        return ObjectKind::ExchangePlan;
+    }
+    let (top_len, hlen) = header_shape(value);
+    if code == 36 && top_len <= 5 {
+        return ObjectKind::ExchangePlan;
+    }
+    let threshold = match code {
+        36 => 50,
+        37 => 51,
+        _ => usize::MAX,
+    };
+    if hlen >= threshold {
+        ObjectKind::ExchangePlan
+    } else {
+        ObjectKind::Document
+    }
+}
+
 fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectKind> {
     match code {
-        Some(56) | Some(54) | Some(57) => Some(ObjectKind::Catalog),
-        Some(40) | Some(38) => Some(ObjectKind::Document),
-        Some(20) => Some(ObjectKind::Enumeration),
-        Some(16) => Some(ObjectKind::Constant),
+        Some(45) | Some(46) | Some(47) | Some(51) | Some(52) | Some(53) | Some(54)
+        | Some(55) | Some(56) | Some(57) => Some(ObjectKind::Catalog),
+        Some(38) | Some(39) | Some(40) => Some(ObjectKind::Document),
+        Some(20) => kind_for_code20(value),
+        Some(15) => Some(ObjectKind::Constant),
+        Some(16) => Some(kind_for_code16(value)),
         Some(14) => {
-            if is_filter_criterion_header(value) {
+            let old_filter_shape = value
+                .as_list()
+                .map(|t| t.len() >= 5)
+                .unwrap_or(false)
+                && header_h1_is_guid(value);
+            if is_filter_criterion_header(value) || old_filter_shape {
                 Some(ObjectKind::FilterCriterion)
             } else if SequenceHeader::decode(value).is_ok() {
                 Some(ObjectKind::Sequence)
@@ -2923,14 +3165,12 @@ fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectK
                 None // Role shares class 6 with new-format sequences.
             }
         }
-        Some(28) => Some(ObjectKind::AccumulationRegister),
-        Some(26) => {
-            if is_accumulation_register_code26_header(value) {
-                Some(ObjectKind::AccumulationRegister)
-            } else {
-                Some(ObjectKind::DocumentJournal)
-            }
-        }
+        Some(28) => Some(kind_for_code28(value)),
+        Some(24) | Some(25) => Some(kind_for_code24_25(value)),
+        Some(26) => Some(kind_for_code26(value)),
+        Some(27) => Some(kind_for_code27(value)),
+        Some(29) => Some(ObjectKind::InformationRegister),
+        Some(18) => Some(ObjectKind::Enumeration),
         Some(30) => {
             if is_business_process_header(value) {
                 Some(ObjectKind::BusinessProcess)
@@ -2938,17 +3178,17 @@ fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectK
                 Some(ObjectKind::InformationRegister)
             }
         }
-        Some(33) => {
-            if is_task_header(value) {
-                Some(ObjectKind::Task)
+        Some(33) => kind_for_code33(value),
+        Some(19) => {
+            if is_old_enumeration_code19(value) {
+                Some(ObjectKind::Enumeration)
             } else {
-                Some(ObjectKind::InformationRegister)
+                Some(ObjectKind::Report)
             }
         }
-        Some(19) => Some(ObjectKind::Report),
         Some(17) => Some(ObjectKind::DataProcessor),
-        Some(32) => Some(ObjectKind::ChartOfAccounts),
-        Some(34) => Some(ObjectKind::ChartOfCharacteristicTypes),
+        Some(32) => Some(kind_for_code32(value)),
+        Some(34) => Some(kind_for_code34(value)),
         Some(35) => {
             if is_exchange_plan_header(value) {
                 Some(ObjectKind::ExchangePlan)
@@ -2956,7 +3196,9 @@ fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectK
                 Some(ObjectKind::ChartOfCalculationTypes)
             }
         }
-        Some(36) => Some(ObjectKind::ExchangePlan),
+        Some(36) | Some(37) => {
+            Some(kind_for_document_or_exchange_plan(value, code.unwrap_or(36)))
+        }
         Some(22) => {
             if is_subsystem_metadata(value) {
                 None
@@ -2964,13 +3206,7 @@ fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectK
                 Some(ObjectKind::AccountingRegister)
             }
         }
-        Some(21) => {
-            if is_subsystem_metadata(value) {
-                None
-            } else {
-                Some(ObjectKind::CalculationRegister)
-            }
-        }
+        Some(21) => kind_for_code21(value),
         Some(11) => Some(ObjectKind::ExternalDataSource),
         _ => None,
     }
@@ -8908,5 +9144,161 @@ mod tests {
         assert!(!module.client && !module.global && !module.external_connection);
         assert_eq!(module.return_values_reuse, 2);
         assert!(config.common_module("общегоназначения").is_some());
+    }
+
+    #[test]
+    fn classifies_old_numbering_ambiguous_and_missing_class_codes() {
+        let with_header = |code: i64, hlen: usize, top_len: usize| {
+            let mut header = vec![
+                code.to_string(),
+                "0".to_string(),
+                "11111111-1111-1111-1111-111111111111".to_string(),
+            ];
+            header.extend(std::iter::repeat("0".to_string()).take(hlen.saturating_sub(3)));
+            let mut top = vec!["1".to_string(), format!("{{{}}}", header.join(","))];
+            while top.len() < top_len {
+                top.push("0".to_string());
+            }
+            parse_v8_json(&format!("{{{}}}", top.join(","))).unwrap()
+        };
+        let kind = |v: &V8Value, code: i64| object_kind_from_header(v, Some(code));
+
+        // Class 19: old-numbering Enumeration (7/20) vs Report (8/18).
+        assert_eq!(
+            kind(&with_header(19, 20, 7), 19),
+            Some(ObjectKind::Enumeration)
+        );
+        assert_eq!(kind(&with_header(19, 18, 8), 19), Some(ObjectKind::Report));
+        // Class 32: old InformationRegister (9/37), ChartOfAccounts (10/57),
+        // ChartOfCharacteristicTypes (8/56).
+        assert_eq!(
+            kind(&with_header(32, 37, 9), 32),
+            Some(ObjectKind::InformationRegister)
+        );
+        assert_eq!(
+            kind(&with_header(32, 57, 10), 32),
+            Some(ObjectKind::ChartOfAccounts)
+        );
+        assert_eq!(
+            kind(&with_header(32, 56, 8), 32),
+            Some(ObjectKind::ChartOfCharacteristicTypes)
+        );
+        // Classes 36/37: Document vs ExchangePlan by header length.
+        assert_eq!(kind(&with_header(36, 49, 8), 36), Some(ObjectKind::Document));
+        assert_eq!(
+            kind(&with_header(36, 50, 8), 36),
+            Some(ObjectKind::ExchangePlan)
+        );
+        assert_eq!(kind(&with_header(37, 50, 8), 37), Some(ObjectKind::Document));
+        assert_eq!(
+            kind(&with_header(37, 51, 8), 37),
+            Some(ObjectKind::ExchangePlan)
+        );
+        // Previously unmapped old-numbering classes (HRM 3.1 .cf / UPP).
+        for (code, top_len, hlen, expected) in [
+            (15, 3, 15, ObjectKind::Constant),
+            (18, 7, 19, ObjectKind::Enumeration),
+            (25, 7, 17, ObjectKind::DocumentJournal),
+            (27, 9, 34, ObjectKind::InformationRegister),
+            (29, 9, 37, ObjectKind::InformationRegister),
+            (39, 8, 51, ObjectKind::Document),
+            (45, 8, 52, ObjectKind::Catalog),
+            (46, 8, 53, ObjectKind::Catalog),
+            (47, 8, 53, ObjectKind::Catalog),
+            (51, 8, 57, ObjectKind::Catalog),
+            (52, 8, 58, ObjectKind::Catalog),
+            (53, 8, 58, ObjectKind::Catalog),
+            (55, 8, 59, ObjectKind::Catalog),
+            (56, 8, 61, ObjectKind::Catalog),
+            (57, 8, 61, ObjectKind::Catalog),
+        ] {
+            let v = with_header(code, hlen, top_len);
+            assert_eq!(kind(&v, code), Some(expected), "code {}", code);
+        }
+        // UPP/HRM old-numbering shared classes with mixed shapes.
+        assert_eq!(kind(&with_header(16, 12, 8), 16), Some(ObjectKind::DataProcessor));
+        assert_eq!(kind(&with_header(16, 17, 3), 16), Some(ObjectKind::Constant));
+        assert_eq!(kind(&with_header(20, 8, 4), 20), None);
+        assert_eq!(
+            kind(&with_header(20, 29, 9), 20),
+            Some(ObjectKind::AccountingRegister)
+        );
+        assert_eq!(kind(&with_header(20, 19, 8), 20), Some(ObjectKind::Report));
+        assert_eq!(
+            kind(&with_header(21, 30, 9), 21),
+            Some(ObjectKind::AccountingRegister)
+        );
+        assert_eq!(
+            kind(&with_header(21, 33, 10), 21),
+            Some(ObjectKind::CalculationRegister)
+        );
+        assert_eq!(
+            kind(&with_header(24, 48, 10), 24),
+            Some(ObjectKind::ChartOfAccounts)
+        );
+        assert_eq!(
+            kind(&with_header(24, 41, 8), 24),
+            Some(ObjectKind::BusinessProcess)
+        );
+        assert_eq!(
+            kind(&with_header(24, 17, 7), 24),
+            Some(ObjectKind::DocumentJournal)
+        );
+        assert_eq!(
+            kind(&with_header(26, 50, 8), 26),
+            Some(ObjectKind::ChartOfCharacteristicTypes)
+        );
+        assert_eq!(
+            kind(&with_header(26, 40, 8), 26),
+            Some(ObjectKind::ExchangePlan)
+        );
+        assert_eq!(
+            kind(&with_header(26, 26, 9), 26),
+            Some(ObjectKind::AccumulationRegister)
+        );
+        assert_eq!(
+            kind(&with_header(27, 51, 8), 27),
+            Some(ObjectKind::ChartOfCharacteristicTypes)
+        );
+        assert_eq!(kind(&with_header(28, 41, 8), 28), Some(ObjectKind::ExchangePlan));
+        assert_eq!(kind(&with_header(28, 45, 9), 28), Some(ObjectKind::Task));
+        assert_eq!(
+            kind(&with_header(28, 26, 9), 28),
+            Some(ObjectKind::AccumulationRegister)
+        );
+        let task32 = parse_v8_json(&format!(
+            "{{1,{{32,{{0,0,0}},{}}},0,0,0,0,0,0,0}}",
+            vec!["0"; 48].join(",")
+        ))
+        .unwrap();
+        assert_eq!(kind(&task32, 32), Some(ObjectKind::Task));
+        assert_eq!(
+            kind(&with_header(33, 45, 8), 33),
+            Some(ObjectKind::Document)
+        );
+        assert_eq!(
+            kind(&with_header(33, 46, 8), 33),
+            Some(ObjectKind::ExchangePlan)
+        );
+        assert_eq!(
+            kind(&with_header(33, 57, 8), 33),
+            Some(ObjectKind::ChartOfCharacteristicTypes)
+        );
+        assert_eq!(
+            kind(&with_header(33, 60, 8), 33),
+            Some(ObjectKind::ChartOfCalculationTypes)
+        );
+        assert_eq!(
+            kind(&with_header(33, 39, 9), 33),
+            Some(ObjectKind::InformationRegister)
+        );
+        assert_eq!(
+            kind(&with_header(34, 46, 8), 34),
+            Some(ObjectKind::Document)
+        );
+        assert_eq!(
+            kind(&with_header(34, 59, 8), 34),
+            Some(ObjectKind::ChartOfCharacteristicTypes)
+        );
     }
 }

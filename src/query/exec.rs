@@ -8,6 +8,7 @@ use super::parser::{
 use super::{QueryError, QueryResult};
 use crate::core::raw_store::{hex_bytes, RawTable, RawValue};
 use crate::core::{AccountingEntry, Db, InformationRecord, Movement, Ref, Value};
+use crate::meta::rights::CompiledRestriction;
 use crate::meta::{
     AttributeRole, MetadataObject, ObjectKind, ObjectTableMapping, TabularSection,
     TabularTableMapping, TypeDef,
@@ -1138,7 +1139,13 @@ fn build_param_table_source(
                 return Ok(build_temp_source(result, table_name, alias));
             }
             if let Some(table) = lookup_raw_table(env.db, table_name) {
-                return Ok(build_raw_source(table, alias));
+                let mut source = build_raw_source(table, alias);
+                apply_rls_filter(
+                    env.db,
+                    &mut source,
+                    &[table.name.clone(), table.schema_name.clone()],
+                );
+                return Ok(source);
             }
             Err(QueryError::Unsupported(format!(
                 "table parameter &{}: table '{}' is not loaded",
@@ -3315,6 +3322,153 @@ fn reject_source_args(src: &SourceRef, full: &str) -> Result<(), QueryError> {
 }
 
 fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
+    let names = source_rls_names(env, src);
+    let mut source = build_source_inner(env, src)?;
+    if !names.is_empty() {
+        apply_rls_filter(env.db, &mut source, &names);
+    }
+    Ok(source)
+}
+
+/// Candidate logical object names of a query source for matching RLS
+/// restrictions: the source path, metadata object name, mapped raw table names
+/// and tabular table names (all checked case-insensitively).
+fn source_rls_names(env: &EvalEnv, src: &SourceRef) -> Vec<String> {
+    let db = env.db;
+    if src.subquery.is_some() || src.param.is_some() || src.path.is_empty() {
+        return Vec::new();
+    }
+    if src.path.len() == 1
+        && src.args.is_empty()
+        && env.temps.contains_key(&src.path[0].to_lowercase())
+    {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            names.push(name.to_string());
+        }
+    };
+    push(&src.path.join("."));
+    if is_raw_prefix(&src.path[0]) {
+        if src.path.len() >= 2 {
+            push(&src.path[1..].join("_"));
+            push(&src.path[1..].join("."));
+            if src.path.len() == 2 {
+                push(&src.path[1]);
+            }
+        }
+        if let Some(table) = resolve_raw_table(db, &src.path) {
+            push(&table.name);
+            push(&table.schema_name);
+        }
+        return names;
+    }
+    let parsed_prefix = if src.path.len() >= 2 {
+        kind_prefix_kind(&src.path[0])
+    } else {
+        None
+    };
+    let (object_name, tail): (&str, &[String]) = if parsed_prefix.is_some() {
+        (src.path[1].as_str(), &src.path[2..])
+    } else {
+        (src.path[0].as_str(), &src.path[1..])
+    };
+    push(object_name);
+    if !tail.is_empty() {
+        push(&tail.join("."));
+        push(&format!("{}_{}", object_name, tail.join("_")));
+    }
+    if let Some(obj) = find_object(db, object_name) {
+        push(&obj.name);
+    }
+    let target_obj = match &parsed_prefix {
+        Some(kind) => find_object_of_kind(db, object_name, kind),
+        None => find_object(db, object_name),
+    };
+    let target_mapping = match &parsed_prefix {
+        Some(kind) => db.config.object_table_of_kind(object_name, kind),
+        None => target_obj
+            .and_then(|o| db.config.object_table_of_kind(object_name, &o.kind))
+            .or_else(|| db.config.object_table(object_name)),
+    };
+    if let Some(mapping) = target_mapping {
+        push(&mapping.object);
+        push(&mapping.table);
+        if let Some(tail0) = tail.first() {
+            if let Some(tm) = mapping.tabular_section(tail0) {
+                push(&tm.table);
+                push(&tm.section);
+            }
+        }
+    }
+    if let Some(mapping) = db.config.object_table(object_name) {
+        push(&mapping.object);
+        push(&mapping.table);
+    }
+    let raw_name = if tail.is_empty() {
+        object_name.to_string()
+    } else {
+        format!("{}_{}", object_name, tail.join("_"))
+    };
+    if let Some(table) = lookup_raw_table(db, &raw_name) {
+        push(&table.name);
+        push(&table.schema_name);
+    }
+    if let Some(table) = resolve_raw_table(db, &src.path) {
+        push(&table.name);
+        push(&table.schema_name);
+    }
+    names
+}
+
+/// Applies row-level security restrictions of the current session user to a
+/// query source: rows for which no restriction expression returns `true` are
+/// removed (fail-closed). Without registered users or for administrators the
+/// source is unchanged; with users configured and no logged-in user all rows
+/// are removed.
+fn apply_rls_filter(db: &Db, source: &mut SourceData, names: &[String]) {
+    if !db.rights.has_users() {
+        return;
+    }
+    if db.row_access_denied() {
+        source.rows.clear();
+        return;
+    }
+    if db.is_admin_session() {
+        return;
+    }
+    let Some(user) = db.current_user() else {
+        source.rows.clear();
+        return;
+    };
+    let mut expressions: Vec<String> = Vec::new();
+    for name in names {
+        for expression in db.rights.row_restrictions_for(user, name) {
+            if !expressions.iter().any(|existing| existing == &expression) {
+                expressions.push(expression);
+            }
+        }
+    }
+    if expressions.is_empty() {
+        return;
+    }
+    let compiled: Vec<CompiledRestriction> = expressions
+        .iter()
+        .filter_map(|expression| CompiledRestriction::parse(expression).ok())
+        .collect();
+    if compiled.is_empty() {
+        source.rows.clear();
+        return;
+    }
+    source
+        .rows
+        .retain(|row| compiled.iter().any(|restriction| restriction.matches(&row.bare)));
+}
+
+fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
     if let Some(sub) = &src.subquery {
         let result = execute_query_ctx(env.db, sub, env.params, env.temps)?;
         return Ok(build_subquery_source(result, src.alias.as_deref()));
@@ -5636,4 +5790,270 @@ fn execute_query_single(
         columns,
         rows: projected.into_iter().map(|p| p.values).collect(),
     })
+}
+
+#[cfg(test)]
+mod rls_tests {
+    use super::*;
+    use crate::core::raw_store::{RawRef, RawTableStore, RawValue};
+    use crate::meta::demo::demo_configuration;
+    use crate::meta::rights::{Right, RightsManager, Role, User};
+
+    fn params() -> BTreeMap<String, Value> {
+        BTreeMap::new()
+    }
+
+    fn column_strings(result: &QueryResult, column: &str) -> Vec<String> {
+        let idx = result
+            .column_index(column)
+            .unwrap_or_else(|| panic!("no column {} in {:?}", column, result.columns));
+        result
+            .rows
+            .iter()
+            .map(|row| match row.get(idx) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Date(s)) => s.clone(),
+                Some(Value::Number(n)) => crate::core::value::format_number(*n),
+                Some(other) => other.to_1c_string(),
+                None => String::new(),
+            })
+            .collect()
+    }
+
+    fn raw_table(name: &str, fields: &[&str], rows: Vec<Vec<RawValue>>) -> RawTable {
+        RawTable {
+            name: name.into(),
+            schema_name: name.into(),
+            kind: "N".into(),
+            owner: String::new(),
+            fields: fields.iter().map(|f| (*f).to_string()).collect(),
+            field_types: vec![vec!["S".into()]; fields.len()],
+            rows,
+            prefixes: Vec::new(),
+        }
+    }
+
+    fn raw_row(code: &str, description: &str, amount: f64) -> Vec<RawValue> {
+        vec![
+            RawValue::Ref(Box::new(RawRef {
+                table: "Reference53".into(),
+                id: vec![code.as_bytes()[0]; 16],
+            })),
+            RawValue::String(code.into()),
+            RawValue::String(description.into()),
+            RawValue::Number(amount),
+        ]
+    }
+
+    fn rls_db() -> Db {
+        let mut db = Db::new(demo_configuration());
+        // Seed data before registering users (demo mode allows writes).
+        db.create_catalog_item("Номенклатура", "", "Товар1").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Товар2").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Товар3").unwrap();
+        let mut store = RawTableStore::new();
+        store.insert(raw_table(
+            "Reference53",
+            &["ID", "Code", "Description", "Amount"],
+            vec![
+                raw_row("001", "A", 10.0),
+                raw_row("002", "B", 20.0),
+                raw_row("003", "C", 30.0),
+            ],
+        ));
+        store.insert(raw_table(
+            "Reference99",
+            &["ID", "Code", "Description", "Amount"],
+            vec![raw_row("001", "X", 10.0), raw_row("002", "Y", 20.0)],
+        ));
+        db.set_raw_tables(store);
+
+        let mut rights = RightsManager::new();
+        let mut manager = Role::new("Менеджер");
+        manager.grant_object("Номенклатура", Right::Read);
+        manager.grant_object("Reference53", Right::Read);
+        let mut second = Role::new("ВторойОтдел");
+        second.grant_object("Reference53", Right::Read);
+        let mut observer = Role::new("Наблюдатель");
+        observer.grant_object("Номенклатура", Right::Read);
+        let mut bad = Role::new("ПлохаяРоль");
+        bad.grant_object("Номенклатура", Right::Read);
+        let mut admin = Role::new("Администратор");
+        admin.grant(Right::Administration);
+        for role in [manager, second, observer, bad, admin] {
+            rights.add_role(role).unwrap();
+        }
+        // Union inside one role is OR; different roles are OR'ed too.
+        rights
+            .set_row_restrictions(
+                "Менеджер",
+                "Номенклатура",
+                ["Наименование = 'Товар1'", "Наименование = 'Товар3'"],
+            )
+            .unwrap();
+        rights
+            .set_row_restriction("Менеджер", "Reference53", "Code = '001' И Amount >= 10")
+            .unwrap();
+        rights
+            .set_row_restrictions(
+                "ВторойОтдел",
+                "Reference53",
+                ["Code В ('003')", "Description = 'B'"],
+            )
+            .unwrap();
+        rights
+            .set_row_restriction("ПлохаяРоль", "Номенклатура", "НеизвестноеПоле = 'x'")
+            .unwrap();
+        rights
+            .add_user(
+                User::new("Иванов")
+                    .with_role("Менеджер")
+                    .with_role("ВторойОтдел"),
+            )
+            .unwrap();
+        rights
+            .add_user(User::new("Петров").with_role("Наблюдатель"))
+            .unwrap();
+        rights
+            .add_user(User::new("Плохой").with_role("ПлохаяРоль"))
+            .unwrap();
+        rights
+            .add_user(User::new("Админ").with_role("Администратор"))
+            .unwrap();
+        db.rights = rights;
+        db
+    }
+
+    #[test]
+    fn rls_filters_typed_catalog_queries_per_user() {
+        let mut db = rls_db();
+        let sql = "ВЫБРАТЬ Код, Наименование ИЗ Справочник.Номенклатура УПОРЯДОЧИТЬ ПО Код";
+
+        // Users configured, nobody logged in: fail-closed.
+        let empty = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(empty.rows.is_empty());
+
+        // Manager role: restriction allows Товар1 and Товар3 (OR of expressions).
+        db.authenticate("Иванов").unwrap();
+        let result = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(column_strings(&result, "Наименование"), vec!["Товар1", "Товар3"]);
+
+        // The user's own WHERE cannot bypass RLS (filter is applied at source).
+        let narrowed = crate::query::execute(
+            &db,
+            "ВЫБРАТЬ Наименование ИЗ Справочник.Номенклатура ГДЕ Наименование = \"Товар2\"",
+            &params(),
+        )
+        .unwrap();
+        assert!(narrowed.rows.is_empty());
+
+        // Aliased source and prefixed name get the same restriction.
+        let aliased = crate::query::execute(
+            &db,
+            "ВЫБРАТЬ Т.Наименование ИЗ Справочник.Номенклатура КАК Т",
+            &params(),
+        )
+        .unwrap();
+        assert_eq!(column_strings(&aliased, "Наименование").len(), 2);
+
+        // Subquery in FROM is filtered as well.
+        let sub = crate::query::execute(
+            &db,
+            "ВЫБРАТЬ П.Наименование ИЗ (ВЫБРАТЬ Наименование ИЗ Справочник.Номенклатура) КАК П",
+            &params(),
+        )
+        .unwrap();
+        assert_eq!(column_strings(&sub, "Наименование").len(), 2);
+
+        // Another role without restrictions sees all rows.
+        db.logout();
+        db.authenticate("Петров").unwrap();
+        let all = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(all.rows.len(), 3);
+
+        // Unknown fields fail closed: no rows for this user.
+        db.logout();
+        db.authenticate("Плохой").unwrap();
+        let denied = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(denied.rows.is_empty());
+
+        // Administrator is never restricted.
+        db.logout();
+        db.authenticate("Админ").unwrap();
+        let admin = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(admin.rows.len(), 3);
+
+        // Switching back to the manager changes the result again.
+        db.logout();
+        db.authenticate("иванов").unwrap();
+        let again = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(again.rows.len(), 2);
+    }
+
+    #[test]
+    fn rls_filters_raw_tables_union_fail_closed_and_params() {
+        let mut db = rls_db();
+        db.authenticate("Иванов").unwrap();
+        let sql = "ВЫБРАТЬ Code, Description, Amount ИЗ Reference53 УПОРЯДОЧИТЬ ПО Code";
+
+        // Role "Менеджер" allows Code='001'; role "ВторойОтдел" allows
+        // Code='003' OR Description='B'; roles are combined with OR.
+        let result = crate::query::execute(&db, sql, &params()).unwrap();
+        // Description = 'B' matches Code 002, so all three rows pass for Иванов.
+        assert_eq!(column_strings(&result, "Code"), vec!["001", "002", "003"]);
+
+        // Restrict to only the manager role: numeric comparison and AND apply.
+        db.rights_mut().remove_user("Иванов").unwrap();
+        db.rights_mut()
+            .add_user(User::new("Иванов").with_role("Менеджер"))
+            .unwrap();
+        db.logout();
+        db.authenticate("Иванов").unwrap();
+        let result = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(column_strings(&result, "Code"), vec!["001"]);
+        assert_eq!(column_strings(&result, "Amount"), vec!["10"]);
+
+        // Explicit raw prefix and table parameter are filtered too.
+        let prefixed = crate::query::execute(
+            &db,
+            "ВЫБРАТЬ Code ИЗ raw.Reference53",
+            &params(),
+        )
+        .unwrap();
+        assert_eq!(column_strings(&prefixed, "Code"), vec!["001"]);
+        let mut p = params();
+        p.insert("Таблица".into(), Value::String("Reference53".into()));
+        let via_param = crate::query::execute(&db, "ВЫБРАТЬ Code ИЗ &Таблица", &p).unwrap();
+        assert_eq!(column_strings(&via_param, "Code"), vec!["001"]);
+
+        // A table with no restriction for this user is unrestricted.
+        let other = crate::query::execute(&db, "ВЫБРАТЬ Code ИЗ Reference99", &params()).unwrap();
+        assert_eq!(column_strings(&other, "Code"), vec!["001", "002"]);
+
+        // Fail-closed for an object restricted by an unknown field: use the
+        // catalog error case via a raw table restriction referencing a missing
+        // column on a new role.
+        let mut bad = Role::new("СыраяПлохая");
+        bad.grant_object("Reference53", Right::Read);
+        db.rights_mut().add_role(bad).unwrap();
+        db.rights_mut()
+            .set_row_restriction("СыраяПлохая", "Reference53", "НетТакогоПоля = 'x'")
+            .unwrap();
+        db.rights_mut()
+            .set_row_restriction("Менеджер", "Reference53", "")
+            .unwrap();
+        db.logout();
+        db.rights_mut()
+            .add_user(User::new("Сырой").with_role("СыраяПлохая"))
+            .unwrap();
+        db.authenticate("Сырой").unwrap();
+        let denied = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(denied.rows.is_empty());
+
+        // Administrator sees every raw row.
+        db.logout();
+        db.authenticate("Админ").unwrap();
+        let all = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(column_strings(&all, "Code"), vec!["001", "002", "003"]);
+    }
 }

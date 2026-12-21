@@ -918,23 +918,18 @@ impl App {
         }
         let (object_name, kind) = self.current_list_object()?;
         let title = self.object_display_title(&object_name);
-        let doc_indices = self.doc_search_matches();
         let search = self.doc_search.clone();
         let marked_only = self.catalog_filter_marked;
         let list = self.session.list.as_mut()?;
-        let indices: Vec<usize> = if kind == ObjectKind::Document {
-            doc_indices
+        list.search = search;
+        let base = list.filtered_indices();
+        let indices: Vec<usize> = if kind == ObjectKind::Catalog && marked_only {
+            base.iter()
+                .copied()
+                .filter(|&i| list.rows.get(i).map(|r| r.marked).unwrap_or(false))
+                .collect()
         } else {
-            list.search = search;
-            let base = list.filtered_indices();
-            if marked_only {
-                base.iter()
-                    .copied()
-                    .filter(|&i| list.rows.get(i).map(|r| r.marked).unwrap_or(false))
-                    .collect()
-            } else {
-                (*base).clone()
-            }
+            (*base).clone()
         };
         let table = report_ui::table_from_list_rows(list, &indices);
         Some((title, table))
@@ -1352,6 +1347,7 @@ impl App {
     // docList search: real row indices whose rendered Дата/Номер text contains
     // the query (case-insensitive substring).
 
+    #[allow(dead_code)]
     pub(super) fn doc_search_matches(&self) -> Vec<usize> {
         let q = self.doc_search.to_lowercase();
         self.doc_rows()
@@ -2223,25 +2219,47 @@ impl App {
             btn(p, *rect, &button.title, egui::Color32::WHITE, BTN_BORDER, false);
         }
 
-        // table
-        let date_w = 217.0;
+        // table: columns/titles come from the list form model (layout columns
+        // for configured forms, generated identity columns for defaults)
+        let (columns, visible, sort_dirs) = match self.session.list.as_mut() {
+            Some(list) => {
+                list.search = self.doc_search.clone();
+                let visible: Vec<usize> = (*list.filtered_indices()).clone();
+                let columns = list_column_specs(&list.model);
+                let dirs: Vec<(String, Option<bool>)> = columns
+                    .iter()
+                    .map(|c| (c.key.clone(), list.sort_direction(&c.key)))
+                    .collect();
+                (columns, visible, dirs)
+            }
+            None => (standard_list_column_specs(), Vec::new(), Vec::new()),
+        };
+        let table_w = (w - 16.0).max(80.0);
+        let widths = list_column_widths(&columns, table_w);
+        let offsets: Vec<f32> = widths
+            .iter()
+            .scan(0.0f32, |acc, width| {
+                let at = *acc;
+                *acc += *width;
+                Some(at)
+            })
+            .collect();
         let ty = cmd_y + 30.0 + layout_extra_h;
-        let hdr = egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0));
-        p.rect_filled(hdr, 0.0, HDR_FILL);
-        p.line_segment(
-            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
-            egui::Stroke::new(1.0, BTN_BORDER_A0),
+        let header_hits = paint_list_header(
+            p,
+            x,
+            ty,
+            table_w,
+            &columns,
+            &widths,
+            |key| {
+                sort_dirs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .and_then(|(_, dir)| *dir)
+            },
         );
-        p.line_segment(
-            [egui::pos2(x + date_w, ty), egui::pos2(x + date_w, ty + 28.0)],
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC)),
-        );
-        text(p, x + 8.0, ty + 6.0, "Дата", 13.0, egui::Color32::BLACK);
-        text(p, x + date_w - 24.0, ty + 5.0, "↓", 13.0, egui::Color32::BLACK);
-        text(p, x + date_w + 10.0, ty + 6.0, "Номер", 13.0, egui::Color32::BLACK);
 
-        let visible = self.doc_search_matches();
-        let doc_rows = self.doc_rows();
         // Virtualized rows with a scroll offset: only rows in the viewport
         // are drawn.
         let visible_top = ty + 28.0 + 4.0;
@@ -2266,17 +2284,18 @@ impl App {
             egui::pos2(x + w - 16.0, view_bottom),
         );
         let tp = p.with_clip_rect(table_clip);
+        let first_w = widths.first().copied().unwrap_or(table_w);
         for vi in first..last {
             let ri = visible[vi];
             let ry = visible_top + (vi as f32) * 29.0 - self.list_scroll;
             if ri == self.doc_sel {
-                let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry), egui::vec2(date_w - 1.0, 29.0));
+                let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry), egui::vec2(first_w - 1.0, 29.0));
                 tp.rect_filled(date_cell, 0.0, SEL_DATE);
                 tp.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(x + date_w, ry), egui::vec2(w - date_w - 1.0, 29.0)),
+                    egui::Rect::from_min_size(egui::pos2(x + first_w, ry), egui::vec2((w - first_w - 1.0).max(0.0), 29.0)),
                     0.0, SEL_FILL,
                 );
-                // focused Дата cell border #FACC1F (top/right/bottom edges)
+                // focused first cell border #FACC1F (top/right/bottom edges)
                 let bc = egui::Color32::from_rgb(0xFA, 0xCC, 0x1F);
                 tp.line_segment([date_cell.left_top(), date_cell.right_top()], egui::Stroke::new(1.0, bc));
                 tp.line_segment([date_cell.right_top(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
@@ -2292,12 +2311,18 @@ impl App {
                     0.0, zebra,
                 );
             }
-            let row = doc_rows.get(ri).cloned().unwrap_or_default();
+            let row_clone = self
+                .session
+                .list
+                .as_ref()
+                .and_then(|l| l.rows.get(ri))
+                .cloned();
+            let posted = row_clone.as_ref().map(|r| r.posted).unwrap_or(false);
             // doc icon (drawn, measured geometry)
             let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(16.0, 14.0));
             tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
             tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
-            if row.posted {
+            if posted {
                 tp.line_segment(
                     [egui::pos2(icon.right() - 1.0, icon.bottom() - 2.0), egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0)],
                     egui::Stroke::new(2.0, GREEN),
@@ -2307,12 +2332,45 @@ impl App {
                     egui::Stroke::new(2.0, GREEN),
                 );
             }
-            text(&tp, x + 36.0, ry + 2.0, &row.date, 13.0, egui::Color32::BLACK);
-            text(&tp, x + date_w + 10.0, ry + 2.0, &row.number, 13.0, egui::Color32::BLACK);
+            if let Some(row) = row_clone.as_ref() {
+                for (ci, column) in columns.iter().enumerate() {
+                    let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
+                    let cw = widths.get(ci).copied().unwrap_or(0.0);
+                    let left_pad = if ci == 0 { 36.0 } else { 8.0 };
+                    let cell_text = list_row_cell(row, column);
+                    if cell_text.is_empty() || cw <= left_pad + 4.0 {
+                        continue;
+                    }
+                    let clip = tp.with_clip_rect(egui::Rect::from_min_max(
+                        egui::pos2(cx, ry),
+                        egui::pos2(cx + cw - 2.0, ry + 29.0),
+                    ));
+                    let label = super::fit_text_ellipsis(
+                        &clip,
+                        &cell_text,
+                        (cw - left_pad - 6.0).max(8.0),
+                    );
+                    text(&clip, cx + left_pad, ry + 2.0, &label, 13.0, egui::Color32::BLACK);
+                }
+            }
             // separator
             tp.line_segment(
                 [egui::pos2(x + 1.0, ry + 28.0), egui::pos2(x + w - 1.0, ry + 28.0)],
                 egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+            );
+        }
+        if visible.is_empty() {
+            text(
+                p,
+                x + 12.0,
+                visible_top + 8.0,
+                if self.doc_search.trim().is_empty() {
+                    "Список пуст"
+                } else {
+                    "Ничего не найдено"
+                },
+                13.0,
+                egui::Color32::from_rgb(0x80, 0x80, 0x80),
             );
         }
         // vertical scrollbar in the right gutter
@@ -2328,6 +2386,15 @@ impl App {
 
         if clicked {
             if let Some(pos) = pointer {
+                for (rect, key) in &header_hits {
+                    if rect.contains(pos) {
+                        if let Some(list) = self.session.list.as_mut() {
+                            list.toggle_sort(key);
+                        }
+                        self.list_scroll = 0.0;
+                        return;
+                    }
+                }
                 if let Some(cr) = search_clear {
                     if cr.contains(pos) {
                         self.doc_search.clear();
@@ -3512,27 +3579,22 @@ impl App {
         for (rect, button) in &list_layout_flow {
             btn(p, *rect, &button.title, egui::Color32::WHITE, BTN_BORDER, false);
         }
-        // table header: Наименование (wide) | Код (right 110px) - C# PaintCatalogList geometry
+        // table header/columns from the list form model (layout columns and
+        // titles for configured forms; default identity columns otherwise)
         let ty = cmd_y + 30.0 + layout_extra_h;
-        p.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
-            0.0, HDR_FILL,
-        );
-        p.line_segment(
-            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
-            egui::Stroke::new(1.0, BTN_BORDER_A0),
-        );
-        // measured live vm_agent_a_catalog.png (1024): NO vertical divider between Наименование and Код (only table outer border at right); Код text right-offset 118, sort arrow right-offset ~146
-        text(p, x + 8.0, ty + 6.0, "Наименование", 13.0, egui::Color32::BLACK);
-        text(p, x + w - 148.0, ty + 5.0, "↓", 13.0, egui::Color32::BLACK);
-        text(p, x + w - 118.0, ty + 6.0, "Код", 13.0, egui::Color32::BLACK);
-        // Virtualized table: a real catalog can hold tens of thousands of
-        // items, so only rows intersecting the viewport are drawn and shaped.
-        // The search text filters rows through ListForm::filtered_rows().
-        let indices: std::sync::Arc<Vec<usize>> = if let Some(list) = self.session.list.as_mut() {
+        let (columns, indices, sort_dirs): (
+            Vec<ListColumn>,
+            std::sync::Arc<Vec<usize>>,
+            Vec<(String, Option<bool>)>,
+        ) = if let Some(list) = self.session.list.as_mut() {
             list.search = self.doc_search.clone();
             let base_indices = list.filtered_indices();
-            if self.catalog_filter_marked {
+            let cols = list_column_specs(&list.model);
+            let dirs = cols
+                .iter()
+                .map(|c| (c.key.clone(), list.sort_direction(&c.key)))
+                .collect();
+            let indices = if self.catalog_filter_marked {
                 std::sync::Arc::new(
                     base_indices
                         .iter()
@@ -3542,10 +3604,38 @@ impl App {
                 )
             } else {
                 base_indices
-            }
+            };
+            (cols, indices, dirs)
         } else {
-            std::sync::Arc::new(Vec::new())
+            (standard_list_column_specs(), std::sync::Arc::new(Vec::new()), Vec::new())
         };
+        let table_w = (w - 16.0).max(80.0);
+        let widths = list_column_widths(&columns, table_w);
+        let offsets: Vec<f32> = widths
+            .iter()
+            .scan(0.0f32, |acc, width| {
+                let at = *acc;
+                *acc += *width;
+                Some(at)
+            })
+            .collect();
+        let header_hits = paint_list_header(
+            p,
+            x,
+            ty,
+            table_w,
+            &columns,
+            &widths,
+            |key| {
+                sort_dirs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .and_then(|(_, dir)| *dir)
+            },
+        );
+        // Virtualized table: a real catalog can hold tens of thousands of
+        // items, so only rows intersecting the viewport are drawn and shaped.
+        // The search text filters rows through ListForm::filtered_rows().
         let visible_top = ty + 28.0 + 2.0;
         let view_bottom = (bottom - 6.0).max(visible_top + 28.0);
         let total = indices.len();
@@ -3569,6 +3659,7 @@ impl App {
             egui::pos2(x + w - 16.0, view_bottom),
         );
         let tp = p.with_clip_rect(table_clip);
+        let first_w = widths.first().copied().unwrap_or(table_w);
         if let Some(list) = self.session.list.as_ref() {
             for vi in first..last {
                 let row_index = indices[vi];
@@ -3578,11 +3669,11 @@ impl App {
                 let ry = visible_top + (vi as f32) * 28.0 - self.list_scroll;
                 if row_index == self.cat_sel {
                     tp.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(x + 1.0, ry), egui::pos2(x + w - 128.0, ry + 28.0)),
+                        egui::Rect::from_min_max(egui::pos2(x + 1.0, ry), egui::pos2(x + first_w, ry + 28.0)),
                         0.0, SEL_DATE,
                     );
                     tp.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(x + w - 128.0, ry), egui::pos2(x + w - 1.0, ry + 28.0)),
+                        egui::Rect::from_min_max(egui::pos2(x + first_w, ry), egui::pos2(x + w - 1.0, ry + 28.0)),
                         0.0, SEL_FILL,
                     );
                 }
@@ -3600,8 +3691,25 @@ impl App {
                         egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
                     );
                 }
-                text(&tp, x + 36.0, ry + 2.0, &row.description, 13.0, egui::Color32::BLACK);
-                text(&tp, x + w - 118.0, ry + 2.0, &row.key, 13.0, egui::Color32::BLACK);
+                for (ci, column) in columns.iter().enumerate() {
+                    let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
+                    let cw = widths.get(ci).copied().unwrap_or(0.0);
+                    let left_pad = if ci == 0 { 36.0 } else { 8.0 };
+                    let cell_text = list_row_cell(row, column);
+                    if cell_text.is_empty() || cw <= left_pad + 4.0 {
+                        continue;
+                    }
+                    let clip = tp.with_clip_rect(egui::Rect::from_min_max(
+                        egui::pos2(cx, ry),
+                        egui::pos2(cx + cw - 2.0, ry + 28.0),
+                    ));
+                    let label = super::fit_text_ellipsis(
+                        &clip,
+                        &cell_text,
+                        (cw - left_pad - 6.0).max(8.0),
+                    );
+                    text(&clip, cx + left_pad, ry + 2.0, &label, 13.0, egui::Color32::BLACK);
+                }
             }
         }
         if total == 0 {
@@ -3633,6 +3741,15 @@ impl App {
         }
         if clicked {
             if let Some(pos) = pointer {
+                for (rect, key) in &header_hits {
+                    if rect.contains(pos) {
+                        if let Some(list) = self.session.list.as_mut() {
+                            list.toggle_sort(key);
+                        }
+                        self.list_scroll = 0.0;
+                        return;
+                    }
+                }
                 if let Some(cr) = search_clear {
                     if cr.contains(pos) {
                         self.doc_search.clear();
@@ -3976,33 +4093,37 @@ impl App {
             13.0,
             egui::Color32::from_gray(110),
         );
-        let columns = list_columns(&reg.list.model);
+        let columns = list_column_specs(&reg.list.model);
         let indices = reg.list.filtered_indices();
         let ty = top + 82.0;
-        p.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
-            0.0,
-            HDR_FILL,
+        let table_w = (w - 16.0).max(80.0);
+        let widths = list_column_widths(&columns, table_w);
+        let offsets: Vec<f32> = widths
+            .iter()
+            .scan(0.0f32, |acc, width| {
+                let at = *acc;
+                *acc += *width;
+                Some(at)
+            })
+            .collect();
+        let sort_dirs: Vec<(String, Option<bool>)> = columns
+            .iter()
+            .map(|c| (c.key.clone(), reg.list.sort_direction(&c.key)))
+            .collect();
+        let header_hits = paint_list_header(
+            p,
+            x,
+            ty,
+            table_w,
+            &columns,
+            &widths,
+            |key| {
+                sort_dirs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .and_then(|(_, dir)| *dir)
+            },
         );
-        p.line_segment(
-            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
-            egui::Stroke::new(1.0, BTN_BORDER_A0),
-        );
-        let col_w = if columns.is_empty() {
-            w
-        } else {
-            w / columns.len() as f32
-        };
-        for (i, name) in columns.iter().enumerate() {
-            text(p, x + (i as f32) * col_w + 8.0, ty + 6.0, name, 13.0, egui::Color32::BLACK);
-            if i > 0 {
-                p.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(x + (i as f32) * col_w, ty), egui::vec2(1.0, 28.0)),
-                    0.0,
-                    egui::Color32::from_rgb(0xCC, 0xCC, 0xCC),
-                );
-            }
-        }
         // Virtualized rows: information registers hold 100k+ records, so only
         // rows intersecting the viewport are converted to strings and drawn.
         let rows_top = ty + 28.0;
@@ -4041,20 +4162,19 @@ impl App {
             let Some(row) = reg.list.rows.get(ri) else {
                 continue;
             };
-            for (ci, name) in columns.iter().enumerate() {
-                let value = row
-                    .values
-                    .get(name)
-                    .map(|v| v.to_1c_string())
-                    .unwrap_or_default();
-                text(
-                    &tp,
-                    x + (ci as f32) * col_w + 8.0,
-                    ry + 5.0,
-                    &value,
-                    13.0,
-                    egui::Color32::BLACK,
-                );
+            for (ci, column) in columns.iter().enumerate() {
+                let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
+                let cw = widths.get(ci).copied().unwrap_or(0.0);
+                let value = list_row_cell(row, column);
+                if value.is_empty() || cw <= 12.0 {
+                    continue;
+                }
+                let clip = tp.with_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(cx, ry),
+                    egui::pos2(cx + cw - 2.0, ry + 28.0),
+                ));
+                let label = super::fit_text_ellipsis(&clip, &value, (cw - 12.0).max(8.0));
+                text(&clip, cx + 8.0, ry + 5.0, &label, 13.0, egui::Color32::BLACK);
             }
             tp.line_segment(
                 [egui::pos2(x + 1.0, ry + 27.0), egui::pos2(x + w - 1.0, ry + 27.0)],
@@ -4072,6 +4192,15 @@ impl App {
         }
         if clicked {
             if let Some(pos) = pointer {
+                for (rect, key) in &header_hits {
+                    if rect.contains(pos) {
+                        if let Some(reg) = self.register_list.as_mut() {
+                            reg.list.toggle_sort(key);
+                        }
+                        self.list_scroll = 0.0;
+                        return;
+                    }
+                }
                 if back.contains(pos) {
                     self.register_list = None;
                     return;
@@ -5578,6 +5707,13 @@ impl App {
             return;
         };
         let search = self.doc_search.clone();
+        let sort = self.session.list.as_ref().and_then(|l| l.sort.clone());
+        let sorts = self
+            .session
+            .list
+            .as_ref()
+            .map(|l| l.sorts.clone())
+            .unwrap_or_default();
         let (ok, detail) = self.session.apply_op("enterprise.openSection", "", &name);
         if !ok {
             self.report_error(format!("Не удалось открыть список «{}»: {}", name, detail), None);
@@ -5585,6 +5721,8 @@ impl App {
         }
         if let Some(list) = self.session.list.as_mut() {
             list.search = search;
+            list.sort = sort;
+            list.sorts = sorts;
             if list.rows.is_empty() {
                 return;
             }

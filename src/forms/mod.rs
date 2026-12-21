@@ -111,6 +111,37 @@ pub struct FormAttribute {
     pub main: bool,
 }
 
+/// One column of the list table of a form, taken from the layout table's
+/// child field elements (or from a tabular/dynamic-list layout attribute).
+/// `key` is the normalized data key (table prefix removed) used to look up
+/// row values (`Список.Дата` -> `Дата`); `title` is the displayed caption.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListColumn {
+    /// Layout element / attribute name.
+    pub name: String,
+    /// Full layout data path (`Список.Дата`) or attribute name.
+    pub data_path: String,
+    /// Normalized value key (`Дата`), used for search/sort/filter/cells.
+    pub key: String,
+    /// Displayed header (layout synonym, metadata synonym or field name).
+    pub title: String,
+    pub visible: bool,
+    /// Explicit column width when the layout provides one.
+    pub width: Option<f64>,
+    /// True for checkbox/boolean columns.
+    pub checkbox: bool,
+}
+
+impl ListColumn {
+    pub fn header(&self) -> &str {
+        if self.title.trim().is_empty() {
+            &self.key
+        } else {
+            &self.title
+        }
+    }
+}
+
 /// Logical form description: what the form shows and which events it handles.
 #[derive(Debug, Clone)]
 pub struct FormModel {
@@ -121,6 +152,11 @@ pub struct FormModel {
     pub title: String,
     pub attributes: Vec<FormAttribute>,
     pub elements: Vec<FormElement>,
+    /// Columns of the form's list table captured from the layout (empty for
+    /// generated/default forms, where columns are derived from the Table).
+    pub list_columns: Vec<ListColumn>,
+    /// True when the layout declares a `ДинамическийСписок` attribute.
+    pub dynamic_list: bool,
     pub commands: Vec<FormCommand>,
     /// Event name -> handler procedure name.
     pub events: BTreeMap<String, String>,
@@ -581,7 +617,272 @@ fn type_def_from_hint(hint: Option<&str>) -> Option<TypeDef> {
     Some(TypeDef::Any)
 }
 
+/// Strips a table prefix (`Список.`) from a layout data path, keeping nested
+/// suffixes (`Список.Контрагент.ИНН` -> `Контрагент.ИНН`). When the path does
+/// not start with the table path/name it is returned unchanged.
+fn normalize_column_key(data_path: &str, table_path: &str, table_name: &str) -> String {
+    let path = data_path.trim();
+    if path.is_empty() {
+        return String::new();
+    }
+    for prefix in [table_path.trim(), table_name.trim()] {
+        if prefix.is_empty() || path.len() <= prefix.len() + 1 {
+            continue;
+        }
+        let Some(head) = path.get(..prefix.len()) else {
+            continue;
+        };
+        if head.to_lowercase() == prefix.to_lowercase()
+            && path.as_bytes().get(prefix.len()) == Some(&b'.')
+        {
+            if let Some(rest) = path.get(prefix.len() + 1..) {
+                return rest.to_string();
+            }
+        }
+    }
+    path.to_string()
+}
+
+fn collect_tables<'a>(elements: &'a [FormElement], out: &mut Vec<&'a FormElement>) {
+    for element in elements {
+        if element.kind == ElementKind::Table {
+            out.push(element);
+        }
+        collect_tables(&element.children, out);
+    }
+}
+
+fn collect_tables_in_groups<'a>(groups: &'a [FormGroup], out: &mut Vec<&'a FormElement>) {
+    for group in groups {
+        collect_tables(&group.children, out);
+        for page in &group.pages {
+            collect_tables(&page.children, out);
+        }
+    }
+}
+
+fn select_list_table<'a>(
+    tables: &[&'a FormElement],
+    preferred: &[String],
+    object: &str,
+) -> Option<&'a FormElement> {
+    for name in preferred {
+        if let Some(table) = tables
+            .iter()
+            .copied()
+            .find(|t| names_eq(&t.data_path, name) || names_eq(&t.name, name))
+        {
+            return Some(table);
+        }
+    }
+    tables
+        .iter()
+        .copied()
+        .find(|t| names_eq(&t.name, "Список") || names_eq(&t.data_path, "Список"))
+        .or_else(|| {
+            tables
+                .iter()
+                .copied()
+                .find(|t| names_eq(&t.data_path, object) || names_eq(&t.name, object))
+        })
+        .or_else(|| tables.first().copied())
+}
+
+/// Default Russian captions for standard 1C fields when neither the layout nor
+/// the object metadata supplies a synonym.
+pub(crate) fn standard_column_title(field: &str) -> Option<&'static str> {
+    let lower = field.to_lowercase();
+    match lower.as_str() {
+        "дата" | "date" => Some("Дата"),
+        "номер" | "number" => Some("Номер"),
+        "проведен" | "posted" => Some("Проведен"),
+        "комментарий" | "comment" => Some("Комментарий"),
+        "код" | "code" => Some("Код"),
+        "наименование" | "description" => Some("Наименование"),
+        "пометкаудаления" | "deletionmark" | "marked" => Some("Пометка удаления"),
+        _ => None,
+    }
+}
+
+fn layout_attr_is_dynamic(attr: &crate::meta::form_layout::FormLayoutAttribute) -> bool {
+    attr.ty_hint
+        .as_deref()
+        .map(|hint| hint.eq_ignore_ascii_case("DynamicList"))
+        .unwrap_or(false)
+}
+
+/// Columns declared by a tabular/dynamic-list layout attribute matching the
+/// table (by attribute name or main flag).
+fn layout_attribute_columns(
+    layout: &crate::meta::form_layout::FormLayout,
+    table_path: &str,
+    table_name: &str,
+) -> Vec<ListColumn> {
+    let mut out = Vec::new();
+    for attr in &layout.attributes {
+        let matches = names_eq(&attr.name, table_path)
+            || names_eq(&attr.name, table_name)
+            || (attr.main && layout_attr_is_dynamic(attr));
+        if !matches {
+            continue;
+        }
+        for column in &attr.columns {
+            let checkbox = column
+                .ty_hint
+                .as_deref()
+                .map(|h| h.eq_ignore_ascii_case("Boolean") || h.eq_ignore_ascii_case("Bool"))
+                .unwrap_or(false);
+            let title = column
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| column.name.clone());
+            out.push(ListColumn {
+                name: column.name.clone(),
+                data_path: format!("{}.{}", attr.name, column.name),
+                key: column.name.clone(),
+                title,
+                visible: true,
+                width: None,
+                checkbox,
+            });
+        }
+    }
+    out
+}
+
+fn layout_attr_column_info(
+    layout: &crate::meta::form_layout::FormLayout,
+    table_path: &str,
+    table_name: &str,
+    field_key: &str,
+    field_name: &str,
+) -> Option<(Option<String>, bool)> {
+    for attr in &layout.attributes {
+        let matches = names_eq(&attr.name, table_path)
+            || names_eq(&attr.name, table_name)
+            || (attr.main && layout_attr_is_dynamic(attr));
+        if !matches {
+            continue;
+        }
+        for column in &attr.columns {
+            if names_eq(&column.name, field_key) || names_eq(&column.name, field_name) {
+                let checkbox = column
+                    .ty_hint
+                    .as_deref()
+                    .map(|h| h.eq_ignore_ascii_case("Boolean") || h.eq_ignore_ascii_case("Bool"))
+                    .unwrap_or(false);
+                return Some((column.title.clone(), checkbox));
+            }
+        }
+    }
+    None
+}
+
+fn columns_from_table(
+    table: &FormElement,
+    layout: Option<&crate::meta::form_layout::FormLayout>,
+    geometry: &BTreeMap<String, (f64, f64, f64, f64)>,
+) -> Vec<ListColumn> {
+    let mut columns = Vec::new();
+    for child in &table.children {
+        if !matches!(child.kind, ElementKind::Field | ElementKind::CheckBox) {
+            continue;
+        }
+        let data_path = if child.data_path.trim().is_empty() {
+            child.name.clone()
+        } else {
+            child.data_path.clone()
+        };
+        let key = normalize_column_key(&data_path, &table.data_path, &table.name);
+        let key = if key.is_empty() { child.name.clone() } else { key };
+        let mut title = child.title.trim().to_string();
+        let mut checkbox = child.kind == ElementKind::CheckBox;
+        if let Some(layout) = layout {
+            if let Some((col_title, col_checkbox)) = layout_attr_column_info(
+                layout,
+                &table.data_path,
+                &table.name,
+                &key,
+                &child.name,
+            ) {
+                let col_title = col_title
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                if let Some(col_title) = col_title {
+                    if title.is_empty() || title == child.name || title == key {
+                        title = col_title;
+                    }
+                }
+                if col_checkbox {
+                    checkbox = true;
+                }
+            }
+        }
+        if title.is_empty() {
+            title = child
+                .name
+                .trim()
+                .to_string();
+        }
+        if title.is_empty() {
+            title = key.clone();
+        }
+        let width = geometry
+            .get(&child.name)
+            .map(|g| g.2)
+            .filter(|w| *w > 0.0);
+        columns.push(ListColumn {
+            name: child.name.clone(),
+            data_path,
+            key,
+            title,
+            visible: child.visible,
+            width,
+            checkbox,
+        });
+    }
+    if columns.is_empty() {
+        if let Some(layout) = layout {
+            columns = layout_attribute_columns(layout, &table.data_path, &table.name);
+        }
+    }
+    columns
+}
+
 impl FormModel {
+    /// List table columns of the form: explicit layout columns when captured,
+    /// otherwise derived from the first table element's field children.
+    pub fn list_columns(&self) -> Vec<ListColumn> {
+        if !self.list_columns.is_empty() {
+            return self.list_columns.clone();
+        }
+        let mut tables = Vec::new();
+        collect_tables(&self.elements, &mut tables);
+        collect_tables_in_groups(&self.groups, &mut tables);
+        let preferred: Vec<String> = if self.dynamic_list {
+            self.attributes
+                .iter()
+                .filter(|a| a.main || a.ty.is_none())
+                .map(|a| a.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        match select_list_table(&tables, &preferred, &self.object) {
+            Some(table) => columns_from_table(table, None, &self.layout_geometry),
+            None => Vec::new(),
+        }
+    }
+
+    /// Visible columns of the list table (preserving layout order).
+    pub fn visible_list_columns(&self) -> Vec<ListColumn> {
+        self.list_columns()
+            .into_iter()
+            .filter(|column| column.visible)
+            .collect()
+    }
+
     /// Adds a managed group (with optional pages) to the form.
     pub fn add_group(&mut self, group: FormGroup) {
         self.groups.push(group);
@@ -693,6 +994,7 @@ impl FormModel {
             layout
         });
         if let Some(layout) = &layout {
+            self.dynamic_list = layout.attributes.iter().any(layout_attr_is_dynamic);
             self.layout_geometry = layout
                 .elements
                 .iter()
@@ -766,6 +1068,24 @@ impl FormModel {
                 }
                 self.elements = elements;
                 self.groups = groups;
+            }
+            // Capture list-table columns from the layout (dynamic list fields
+            // or table child fields, plus tabular layout attribute columns).
+            self.list_columns.clear();
+            let mut tables = Vec::new();
+            collect_tables(&self.elements, &mut tables);
+            collect_tables_in_groups(&self.groups, &mut tables);
+            let preferred: Vec<String> = layout
+                .attributes
+                .iter()
+                .filter(|a| layout_attr_is_dynamic(a))
+                .map(|a| a.name.clone())
+                .collect();
+            if let Some(table) = select_list_table(&tables, &preferred, &self.object) {
+                let columns = columns_from_table(table, Some(layout), &self.layout_geometry);
+                if !columns.is_empty() {
+                    self.list_columns = columns;
+                }
             }
             // One command per layout button (all button records, not only 29)
             // plus standalone layout commands not represented by a button.
@@ -925,6 +1245,8 @@ impl FormModel {
             title: obj.synonym.clone(),
             attributes: vec![],
             elements,
+            list_columns: Vec::new(),
+            dynamic_list: false,
             commands: vec![
                 FormCommand {
                     name: "Создать".into(),
@@ -1025,6 +1347,8 @@ impl FormModel {
             title: obj.synonym.clone(),
             attributes,
             elements,
+            list_columns: Vec::new(),
+            dynamic_list: false,
             commands: vec![
                 FormCommand {
                     name: "ПровестиИЗакрыть".into(),
@@ -1551,5 +1875,180 @@ mod tests {
         assert!(!model.visible_elements().iter().any(|e| e.name == "Поле2"));
         model.groups[0].show_page("Страница2");
         assert!(model.visible_elements().iter().any(|e| e.name == "Поле2"));
+    }
+
+    #[test]
+    fn list_columns_come_from_layout_table_children_and_titles() {
+        use crate::meta::form_layout::{
+            FormLayout, FormLayoutAttribute, FormLayoutElement, FormLayoutElementKind as K,
+        };
+        use crate::meta::FormMeta;
+        let el = |tag: i64,
+                  name: &str,
+                  parent: Option<usize>,
+                  kind: K,
+                  title: Option<&str>,
+                  path: Option<&str>| FormLayoutElement {
+            tag,
+            name: name.into(),
+            parent,
+            kind,
+            title: title.map(str::to_string),
+            data_path: path.map(str::to_string),
+            ..Default::default()
+        };
+        let layout = FormLayout {
+            title: Some("Список заказов за период".into()),
+            attributes: vec![FormLayoutAttribute {
+                id: 1,
+                name: "Список".into(),
+                title: None,
+                ty_hint: Some("DynamicList".into()),
+                main: true,
+                columns: Vec::new(),
+            }],
+            elements: vec![
+                el(55, "Список", None, K::Table, None, Some("Список")),
+                el(
+                    37,
+                    "НомерДокумента",
+                    Some(0),
+                    K::Field,
+                    Some("Номер документа"),
+                    Some("Список.Номер"),
+                ),
+                el(
+                    37,
+                    "ДатаДокумента",
+                    Some(0),
+                    K::Field,
+                    Some("Дата"),
+                    Some("Список.Дата"),
+                ),
+                el(
+                    37,
+                    "Проведен",
+                    Some(0),
+                    K::CheckBox,
+                    Some("Проведён"),
+                    Some("Список.Проведен"),
+                ),
+                el(37, "СкрытоеПоле", Some(0), K::Field, Some("Скрытое"), Some("Список.Скрытое")),
+                el(5, "УправлениеПоиском", Some(0), K::SearchControl, None, None),
+            ],
+            ..Default::default()
+        };
+        let form = FormMeta {
+            name: "ФормаСписка".into(),
+            kind: FormKind::List,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        let mut model = FormModel::build_list(&demo_configuration(), "Заказы").unwrap();
+        model.apply_layout(&form);
+        assert_eq!(model.title, "Список заказов за период");
+        assert!(model.dynamic_list);
+        // Hide the last field to verify the visible flag is preserved.
+        for column in &mut model.list_columns {
+            if column.key == "Скрытое" {
+                column.visible = false;
+            }
+        }
+        let columns = model.list_columns();
+        assert_eq!(columns.len(), 4);
+        assert_eq!(
+            columns
+                .iter()
+                .map(|c| (c.key.as_str(), c.title.as_str(), c.visible))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Номер", "Номер документа", true),
+                ("Дата", "Дата", true),
+                ("Проведен", "Проведён", true),
+                ("Скрытое", "Скрытое", false),
+            ]
+        );
+        assert_eq!(columns[0].data_path, "Список.Номер");
+        assert!(columns[2].checkbox);
+        let visible = model.visible_list_columns();
+        assert_eq!(visible.len(), 3);
+        assert_eq!(
+            visible.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            vec!["Номер документа", "Дата", "Проведён"]
+        );
+    }
+
+    #[test]
+    fn list_columns_fall_back_to_dynamic_list_attribute_columns() {
+        use crate::meta::form_layout::{
+            FormLayout, FormLayoutAttribute, FormLayoutElement, FormLayoutElementKind as K,
+        };
+        use crate::meta::FormMeta;
+        let layout = FormLayout {
+            title: Some("Динамический список".into()),
+            attributes: vec![FormLayoutAttribute {
+                id: 1,
+                name: "Список".into(),
+                title: None,
+                ty_hint: Some("DynamicList".into()),
+                main: true,
+                columns: vec![
+                    FormLayoutAttribute {
+                        id: 10,
+                        name: "Наименование".into(),
+                        title: Some("Товар".into()),
+                        ty_hint: Some("String".into()),
+                        main: false,
+                        columns: Vec::new(),
+                    },
+                    FormLayoutAttribute {
+                        id: 11,
+                        name: "Проведен".into(),
+                        title: None,
+                        ty_hint: Some("Boolean".into()),
+                        main: false,
+                        columns: Vec::new(),
+                    },
+                ],
+            }],
+            elements: vec![FormLayoutElement {
+                tag: 55,
+                name: "Список".into(),
+                parent: None,
+                kind: K::Table,
+                data_path: Some("Список".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let form = FormMeta {
+            name: "ФормаСписка".into(),
+            kind: FormKind::List,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        let mut model = FormModel::build_list(&demo_configuration(), "Заказы").unwrap();
+        model.apply_layout(&form);
+        let columns = model.list_columns();
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0].title, "Товар");
+        assert_eq!(columns[0].key, "Наименование");
+        assert_eq!(columns[0].data_path, "Список.Наименование");
+        assert_eq!(columns[1].title, "Проведен");
+        assert!(columns[1].checkbox);
+    }
+
+    #[test]
+    fn default_list_form_keeps_its_columns_without_layout() {
+        let model = FormModel::build_list(&demo_configuration(), "Заказы").unwrap();
+        let keys: Vec<String> = model.list_columns().into_iter().map(|c| c.key).collect();
+        assert_eq!(keys, vec!["Дата", "Номер", "Проведен", "Комментарий"]);
+        let catalog = FormModel::build_list(&demo_configuration(), "Номенклатура").unwrap();
+        let headers: Vec<String> = catalog
+            .list_columns()
+            .into_iter()
+            .map(|c| c.header().to_string())
+            .collect();
+        assert_eq!(headers, vec!["Код", "Наименование"]);
     }
 }

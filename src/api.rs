@@ -188,8 +188,22 @@ impl Session {
 
     /// Log in as `user`. Fails with a readable message for an unknown or
     /// disabled user when the configuration defines users.
+    ///
+    /// If the user has a password configured this fails; use
+    /// [`Session::login_with_password`].
     pub fn login(&mut self, user: &str) -> Result<(), String> {
         self.db.authenticate(user).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Log in as `user` with a password. Users without a password log in as
+    /// before; users with a stored password require the matching password.
+    /// Unknown/disabled users and wrong passwords fail with a readable message
+    /// (never echoing the password).
+    pub fn login_with_password(&mut self, user: &str, password: &str) -> Result<(), String> {
+        self.db
+            .authenticate_with_password(user, password)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn logout(&mut self) {
@@ -198,6 +212,21 @@ impl Session {
 
     pub fn current_user(&self) -> Option<&str> {
         self.db.current_user()
+    }
+
+    /// Row-level restriction expressions of the current user on `object`.
+    pub fn row_restrictions(&self, object: &str) -> Vec<String> {
+        self.db.row_restrictions(object)
+    }
+
+    /// Catalog items visible to the current session user (RLS-filtered).
+    pub fn visible_catalog_items(&self, catalog: &str) -> Vec<&crate::core::CatalogItem> {
+        self.db.visible_catalog_items(catalog)
+    }
+
+    /// Documents visible to the current session user (RLS-filtered).
+    pub fn visible_documents(&self, doc_type: &str) -> Vec<&crate::core::DocumentObject> {
+        self.db.visible_documents(doc_type)
     }
 
     pub fn has_right(&self, object: &str, right: Right) -> bool {
@@ -2396,5 +2425,86 @@ mod tests {
         assert!(s.db.raw_table("VT57").is_some());
         assert_eq!(s.db.raw_table("VT57").unwrap().field_value(0, "Fld59"),
             Some(&RawValue::String("строка".into())));
+    }
+
+    #[test]
+    fn session_login_with_password_rls_and_snapshot_keep_users_and_passwords() {
+        use crate::designer::model::UserDef;
+        use crate::meta::rights::Right;
+
+        let mut model = ConfigModel::new("Пароли", "Пароли");
+        model.add_catalog("Товары", "Товары").unwrap();
+        model.add_role("Менеджер").unwrap();
+        model
+            .grant_role_right("Менеджер", "Товары", Right::Read)
+            .unwrap();
+        model
+            .set_role_restriction("Менеджер", "Товары", "Наименование = 'A'")
+            .unwrap();
+        model.add_role("Администратор").unwrap();
+        model
+            .add_user(
+                UserDef::new("Иванов")
+                    .with_role("Менеджер")
+                    .with_password("секрет"),
+            )
+            .unwrap();
+        model
+            .add_user(
+                UserDef::new("Админ")
+                    .with_role("Администратор")
+                    .with_password("админ"),
+            )
+            .unwrap();
+
+        let mut s = Session::from_model(&model).unwrap();
+        assert!(s.login("Иванов").is_err());
+        assert!(s.login_with_password("Иванов", "неверный").is_err());
+        assert!(s.current_user().is_none());
+        assert!(s.login_with_password("админ", "админ").is_ok());
+        assert_eq!(s.current_user(), Some("Админ"));
+        s.db.create_catalog_item("Товары", "", "A").unwrap();
+        s.db.create_catalog_item("Товары", "", "B").unwrap();
+        s.logout();
+
+        s.login_with_password("иванов", "секрет").unwrap();
+        assert_eq!(s.current_user(), Some("Иванов"));
+        assert_eq!(
+            s.row_restrictions("Товары"),
+            vec!["Наименование = 'A'".to_string()]
+        );
+        let visible: Vec<&str> = s
+            .db
+            .visible_catalog_items("Товары")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(visible, vec!["A"]);
+        // Password is never echoed in error messages.
+        s.logout();
+        let err = s.login_with_password("Иванов", "супер-секрет-123").unwrap_err();
+        assert!(!err.contains("супер-секрет-123"), "{}", err);
+        assert!(s.login_with_password("Иванов", "секрет").is_ok());
+
+        // Data snapshot round trip keeps the live rights, users and passwords.
+        let snapshot = s.data_snapshot().unwrap();
+        assert!(!snapshot.contains("секрет"));
+        s.load_data_snapshot(&snapshot).unwrap();
+        s.logout();
+        assert!(s.login_with_password("Иванов", "плохой").is_err());
+        assert!(s.login_with_password("Иванов", "секрет").is_ok());
+        assert_eq!(s.db.visible_catalog_items("Товары").len(), 1);
+
+        // Project text round trip and a fresh session keep passwords/RLS.
+        let text = model.save_to_str();
+        assert!(!text.contains("секрет"));
+        let loaded = ConfigModel::load_from_str(&text).unwrap();
+        let mut fresh = Session::from_model(&loaded).unwrap();
+        assert!(fresh.login("Иванов").is_err());
+        fresh.login_with_password("Иванов", "секрет").unwrap();
+        assert_eq!(fresh.row_restrictions("Товары").len(), 1);
+        fresh.logout();
+        fresh.login_with_password("Админ", "админ").unwrap();
+        assert!(fresh.row_restrictions("Товары").is_empty());
     }
 }

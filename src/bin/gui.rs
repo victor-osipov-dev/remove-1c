@@ -30,7 +30,7 @@ use remove_1c::designer::model::{
 };
 use remove_1c::designer::project::{default_recent_path, Project, RecentProjects};
 use remove_1c::forms::managed::GroupKind;
-use remove_1c::forms::{ElementKind, FormModel, ItemForm, RegisterListForm};
+use remove_1c::forms::{ElementKind, FormModel, ItemForm, ListColumn, ListRow, RegisterListForm};
 use remove_1c::lang::debug_session::{DebugEvent, DebugSession};
 use remove_1c::lang::DebugCommand;
 use remove_1c::meta::config_edit::rewrite_configuration_in_file;
@@ -109,6 +109,67 @@ struct GuiLine {
     qty: f64,
     discount: f64,
     sum: f64,
+}
+
+/// Text of one list cell for a form-model column, matching the column key
+/// (`Дата`), full layout data path (`Список.Дата`) and layout element name.
+fn list_row_cell(row: &ListRow, column: &ListColumn) -> String {
+    let mut text = report_ui::list_cell_text(row, &column.key);
+    if text.is_empty() && !column.data_path.eq_ignore_ascii_case(&column.key) {
+        text = report_ui::list_cell_text(row, &column.data_path);
+    }
+    if text.is_empty() && !column.name.eq_ignore_ascii_case(&column.key) {
+        text = report_ui::list_cell_text(row, &column.name);
+    }
+    text
+}
+
+/// Paints the list table header from the model columns and returns clickable
+/// column header rectangles (for click-to-sort) with their column keys.
+fn paint_list_header<F: Fn(&str) -> Option<bool>>(
+    p: &egui::Painter,
+    x: f32,
+    ty: f32,
+    w: f32,
+    columns: &[ListColumn],
+    widths: &[f32],
+    sort_dir: F,
+) -> Vec<(egui::Rect, String)> {
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
+        0.0,
+        HDR_FILL,
+    );
+    p.line_segment(
+        [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
+        egui::Stroke::new(1.0, BTN_BORDER_A0),
+    );
+    let mut hits = Vec::with_capacity(columns.len());
+    let mut cx = x;
+    for (ci, column) in columns.iter().enumerate() {
+        let cw = widths.get(ci).copied().unwrap_or(0.0);
+        if ci > 0 {
+            p.line_segment(
+                [egui::pos2(cx, ty), egui::pos2(cx, ty + 28.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC)),
+            );
+        }
+        let rect = egui::Rect::from_min_size(egui::pos2(cx, ty), egui::vec2(cw, 28.0));
+        hits.push((rect, column.key.clone()));
+        let arrow = match sort_dir(&column.key) {
+            Some(true) => "▲",
+            Some(false) => "▼",
+            None => "",
+        };
+        let arrow_w = if arrow.is_empty() { 0.0 } else { 16.0 };
+        let label = fit_text_ellipsis(p, column.header(), (cw - 16.0 - arrow_w).max(8.0));
+        text(p, cx + 8.0, ty + 6.0, &label, 13.0, egui::Color32::BLACK);
+        if !arrow.is_empty() {
+            text(p, cx + cw - 18.0, ty + 5.0, arrow, 13.0, egui::Color32::BLACK);
+        }
+        cx += cw;
+    }
+    hits
 }
 
 #[derive(Clone, Default)]
@@ -219,27 +280,75 @@ fn command_at<'a>(
         .map(|(_, cmd)| cmd)
 }
 
-/// Column data paths of a list form model (deduplicated), falling back to the
-/// standard identity columns when the model has no table.
-fn list_columns(model: &FormModel) -> Vec<String> {
-    let mut columns: Vec<String> = Vec::new();
-    for element in &model.elements {
-        if element.kind != ElementKind::Table {
-            continue;
-        }
-        for child in &element.children {
-            if !columns.iter().any(|c| c.eq_ignore_ascii_case(&child.data_path)) {
-                columns.push(child.data_path.clone());
-            }
-        }
+/// Standard identity columns used when a list form model has no table at all
+/// (legacy/demo fallback, mirrors the historical GUI list columns).
+fn standard_list_column_specs() -> Vec<ListColumn> {
+    ["Код", "Наименование", "Дата", "Номер", "Проведен", "Комментарий"]
+        .iter()
+        .map(|name| ListColumn {
+            name: (*name).to_string(),
+            data_path: (*name).to_string(),
+            key: (*name).to_string(),
+            title: (*name).to_string(),
+            visible: true,
+            width: None,
+            checkbox: false,
+        })
+        .collect()
+}
+
+/// Column specs of a list form: visible layout columns from the form model,
+/// falling back to the standard identity columns when the model has no table.
+fn list_column_specs(model: &FormModel) -> Vec<ListColumn> {
+    let columns = model.visible_list_columns();
+    if !columns.is_empty() {
+        return columns;
     }
+    standard_list_column_specs()
+}
+
+/// Pixel widths of list columns: explicit layout widths when present, otherwise
+/// sensible weights per standard field name, scaled to the available width.
+fn list_column_widths(columns: &[ListColumn], total_w: f32) -> Vec<f32> {
     if columns.is_empty() {
-        columns = ["Код", "Наименование", "Дата", "Номер", "Проведен", "Комментарий"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        return Vec::new();
     }
-    columns
+    let total_w = total_w.max(80.0);
+    let weights: Vec<f32> = columns
+        .iter()
+        .map(|column| {
+            if let Some(width) = column.width {
+                if width > 0.0 {
+                    return width as f32;
+                }
+            }
+            let key = column.key.to_lowercase();
+            let key = key.rsplit('.').next().unwrap_or(key.as_str());
+            match key {
+                "дата" | "date" => 150.0,
+                "номер" | "number" => 110.0,
+                "проведен" | "posted" => 80.0,
+                "код" | "code" => 95.0,
+                "наименование" | "description" => 300.0,
+                "комментарий" | "comment" => 170.0,
+                _ => 130.0,
+            }
+        })
+        .collect();
+    let sum: f32 = weights.iter().sum::<f32>().max(1.0);
+    weights
+        .into_iter()
+        .map(|weight| (weight / sum) * total_w)
+        .collect()
+}
+
+/// Display headers of a list form's columns (layout titles when available).
+#[allow(dead_code)]
+fn list_columns(model: &FormModel) -> Vec<String> {
+    list_column_specs(model)
+        .iter()
+        .map(|column| column.header().to_string())
+        .collect()
 }
 
 // ---- Configurator tree ------------------------------------------------------

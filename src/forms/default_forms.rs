@@ -142,6 +142,8 @@ pub fn build_item_form(meta: &MetadataObject) -> FormModel {
             groups: Vec::new(),
             module_error: None,
         layout_geometry: BTreeMap::new(),
+        list_columns: Vec::new(),
+        dynamic_list: false,
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::Item,
@@ -180,6 +182,8 @@ pub fn build_list_form(meta: &MetadataObject) -> FormModel {
             groups: Vec::new(),
             module_error: None,
         layout_geometry: BTreeMap::new(),
+        list_columns: Vec::new(),
+        dynamic_list: false,
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::List,
@@ -242,15 +246,34 @@ fn enrich_element_from_meta(element: &mut FormElement, meta: &MetadataObject) {
         element.kind,
         ElementKind::Field | ElementKind::Table | ElementKind::CheckBox
     ) {
-        if let Some(attr) = meta
+        // Prefer matching by the element's own name, then by the last segment
+        // of its layout data path (`Список.Дата` -> `Дата`).
+        let suffix_key = element
+            .data_path
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let attr_match = meta
             .attributes
             .iter()
             .find(|a| names_eq(&a.name, &element.name))
-        {
+            .or_else(|| {
+                if suffix_key.is_empty() || suffix_key == element.data_path {
+                    None
+                } else {
+                    meta.attributes.iter().find(|a| names_eq(&a.name, &suffix_key))
+                }
+            });
+        if let Some(attr) = attr_match {
             if !attr.synonym.trim().is_empty() {
                 element.title = attr.synonym.clone();
             }
-            element.data_path = attr.name.clone();
+            if names_eq(&attr.name, &element.name)
+                || matches!(element.kind, ElementKind::Field | ElementKind::CheckBox)
+            {
+                element.data_path = attr.name.clone();
+            }
         } else if let Some(section) = meta
             .tabular_sections
             .iter()
@@ -260,6 +283,12 @@ fn enrich_element_from_meta(element: &mut FormElement, meta: &MetadataObject) {
                 element.title = section.synonym.clone();
             }
             element.data_path = section.name.clone();
+        } else if let Some(title) = super::standard_column_title(&element.name) {
+            if matches!(element.kind, ElementKind::Field | ElementKind::CheckBox)
+                && (element.title.trim().is_empty() || element.title == element.name)
+            {
+                element.title = title.to_string();
+            }
         }
     }
     for child in &mut element.children {
@@ -283,6 +312,40 @@ fn enrich_from_meta(model: &mut FormModel, meta: &MetadataObject) {
         for page in &mut group.pages {
             for child in &mut page.children {
                 enrich_element_from_meta(child, meta);
+            }
+        }
+    }
+    // Apply the same metadata synonyms to the captured list columns so the
+    // header titles reflect the configuration rather than raw field names.
+    for column in &mut model.list_columns {
+        let field = column
+            .key
+            .rsplit('.')
+            .next()
+            .unwrap_or(&column.key)
+            .to_string();
+        // An explicit layout synonym (different from the raw element/key name)
+        // wins; metadata synonyms fill in columns the layout left untitled.
+        let explicit_title = !column.title.trim().is_empty()
+            && column.title != column.name
+            && column.title != column.key;
+        if explicit_title {
+            continue;
+        }
+        if let Some(attr) = meta
+            .attributes
+            .iter()
+            .find(|a| names_eq(&a.name, &field) || names_eq(&a.name, &column.name))
+        {
+            if !attr.synonym.trim().is_empty() {
+                column.title = attr.synonym.clone();
+            }
+        } else if let Some(title) = super::standard_column_title(&field) {
+            if column.title.trim().is_empty()
+                || column.title == column.name
+                || column.title == column.key
+            {
+                column.title = title.to_string();
             }
         }
     }
@@ -454,6 +517,8 @@ pub fn build_register_list_form(meta: &MetadataObject) -> FormModel {
             groups: Vec::new(),
             module_error: None,
         layout_geometry: BTreeMap::new(),
+        list_columns: Vec::new(),
+        dynamic_list: false,
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::List,
@@ -494,6 +559,8 @@ pub fn build_register_record_form(meta: &MetadataObject) -> FormModel {
             groups: Vec::new(),
             module_error: None,
         layout_geometry: BTreeMap::new(),
+        list_columns: Vec::new(),
+        dynamic_list: false,
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::Item,

@@ -11,7 +11,7 @@
 //! events run read-only; write events run inside a `core::Db` transaction so
 //! `Отказ` or a module error rolls back both the database and the form.
 
-use super::{default_forms, ElementKind, FormModel};
+use super::{default_forms, FormModel};
 use crate::core::{CatalogItem, Db, DbError, DocumentObject, Ref, TabularRow, Value};
 use crate::lang::{FormEvent, FormEventInput, FormEventOutcome, Interp};
 use crate::meta::rights::Right;
@@ -1064,6 +1064,7 @@ struct FilterKey {
     filter: String,
     filters: Vec<ListFilter>,
     sort: Option<ListSort>,
+    sorts: Vec<ListSort>,
     rows_len: usize,
     /// Content fingerprint of all rows (only used when a filter/search/sort is
     /// active; the unfiltered, unsorted view depends only on `rows_len`).
@@ -1084,6 +1085,7 @@ impl Clone for ListForm {
             filters: self.filters.clone(),
             search: self.search.clone(),
             sort: self.sort.clone(),
+            sorts: self.sorts.clone(),
             cache: Mutex::new(FilterCache::default()),
         }
     }
@@ -1101,6 +1103,7 @@ impl fmt::Debug for ListForm {
             .field("filters", &self.filters)
             .field("search", &self.search)
             .field("sort", &self.sort)
+            .field("sorts", &self.sorts)
             .finish()
     }
 }
@@ -1119,7 +1122,10 @@ pub struct ListForm {
     pub filters: Vec<ListFilter>,
     /// Global search text, matched against all displayed columns.
     pub search: String,
+    /// Primary sort order (legacy single-sort API).
     pub sort: Option<ListSort>,
+    /// Additional sort keys applied after [`Self::sort`] (multi-column sort).
+    pub sorts: Vec<ListSort>,
     cache: Mutex<FilterCache>,
 }
 
@@ -1146,6 +1152,7 @@ impl ListForm {
             filters: Vec::new(),
             search: String::new(),
             sort: None,
+            sorts: Vec::new(),
             cache: Mutex::new(FilterCache::default()),
         };
         form.run_initial_events(db)?;
@@ -1310,16 +1317,132 @@ impl ListForm {
         &self.filters
     }
 
-    /// Sort by a column; `ascending = false` for descending order.
+    /// Sort by a column; `ascending = false` for descending order. Replaces
+    /// any previous (including multi-column) sort.
     pub fn set_sort(&mut self, field: &str, ascending: bool) {
         self.sort = Some(ListSort {
             field: field.to_string(),
             ascending,
         });
+        self.sorts.clear();
     }
 
     pub fn clear_sort(&mut self) {
         self.sort = None;
+        self.sorts.clear();
+    }
+
+    /// Effective sort keys: primary `sort` first, then additional `sorts`
+    /// (duplicate fields are ignored).
+    pub fn sort_keys(&self) -> Vec<ListSort> {
+        let mut keys: Vec<ListSort> = Vec::new();
+        if let Some(primary) = &self.sort {
+            keys.push(primary.clone());
+        }
+        for extra in &self.sorts {
+            if !keys
+                .iter()
+                .any(|k| k.field.eq_ignore_ascii_case(&extra.field))
+            {
+                keys.push(extra.clone());
+            }
+        }
+        keys
+    }
+
+    /// Replace the whole sort key list (first becomes primary `sort`, the
+    /// rest are additional keys). Empty clears sorting.
+    pub fn set_sorts(&mut self, keys: Vec<ListSort>) {
+        let mut iter = keys.into_iter();
+        self.sort = iter.next();
+        self.sorts = iter.collect();
+    }
+
+    /// Add a sort key: without a primary sort it becomes the primary one,
+    /// otherwise it is added as an additional key (or replaces the existing
+    /// key for the same field).
+    pub fn add_sort(&mut self, field: &str, ascending: bool) {
+        let key = ListSort {
+            field: field.to_string(),
+            ascending,
+        };
+        if let Some(primary) = self.sort.as_mut() {
+            if primary.field.eq_ignore_ascii_case(field) {
+                primary.ascending = ascending;
+                return;
+            }
+            if let Some(existing) = self
+                .sorts
+                .iter_mut()
+                .find(|k| k.field.eq_ignore_ascii_case(field))
+            {
+                *existing = key;
+            } else {
+                self.sorts.push(key);
+            }
+        } else {
+            self.sort = Some(key);
+            self.sorts.clear();
+        }
+    }
+
+    /// Remove one sort key by field name.
+    pub fn remove_sort(&mut self, field: &str) {
+        if self
+            .sort
+            .as_ref()
+            .map(|s| s.field.eq_ignore_ascii_case(field))
+            .unwrap_or(false)
+        {
+            if self.sorts.is_empty() {
+                self.sort = None;
+            } else {
+                let next = self.sorts.remove(0);
+                self.sort = Some(next);
+            }
+        }
+        self.sorts
+            .retain(|s| !s.field.eq_ignore_ascii_case(field));
+    }
+
+    /// GUI header click: cycle a column through ascending -> descending ->
+    /// none. Clicking another column starts ascending on it (as primary).
+    /// Returns the new sort state for that column: `Some(true)` ascending,
+    /// `Some(false)` descending, `None` unsorted.
+    pub fn toggle_sort(&mut self, field: &str) -> Option<bool> {
+        let current = self
+            .sort
+            .as_ref()
+            .filter(|s| s.field.eq_ignore_ascii_case(field));
+        match current {
+            Some(s) if s.ascending => {
+                self.set_sort(field, false);
+                Some(false)
+            }
+            Some(_) => {
+                self.clear_sort();
+                None
+            }
+            None => {
+                self.set_sort(field, true);
+                Some(true)
+            }
+        }
+    }
+
+    /// Sort direction of a column in the current sort list (`None` when not
+    /// sorted by it).
+    pub fn sort_direction(&self, field: &str) -> Option<bool> {
+        self.sort_keys()
+            .into_iter()
+            .find(|s| s.field.eq_ignore_ascii_case(field))
+            .map(|s| s.ascending)
+    }
+
+    /// Display columns of the list table (visible columns from the form
+    /// model, falling back to the standard identity columns).
+    pub fn columns(&self) -> Vec<super::ListColumn> {
+        self.model.visible_list_columns()
     }
 
     /// Global search text; matched case-insensitively against every displayed
@@ -1338,6 +1461,7 @@ impl ListForm {
             && self.filters.is_empty()
             && self.search.trim().is_empty()
             && self.sort.is_none()
+            && self.sorts.is_empty()
     }
 
     fn columns_fingerprint(&self) -> u64 {
@@ -1394,6 +1518,7 @@ impl ListForm {
                     && key.filter == self.filter
                     && key.filters == self.filters
                     && key.sort == self.sort
+                    && key.sorts == self.sorts
                 {
                     if identity {
                         return Arc::clone(&cache.indices);
@@ -1416,6 +1541,7 @@ impl ListForm {
             filter: self.filter.clone(),
             filters: self.filters.clone(),
             sort: self.sort.clone(),
+            sorts: self.sorts.clone(),
             rows_len,
             rows_hash: if identity { 0 } else { self.rows_fingerprint() },
             columns_hash: if identity || self.search.trim().is_empty() {
@@ -1462,23 +1588,37 @@ impl ListForm {
                 indices.push(i);
             }
         }
-        if let Some(sort) = &self.sort {
-            // Resolve the sort column once per row instead of recomputing it
+        let sort_keys = self.sort_keys();
+        if !sort_keys.is_empty() {
+            // Resolve each sort column once per row instead of recomputing it
             // inside every comparison. `sort_by` is stable: equal keys keep
-            // their original order.
-            let field_lower = sort.field.to_lowercase();
-            let keys: Vec<Option<Value>> = self
+            // their original order. Multiple keys are compared in order until
+            // a difference is found.
+            let fields: Vec<String> = sort_keys
+                .iter()
+                .map(|s| s.field.to_lowercase())
+                .collect();
+            let keys: Vec<Vec<Option<Value>>> = self
                 .rows
                 .iter()
-                .map(|row| column_value_lower(row, &field_lower))
+                .map(|row| {
+                    fields
+                        .iter()
+                        .map(|field| column_value_lower(row, field))
+                        .collect()
+                })
                 .collect();
             indices.sort_by(|&a, &b| {
-                let ord = compare_options(keys[a].as_ref(), keys[b].as_ref());
-                if sort.ascending {
-                    ord
-                } else {
-                    ord.reverse()
+                for (i, sort) in sort_keys.iter().enumerate() {
+                    let ord = compare_options(
+                        keys[a][i].as_ref(),
+                        keys[b][i].as_ref(),
+                    );
+                    if ord != Ordering::Equal {
+                        return if sort.ascending { ord } else { ord.reverse() };
+                    }
                 }
+                Ordering::Equal
             });
         }
         indices
@@ -1492,21 +1632,17 @@ impl ListForm {
             .collect()
     }
 
-    /// Column data paths of the list table (deduplicated), or the standard
-    /// identity columns when the model has no table.
+    /// Column data keys of the list table (from the form model's visible
+    /// layout columns), or the standard identity columns when the model has
+    /// no table.
     fn display_columns(&self) -> Vec<String> {
         let mut columns: Vec<String> = Vec::new();
-        for element in &self.model.elements {
-            if element.kind != ElementKind::Table {
-                continue;
-            }
-            for child in &element.children {
-                if !columns
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&child.data_path))
-                {
-                    columns.push(child.data_path.clone());
-                }
+        for column in self.model.visible_list_columns() {
+            let key = column.key;
+            if !key.is_empty()
+                && !columns.iter().any(|c| c.eq_ignore_ascii_case(&key))
+            {
+                columns.push(key);
             }
         }
         if columns.is_empty() {
@@ -1662,6 +1798,7 @@ impl RegisterListForm {
                 filters: Vec::new(),
                 search: String::new(),
                 sort: None,
+                sorts: Vec::new(),
                 cache: Mutex::new(FilterCache::default()),
             },
         };
@@ -1768,6 +1905,14 @@ impl RegisterListForm {
         self.list.clear_sort();
     }
 
+    pub fn set_sorts(&mut self, keys: Vec<ListSort>) {
+        self.list.set_sorts(keys);
+    }
+
+    pub fn sort_keys(&self) -> Vec<ListSort> {
+        self.list.sort_keys()
+    }
+
     pub fn set_search(&mut self, text: &str) {
         self.list.set_search(text);
     }
@@ -1821,6 +1966,13 @@ fn column_value_lower(row: &ListRow, lower: &str) -> Option<Value> {
             .iter()
             .find(|(name, _)| name.to_lowercase() == lower)
             .map(|(_, value)| value.clone())
+    })
+    .or_else(|| {
+        // Layout paths can be nested (`Список.Контрагент.ИНН`): try the last
+        // segment, then strip one leading segment at a time.
+        lower
+            .rsplit_once('.')
+            .and_then(|(_, suffix)| column_value_lower(row, suffix))
     })
 }
 
@@ -2076,6 +2228,14 @@ impl ChoiceForm {
 
     pub fn clear_sort(&mut self) {
         self.list.clear_sort();
+    }
+
+    pub fn set_sorts(&mut self, keys: Vec<ListSort>) {
+        self.list.set_sorts(keys);
+    }
+
+    pub fn sort_keys(&self) -> Vec<ListSort> {
+        self.list.sort_keys()
     }
 
     pub fn set_search(&mut self, text: &str) {
@@ -4006,5 +4166,147 @@ mod tests {
         items.select_by_key("000000002");
         items.delete_selected(&mut db).unwrap();
         assert!(db.catalog_item("Номенклатура", "000000002").is_none());
+    }
+
+    #[test]
+    fn list_form_uses_layout_columns_titles_sorting_and_commands() {
+        use crate::meta::form_layout::{
+            FormLayout, FormLayoutAttribute, FormLayoutCommand, FormLayoutElement,
+            FormLayoutElementKind as K,
+        };
+        use crate::meta::{FormKind, FormMeta};
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблоко", "Вишня"]);
+
+        let el = |tag: i64,
+                  name: &str,
+                  parent: Option<usize>,
+                  kind: K,
+                  title: Option<&str>,
+                  path: Option<&str>| FormLayoutElement {
+            tag,
+            name: name.into(),
+            parent,
+            kind,
+            title: title.map(str::to_string),
+            data_path: path.map(str::to_string),
+            ..Default::default()
+        };
+        let mut button = el(29, "КомандаПроверка", None, K::Button, None, None);
+        button.command = Some("Проверка".into());
+        let layout = FormLayout {
+            title: Some("Список товаров".into()),
+            attributes: vec![FormLayoutAttribute {
+                id: 1,
+                name: "Список".into(),
+                title: None,
+                ty_hint: Some("DynamicList".into()),
+                main: true,
+                columns: Vec::new(),
+            }],
+            commands: vec![FormLayoutCommand {
+                id: 6,
+                name: "Проверка".into(),
+                title: "Проверить".into(),
+                tooltip: None,
+                action: Some("Проверка".into()),
+                visible: None,
+                enabled: None,
+            }],
+            elements: vec![
+                el(55, "Список", None, K::Table, None, Some("Список")),
+                el(
+                    37,
+                    "Наименование",
+                    Some(0),
+                    K::Field,
+                    Some("Товар"),
+                    Some("Список.Наименование"),
+                ),
+                el(
+                    37,
+                    "Код",
+                    Some(0),
+                    K::Field,
+                    Some("Артикул"),
+                    Some("Список.Код"),
+                ),
+                button,
+            ],
+            module: "Процедура КомандаПроверка(Команда)\n    Сообщить(\"проверено\");\nКонецПроцедуры".into(),
+            ..Default::default()
+        };
+        let meta = FormMeta {
+            name: "ФормаСписка".into(),
+            kind: FormKind::List,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        if let Some(obj) = db
+            .config
+            .objects
+            .iter_mut()
+            .find(|o| o.name == "Номенклатура")
+        {
+            obj.forms.retain(|f| f.kind != FormKind::List);
+            obj.forms.push(meta);
+        }
+
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(list.model.title, "Список товаров");
+        assert!(list.model.dynamic_list);
+        let columns = list.columns();
+        assert_eq!(
+            columns
+                .iter()
+                .map(|c| (c.key.as_str(), c.title.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("Наименование", "Товар"), ("Код", "Артикул")]
+        );
+        // Layout commands are preserved together with their module handlers.
+        let command = list
+            .model
+            .commands
+            .iter()
+            .find(|c| c.name == "КомандаПроверка")
+            .expect("layout command preserved");
+        assert_eq!(command.title, "Проверить");
+        assert_eq!(command.action, "проверка");
+        assert!(list.model.command_handler("проверка").is_some());
+        list.apply_command("проверка", &mut db).unwrap();
+
+        // Sort by the layout column key (ascending -> descending -> reset).
+        assert_eq!(list.toggle_sort("Наименование"), Some(true));
+        assert_eq!(list.filtered_rows(), vec![1, 3, 0, 2]);
+        assert_eq!(list.toggle_sort("Наименование"), Some(false));
+        assert_eq!(list.filtered_rows(), vec![0, 2, 3, 1]);
+        assert_eq!(list.toggle_sort("Наименование"), None);
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2, 3]);
+        assert_eq!(list.sort_direction("Наименование"), None);
+
+        // Multiple sort keys: description ascending, code descending.
+        list.set_sorts(vec![
+            ListSort {
+                field: "Наименование".into(),
+                ascending: true,
+            },
+            ListSort {
+                field: "Код".into(),
+                ascending: false,
+            },
+        ]);
+        assert_eq!(list.filtered_rows(), vec![1, 3, 2, 0]);
+        assert_eq!(list.sort_keys().len(), 2);
+        list.clear_sort();
+        assert!(list.sort_keys().is_empty());
+
+        // Structured filters + global search over the layout columns.
+        list.add_filter("Наименование", Value::String("ябло".into()), CompareOp::Contains);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        list.set_search("000000003");
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.clear_filters();
+        list.set_search("");
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2, 3]);
     }
 }

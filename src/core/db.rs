@@ -297,6 +297,53 @@ pub struct Db {
     pub raw_tables: Arc<RawTableStore>,
 }
 
+/// Row fields of a typed catalog item for RLS evaluation (lowercase names,
+/// matching both 1C field names and model aliases).
+fn catalog_item_fields(catalog: &str, item: &CatalogItem) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    fields.insert("код".to_string(), Value::String(item.code.clone()));
+    fields.insert("code".to_string(), Value::String(item.code.clone()));
+    fields.insert(
+        "наименование".to_string(),
+        Value::String(item.description.clone()),
+    );
+    fields.insert(
+        "description".to_string(),
+        Value::String(item.description.clone()),
+    );
+    fields.insert("пометкаудаления".to_string(), Value::Bool(item.marked));
+    fields.insert("marked".to_string(), Value::Bool(item.marked));
+    fields.insert(
+        "ссылка".to_string(),
+        Value::Ref(Ref::new(catalog, &item.code)),
+    );
+    for (key, value) in &item.attrs {
+        fields.insert(key.to_lowercase(), value.clone());
+    }
+    fields
+}
+
+/// Row fields of a typed document for RLS evaluation.
+fn document_fields(doc_type: &str, doc: &DocumentObject) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    fields.insert("номер".to_string(), Value::String(doc.number.clone()));
+    fields.insert("number".to_string(), Value::String(doc.number.clone()));
+    fields.insert("дата".to_string(), Value::Date(doc.date.clone()));
+    fields.insert("date".to_string(), Value::Date(doc.date.clone()));
+    fields.insert("проведен".to_string(), Value::Bool(doc.posted));
+    fields.insert("posted".to_string(), Value::Bool(doc.posted));
+    fields.insert("пометкаудаления".to_string(), Value::Bool(doc.marked));
+    fields.insert("marked".to_string(), Value::Bool(doc.marked));
+    fields.insert(
+        "ссылка".to_string(),
+        Value::Ref(Ref::new(doc_type, &doc.number)),
+    );
+    for (key, value) in &doc.attrs {
+        fields.insert(key.to_lowercase(), value.clone());
+    }
+    fields
+}
+
 impl Db {
     pub fn new(config: Configuration) -> Db {
         let rights = RightsManager::from_configuration(&config);
@@ -413,7 +460,32 @@ impl Db {
     /// (demo/real configurations without modeled users) any non-empty name is
     /// accepted for backward compatibility. Otherwise the user must exist and
     /// not be disabled; the canonical user name becomes the session user.
+    ///
+    /// Users that have a password configured cannot log in through this
+    /// passwordless entry point: use [`Db::authenticate_with_password`].
     pub fn authenticate(&mut self, user: &str) -> Result<String, DbError> {
+        self.authenticate_internal(user, None)
+    }
+
+    /// Log in as `user` with a password. When the rights model has no
+    /// registered users the name is accepted as in [`Db::authenticate`].
+    /// Users with a stored password require a matching password; users
+    /// without a password log in as before (the password is ignored).
+    /// Unknown/disabled users and wrong passwords fail with
+    /// [`DbError::AuthenticationFailed`] and leave the session user unchanged.
+    pub fn authenticate_with_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<String, DbError> {
+        self.authenticate_internal(user, Some(password))
+    }
+
+    fn authenticate_internal(
+        &mut self,
+        user: &str,
+        password: Option<&str>,
+    ) -> Result<String, DbError> {
         let name = user.trim();
         if name.is_empty() {
             return Err(DbError::AuthenticationFailed(
@@ -424,11 +496,27 @@ impl Db {
             self.session_user = name.to_string();
             return Ok(self.session_user.clone());
         }
-        let canonical = self
-            .rights
-            .authenticate(name)
-            .map(|u| u.name.clone())
-            .ok_or_else(|| DbError::AuthenticationFailed(name.to_string()))?;
+        let Some(candidate) = self.rights.user(name).cloned() else {
+            return Err(DbError::AuthenticationFailed(name.to_string()));
+        };
+        if candidate.disabled {
+            return Err(DbError::AuthenticationFailed(name.to_string()));
+        }
+        if candidate.has_password() {
+            let Some(password) = password else {
+                return Err(DbError::AuthenticationFailed(format!(
+                    "user '{}' requires a password",
+                    candidate.name
+                )));
+            };
+            if !candidate.check_password(password) {
+                return Err(DbError::AuthenticationFailed(format!(
+                    "invalid password for user '{}'",
+                    candidate.name
+                )));
+            }
+        }
+        let canonical = candidate.name.clone();
         self.session_user = canonical.clone();
         Ok(canonical)
     }
@@ -468,6 +556,110 @@ impl Db {
             object: object.to_string(),
             right: right.as_str().to_string(),
         })
+    }
+
+    // ---- Row-level security (RLS) -----------------------------------------
+
+    /// Row-level restriction expressions of the current session user on
+    /// `object`, united across the user's roles. Empty when there are no
+    /// registered users, nobody is logged in, the user is an administrator or
+    /// no role defines a restriction for the object.
+    pub fn row_restrictions(&self, object: &str) -> Vec<String> {
+        if !self.rights.has_users() {
+            return Vec::new();
+        }
+        match self.current_user() {
+            Some(user) => self.rights.row_restrictions_for(user, object),
+            None => Vec::new(),
+        }
+    }
+
+    /// `true` when the session must not see any rows: users are configured
+    /// but nobody is logged in, or the logged-in user is unknown/disabled.
+    pub fn row_access_denied(&self) -> bool {
+        if !self.rights.has_users() {
+            return false;
+        }
+        match self.current_user() {
+            None => true,
+            Some(user) => match self.rights.user(user) {
+                Some(record) if !record.disabled => false,
+                _ => true,
+            },
+        }
+    }
+
+    /// `true` when the current session user is an administrator (sees all
+    /// rows regardless of RLS).
+    pub fn is_admin_session(&self) -> bool {
+        self.current_user()
+            .map(|user| self.rights.user_is_admin(user))
+            .unwrap_or(false)
+    }
+
+    /// Evaluates RLS for one row of `object` for the current session user.
+    ///
+    /// Fail-closed: without registered users everything is allowed (demo
+    /// compatibility); with users configured anonymous/unknown/disabled
+    /// sessions are denied; a restricted object is visible only when at least
+    /// one expression from the user's roles evaluates to `true`; an unknown
+    /// field or evaluation error never allows the row.
+    pub fn row_allowed(&self, object: &str, fields: &BTreeMap<String, Value>) -> bool {
+        if !self.rights.has_users() {
+            return true;
+        }
+        if self.row_access_denied() {
+            return false;
+        }
+        if self.is_admin_session() {
+            return true;
+        }
+        let expressions = self.row_restrictions(object);
+        if expressions.is_empty() {
+            return true;
+        }
+        expressions
+            .iter()
+            .any(|expression| crate::meta::rights::row_matches_restriction(expression, fields))
+    }
+
+    /// Evaluates RLS for one row of `object` where the field map is not
+    /// pre-normalized to lowercase keys.
+    pub fn row_allowed_values(&self, object: &str, fields: &BTreeMap<String, Value>) -> bool {
+        let mut normalized = BTreeMap::new();
+        for (key, value) in fields {
+            normalized.insert(key.to_lowercase(), value.clone());
+        }
+        self.row_allowed(object, &normalized)
+    }
+
+    /// Catalog items visible to the current session user (RLS-filtered).
+    /// Without restrictions/administrator returns every item.
+    pub fn visible_catalog_items(&self, catalog: &str) -> Vec<&CatalogItem> {
+        self.catalog_items(catalog)
+            .iter()
+            .filter(|item| {
+                if !self.rights.has_users() || self.is_admin_session() {
+                    return true;
+                }
+                let fields = catalog_item_fields(catalog, item);
+                self.row_allowed(catalog, &fields)
+            })
+            .collect()
+    }
+
+    /// Documents visible to the current session user (RLS-filtered).
+    pub fn visible_documents(&self, doc_type: &str) -> Vec<&DocumentObject> {
+        self.documents(doc_type)
+            .iter()
+            .filter(|doc| {
+                if !self.rights.has_users() || self.is_admin_session() {
+                    return true;
+                }
+                let fields = document_fields(doc_type, doc);
+                self.row_allowed(doc_type, &fields)
+            })
+            .collect()
     }
 
     fn log(
@@ -1969,5 +2161,153 @@ mod tests {
         assert_eq!(before.raw_tables().len(), 1);
         assert_eq!(before.raw_table("Reference53").unwrap().row_count(), 1);
         assert!(before.raw_table("AccumRg1").is_none());
+    }
+
+    #[test]
+    fn db_password_authentication_requires_password_when_set() {
+        let mut db = db_with_users();
+        db.rights_mut()
+            .set_user_password("Клерк", "секрет")
+            .unwrap();
+
+        // Passwordless login is refused for a user with a password.
+        assert!(matches!(
+            db.authenticate("Клерк"),
+            Err(DbError::AuthenticationFailed(_))
+        ));
+        assert_eq!(db.current_user(), None);
+        // Wrong / empty password leaves the session unchanged.
+        assert!(db.authenticate_with_password("Клерк", "неверный").is_err());
+        assert!(db.authenticate_with_password("Клерк", "").is_err());
+        assert_eq!(db.current_user(), None);
+
+        // Correct password logs in (case-insensitive name, canonical stored).
+        assert_eq!(
+            db.authenticate_with_password("клерк", "секрет").unwrap(),
+            "Клерк"
+        );
+        assert_eq!(db.current_user(), Some("Клерк"));
+        db.logout();
+
+        // Users without a password log in through both methods.
+        assert!(db.authenticate("Читатель").is_ok());
+        db.logout();
+        assert!(db.authenticate_with_password("Читатель", "что угодно").is_ok());
+        assert_eq!(db.current_user(), Some("Читатель"));
+
+        // Disabled users fail even with the right password.
+        db.rights_mut()
+            .set_user_password("Уволенный", "секрет")
+            .unwrap();
+        db.logout();
+        assert!(db.authenticate_with_password("Уволенный", "секрет").is_err());
+        assert_eq!(db.current_user(), None);
+
+        // Without registered users any name/password is accepted as before.
+        let mut open = demo_db();
+        assert_eq!(open.authenticate_with_password("Гость", "x").unwrap(), "Гость");
+    }
+
+    #[test]
+    fn db_rls_filters_visible_catalog_items_and_documents() {
+        use crate::meta::rights::{Role, User};
+        let mut db = demo_db();
+        db.create_catalog_item("Номенклатура", "", "Товар1").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Товар2").unwrap();
+        db.save_document("Заказы", db.new_document("Заказы").unwrap())
+            .unwrap();
+        db.save_document("Заказы", db.new_document("Заказы").unwrap())
+            .unwrap();
+
+        let mut manager = RightsManager::new();
+        let mut manager_role = Role::new("Менеджер");
+        manager_role.grant_object("Номенклатура", Right::Read);
+        manager_role.grant_object("Заказы", Right::Read);
+        let mut observer = Role::new("Наблюдатель");
+        observer.grant_object("Номенклатура", Right::Read);
+        observer.grant_object("Заказы", Right::Read);
+        let mut admin = Role::new("ПолныеПрава");
+        admin.grant(Right::Administration);
+        manager.add_role(manager_role).unwrap();
+        manager.add_role(observer).unwrap();
+        manager.add_role(admin).unwrap();
+        manager
+            .set_row_restriction("Менеджер", "Номенклатура", "Наименование = 'Товар1'")
+            .unwrap();
+        manager
+            .set_row_restriction("Менеджер", "Заказы", "Номер = '00000001'")
+            .unwrap();
+        manager
+            .add_user(User::new("Иванов").with_role("Менеджер"))
+            .unwrap();
+        manager
+            .add_user(User::new("Петров").with_role("Наблюдатель"))
+            .unwrap();
+        manager
+            .add_user(User::new("Админ").with_role("ПолныеПрава"))
+            .unwrap();
+        db.rights = manager;
+
+        // No session user with configured users: fail-closed.
+        assert!(db.row_access_denied());
+        assert!(db.visible_catalog_items("Номенклатура").is_empty());
+        assert!(db.visible_documents("Заказы").is_empty());
+
+        // Manager sees only the allowed rows (typed storage).
+        db.authenticate("Иванов").unwrap();
+        assert!(!db.row_access_denied());
+        assert_eq!(
+            db.row_restrictions("Номенклатура"),
+            vec!["Наименование = 'Товар1'".to_string()]
+        );
+        let items: Vec<&str> = db
+            .visible_catalog_items("Номенклатура")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(items, vec!["Товар1"]);
+        let docs: Vec<&str> = db
+            .visible_documents("Заказы")
+            .iter()
+            .map(|d| d.number.as_str())
+            .collect();
+        assert_eq!(docs, vec!["00000001"]);
+
+        // Row predicate API (case-insensitive field names, fail-closed).
+        let mut fields = BTreeMap::new();
+        fields.insert("наименование".to_string(), Value::String("Товар1".into()));
+        assert!(db.row_allowed("Номенклатура", &fields));
+        fields.insert("наименование".to_string(), Value::String("Товар2".into()));
+        assert!(!db.row_allowed("Номенклатура", &fields));
+        let mut unknown = BTreeMap::new();
+        unknown.insert("неизвестно".to_string(), Value::String("x".into()));
+        assert!(!db.row_allowed("Номенклатура", &unknown));
+        // An object without restrictions is unrestricted for this user.
+        assert!(db.row_allowed("КурсыВалют", &unknown));
+
+        // Another role without restrictions sees everything.
+        db.logout();
+        db.authenticate("Петров").unwrap();
+        assert!(db.row_restrictions("Номенклатура").is_empty());
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 2);
+        assert_eq!(db.visible_documents("Заказы").len(), 2);
+
+        // Administrator sees everything.
+        db.logout();
+        db.authenticate("Админ").unwrap();
+        assert!(db.row_restrictions("Номенклатура").is_empty());
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 2);
+        assert_eq!(db.visible_documents("Заказы").len(), 2);
+
+        // Switching back to the manager changes visibility again.
+        db.logout();
+        db.authenticate("Иванов").unwrap();
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 1);
+
+        // Without registered users all rows are visible (demo compatibility).
+        let mut open = demo_db();
+        open.create_catalog_item("Номенклатура", "", "A").unwrap();
+        assert_eq!(open.visible_catalog_items("Номенклатура").len(), 1);
+        assert!(!open.row_access_denied());
     }
 }

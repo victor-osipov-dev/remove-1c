@@ -10,7 +10,7 @@
 //! enterprise screens (and tests) can open/close it without touching the
 //! shared `App::blank` initializer in `app_lifecycle.rs`.
 
-use super::list_columns;
+use super::list_column_specs;
 use remove_1c::core::Value;
 use remove_1c::forms::{ItemForm, ListForm, ListRow};
 use remove_1c::report::{presentation, ReportTable};
@@ -126,21 +126,48 @@ pub(super) fn list_cell_text(row: &ListRow, column: &str) -> String {
         "пометкаудаления" | "deletionmark" | "marked" => Some(Value::Bool(row.marked)),
         _ => None,
     };
-    fallback.map(|v| presentation(&v)).unwrap_or_default()
+    match fallback {
+        Some(v) => presentation(&v),
+        None => {
+            // Nested layout path (`Список.Контрагент.ИНН`): try the last segment.
+            match lower.rsplit_once('.') {
+                Some((_, suffix)) if suffix != lower => list_cell_text(row, suffix),
+                _ => String::new(),
+            }
+        }
+    }
 }
 
 /// Builds a report table from the given list rows (indices into `list.rows`)
-/// using the list form's real display columns.
+/// using the list form's real display columns and layout titles.
 pub(super) fn table_from_list_rows(list: &ListForm, indices: &[usize]) -> ReportTable {
-    let columns = list_columns(&list.model);
-    let mut table = ReportTable::with_columns(columns.iter().cloned());
+    let specs = list_column_specs(&list.model);
+    let mut table = ReportTable::with_columns(
+        specs
+            .iter()
+            .map(|column| column.header().to_string()),
+    );
     for &idx in indices {
         let Some(row) = list.rows.get(idx) else {
             continue;
         };
-        table
-            .rows
-            .push(columns.iter().map(|c| list_cell_text(row, c)).collect());
+        table.rows.push(
+            specs
+                .iter()
+                .map(|column| {
+                    let mut text = list_cell_text(row, &column.key);
+                    if text.is_empty()
+                        && !column.data_path.eq_ignore_ascii_case(&column.key)
+                    {
+                        text = list_cell_text(row, &column.data_path);
+                    }
+                    if text.is_empty() && !column.name.eq_ignore_ascii_case(&column.key) {
+                        text = list_cell_text(row, &column.name);
+                    }
+                    text
+                })
+                .collect(),
+        );
     }
     table
 }

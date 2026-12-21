@@ -267,6 +267,28 @@ fn validate_roles_and_users(
                 )));
             }
         }
+        for (object, expressions) in &role.restrictions {
+            if object.trim().is_empty() {
+                return Err(ApplyError::InvalidModel(format!(
+                    "role '{}' has a row restriction on an empty object name",
+                    role.name
+                )));
+            }
+            if !known_objects.contains(&object.to_lowercase()) {
+                return Err(ApplyError::InvalidModel(format!(
+                    "role '{}' has a row restriction on unknown object '{}'",
+                    role.name, object
+                )));
+            }
+            for expression in expressions {
+                if let Err(message) = crate::meta::rights::CompiledRestriction::parse(expression) {
+                    return Err(ApplyError::InvalidModel(format!(
+                        "role '{}' has an invalid row restriction on '{}': {}",
+                        role.name, object, message
+                    )));
+                }
+            }
+        }
     }
     let mut user_names: BTreeSet<String> = BTreeSet::new();
     for user in &model.users {
@@ -288,6 +310,23 @@ fn validate_roles_and_users(
                     user.name, role_name
                 )));
             }
+        }
+        if !user.password_hash.is_empty() {
+            if user.password_salt.is_empty()
+                || user.password_iterations == 0
+                || !user.password_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || !user.password_salt.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ApplyError::InvalidModel(format!(
+                    "user '{}' has an invalid password hash",
+                    user.name
+                )));
+            }
+        } else if !user.password_salt.is_empty() || user.password_iterations != 0 {
+            return Err(ApplyError::InvalidModel(format!(
+                "user '{}' has password salt/iterations without a password hash",
+                user.name
+            )));
         }
     }
     Ok(())
@@ -3043,5 +3082,97 @@ mod tests {
         assert!(db.rights().role_names().is_empty());
         assert!(db.rights().user_names().is_empty());
         assert!(db.rights().has_users() == false);
+    }
+
+    #[test]
+    fn apply_config_preserves_passwords_and_row_restrictions() {
+        use crate::designer::model::UserDef;
+        use crate::meta::rights::Right;
+        let mut model = ConfigModel::new("Пароли", "Пароли");
+        model.add_catalog("Товары", "Товары").unwrap();
+        model.add_role("Менеджер").unwrap();
+        model
+            .grant_role_right("Менеджер", "Товары", Right::Read)
+            .unwrap();
+        model
+            .set_role_restriction("Менеджер", "Товары", "Наименование = 'A'")
+            .unwrap();
+        model
+            .add_user(
+                UserDef::new("Иванов")
+                    .with_role("Менеджер")
+                    .with_password("секрет"),
+            )
+            .unwrap();
+
+        // Round-trip through project text before applying.
+        let text = model.save_to_str();
+        assert!(!text.contains("секрет"));
+        let loaded = ConfigModel::load_from_str(&text).unwrap();
+        assert_eq!(loaded, model);
+
+        let mut db = demo_db();
+        apply_to_db(&loaded, &mut db).unwrap();
+        let items = db.catalogs.get_mut("Товары").unwrap();
+        items.push(crate::core::CatalogItem {
+            code: "000000001".into(),
+            description: "A".into(),
+            ..Default::default()
+        });
+        items.push(crate::core::CatalogItem {
+            code: "000000002".into(),
+            description: "B".into(),
+            ..Default::default()
+        });
+
+        let user = db.rights().user("Иванов").expect("user applied");
+        assert!(user.has_password());
+        assert!(!user.password_hash.contains("секрет"));
+        assert!(db
+            .rights()
+            .authenticate_with_password("Иванов", "секрет")
+            .is_some());
+        assert!(db
+            .rights()
+            .authenticate_with_password("Иванов", "неверный")
+            .is_none());
+        assert_eq!(
+            db.rights().row_restrictions_for("Иванов", "Товары"),
+            vec!["Наименование = 'A'".to_string()]
+        );
+
+        // Legacy passwordless login is refused for a password user; the
+        // password login works and typed reads are RLS-filtered.
+        assert!(db.authenticate("Иванов").is_err());
+        assert_eq!(db.authenticate_with_password("иванов", "секрет").unwrap(), "Иванов");
+        let visible: Vec<&str> = db
+            .visible_catalog_items("Товары")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(visible, vec!["A"]);
+
+        // Invalid restriction in a model is rejected before touching the db.
+        let mut bad = loaded.clone();
+        bad.roles[0]
+            .restrictions
+            .insert("Товары".into(), vec!["Наименование =".into()]);
+        assert!(matches!(
+            apply_to_db(&bad, &mut db),
+            Err(ApplyError::InvalidModel(_))
+        ));
+        // Invalid password hash fields are rejected too.
+        let mut bad_password = loaded.clone();
+        bad_password.users[0].password_salt.clear();
+        assert!(matches!(
+            apply_to_db(&bad_password, &mut db),
+            Err(ApplyError::InvalidModel(_))
+        ));
+        // Existing db state (users/passwords/restrictions) survives failed apply.
+        assert!(db.rights().authenticate_with_password("Иванов", "секрет").is_some());
+        assert_eq!(
+            db.rights().row_restrictions_for("Иванов", "Товары"),
+            vec!["Наименование = 'A'".to_string()]
+        );
     }
 }

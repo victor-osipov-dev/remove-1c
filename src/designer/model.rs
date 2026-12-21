@@ -550,6 +550,8 @@ pub struct RoleDef {
     pub objects: BTreeMap<String, Vec<Right>>,
     /// Global rights not tied to an object (sorted, no duplicates).
     pub global: Vec<Right>,
+    /// Metadata object name -> row-level restriction expressions (RLS).
+    pub restrictions: BTreeMap<String, Vec<String>>,
 }
 
 impl RoleDef {
@@ -558,7 +560,73 @@ impl RoleDef {
             name: name.into(),
             objects: BTreeMap::new(),
             global: Vec::new(),
+            restrictions: BTreeMap::new(),
         }
+    }
+
+    /// Adds/replaces the RLS restriction expressions of this role on `object`.
+    /// Every expression is validated first; an invalid expression leaves the
+    /// existing restrictions unchanged.
+    pub fn set_restriction<I, S>(
+        &mut self,
+        object: &str,
+        expressions: I,
+    ) -> Result<(), ModelError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let object = object.trim();
+        if object.is_empty() {
+            return Err(ModelError::EmptyName);
+        }
+        let mut validated = Vec::new();
+        for expression in expressions {
+            let expression = expression.as_ref().trim();
+            rights::CompiledRestriction::parse(expression).map_err(|_| {
+                ModelError::InvalidValue {
+                    field: "restriction",
+                    value: expression.to_string(),
+                }
+            })?;
+            if !validated.iter().any(|e: &String| e == expression) {
+                validated.push(expression.to_string());
+            }
+        }
+        let key = self
+            .restrictions
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(object))
+            .cloned()
+            .unwrap_or_else(|| object.to_string());
+        if validated.is_empty() {
+            self.restrictions.remove(&key);
+        } else {
+            self.restrictions.insert(key, validated);
+        }
+        Ok(())
+    }
+
+    pub fn remove_restriction(&mut self, object: &str) -> bool {
+        let wanted = object.trim().to_lowercase();
+        let key = self
+            .restrictions
+            .keys()
+            .find(|k| k.trim().to_lowercase() == wanted)
+            .cloned();
+        match key {
+            Some(key) => self.restrictions.remove(&key).is_some(),
+            None => false,
+        }
+    }
+
+    pub fn row_restrictions(&self, object: &str) -> Vec<String> {
+        let wanted = object.trim().to_lowercase();
+        self.restrictions
+            .iter()
+            .find(|(k, _)| k.trim().to_lowercase() == wanted)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 
     pub fn grant_object(&mut self, object: impl Into<String>, right: Right) {
@@ -643,6 +711,15 @@ impl RoleDef {
         if rights::is_admin_role_name(&self.name) {
             role.grant(Right::Administration);
         }
+        for (object, expressions) in &self.restrictions {
+            for expression in expressions {
+                if role.add_restriction(object, expression).is_err() {
+                    // Invalid expressions cannot be stored through the model
+                    // API; ignore any hand-crafted invalid value defensively.
+                    continue;
+                }
+            }
+        }
         role
     }
 
@@ -661,6 +738,12 @@ impl RoleDef {
         global.sort();
         global.dedup();
         def.global = global;
+        for (object, expressions) in &role.restrictions {
+            if !expressions.is_empty() {
+                def.restrictions
+                    .insert(object.clone(), expressions.clone());
+            }
+        }
         def
     }
 }
@@ -672,6 +755,12 @@ pub struct UserDef {
     pub full_name: String,
     pub roles: Vec<String>,
     pub disabled: bool,
+    /// PBKDF2-HMAC-SHA256 password hash (lowercase hex; empty = no password).
+    pub password_hash: String,
+    /// Per-user password salt (lowercase hex; empty = no password).
+    pub password_salt: String,
+    /// PBKDF2 iteration count (0 = no password).
+    pub password_iterations: u32,
 }
 
 impl UserDef {
@@ -681,6 +770,9 @@ impl UserDef {
             full_name: String::new(),
             roles: Vec::new(),
             disabled: false,
+            password_hash: String::new(),
+            password_salt: String::new(),
+            password_iterations: 0,
         }
     }
 
@@ -699,12 +791,47 @@ impl UserDef {
         self
     }
 
+    /// Sets (hashes) the password; an empty password removes it.
+    pub fn with_password(mut self, password: &str) -> Self {
+        self.set_password(password);
+        self
+    }
+
+    pub fn set_password(&mut self, password: &str) {
+        let user = rights::User::new(self.name.clone()).with_password(password);
+        self.password_hash = user.password_hash;
+        self.password_salt = user.password_salt;
+        self.password_iterations = user.password_iterations;
+    }
+
+    pub fn clear_password(&mut self) {
+        self.password_hash.clear();
+        self.password_salt.clear();
+        self.password_iterations = 0;
+    }
+
+    pub fn has_password(&self) -> bool {
+        !self.password_hash.is_empty()
+    }
+
+    pub fn check_password(&self, password: &str) -> bool {
+        rights::verify_password(
+            password,
+            &self.password_hash,
+            &self.password_salt,
+            self.password_iterations,
+        )
+    }
+
     pub fn to_rights_user(&self) -> rights::User {
         rights::User {
             name: self.name.clone(),
             full_name: self.full_name.clone(),
             roles: self.roles.clone(),
             disabled: self.disabled,
+            password_hash: self.password_hash.clone(),
+            password_salt: self.password_salt.clone(),
+            password_iterations: self.password_iterations,
         }
     }
 }
@@ -1749,6 +1876,35 @@ impl ConfigModel {
         Ok(target.revoke_global(right))
     }
 
+    /// Sets the RLS restriction of `role` on `object` (empty expression
+    /// removes it). The expression is validated with the safe RLS predicate
+    /// parser; invalid syntax returns [`ModelError::InvalidValue`].
+    pub fn set_role_restriction(
+        &mut self,
+        role: &str,
+        object: &str,
+        expression: &str,
+    ) -> Result<(), ModelError> {
+        let target = self
+            .role_mut(role)
+            .ok_or_else(|| ModelError::not_found("role", role))?;
+        let expression = expression.trim();
+        if expression.is_empty() {
+            target.remove_restriction(object);
+            Ok(())
+        } else {
+            target.set_restriction(object, [expression])
+        }
+    }
+
+    /// Removes the RLS restriction of `role` on `object`; `true` if one existed.
+    pub fn clear_role_restriction(&mut self, role: &str, object: &str) -> Result<bool, ModelError> {
+        let target = self
+            .role_mut(role)
+            .ok_or_else(|| ModelError::not_found("role", role))?;
+        Ok(target.remove_restriction(object))
+    }
+
     pub fn user(&self, name: &str) -> Option<&UserDef> {
         self.user_index(name).map(|i| &self.users[i])
     }
@@ -1843,6 +1999,15 @@ impl ConfigModel {
             .user_mut(user)
             .ok_or_else(|| ModelError::not_found("user", user))?;
         target.disabled = disabled;
+        Ok(())
+    }
+
+    /// Sets (hashes) or clears (empty password) the password of a user.
+    pub fn set_user_password(&mut self, user: &str, password: &str) -> Result<(), ModelError> {
+        let target = self
+            .user_mut(user)
+            .ok_or_else(|| ModelError::not_found("user", user))?;
+        target.set_password(password);
         Ok(())
     }
 
@@ -3208,6 +3373,15 @@ impl ConfigModel {
             for right in global {
                 out.push_str(&format!("  global {}\n", right.as_str()));
             }
+            for (object, expressions) in &role.restrictions {
+                for expression in expressions {
+                    out.push_str(&format!(
+                        "  restriction {}\t{}\n",
+                        escape(object),
+                        escape(expression)
+                    ));
+                }
+            }
         }
         for user in &self.users {
             out.push_str(&format!("user {}\n", escape(&user.name)));
@@ -3216,6 +3390,14 @@ impl ConfigModel {
                 out.push_str(&format!("  role {}\n", escape(role)));
             }
             out.push_str(&format!("  disabled {}\n", user.disabled));
+            if !user.password_hash.is_empty() {
+                out.push_str(&format!("  password_hash {}\n", user.password_hash));
+                out.push_str(&format!("  password_salt {}\n", user.password_salt));
+                out.push_str(&format!(
+                    "  password_iterations {}\n",
+                    user.password_iterations
+                ));
+            }
         }
         for module in &self.common_modules {
             out.push_str(&format!("common_module {}\n", escape(&module.name)));
@@ -3973,12 +4155,16 @@ impl Parser {
             "client" => self.set_common_flag(value, line, 5)?,
             "return_values_reuse" => self.set_common_return_values_reuse(value, line)?,
             "grant" => self.push_role_grant(value, line)?,
+            "restriction" => self.push_role_restriction(value, line)?,
             "global" => match self.ctx {
                 Ctx::CommonModule { .. } => self.set_common_flag(value, line, 4)?,
                 _ => self.push_role_global(value, line)?,
             },
             "full_name" => self.set_full_name(value, line)?,
             "disabled" => self.set_disabled(value, line)?,
+            "password_hash" => self.set_user_password_field(value, line, 0)?,
+            "password_salt" => self.set_user_password_field(value, line, 1)?,
+            "password_iterations" => self.set_user_password_field(value, line, 2)?,
             "source" => {
                 let source = PreservedObject::from_raw_line(value.trim(), line)?;
                 self.model.source_objects.push(source);
@@ -4256,6 +4442,34 @@ impl Parser {
         Ok(())
     }
 
+    fn push_role_restriction(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let Ctx::Role { role } = self.ctx else {
+            return Err(line_error(
+                line,
+                "'restriction' is only allowed inside a role",
+            ));
+        };
+        let (object_text, expression_text) = if let Some((object, expression)) = value.split_once('\t') {
+            (object, expression)
+        } else if let Some((object, expression)) = value.trim().split_once(' ') {
+            (object, expression)
+        } else {
+            return Err(line_error(
+                line,
+                "restriction takes an object name and an expression",
+            ));
+        };
+        let object = parse_name(object_text.trim(), line, "restriction object")?;
+        let expression = unescape(expression_text.trim(), line)?;
+        if let Err(message) = rights::CompiledRestriction::parse(&expression) {
+            return Err(line_error(line, format!("invalid row restriction: {}", message)));
+        }
+        self.model.roles[role]
+            .set_restriction(&object, [expression])
+            .map_err(|e| line_error(line, e.to_string()))?;
+        Ok(())
+    }
+
     fn set_full_name(&mut self, value: &str, line: usize) -> Result<(), String> {
         let Ctx::User { user } = self.ctx else {
             return Err(line_error(
@@ -4277,6 +4491,50 @@ impl Parser {
         };
         let disabled = parse_bool(value.trim(), line)?;
         self.model.users[user].disabled = disabled;
+        Ok(())
+    }
+
+    fn set_user_password_field(&mut self, value: &str, line: usize, field: usize) -> Result<(), String> {
+        let Ctx::User { user } = self.ctx else {
+            return Err(line_error(
+                line,
+                "password fields are only allowed inside a user",
+            ));
+        };
+        let text = value.trim();
+        let target = &mut self.model.users[user];
+        match field {
+            0 => {
+                if text.is_empty()
+                    || text.len() % 2 != 0
+                    || !text.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(line_error(
+                        line,
+                        format!("invalid password hash '{}'", text),
+                    ));
+                }
+                target.password_hash = text.to_ascii_lowercase();
+            }
+            1 => {
+                if text.is_empty()
+                    || text.len() % 2 != 0
+                    || !text.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(line_error(line, format!("invalid password salt '{}'", text)));
+                }
+                target.password_salt = text.to_ascii_lowercase();
+            }
+            _ => {
+                let iterations: u32 = text.parse().map_err(|_| {
+                    line_error(line, format!("invalid password_iterations '{}'", text))
+                })?;
+                if iterations == 0 {
+                    return Err(line_error(line, "password_iterations must be positive"));
+                }
+                target.password_iterations = iterations;
+            }
+        }
         Ok(())
     }
 
@@ -7286,5 +7544,131 @@ mod tests {
         assert_eq!(restored.common_modules, model.common_modules);
         let imported = ConfigModel::from_configuration(&restored);
         assert_eq!(imported.common_modules, model.common_modules);
+    }
+
+    #[test]
+    fn passwords_and_row_restrictions_round_trip_project_text() {
+        let mut model = ConfigModel::new("Пароли", "Пароли");
+        model.add_catalog("Товары", "Товары").unwrap();
+        model.add_role("Менеджер").unwrap();
+        model
+            .set_role_restriction("менеджер", "Товары", "Наименование = 'A'")
+            .unwrap();
+        // Invalid restrictions are rejected and leave the old value intact.
+        assert!(matches!(
+            model.set_role_restriction("Менеджер", "Товары", "Наименование ="),
+            Err(ModelError::InvalidValue {
+                field: "restriction",
+                ..
+            })
+        ));
+        assert_eq!(
+            model.role("Менеджер").unwrap().row_restrictions("Товары"),
+            vec!["Наименование = 'A'".to_string()]
+        );
+        // Unknown role/object errors.
+        assert!(matches!(
+            model.set_role_restriction("Нет", "Товары", "А = 1"),
+            Err(ModelError::NotFound { kind: "role", .. })
+        ));
+
+        model
+            .add_user(
+                UserDef::new("Иванов")
+                    .with_full_name("Иванов И.И.")
+                    .with_role("Менеджер")
+                    .with_password("секрет"),
+            )
+            .unwrap();
+        model
+            .add_user(UserDef::new("Петров").with_role("Менеджер"))
+            .unwrap();
+        assert!(model.user("Иванов").unwrap().has_password());
+        assert!(model.user("Иванов").unwrap().check_password("секрет"));
+        assert!(!model.user("Иванов").unwrap().check_password("неверный"));
+        assert!(!model.user("Петров").unwrap().has_password());
+
+        // Text format stores only the hash/salt, never the plaintext password.
+        let text = model.save_to_str();
+        assert!(!text.contains("секрет"), "{}", text);
+        assert!(text.contains("password_hash "), "{}", text);
+        assert!(text.contains("password_salt "), "{}", text);
+        assert!(text.contains("password_iterations "), "{}", text);
+        assert!(
+            text.contains("  restriction Товары\tНаименование = 'A'\n"),
+            "{}",
+            text
+        );
+
+        let parsed = ConfigModel::load_from_str(&text).expect("parse passwords/restrictions");
+        assert_eq!(parsed, model);
+        assert_eq!(parsed.save_to_str(), text);
+        assert!(parsed.user("иванов").unwrap().check_password("секрет"));
+        assert!(!parsed.user("Иванов").unwrap().check_password("неверный"));
+        assert!(!parsed.user("Петров").unwrap().has_password());
+        assert_eq!(
+            parsed.role("Менеджер").unwrap().row_restrictions("товары"),
+            vec!["Наименование = 'A'".to_string()]
+        );
+
+        // Runtime role/user conversion keeps restrictions and passwords.
+        let role = parsed.role("Менеджер").unwrap().to_rights_role();
+        assert_eq!(
+            role.row_restrictions("Товары"),
+            vec!["Наименование = 'A'".to_string()]
+        );
+        assert_eq!(
+            RoleDef::from_rights_role(&role).restrictions,
+            parsed.role("Менеджер").unwrap().restrictions
+        );
+        let user = parsed.user("Иванов").unwrap().to_rights_user();
+        assert!(user.has_password());
+        assert!(user.check_password("секрет"));
+        assert!(!user.check_password("неверный"));
+
+        // Clearing a password removes the fields from the text.
+        let mut cleared = parsed.clone();
+        cleared.set_user_password("Иванов", "").unwrap();
+        assert!(!cleared.user("Иванов").unwrap().has_password());
+        let cleared_text = cleared.save_to_str();
+        assert!(!cleared_text.contains("password_hash"));
+        assert_eq!(ConfigModel::load_from_str(&cleared_text).unwrap(), cleared);
+
+        // Command-style model editing also validates restrictions.
+        let mut edited = ConfigModel::new("E", "E");
+        edited.add_catalog("Товары", "Товары").unwrap();
+        edited.add_role("Роль").unwrap();
+        edited
+            .set_role_restriction("Роль", "Товары", "Код = '001'")
+            .unwrap();
+        assert!(edited.clear_role_restriction("Роль", "Товары").unwrap());
+        assert!(!edited.clear_role_restriction("Роль", "Товары").unwrap());
+    }
+
+    #[test]
+    fn legacy_role_user_text_without_passwords_or_restrictions_still_loads() {
+        let legacy = "remove1c-config 1\nname Старый\nsynonym Старый\nrole Роль\n  grant Товары Read\nuser Иванов\n  full_name Иванов\n  role Роль\n  disabled false\n";
+        let model = ConfigModel::load_from_str(legacy).expect("legacy project loads");
+        assert_eq!(model.users.len(), 1);
+        assert!(!model.user("Иванов").unwrap().has_password());
+        assert!(model.user("Иванов").unwrap().password_hash.is_empty());
+        assert!(model.role("Роль").unwrap().restrictions.is_empty());
+        assert_eq!(model.save_to_str(), legacy);
+
+        // Malformed password/restriction lines report the line number.
+        let err = ConfigModel::load_from_str("remove1c-config 1\nuser У\n  password_hash zz\n")
+            .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        let err = ConfigModel::load_from_str("remove1c-config 1\nuser У\n  password_iterations 0\n")
+            .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        let err =
+            ConfigModel::load_from_str("remove1c-config 1\nrole Р\n  restriction Объект =\n")
+                .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("invalid row restriction"), "{}", err);
+        let err = ConfigModel::load_from_str("remove1c-config 1\nrole Р\n  password_hash ab\n")
+            .unwrap_err();
+        assert!(err.contains("only allowed inside a user"), "{}", err);
     }
 }
