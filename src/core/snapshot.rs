@@ -24,7 +24,8 @@
 //! order). Records are emitted in deterministic `BTreeMap` order.
 
 use super::db::{
-    CatalogItem, Db, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow,
+    AccountingEntry, CatalogItem, Db, DocumentObject, InformationRecord, Movement, PostingRule,
+    TabularRow,
 };
 use super::eventlog::{EventLevel, EventLog, EventLogEntry};
 use super::value::{Ref, Value};
@@ -564,6 +565,42 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
         }
     }
 
+    for (name, entries) in &db.accounting_registers {
+        w.rec("accounting_register", &[name.clone()]);
+        for entry in entries {
+            let mut fields = vec![
+                name.clone(),
+                bool_field(entry.recorder.is_some()),
+                entry
+                    .recorder
+                    .as_ref()
+                    .map(|r| r.object.clone())
+                    .unwrap_or_default(),
+                entry
+                    .recorder
+                    .as_ref()
+                    .map(|r| r.key.clone())
+                    .unwrap_or_default(),
+                entry.line_no.to_string(),
+                bool_field(entry.period.is_some()),
+                entry.period.clone().unwrap_or_default(),
+                encode_value(&entry.debit_account)?,
+                encode_value(&entry.credit_account)?,
+                entry.debit_subconto.len().to_string(),
+            ];
+            for value in &entry.debit_subconto {
+                fields.push(encode_value(value)?);
+            }
+            fields.push(entry.credit_subconto.len().to_string());
+            for value in &entry.credit_subconto {
+                fields.push(encode_value(value)?);
+            }
+            push_value_map(&mut fields, &entry.dims)?;
+            push_value_map(&mut fields, &entry.resources)?;
+            w.rec("accounting_entry", &fields);
+        }
+    }
+
     for (name, value) in &db.constants {
         w.rec("constant", &[name.clone(), encode_value(value)?]);
     }
@@ -767,6 +804,7 @@ struct Parsed {
     documents: BTreeMap<String, Vec<DocumentObject>>,
     registers: BTreeMap<String, Vec<Movement>>,
     information_registers: BTreeMap<String, Vec<InformationRecord>>,
+    accounting_registers: BTreeMap<String, Vec<AccountingEntry>>,
     constants: BTreeMap<String, Value>,
     enumerations: BTreeMap<String, Vec<Value>>,
     posting_rules: Vec<PostingRule>,
@@ -787,6 +825,7 @@ impl Parsed {
             documents: BTreeMap::new(),
             registers: BTreeMap::new(),
             information_registers: BTreeMap::new(),
+            accounting_registers: BTreeMap::new(),
             constants: BTreeMap::new(),
             enumerations: BTreeMap::new(),
             posting_rules: Vec::new(),
@@ -940,6 +979,63 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
                 .or_default()
                 .push(InformationRecord {
                     period,
+                    dims,
+                    resources,
+                });
+        }
+        "accounting_register" => {
+            let name = f.next("accounting register name")?;
+            parsed.accounting_registers.entry(name).or_default();
+        }
+        "accounting_entry" => {
+            let register = f.next("accounting register name")?;
+            let has_recorder = f.next_bool("accounting entry recorder flag")?;
+            let recorder_object = f.next("accounting entry recorder object")?;
+            let recorder_key = f.next("accounting entry recorder key")?;
+            let recorder = if has_recorder {
+                Some(Ref {
+                    object: recorder_object,
+                    key: recorder_key,
+                })
+            } else {
+                None
+            };
+            let line_no_usize = f.next_usize("accounting entry line number")?;
+            let line_no = u32::try_from(line_no_usize).map_err(|_| {
+                format!(
+                    "line {}: accounting entry line number {} is out of range",
+                    f.line, line_no_usize
+                )
+            })?;
+            let has_period = f.next_bool("accounting entry period flag")?;
+            let period_text = f.next("accounting entry period")?;
+            let period = if has_period { Some(period_text) } else { None };
+            let debit_account = f.next_value("accounting entry debit account")?;
+            let credit_account = f.next_value("accounting entry credit account")?;
+            let debit_count = f.next_usize("accounting entry debit subconto count")?;
+            let mut debit_subconto = Vec::with_capacity(debit_count.min(64));
+            for _ in 0..debit_count {
+                debit_subconto.push(f.next_value("accounting entry debit subconto")?);
+            }
+            let credit_count = f.next_usize("accounting entry credit subconto count")?;
+            let mut credit_subconto = Vec::with_capacity(credit_count.min(64));
+            for _ in 0..credit_count {
+                credit_subconto.push(f.next_value("accounting entry credit subconto")?);
+            }
+            let dims = read_value_map(f, "accounting entry dimensions")?;
+            let resources = read_value_map(f, "accounting entry resources")?;
+            parsed
+                .accounting_registers
+                .entry(register)
+                .or_default()
+                .push(AccountingEntry {
+                    recorder,
+                    line_no,
+                    period,
+                    debit_account,
+                    credit_account,
+                    debit_subconto,
+                    credit_subconto,
                     dims,
                     resources,
                 });
@@ -1124,6 +1220,7 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
         documents,
         registers,
         information_registers,
+        accounting_registers,
         constants,
         enumerations,
         posting_rules,
@@ -1147,6 +1244,7 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
     db.documents = documents;
     db.registers = registers;
     db.information_registers = information_registers;
+    db.accounting_registers = accounting_registers;
     db.constants = constants;
     db.enumerations = enumerations;
     db.posting_rules = posting_rules;
@@ -1359,6 +1457,29 @@ mod tests {
         db.information_registers
             .insert("ПустойИнфоРегистр".into(), Vec::new());
 
+        db.accounting_registers.insert(
+            "БухУчет".into(),
+            vec![AccountingEntry {
+                recorder: Some(Ref::new("Заказы", &number)),
+                line_no: 2,
+                period: Some("20261231120000".into()),
+                debit_account: Value::String("41\nкавычки \"".into()),
+                credit_account: Value::Ref(Ref::new("ПланСчетов", "60")),
+                debit_subconto: vec![Value::String("Товар".into())],
+                credit_subconto: vec![
+                    Value::String("Поставщик".into()),
+                    Value::Null,
+                ],
+                dims: BTreeMap::from([(
+                    "Организация".into(),
+                    Value::String("ООО \"Ромашка\"".into()),
+                )]),
+                resources: BTreeMap::from([("Сумма".into(), Value::Number(199.25))]),
+            }],
+        );
+        db.accounting_registers
+            .insert("ПустойБухРегистр".into(), Vec::new());
+
         db.constants
             .insert("Организация".into(), Value::String("ООО \"Ромашка\"\n".into()));
         db.constants.insert("СтавкаНДС".into(), Value::Number(20.0));
@@ -1470,6 +1591,21 @@ mod tests {
         let records = restored.information_records("КурсыВалют");
         assert_eq!(records[0].period.as_deref(), Some("20260101120000"));
         assert_eq!(records[1].period, None);
+        assert_eq!(
+            restored.accounting_entries("БухУчет"),
+            db.accounting_entries("БухУчет")
+        );
+        assert_eq!(
+            restored.accounting_entries("БухУчет")[0].line_no,
+            2
+        );
+        assert_eq!(
+            restored.accounting_entries("БухУчет")[0].debit_subconto,
+            vec![Value::String("Товар".into())]
+        );
+        assert!(restored
+            .accounting_registers
+            .contains_key("ПустойБухРегистр"));
         assert_eq!(restored.constants, db.constants);
         assert_eq!(restored.enumerations, db.enumerations);
 

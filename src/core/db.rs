@@ -184,6 +184,12 @@ impl Default for AccountingEntry {
 
 /// Data-driven posting rule: a document tabular section writes register
 /// movements. Field names map register attribute -> document tabular attribute.
+///
+/// The target register is either an accumulation register (`Движения`) or an
+/// accounting register (`Записи`). For accounting registers the standard
+/// fields `Период`, `СчетДт`, `СчетКт`, `СубконтоДт` and `СубконтоКт` are
+/// read from the tabular row (or through an explicit mapping in `dim_map` /
+/// `resource_map` when the document column has a different name).
 #[derive(Debug, Clone)]
 pub struct PostingRule {
     pub document: String,
@@ -191,6 +197,55 @@ pub struct PostingRule {
     pub register: String,
     pub dim_map: Vec<(String, String)>,
     pub resource_map: Vec<(String, String)>,
+}
+
+fn posting_row_value<'a>(
+    row: &'a TabularRow,
+    rule: &PostingRule,
+    register_attr: &str,
+) -> Option<&'a Value> {
+    rule.dim_map
+        .iter()
+        .chain(rule.resource_map.iter())
+        .find(|(reg_attr, _)| reg_attr == register_attr)
+        .and_then(|(_, doc_attr)| row.get(doc_attr))
+        .or_else(|| row.get(register_attr))
+}
+
+fn accounting_period(row: &TabularRow, rule: &PostingRule, doc: &DocumentObject) -> Option<String> {
+    if let Some(value) = posting_row_value(row, rule, "Период") {
+        let period = match value {
+            Value::Date(s) | Value::String(s) => s.clone(),
+            Value::Undefined | Value::Null => String::new(),
+            other => other.to_1c_string(),
+        };
+        if !period.is_empty() {
+            return Some(period);
+        }
+    }
+    if doc.date.is_empty() {
+        None
+    } else {
+        Some(doc.date.clone())
+    }
+}
+
+fn accounting_account(row: &TabularRow, rule: &PostingRule, attr: &str) -> Value {
+    match posting_row_value(row, rule, attr) {
+        None | Some(Value::Undefined) | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) if s.is_empty() => Value::Null,
+        Some(other) => other.clone(),
+    }
+}
+
+fn accounting_subconto(row: &TabularRow, rule: &PostingRule, attr: &str) -> Vec<Value> {
+    match posting_row_value(row, rule, attr) {
+        None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values.clone(),
+        Some(Value::String(s)) if s.is_empty() => Vec::new(),
+        Some(other) if other.is_filled() => vec![other.clone()],
+        Some(_) => Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -913,14 +968,59 @@ impl Db {
         for movements in self.registers.values_mut() {
             movements.retain(|m| m.registrar != registrar);
         }
+        for entries in self.accounting_registers.values_mut() {
+            entries.retain(|entry| entry.recorder.as_ref() != Some(&registrar));
+        }
         for rule in self.posting_rules.clone() {
             if rule.document != doc_type {
                 continue;
             }
-            let Some(register_meta) = self.config.object(&rule.register) else {
+            let Some(register_meta) = self.config.object(&rule.register).cloned() else {
                 continue;
             };
             let rows = doc.tabular_rows(&rule.tabular_section);
+            if register_meta.kind == ObjectKind::AccountingRegister {
+                for row in rows {
+                    let mut dims = BTreeMap::new();
+                    for (reg_attr, doc_attr) in &rule.dim_map {
+                        let v = row.get(doc_attr).cloned().unwrap_or(Value::Undefined);
+                        dims.insert(reg_attr.clone(), v);
+                    }
+                    let mut resources = BTreeMap::new();
+                    for (reg_attr, doc_attr) in &rule.resource_map {
+                        let v = row
+                            .get(doc_attr)
+                            .cloned()
+                            .unwrap_or(Value::Number(0.0));
+                        resources.insert(reg_attr.clone(), v);
+                    }
+                    dims.retain(|k, _| register_meta.attribute(k).is_some());
+                    resources.retain(|k, _| register_meta.attribute(k).is_some());
+                    let mut entry = AccountingEntry {
+                        recorder: Some(registrar.clone()),
+                        line_no: 0,
+                        period: accounting_period(row, &rule, &doc),
+                        debit_account: accounting_account(row, &rule, "СчетДт"),
+                        credit_account: accounting_account(row, &rule, "СчетКт"),
+                        debit_subconto: accounting_subconto(row, &rule, "СубконтоДт"),
+                        credit_subconto: accounting_subconto(row, &rule, "СубконтоКт"),
+                        dims,
+                        resources,
+                    };
+                    let list = self
+                        .accounting_registers
+                        .entry(rule.register.clone())
+                        .or_default();
+                    entry.line_no = list
+                        .iter()
+                        .map(|e| e.line_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    list.push(entry);
+                }
+                continue;
+            }
             let target = self.registers.entry(rule.register.clone()).or_default();
             for row in rows {
                 let mut dims = BTreeMap::new();
@@ -963,6 +1063,9 @@ impl Db {
         let registrar = Ref::new(doc_type, number);
         for movements in self.registers.values_mut() {
             movements.retain(|m| m.registrar != registrar);
+        }
+        for entries in self.accounting_registers.values_mut() {
+            entries.retain(|entry| entry.recorder.as_ref() != Some(&registrar));
         }
         match self.document_mut(doc_type, number) {
             Some(d) => {
@@ -1415,6 +1518,104 @@ mod tests {
             db.write_accounting_entry("Номенклатура", AccountingEntry::default()),
             Err(DbError::NotARegister(_))
         ));
+    }
+
+    #[test]
+    fn posting_writes_accounting_entries_and_unpost_removes_them() {
+        let mut cfg = demo_configuration();
+        cfg.objects.push(accounting_register_metadata());
+        let mut db = Db::new(cfg);
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "БухУчет".into(),
+            dim_map: vec![("Организация".into(), "Склад".into())],
+            resource_map: vec![("Сумма".into(), "Сумма".into())],
+        });
+
+        let nom = db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.date = "15.12.2026 13:19:13".into();
+        let mut first = TabularRow::new();
+        first.insert("Номенклатура".into(), Value::Ref(nom.clone()));
+        first.insert("Количество".into(), Value::Number(2.0));
+        first.insert("Сумма".into(), Value::Number(200.0));
+        first.insert("Склад".into(), Value::String("Основной".into()));
+        first.insert("СчетДт".into(), Value::String("41".into()));
+        first.insert("СчетКт".into(), Value::String("60".into()));
+        first.insert(
+            "СубконтоДт".into(),
+            Value::Array(vec![Value::String("Товар".into())]),
+        );
+        first.insert(
+            "СубконтоКт".into(),
+            Value::Array(vec![
+                Value::String("Поставщик".into()),
+                Value::String("Договор".into()),
+            ]),
+        );
+        doc.tabular_rows_mut("Товары").push(first);
+
+        // Second row overrides the period from the document date.
+        let mut second = TabularRow::new();
+        second.insert("Сумма".into(), Value::Number(80.0));
+        second.insert("Склад".into(), Value::String("Розница".into()));
+        second.insert("Период".into(), Value::String("31.12.2026 23:59:59".into()));
+        second.insert("СчетДт".into(), Value::String("90".into()));
+        second.insert("СчетКт".into(), Value::String("41".into()));
+        doc.tabular_rows_mut("Товары").push(second);
+
+        let number = db.save_document("Заказы", doc).unwrap();
+        db.post_document("Заказы", &number).unwrap();
+        let entries = db.accounting_entries("БухУчет");
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        assert_eq!(first.recorder, Some(Ref::new("Заказы", &number)));
+        assert_eq!(first.line_no, 1);
+        assert_eq!(first.period.as_deref(), Some("15.12.2026 13:19:13"));
+        assert_eq!(first.debit_account, Value::String("41".into()));
+        assert_eq!(first.credit_account, Value::String("60".into()));
+        assert_eq!(first.debit_subconto, vec![Value::String("Товар".into())]);
+        assert_eq!(
+            first.credit_subconto,
+            vec![
+                Value::String("Поставщик".into()),
+                Value::String("Договор".into()),
+            ]
+        );
+        assert_eq!(
+            first.dims.get("Организация"),
+            Some(&Value::String("Основной".into()))
+        );
+        assert_eq!(
+            first.resources.get("Сумма"),
+            Some(&Value::Number(200.0))
+        );
+
+        let second = &entries[1];
+        assert_eq!(second.line_no, 2);
+        assert_eq!(second.period.as_deref(), Some("31.12.2026 23:59:59"));
+        assert_eq!(second.debit_account, Value::String("90".into()));
+        assert_eq!(second.credit_account, Value::String("41".into()));
+        assert!(second.debit_subconto.is_empty());
+        assert!(second.credit_subconto.is_empty());
+        assert_eq!(
+            second.dims.get("Организация"),
+            Some(&Value::String("Розница".into()))
+        );
+        assert_eq!(
+            second.resources.get("Сумма"),
+            Some(&Value::Number(80.0))
+        );
+
+        // Re-posting replaces the registrar's entries instead of duplicating.
+        db.post_document("Заказы", &number).unwrap();
+        assert_eq!(db.accounting_entries("БухУчет").len(), 2);
+
+        db.unpost_document("Заказы", &number).unwrap();
+        assert!(db.accounting_entries("БухУчет").is_empty());
+        db.post_document("Заказы", &number).unwrap();
+        assert_eq!(db.accounting_entries("БухУчет").len(), 2);
     }
 
     fn db_with_users() -> Db {

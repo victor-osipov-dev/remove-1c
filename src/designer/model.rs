@@ -337,7 +337,8 @@ impl InformationRegisterDef {
 }
 
 /// Posting rule (document movements): every row of a document tabular section
-/// writes one movement to an accumulation register.
+/// writes one movement to an accumulation register or one accounting entry to
+/// an accounting register.
 ///
 /// Each map pair is `(register attribute, document tabular column)`. It is the
 /// editable-model counterpart of [`crate::core::PostingRule`]; `meta` has no
@@ -718,7 +719,8 @@ pub struct ConfigModel {
     pub accumulation_registers: Vec<AccumulationRegisterDef>,
     pub information_registers: Vec<InformationRegisterDef>,
     /// Document posting rules (movements from tabular sections to accumulation
-    /// registers), applied to the runtime database on `apply_config`.
+    /// or accounting registers), applied to the runtime database on
+    /// `apply_config`.
     pub posting_rules: Vec<PostingRuleDef>,
     /// Roles with object and global rights.
     pub roles: Vec<RoleDef>,
@@ -987,6 +989,56 @@ impl ConfigModel {
 
     pub fn information_register(&self, name: &str) -> Option<&InformationRegisterDef> {
         self.information_registers.iter().find(|r| r.name == name)
+    }
+
+    /// Dimensions and resources of a register that may be targeted by a
+    /// posting rule.
+    ///
+    /// Accumulation registers come from the editable collections; accounting
+    /// registers are kept as preserved metadata snapshots (the editable model
+    /// does not rewrite their standard fields and attributes). Explicit
+    /// Dimension/Resource roles win; otherwise non-numeric attributes are
+    /// dimensions and numeric ones are resources.
+    pub fn posting_register_fields(&self, name: &str) -> Option<(Vec<String>, Vec<String>)> {
+        if let Some(register) = self.accumulation_register(name) {
+            return Some((
+                register
+                    .dimensions
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect(),
+                register.resources.iter().map(|a| a.name.clone()).collect(),
+            ));
+        }
+        let object = self
+            .preserved_objects
+            .iter()
+            .find(|p| p.name == name && p.kind == meta::ObjectKind::AccountingRegister)?
+            .to_metadata_arc()?;
+        if object.kind != meta::ObjectKind::AccountingRegister {
+            return None;
+        }
+        let explicit = object.attributes.iter().any(|a| {
+            matches!(
+                a.role,
+                meta::AttributeRole::Dimension | meta::AttributeRole::Resource
+            )
+        });
+        let mut dimensions = Vec::new();
+        let mut resources = Vec::new();
+        for attribute in &object.attributes {
+            let is_resource = if explicit {
+                attribute.role == meta::AttributeRole::Resource
+            } else {
+                matches!(attribute.ty, meta::TypeDef::Number { .. })
+            };
+            if is_resource {
+                resources.push(attribute.name.clone());
+            } else {
+                dimensions.push(attribute.name.clone());
+            }
+        }
+        Some((dimensions, resources))
     }
 
     fn register_mut(
@@ -1530,7 +1582,7 @@ impl ConfigModel {
     // -- posting rules ------------------------------------------------------
 
     /// Add a document posting rule after checking that the document, its
-    /// tabular section, the accumulation register and all mapped fields exist.
+    /// tabular section, the target register and all mapped fields exist.
     pub fn add_posting_rule(&mut self, rule: PostingRuleDef) -> Result<(), ModelError> {
         check_name(&rule.document)?;
         check_name(&rule.tabular_section)?;
@@ -1551,13 +1603,11 @@ impl ConfigModel {
             .iter()
             .find(|s| s.name == rule.tabular_section)
             .ok_or_else(|| ModelError::not_found("tabular section", &rule.tabular_section))?;
-        let register = self
-            .accumulation_registers
-            .iter()
-            .find(|r| r.name == rule.register)
-            .ok_or_else(|| ModelError::not_found("accumulation register", &rule.register))?;
+        let (register_dimensions, register_resources) = self
+            .posting_register_fields(&rule.register)
+            .ok_or_else(|| ModelError::not_found("register", &rule.register))?;
         for (register_attr, document_attr) in &rule.dim_map {
-            if !register.dimensions.iter().any(|a| &a.name == register_attr) {
+            if !register_dimensions.iter().any(|a| a == register_attr) {
                 return Err(ModelError::not_found("register dimension", register_attr));
             }
             if !section.attributes.iter().any(|a| &a.name == document_attr) {
@@ -1565,7 +1615,7 @@ impl ConfigModel {
             }
         }
         for (register_attr, document_attr) in &rule.resource_map {
-            if !register.resources.iter().any(|a| &a.name == register_attr) {
+            if !register_resources.iter().any(|a| a == register_attr) {
                 return Err(ModelError::not_found("register resource", register_attr));
             }
             if !section.attributes.iter().any(|a| &a.name == document_attr) {

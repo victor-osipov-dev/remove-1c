@@ -185,6 +185,7 @@ fn rows_for_name(db: &Db, name: &str) -> usize {
         + db.documents.get(name).map_or(0, Vec::len)
         + db.registers.get(name).map_or(0, Vec::len)
         + db.information_registers.get(name).map_or(0, Vec::len)
+        + db.accounting_registers.get(name).map_or(0, Vec::len)
 }
 
 /// Attribute names of the target object (without tabular columns).
@@ -274,6 +275,19 @@ fn stale_attribute_values(db: &Db, object: &MetadataObject) -> usize {
                     .sum()
             })
             .unwrap_or(0),
+        ObjectKind::AccountingRegister => db
+            .accounting_registers
+            .get(&object.name)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        count_stale(entry.dims.keys(), &attrs)
+                            + count_stale(entry.resources.keys(), &attrs)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -320,13 +334,27 @@ fn clean_object(db: &mut Db, object: &MetadataObject) {
                 }
             }
         }
+        ObjectKind::AccountingRegister => {
+            if let Some(entries) = db.accounting_registers.get_mut(&object.name) {
+                for entry in entries {
+                    entry.dims.retain(|key, _| attrs.contains(key));
+                    entry.resources.retain(|key, _| attrs.contains(key));
+                }
+            }
+        }
         _ => {}
     }
 }
 
 fn rule_is_valid(target: &Configuration, document: &str, register: &str) -> bool {
     matches!(target.object(document), Some(o) if o.kind == ObjectKind::Document)
-        && matches!(target.object(register), Some(o) if o.kind == ObjectKind::AccumulationRegister)
+        && matches!(
+            target.object(register),
+            Some(o) if matches!(
+                o.kind,
+                ObjectKind::AccumulationRegister | ObjectKind::AccountingRegister
+            )
+        )
 }
 
 /// Applies `target` to `db`, refusing to drop rows or posting rules.
@@ -361,6 +389,8 @@ fn apply_plan(db: &mut Db, target: &Configuration, plan: MigrationPlan) -> Migra
         .retain(|name, _| keep(name, ObjectKind::AccumulationRegister));
     db.information_registers
         .retain(|name, _| keep(name, ObjectKind::InformationRegister));
+    db.accounting_registers
+        .retain(|name, _| keep(name, ObjectKind::AccountingRegister));
 
     for object in &target.objects {
         clean_object(db, object);
@@ -376,6 +406,9 @@ fn apply_plan(db: &mut Db, target: &Configuration, plan: MigrationPlan) -> Migra
             }
             ObjectKind::InformationRegister => {
                 db.information_registers.entry(object.name.clone()).or_default();
+            }
+            ObjectKind::AccountingRegister => {
+                db.accounting_registers.entry(object.name.clone()).or_default();
             }
             _ => {}
         }

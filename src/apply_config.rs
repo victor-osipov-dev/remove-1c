@@ -358,18 +358,16 @@ fn validate_posting_rules(model: &ConfigModel) -> Result<(), ApplyError> {
                 rule.document, rule.tabular_section
             )));
         };
-        let Some(register) = model
-            .accumulation_registers
-            .iter()
-            .find(|r| r.name == rule.register)
+        let Some((register_dimensions, register_resources)) =
+            model.posting_register_fields(&rule.register)
         else {
             return Err(ApplyError::InvalidModel(format!(
-                "posting rule refers to unknown accumulation register '{}'",
+                "posting rule refers to unknown register '{}'",
                 rule.register
             )));
         };
         for (register_attr, document_attr) in &rule.dim_map {
-            if !register.dimensions.iter().any(|a| &a.name == register_attr) {
+            if !register_dimensions.iter().any(|a| a == register_attr) {
                 return Err(ApplyError::InvalidModel(format!(
                     "posting rule for '{}' refers to unknown dimension '{}'",
                     rule.register, register_attr
@@ -383,7 +381,7 @@ fn validate_posting_rules(model: &ConfigModel) -> Result<(), ApplyError> {
             }
         }
         for (register_attr, document_attr) in &rule.resource_map {
-            if !register.resources.iter().any(|a| &a.name == register_attr) {
+            if !register_resources.iter().any(|a| a == register_attr) {
                 return Err(ApplyError::InvalidModel(format!(
                     "posting rule for '{}' refers to unknown resource '{}'",
                     rule.register, register_attr
@@ -1440,6 +1438,123 @@ mod tests {
         assert!(ok, "{}", detail);
         let (ok, detail) = session.apply_op("enterprise.createDoc", "", "");
         assert!(ok, "{}", detail);
+    }
+
+    #[test]
+    fn accounting_register_posting_rule_round_trip_and_posting() {
+        use crate::designer::model::{AttrDef, PostingRuleDef, PreservedObject};
+
+        let mut model = ConfigModel::new("Учёт", "Учёт");
+        model.add_document("Поступление", "Поступление").unwrap();
+        model.set_document_posting("Поступление", true).unwrap();
+        model.set_document_number_auto("Поступление", true).unwrap();
+        let document = ObjectRef::document("Поступление");
+        model
+            .add_tabular_section(&document, TabularDef::new("Строки", "Строки"))
+            .unwrap();
+        for (name, ty) in [
+            ("Склад", TypeDef::String),
+            (
+                "Сумма",
+                TypeDef::Number {
+                    precision: 15,
+                    scale: 2,
+                },
+            ),
+            ("СчетДт", TypeDef::String),
+            ("СчетКт", TypeDef::String),
+            ("СубконтоДт", TypeDef::String),
+            ("СубконтоКт", TypeDef::String),
+            ("Период", TypeDef::String),
+        ] {
+            model
+                .add_tabular_attribute(&document, "Строки", AttrDef::new(name, name, ty))
+                .unwrap();
+        }
+
+        // Accounting registers are preserved metadata objects in the model.
+        use crate::meta::{Attribute, AttributeRole, MetadataObject, ObjectKind};
+        let register = MetadataObject {
+            name: "БухУчет".into(),
+            synonym: "Бухгалтерский учёт".into(),
+            kind: ObjectKind::AccountingRegister,
+            attributes: vec![
+                Attribute {
+                    name: "Организация".into(),
+                    synonym: "Организация".into(),
+                    ty: MetaType::String { length: 20 },
+                    required: false,
+                    role: AttributeRole::Dimension,
+                },
+                Attribute {
+                    name: "Сумма".into(),
+                    synonym: "Сумма".into(),
+                    ty: MetaType::Number {
+                        length: 15,
+                        precision: 2,
+                    },
+                    required: false,
+                    role: AttributeRole::Resource,
+                },
+            ],
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        model
+            .preserved_objects
+            .push(PreservedObject::from_metadata(&register).unwrap());
+
+        model
+            .add_posting_rule(
+                PostingRuleDef::new("Поступление", "Строки", "БухУчет")
+                    .with_dim("Организация", "Склад")
+                    .with_resource("Сумма", "Сумма"),
+            )
+            .unwrap();
+        let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+        assert_eq!(loaded.posting_rules.len(), 1);
+
+        let mut db = enterprise_db(&loaded).unwrap();
+        assert!(db.config.object("БухУчет").is_some());
+        let mut doc = db.new_document("Поступление").unwrap();
+        doc.date = "15.12.2026 10:00:00".into();
+        let mut row = TabularRow::new();
+        row.insert("Склад".into(), Value::String("Основной".into()));
+        row.insert("Сумма".into(), Value::Number(250.0));
+        row.insert("СчетДт".into(), Value::String("41".into()));
+        row.insert("СчетКт".into(), Value::String("60".into()));
+        row.insert(
+            "СубконтоДт".into(),
+            Value::Array(vec![Value::String("Товар".into())]),
+        );
+        doc.tabular_rows_mut("Строки").push(row);
+        let number = db.save_document("Поступление", doc).unwrap();
+        db.post_document("Поступление", &number).unwrap();
+        let entries = db.accounting_entries("БухУчет");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].recorder,
+            Some(crate::core::Ref::new("Поступление", &number))
+        );
+        assert_eq!(entries[0].line_no, 1);
+        assert_eq!(entries[0].period.as_deref(), Some("15.12.2026 10:00:00"));
+        assert_eq!(entries[0].debit_account, Value::String("41".into()));
+        assert_eq!(entries[0].credit_account, Value::String("60".into()));
+        assert_eq!(
+            entries[0].dims.get("Организация"),
+            Some(&Value::String("Основной".into()))
+        );
+        assert_eq!(
+            entries[0].resources.get("Сумма"),
+            Some(&Value::Number(250.0))
+        );
+        db.unpost_document("Поступление", &number).unwrap();
+        assert!(db.accounting_entries("БухУчет").is_empty());
     }
 
     #[test]
