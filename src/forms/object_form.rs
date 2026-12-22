@@ -40,6 +40,40 @@ const CANCEL_MARKER: &str = "__REMOVE1C_FORM_CANCEL_71c3__";
 /// (`ТабличныйДокумент`, `ОбластьМакета`, ...). Mirrors `MARKER_KEY` in
 /// `src/lang/interp.rs`.
 const MARKER_KEY: &str = "\u{1}1c_kind";
+/// Name key of modeled marker structures (mirrors `NAME_KEY` in
+/// `src/lang/interp.rs`).
+const NAME_KEY: &str = "\u{1}1c_name";
+/// Standard 1C platform type ids that appear as `#<guid>` layout type hints:
+/// `ТаблицаЗначений` (TableValue), `СписокЗначений` (ValueList),
+/// `ДеревоЗначений` (ValueTree), `ТабличныйДокумент` (SpreadsheetDocument) and
+/// `УникальныйИдентификатор` (UUID). The layout decoder reports platform
+/// type descriptions as GUIDs, so these well-known ids are resolved here.
+const TABLE_VALUE_TYPE_GUID: &str = "#acf6192e-81ca-46ef-93a6-5a6968b78663";
+const VALUE_LIST_TYPE_GUID: &str = "#4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
+const VALUE_TREE_TYPE_GUID: &str = "#e603c0f2-92fb-4d47-8f38-a44a381cf235";
+const SPREADSHEET_TYPE_GUID: &str = "#e603103e-a318-4edc-a014-b1c6cf94d49f";
+const UUID_TYPE_GUID: &str = "#fc01b5df-97fe-449b-83d4-218a090e681e";
+
+/// Cheap rollback snapshot of a database for one form run: the configuration
+/// is moved out before cloning so a real base's metadata (hundreds of MB in
+/// debug builds) is not copied on every event/command run. The snapshot's
+/// configuration slot holds an empty placeholder until restored.
+fn snapshot_db_without_config(db: &mut Db) -> Db {
+    let real_config =
+        std::mem::replace(&mut db.config, crate::lang::interp::empty_configuration());
+    let snapshot = db.clone();
+    db.config = real_config;
+    snapshot
+}
+
+/// Restores a snapshot taken by [`snapshot_db_without_config`], keeping the
+/// live configuration currently in `db`.
+fn restore_db_snapshot(db: &mut Db, mut snapshot: Db) {
+    let real_config =
+        std::mem::replace(&mut db.config, crate::lang::interp::empty_configuration());
+    snapshot.config = real_config;
+    *db = snapshot;
+}
 
 /// Kind of a form element group used by the generic screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +88,10 @@ pub struct FormProcedureInfo {
 struct AttrHint {
     spreadsheet: bool,
     table: bool,
+    dynamic_list: bool,
+    value_list: bool,
+    value_tree: bool,
+    uuid: bool,
     columns: Vec<String>,
 }
 
@@ -201,6 +239,21 @@ fn is_ephemeral_var(name_lower: &str) -> bool {
             | "object"
             | "данныерасшифровки"
     )
+}
+
+/// Marker structure for a form attribute of type `ДинамическийСписок`.
+/// Parameters and filter elements are modeled by the interpreter keyed by
+/// the attribute name.
+fn marker_value(kind: &str, name: &str) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+    s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+    s.insert("Имя".to_string(), Value::String(name.to_string()));
+    Value::Structure(s)
+}
+
+fn dynamic_list_value(name: &str) -> Value {
+    marker_value("ДинамическийСписок", name)
 }
 
 /// Builds a marker structure equivalent to `Новый ТабличныйДокумент`.
@@ -380,11 +433,23 @@ fn hints_from_form(form: Option<&FormMeta>) -> BTreeMap<String, AttrHint> {
     for attr in &layout.attributes {
         let hint_text = attr.ty_hint.clone().unwrap_or_default().to_lowercase();
         let columns: Vec<String> = attr.columns.iter().map(|c| c.name.clone()).collect();
-        let spreadsheet =
-            hint_text.contains("табличныйдокумент") || hint_text.contains("spreadsheet");
+        let spreadsheet = hint_text.contains("табличныйдокумент")
+            || hint_text.contains("spreadsheet")
+            || hint_text == SPREADSHEET_TYPE_GUID;
+        let dynamic_list = hint_text.contains("dynamiclist")
+            || hint_text.contains("динамическийсписок");
+        let value_list = hint_text.contains("списокзначений")
+            || hint_text.contains("valuelist")
+            || hint_text == VALUE_LIST_TYPE_GUID;
+        let value_tree = hint_text.contains("деревозначений")
+            || hint_text.contains("valuetree")
+            || hint_text == VALUE_TREE_TYPE_GUID;
+        let uuid = hint_text == UUID_TYPE_GUID || hint_text == "uuid";
         let table = !spreadsheet
+            && !dynamic_list
             && (hint_text.contains("таблицазначений")
                 || hint_text.contains("valuetable")
+                || hint_text == TABLE_VALUE_TYPE_GUID
                 || (!columns.is_empty()
                     && !hint_text.contains("dynamiclist")
                     && !hint_text.contains("динамическийсписок")));
@@ -393,6 +458,10 @@ fn hints_from_form(form: Option<&FormMeta>) -> BTreeMap<String, AttrHint> {
             AttrHint {
                 spreadsheet,
                 table,
+                dynamic_list,
+                value_list,
+                value_tree,
+                uuid,
                 columns,
             },
         );
@@ -728,6 +797,15 @@ impl ObjectForm {
             if hint.spreadsheet {
                 self.attributes
                     .insert(name, spreadsheet_value(Vec::new()));
+            } else if hint.dynamic_list {
+                self.attributes.insert(name.clone(), dynamic_list_value(&name));
+            } else if hint.value_list {
+                self.attributes.insert(name.clone(), marker_value("СписокЗначений", &name));
+            } else if hint.value_tree {
+                self.attributes.insert(name.clone(), marker_value("ДеревоЗначений", &name));
+            } else if hint.uuid {
+                self.attributes
+                    .insert(name.clone(), marker_value("УникальныйИдентификатор", &name));
             } else if hint.table {
                 let internal = internal_empty_table(&hint.columns);
                 self.internal.insert(lower, internal.clone());
@@ -1448,7 +1526,7 @@ impl ObjectForm {
     fn run_source(&mut self, db: &mut Db, tail: &str) -> Result<(), FormError> {
         let source = self.compose_source(tail);
         let context = self.form_context();
-        let db_before = db.clone();
+        let db_before = snapshot_db_without_config(db);
         let form_before = self.clone();
         match crate::lang::run_module_with_db_mut_with_form(db, &source, &context) {
             Ok(outcome) => {
@@ -1460,7 +1538,7 @@ impl ObjectForm {
                 if cancelled {
                     // `Отказ = Истина`: roll back both the database and the
                     // form state, keep user messages printed before the cancel.
-                    *db = db_before;
+                    restore_db_snapshot(db, db_before);
                     *self = form_before;
                     self.cancelled = true;
                     self.last_error = None;
@@ -1482,7 +1560,7 @@ impl ObjectForm {
             Err(e) => {
                 let text = e.to_string();
                 if text.contains(CANCEL_MARKER) {
-                    *db = db_before;
+                    restore_db_snapshot(db, db_before);
                     *self = form_before;
                     self.cancelled = true;
                     self.last_error = None;
@@ -1938,6 +2016,24 @@ fn emit_assignment(out: &mut String, target: &str, value: &Value, temp: &mut usi
                         out.push_str(&format!("{}.Вывести({});\n", target, t));
                     }
                 }
+            } else if marker
+                .map(|k| names_eq(k, "СписокЗначений"))
+                .unwrap_or(false)
+            {
+                out.push_str(&format!("{} = Новый СписокЗначений;\n", target));
+            } else if marker
+                .map(|k| names_eq(k, "ДеревоЗначений"))
+                .unwrap_or(false)
+            {
+                out.push_str(&format!("{} = Новый ДеревоЗначений;\n", target));
+            } else if marker
+                .map(|k| names_eq(k, "УникальныйИдентификатор"))
+                .unwrap_or(false)
+            {
+                out.push_str(&format!(
+                    "{} = Новый УникальныйИдентификатор(\"00000000-0000-0000-0000-000000000000\");\n",
+                    target
+                ));
             } else {
                 out.push_str(&format!("{} = Новый Структура;\n", target));
                 for (key, val) in s {
@@ -3662,5 +3758,351 @@ mod tests {
         assert!(xml.contains(">дешево</Data>"));
         assert!(!xml.contains("Артикул"));
         assert!(!xml.contains("Скрытая"));
+    }
+
+    #[test]
+    fn complex_form_attribute_hints_initialize_runtime_objects() {
+        let module = r#"
+        Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+            Список.Параметры.УстановитьЗначениеПараметра("Ключ", 1);
+            Сообщить("Пар=" + Строка(Список.Параметры.ПолучитьЗначениеПараметра("Ключ")));
+            Список.Отбор.Элементы.Очистить();
+            Элемент = Список.Отбор.Элементы.Добавить();
+            Элемент.ЛевоеЗначение = "Организация";
+            Сообщить("Отбор=" + Строка(Список.Отбор.Элементы.Количество()));
+            СписокЗначений.Очистить();
+            СписокЗначений.Добавить("А");
+            Сообщить("Список=" + Строка(СписокЗначений.Количество()));
+            Таблица.Колонки.Добавить("Кол1");
+            Сообщить("Таблица=" + Строка(Таблица.Количество()));
+            Дерево.Колонки.Добавить("Колонка1");
+            Дерево.Строки.Добавить();
+            Сообщить("Дерево=" + Строка(Дерево.Строки.Количество()));
+            ТабДок.Вывести("Ячейка");
+            Сообщить("ТабДок=" + ТабДок.ПолучитьТекст());
+        КонецПроцедуры
+        "#;
+        let layout = FormLayout {
+            title: Some("Форма со сложными реквизитами".into()),
+            attributes: vec![
+                layout_attr("Список", "DynamicList", true),
+                layout_attr("СписокЗначений", VALUE_LIST_TYPE_GUID, false),
+                layout_attr("Таблица", TABLE_VALUE_TYPE_GUID, false),
+                layout_attr("Дерево", VALUE_TREE_TYPE_GUID, false),
+                layout_attr("ТабДок", SPREADSHEET_TYPE_GUID, false),
+                layout_attr("Ид", UUID_TYPE_GUID, false),
+            ],
+            ..Default::default()
+        };
+        let obj = MetadataObject {
+            name: "ОбработкаГипотезы".into(),
+            synonym: "Обработка".into(),
+            kind: ObjectKind::DataProcessor,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "Форма".into(),
+                kind: FormKind::Item,
+                module: module.to_string(),
+                layout: Some(layout),
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![obj],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut db = db_with(cfg);
+        let form = ObjectForm::open(&mut db, "ОбработкаГипотезы", Some("Форма")).unwrap();
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        assert!(form.messages.iter().any(|m| m == "Пар=1"), "{:?}", form.messages);
+        assert!(form.messages.iter().any(|m| m == "Отбор=1"), "{:?}", form.messages);
+        assert!(form.messages.iter().any(|m| m == "Список=1"), "{:?}", form.messages);
+        assert!(form.messages.iter().any(|m| m == "Таблица=0"), "{:?}", form.messages);
+        assert!(form.messages.iter().any(|m| m == "Дерево=1"), "{:?}", form.messages);
+        assert!(form.messages.iter().any(|m| m == "ТабДок=Ячейка"), "{:?}", form.messages);
+    }
+
+    #[test]
+    fn object_metadata_marker_exposes_attributes_forms_and_methods() {
+        let module = r#"
+        Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+            М = ОбработкаОбъект.Метаданные();
+            Сообщить(М.ПолноеИмя());
+            Сообщить(Строка(М.Реквизиты.Параметр.Тип.Типы()[0]));
+            Сообщить(Строка(М.Формы.Количество()));
+            Сообщить(Строка(М.Формы.Форма.ПолноеИмя()));
+        КонецПроцедуры
+        "#;
+        let obj = MetadataObject {
+            name: "ОбработкаМета".into(),
+            synonym: "Обработка".into(),
+            kind: ObjectKind::DataProcessor,
+            attributes: vec![meta_attr(
+                "Параметр",
+                TypeDef::Number {
+                    length: 10,
+                    precision: 2,
+                },
+            )],
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "Форма".into(),
+                kind: FormKind::Item,
+                module: module.to_string(),
+                layout: None,
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![obj],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut db = db_with(cfg);
+        let form = ObjectForm::open(&mut db, "ОбработкаМета", Some("Форма")).unwrap();
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        assert!(
+            form.messages.iter().any(|m| m == "Обработка.ОбработкаМета"),
+            "{:?}",
+            form.messages
+        );
+        assert!(form.messages.iter().any(|m| m == "Число"), "{:?}", form.messages);
+        assert!(form.messages.iter().any(|m| m == "1"), "{:?}", form.messages);
+        assert!(
+            form.messages
+                .iter()
+                .any(|m| m == "Обработка.ОбработкаМета.Форма.Форма"),
+            "{:?}",
+            form.messages
+        );
+    }
+
+    #[test]
+    fn cancelled_open_keeps_database_configuration_usable() {
+        let module = r#"
+        Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+            Отказ = Истина;
+        КонецПроцедуры
+        "#;
+        let obj = MetadataObject {
+            name: "ОтчетОтмена".into(),
+            synonym: "Отмена".into(),
+            kind: ObjectKind::Report,
+            attributes: vec![meta_attr("Параметр", TypeDef::String { length: 10 })],
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "Форма".into(),
+                kind: FormKind::Item,
+                module: module.to_string(),
+                layout: None,
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![obj],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut db = db_with(cfg);
+        let form = ObjectForm::open(&mut db, "ОтчетОтмена", None).unwrap();
+        assert!(form.cancelled);
+        assert!(db.config.object("ОтчетОтмена").is_some());
+        assert_eq!(db.config.name, "Тест");
+        let second = ObjectForm::open(&mut db, "ОтчетОтмена", None).unwrap();
+        assert!(second.cancelled);
+        assert!(db.config.object("ОтчетОтмена").is_some());
+    }
+
+    /// Guarded real-configuration probe: runs only with
+    /// `REMOVE1C_REAL_BASE_TEST=1` and skips configurations that are absent.
+    /// It opens every managed form of Report/DataProcessor/Catalog/Document
+    /// objects from UAT/ZUP/UPP `.cf` files and runs the first executable
+    /// command of each opened form (bounded by
+    /// `REMOVE1C_REAL_PROBE_MAX_FORMS` / `REMOVE1C_REAL_PROBE_CMD_MAX`).
+    #[test]
+    fn guarded_real_config_managed_forms_probe() {
+        use crate::meta::loader::load_configuration_from_cf;
+        use std::path::{Path, PathBuf};
+        use std::time::Instant;
+
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+            let entries = std::fs::read_dir(dir).ok()?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                } else if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let config_dir = std::env::var("REMOVE1C_REAL_CONFIG_DIR").unwrap_or_else(|_| {
+            r"C:\Users\victor\Desktop\Projects\1c\configs".to_string()
+        });
+        let max_forms: usize = std::env::var("REMOVE1C_REAL_PROBE_MAX_FORMS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let cmd_max: usize = std::env::var("REMOVE1C_REAL_PROBE_CMD_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let configs = [
+            ("UAT", "UATProf_2.2.31.1.cf"),
+            ("ZUP", "HRM_3_1_40_24_cf.cf"),
+            ("UPP", "Enterprise_1_3_290_1_cf.cf"),
+        ];
+        let mut any = false;
+        for (label, file_name) in configs {
+            let Some(path) = find_file(Path::new(&config_dir), file_name) else {
+                println!("REAL_PROBE {}: skipped ({} not found)", label, file_name);
+                continue;
+            };
+            any = true;
+            let started = Instant::now();
+            let config = load_configuration_from_cf(&path).expect("load real cf");
+            let load_secs = started.elapsed().as_secs_f64();
+            let mut cases: Vec<(String, String)> = Vec::new();
+            for obj in &config.objects {
+                if !matches!(
+                    obj.kind,
+                    ObjectKind::Report
+                        | ObjectKind::DataProcessor
+                        | ObjectKind::Catalog
+                        | ObjectKind::Document
+                ) {
+                    continue;
+                }
+                for form in &obj.forms {
+                    if cases.len() >= max_forms {
+                        break;
+                    }
+                    cases.push((obj.name.clone(), form.name.clone()));
+                }
+            }
+            let mut db = Db::new(config);
+            let mut opened = 0usize;
+            let mut clean = 0usize;
+            let mut with_error = 0usize;
+            let mut failed = 0usize;
+            let mut error_cats: BTreeMap<String, usize> = BTreeMap::new();
+            let mut cmd_tried = 0usize;
+            let mut cmd_ok = 0usize;
+            let mut cmd_err = 0usize;
+            let mut cmd_cats: BTreeMap<String, usize> = BTreeMap::new();
+            let probe_started = Instant::now();
+            for (obj_name, form_name) in &cases {
+                match ObjectForm::open(&mut db, obj_name, Some(form_name)) {
+                    Ok(mut form) => {
+                        opened += 1;
+                        if let Some(err) = &form.open_error {
+                            with_error += 1;
+                            let key: String = err.lines().next().unwrap_or(err).chars().take(160).collect();
+                            *error_cats.entry(key).or_insert(0) += 1;
+                        } else if form.model.module_error.is_none() && form.object_module_error.is_none() {
+                            clean += 1;
+                        }
+                        if cmd_tried < cmd_max {
+                            if let Some(cmd) = form.executable_commands().into_iter().next() {
+                                cmd_tried += 1;
+                                match form.apply_command(&cmd.action, &mut db) {
+                                    Ok(()) => cmd_ok += 1,
+                                    Err(e) => {
+                                        if form.cancelled {
+                                            cmd_ok += 1;
+                                        } else {
+                                            cmd_err += 1;
+                                            let text = e.to_string();
+                                            let key: String = text.lines().next().unwrap_or(&text).chars().take(160).collect();
+                                            *cmd_cats.entry(key).or_insert(0) += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        let text = e.to_string();
+                        let key: String = text.lines().next().unwrap_or(&text).chars().take(160).collect();
+                        *error_cats.entry(format!("open_failed: {}", key)).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut top: Vec<(String, usize)> = error_cats.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            println!(
+                "REAL_PROBE {}: load={:.1}s forms={} opened={} clean={} with_error={} failed={} cmd_tried={} cmd_ok={} cmd_err={} time={:.1}s",
+                label,
+                load_secs,
+                cases.len(),
+                opened,
+                clean,
+                with_error,
+                failed,
+                cmd_tried,
+                cmd_ok,
+                cmd_err,
+                probe_started.elapsed().as_secs_f64()
+            );
+            for (cat, count) in top.into_iter().take(8) {
+                println!("REAL_PROBE {}   {:5}  {}", label, count, cat);
+            }
+            let mut top_cmd: Vec<(String, usize)> = cmd_cats.into_iter().collect();
+            top_cmd.sort_by(|a, b| b.1.cmp(&a.1));
+            for (cat, count) in top_cmd.into_iter().take(5) {
+                println!("REAL_PROBE {}   cmd {:5}  {}", label, count, cat);
+            }
+            assert!(opened > 0, "real config {} produced no opened forms", label);
+        }
+        if !any {
+            println!("REAL_PROBE: no real configuration files found under {}", config_dir);
+        }
     }
 }

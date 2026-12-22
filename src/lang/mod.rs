@@ -41,6 +41,8 @@ mod tests_w26a;
 mod tests_w26b;
 #[cfg(test)]
 mod tests_w26c;
+#[cfg(test)]
+mod tests_w26d;
 
 pub use interp::{
     DocumentEvent, DocumentEventOutcome, FormCommandContext, FormContext, FormElementContext,
