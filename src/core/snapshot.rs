@@ -32,6 +32,7 @@ use super::value::{Ref, Value};
 use crate::meta::rights::RlsTemplate;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -427,33 +428,124 @@ fn bool_field(b: bool) -> String {
     }
 }
 
-struct Writer {
-    out: String,
+/// Sink for snapshot serialization: either an in-memory string or a streaming
+/// writer. Every method returns a `String` error so I/O failures carry the same
+/// context as value-encoding failures.
+trait SnapshotSink {
+    fn write_str(&mut self, s: &str) -> Result<(), String>;
+    fn write_escaped(&mut self, s: &str) -> Result<(), String>;
+    fn finish(&mut self) -> Result<(), String>;
+}
+
+impl<T: SnapshotSink + ?Sized> SnapshotSink for &mut T {
+    fn write_str(&mut self, s: &str) -> Result<(), String> {
+        (**self).write_str(s)
+    }
+
+    fn write_escaped(&mut self, s: &str) -> Result<(), String> {
+        (**self).write_escaped(s)
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        (**self).finish()
+    }
+}
+
+impl SnapshotSink for String {
+    fn write_str(&mut self, s: &str) -> Result<(), String> {
+        self.push_str(s);
+        Ok(())
+    }
+
+    fn write_escaped(&mut self, s: &str) -> Result<(), String> {
+        self.push_str(&escape_str(s));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Write `s` with the snapshot field escaping directly to `w` (no intermediate
+/// `String`, so large fields do not add a full copy to peak memory).
+fn write_escaped_io<W: std::io::Write + ?Sized>(w: &mut W, s: &str) -> std::io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (idx, ch) in s.char_indices() {
+        let escaped = match ch {
+            '\\' => Some("\\\\"),
+            '"' => Some("\\\""),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            c if c.is_control() => None,
+            _ => continue,
+        };
+        if idx > start {
+            w.write_all(&bytes[start..idx])?;
+        }
+        match escaped {
+            Some(rep) => w.write_all(rep.as_bytes())?,
+            None => write!(w, "\\u{{{:x}}}", ch as u32)?,
+        }
+        start = idx + ch.len_utf8();
+    }
+    if start < bytes.len() {
+        w.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+struct IoSnapshotSink<'a, W: std::io::Write + ?Sized> {
+    out: &'a mut W,
+}
+
+impl<W: std::io::Write + ?Sized> SnapshotSink for IoSnapshotSink<'_, W> {
+    fn write_str(&mut self, s: &str) -> Result<(), String> {
+        self.out
+            .write_all(s.as_bytes())
+            .map_err(|e| format!("writing data snapshot: {}", e))
+    }
+
+    fn write_escaped(&mut self, s: &str) -> Result<(), String> {
+        write_escaped_io(self.out, s).map_err(|e| format!("writing data snapshot: {}", e))
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.out
+            .flush()
+            .map_err(|e| format!("flushing data snapshot: {}", e))
+    }
+}
+
+struct Writer<S: SnapshotSink> {
+    out: S,
     records: usize,
 }
 
-impl Writer {
-    fn new() -> Self {
-        Self {
-            out: format!("{DATA_SNAPSHOT_HEADER}\n"),
-            records: 0,
-        }
+impl<S: SnapshotSink> Writer<S> {
+    fn new(mut out: S) -> Result<Self, String> {
+        out.write_str(DATA_SNAPSHOT_HEADER)?;
+        out.write_str("\n")?;
+        Ok(Self { out, records: 0 })
     }
 
-    fn rec(&mut self, tag: &str, fields: &[String]) {
-        self.out.push_str(tag);
+    fn rec(&mut self, tag: &str, fields: &[String]) -> Result<(), String> {
+        self.out.write_str(tag)?;
         for field in fields {
-            self.out.push('\t');
-            self.out.push_str(&escape_str(field));
+            self.out.write_str("\t")?;
+            self.out.write_escaped(field)?;
         }
-        self.out.push('\n');
+        self.out.write_str("\n")?;
         self.records += 1;
+        Ok(())
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> Result<(), String> {
         let count = self.records.to_string();
-        self.rec("end", &[count]);
-        self.out
+        self.rec("end", &[count])?;
+        self.out.finish()
     }
 }
 
@@ -483,16 +575,16 @@ fn push_tabular(
 
 /// Serialize the data part of `db` (never its configuration) to snapshot text.
 /// Deterministic output; errors on runtime-only `Value` variants.
-pub fn snapshot_data(db: &Db) -> Result<String, String> {
-    let mut w = Writer::new();
+fn write_snapshot_data<S: SnapshotSink>(db: &Db, sink: S) -> Result<(), String> {
+    let mut w = Writer::new(sink)?;
 
-    w.rec("session_user", &[db.session_user().to_string()]);
-    w.rec("session_date", &[db.session_date().to_string()]);
+    w.rec("session_user", &[db.session_user().to_string()])?;
+    w.rec("session_date", &[db.session_date().to_string()])?;
     for (name, value) in db.session_parameters() {
         w.rec(
             "session_parameter",
             &[name.clone(), encode_value(value)?],
-        );
+        )?;
     }
     for template in db.rls_templates() {
         let mut fields = vec![
@@ -501,21 +593,21 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
         ];
         fields.extend(template.params.iter().cloned());
         fields.push(template.body.clone());
-        w.rec("rls_template", &fields);
+        w.rec("rls_template", &fields)?;
     }
 
     for (name, next) in &db.next_catalog_code {
-        w.rec("catalog_counter", &[name.clone(), next.to_string()]);
+        w.rec("catalog_counter", &[name.clone(), next.to_string()])?;
     }
     for (name, next) in &db.next_document_number {
-        w.rec("document_counter", &[name.clone(), next.to_string()]);
+        w.rec("document_counter", &[name.clone(), next.to_string()])?;
     }
     for (doc_type, source) in &db.document_modules {
-        w.rec("document_module", &[doc_type.clone(), source.clone()]);
+        w.rec("document_module", &[doc_type.clone(), source.clone()])?;
     }
 
     for (name, items) in &db.catalogs {
-        w.rec("catalog", &[name.clone()]);
+        w.rec("catalog", &[name.clone()])?;
         for item in items {
             let mut fields = vec![
                 name.clone(),
@@ -525,12 +617,12 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             ];
             push_value_map(&mut fields, &item.attrs)?;
             push_tabular(&mut fields, &item.tabular)?;
-            w.rec("catalog_item", &fields);
+            w.rec("catalog_item", &fields)?;
         }
     }
 
     for (doc_type, docs) in &db.documents {
-        w.rec("document_type", &[doc_type.clone()]);
+        w.rec("document_type", &[doc_type.clone()])?;
         for doc in docs {
             let mut fields = vec![
                 doc_type.clone(),
@@ -542,12 +634,12 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             ];
             push_value_map(&mut fields, &doc.attrs)?;
             push_tabular(&mut fields, &doc.tabular)?;
-            w.rec("document", &fields);
+            w.rec("document", &fields)?;
         }
     }
 
     for (name, movements) in &db.registers {
-        w.rec("register", &[name.clone()]);
+        w.rec("register", &[name.clone()])?;
         for movement in movements {
             let mut fields = vec![
                 name.clone(),
@@ -563,12 +655,12 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             // Trailing field (optional in older snapshots): 0 = приход,
             // 1 = расход.
             fields.push(movement.record_kind.to_string());
-            w.rec("movement", &fields);
+            w.rec("movement", &fields)?;
         }
     }
 
     for (name, records) in &db.information_registers {
-        w.rec("information_register", &[name.clone()]);
+        w.rec("information_register", &[name.clone()])?;
         for record in records {
             let mut fields = vec![
                 name.clone(),
@@ -580,12 +672,12 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             ];
             push_value_map(&mut fields, &record.dims)?;
             push_value_map(&mut fields, &record.resources)?;
-            w.rec("information_record", &fields);
+            w.rec("information_record", &fields)?;
         }
     }
 
     for (name, entries) in &db.accounting_registers {
-        w.rec("accounting_register", &[name.clone()]);
+        w.rec("accounting_register", &[name.clone()])?;
         for entry in entries {
             let mut fields = vec![
                 name.clone(),
@@ -616,18 +708,18 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             }
             push_value_map(&mut fields, &entry.dims)?;
             push_value_map(&mut fields, &entry.resources)?;
-            w.rec("accounting_entry", &fields);
+            w.rec("accounting_entry", &fields)?;
         }
     }
 
     for (name, value) in &db.constants {
-        w.rec("constant", &[name.clone(), encode_value(value)?]);
+        w.rec("constant", &[name.clone(), encode_value(value)?])?;
     }
 
     for (name, values) in &db.enumerations {
-        w.rec("enumeration", &[name.clone()]);
+        w.rec("enumeration", &[name.clone()])?;
         for value in values {
-            w.rec("enumeration_entry", &[name.clone(), encode_value(value)?]);
+            w.rec("enumeration_entry", &[name.clone(), encode_value(value)?])?;
         }
     }
 
@@ -656,7 +748,7 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
         ),
     ] {
         for (name, items) in map {
-            w.rec(tag, &[name.clone()]);
+            w.rec(tag, &[name.clone()])?;
             for item in items {
                 let mut fields = vec![
                     name.clone(),
@@ -666,14 +758,14 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
                 ];
                 push_value_map(&mut fields, &item.attrs)?;
                 push_tabular(&mut fields, &item.tabular)?;
-                w.rec(item_tag, &fields);
+                w.rec(item_tag, &fields)?;
             }
         }
     }
 
     // Calculation registers.
     for (name, records) in &db.calculation_registers {
-        w.rec("calculation_register", &[name.clone()]);
+        w.rec("calculation_register", &[name.clone()])?;
         for record in records {
             let mut fields = vec![
                 name.clone(),
@@ -707,13 +799,13 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             }
             push_value_map(&mut fields, &record.dims)?;
             push_value_map(&mut fields, &record.resources)?;
-            w.rec("calculation_record", &fields);
+            w.rec("calculation_record", &fields)?;
         }
     }
 
     // Sequences.
     for (name, boundaries) in &db.sequences {
-        w.rec("sequence", &[name.clone()]);
+        w.rec("sequence", &[name.clone()])?;
         for boundary in boundaries {
             let mut fields = vec![
                 name.clone(),
@@ -733,7 +825,7 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             ];
             push_value_map(&mut fields, &boundary.dims)?;
             push_value_map(&mut fields, &boundary.resources)?;
-            w.rec("sequence_boundary", &fields);
+            w.rec("sequence_boundary", &fields)?;
         }
     }
 
@@ -753,19 +845,19 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
             fields.push(from.clone());
             fields.push(to.clone());
         }
-        w.rec("posting_rule", &fields);
+        w.rec("posting_rule", &fields)?;
     }
 
     for (name, rows) in &db.object_rows {
-        w.rec("object_rows_type", &[name.clone()]);
+        w.rec("object_rows_type", &[name.clone()])?;
         for row in rows {
             let mut fields = vec![name.clone()];
             push_value_map(&mut fields, row)?;
-            w.rec("object_row", &fields);
+            w.rec("object_row", &fields)?;
         }
     }
 
-    w.rec("event_capacity", &[db.event_log.capacity().to_string()]);
+    w.rec("event_capacity", &[db.event_log.capacity().to_string()])?;
     for entry in db.event_log.entries() {
         w.rec(
             "event",
@@ -779,10 +871,26 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
                 entry.comment.clone(),
                 entry.session.to_string(),
             ],
-        );
+        )?;
     }
 
-    Ok(w.finish())
+    w.finish()
+}
+
+/// Serialize the data part of `db` (never its configuration) to snapshot text.
+/// Deterministic output; errors on runtime-only `Value` variants.
+pub fn snapshot_data(db: &Db) -> Result<String, String> {
+    let mut out = String::new();
+    write_snapshot_data(db, &mut out)?;
+    Ok(out)
+}
+
+/// Stream the data snapshot of `db` to `w` in the exact
+/// `remove1c-data-snapshot 1` line format without building the full snapshot
+/// as one `String`. The writer is flushed before returning; wrap it in a
+/// `BufWriter` for large databases.
+pub fn write_data_snapshot<W: std::io::Write>(db: &Db, w: &mut W) -> Result<(), String> {
+    write_snapshot_data(db, IoSnapshotSink { out: w })
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,12 +1616,69 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
     f.finish()
 }
 
-fn parse_snapshot(text: &str) -> Result<Parsed, String> {
-    let mut lines = text.split('\n');
-    let header = match lines.next() {
-        Some(line) => line.strip_suffix('\r').unwrap_or(line),
-        None => return Err("empty snapshot: missing header".into()),
-    };
+/// Maximum bytes accepted for a single snapshot line (one record). A record
+/// embeds its object's fields/tabular sections, so this is generous; it mainly
+/// stops a corrupt file without newlines from consuming unbounded memory.
+pub const MAX_SNAPSHOT_LINE_BYTES: usize = 128 * 1024 * 1024;
+
+const SNAPSHOT_IO_BUF_BYTES: usize = 64 * 1024;
+
+/// Read one `\n`-terminated line (or the final unterminated line) into `buf`,
+/// returning `Ok(false)` at EOF with no data. Fails with a clear error before
+/// buffering more than `max_line_bytes`.
+fn read_line_limited<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    line_no: usize,
+    max_line_bytes: usize,
+) -> Result<bool, String> {
+    buf.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("line {}: reading snapshot: {}", line_no, e))?;
+        if available.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        let end = available
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(available.len());
+        if buf.len().saturating_add(end) > max_line_bytes {
+            return Err(format!(
+                "line {}: snapshot line exceeds {} byte limit",
+                line_no, max_line_bytes
+            ));
+        }
+        let found_newline = available[end - 1] == b'\n';
+        buf.extend_from_slice(&available[..end]);
+        reader.consume(end);
+        if found_newline {
+            return Ok(true);
+        }
+    }
+}
+
+fn strip_line_ending(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+}
+
+fn parse_snapshot_stream_limited<R: std::io::BufRead>(
+    mut reader: R,
+    max_line_bytes: usize,
+) -> Result<Parsed, String> {
+    let mut buf = Vec::new();
+    if !read_line_limited(&mut reader, &mut buf, 1, max_line_bytes)? {
+        return Err("empty snapshot: missing header".into());
+    }
+    strip_line_ending(&mut buf);
+    let header = std::str::from_utf8(&buf).map_err(|e| format!("line 1: invalid UTF-8: {}", e))?;
     if header != DATA_SNAPSHOT_HEADER {
         return Err(format!(
             "unsupported snapshot header '{}': expected '{}'",
@@ -1526,9 +1691,13 @@ fn parse_snapshot(text: &str) -> Result<Parsed, String> {
     let mut record_count = 0usize;
     let mut saw_end = false;
 
-    for (idx, raw_line) in lines.enumerate() {
-        let line_no = idx + 2;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line_no in 2usize.. {
+        if !read_line_limited(&mut reader, &mut buf, line_no, max_line_bytes)? {
+            break;
+        }
+        strip_line_ending(&mut buf);
+        let line = std::str::from_utf8(&buf)
+            .map_err(|e| format!("line {}: invalid UTF-8: {}", line_no, e))?;
         if line.is_empty() {
             continue;
         }
@@ -1547,14 +1716,14 @@ fn parse_snapshot(text: &str) -> Result<Parsed, String> {
                     .map_err(|e| format!("line {}: bad field escape: {}", line_no, e))?,
             );
         }
-        let mut reader = Fields {
+        let mut record = Fields {
             values: fields,
             pos: 0,
             line: line_no,
         };
         if tag == "end" {
-            let expected = reader.next_usize("end record count")?;
-            reader.finish()?;
+            let expected = record.next_usize("end record count")?;
+            record.finish()?;
             if expected != record_count {
                 return Err(format!(
                     "line {}: end record count {} does not match {} parsed records",
@@ -1564,7 +1733,7 @@ fn parse_snapshot(text: &str) -> Result<Parsed, String> {
             saw_end = true;
             continue;
         }
-        parse_record(&mut parsed, tag, &mut reader)?;
+        parse_record(&mut parsed, tag, &mut record)?;
         record_count += 1;
     }
 
@@ -1581,10 +1750,15 @@ fn parse_snapshot(text: &str) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
-/// Parse `text` and replace the data collections of `db` (keeping `db.config`
-/// untouched). Atomic: any parse/validation error leaves `db` unchanged.
-pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
-    let parsed = parse_snapshot(text)?;
+fn parse_snapshot(text: &str) -> Result<Parsed, String> {
+    parse_snapshot_stream_limited(text.as_bytes(), MAX_SNAPSHOT_LINE_BYTES)
+}
+
+fn parse_snapshot_stream<R: std::io::BufRead>(reader: R) -> Result<Parsed, String> {
+    parse_snapshot_stream_limited(reader, MAX_SNAPSHOT_LINE_BYTES)
+}
+
+fn commit_parsed(db: &mut Db, parsed: Parsed) {
     let Parsed {
         catalogs,
         documents,
@@ -1648,6 +1822,22 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
     if !rls_templates.is_empty() {
         db.replace_rls_templates(rls_templates);
     }
+}
+
+/// Parse `text` and replace the data collections of `db` (keeping `db.config`
+/// untouched). Atomic: any parse/validation error leaves `db` unchanged.
+pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
+    let parsed = parse_snapshot(text)?;
+    commit_parsed(db, parsed);
+    Ok(())
+}
+
+/// Parse a snapshot from `r` line by line and replace the data collections of
+/// `db` (keeping `db.config` untouched). Atomic: any parse/validation/read
+/// error leaves `db` unchanged.
+pub fn read_data_snapshot<R: std::io::BufRead>(r: R, db: &mut Db) -> Result<(), String> {
+    let parsed = parse_snapshot_stream(r)?;
+    commit_parsed(db, parsed);
     Ok(())
 }
 
@@ -1657,11 +1847,11 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Save a data snapshot atomically: serialize first, write a temporary file in
-/// the same directory, then rename it over `path`. Parent directories are
-/// created as needed.
+/// Save a data snapshot atomically: stream the snapshot into a temporary file
+/// in the same directory, flush it, then rename it over `path`. Parent
+/// directories are created as needed. The temporary file is removed on any
+/// failure; an existing target is untouched until the rename succeeds.
 pub fn save_snapshot(db: &Db, path: &Path) -> Result<(), String> {
-    let text = snapshot_data(db)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1682,9 +1872,20 @@ pub fn save_snapshot(db: &Db, path: &Path) -> Result<(), String> {
         std::process::id(),
         unique
     ));
-    if let Err(e) = std::fs::write(&temp, text.as_bytes()) {
+    let write_result = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&temp)
+            .map_err(|e| format!("writing snapshot temp file {}: {}", temp.display(), e))?;
+        let mut writer = std::io::BufWriter::with_capacity(SNAPSHOT_IO_BUF_BYTES, file);
+        write_data_snapshot(db, &mut writer)
+            .map_err(|e| format!("writing snapshot temp file {}: {}", temp.display(), e))?;
+        writer
+            .flush()
+            .map_err(|e| format!("writing snapshot temp file {}: {}", temp.display(), e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
         let _ = std::fs::remove_file(&temp);
-        return Err(format!("writing snapshot temp file {}: {}", temp.display(), e));
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&temp, path) {
         let _ = std::fs::remove_file(&temp);
@@ -1701,6 +1902,21 @@ pub fn load_snapshot(path: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("reading snapshot {}: {}", path.display(), e)),
     }
+}
+
+/// Load a snapshot file directly into `db` with buffered line-by-line parsing
+/// (no whole-file string). `Ok(false)` when the file does not exist;
+/// `Ok(true)` when applied. Atomic: parse/validation errors leave `db`
+/// unchanged.
+pub fn load_snapshot_into(path: &Path, db: &mut Db) -> Result<bool, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("reading snapshot {}: {}", path.display(), e)),
+    };
+    let reader = std::io::BufReader::with_capacity(SNAPSHOT_IO_BUF_BYTES, file);
+    read_data_snapshot(reader, db)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -2544,5 +2760,239 @@ mod tests {
         assert!(target.filter_criteria.is_empty());
         assert!(target.calculation_registers.is_empty());
         assert!(target.sequences.is_empty());
+    }
+
+    #[test]
+    fn streaming_writer_matches_snapshot_data_and_reader_round_trips() {
+        let db = sample_db();
+        let expected = snapshot_data(&db).unwrap();
+
+        let mut bytes = Vec::new();
+        write_data_snapshot(&db, &mut bytes).unwrap();
+        assert_eq!(String::from_utf8(bytes.clone()).unwrap(), expected);
+
+        // Same path as save_snapshot: a BufWriter in front of the sink.
+        let mut buffered = std::io::BufWriter::new(Vec::new());
+        write_data_snapshot(&db, &mut buffered).unwrap();
+        assert_eq!(buffered.into_inner().unwrap(), bytes);
+
+        let mut restored = Db::new(demo_configuration());
+        read_data_snapshot(std::io::Cursor::new(&bytes), &mut restored).unwrap();
+        assert_eq!(snapshot_data(&restored).unwrap(), expected);
+
+        // Tiny BufReader chunks split lines and escapes at arbitrary boundaries.
+        let tiny = std::io::BufReader::with_capacity(7, bytes.as_slice());
+        let mut restored2 = Db::new(demo_configuration());
+        read_data_snapshot(tiny, &mut restored2).unwrap();
+        assert_eq!(snapshot_data(&restored2).unwrap(), expected);
+
+        // Missing snapshot file reports Ok(false) without touching the db.
+        let dir = TempDir::new("stream-missing");
+        let baseline = snapshot_data(&restored2).unwrap();
+        assert!(!load_snapshot_into(&dir.0.join("missing.snap"), &mut restored2).unwrap());
+        assert_eq!(snapshot_data(&restored2).unwrap(), baseline);
+    }
+
+    #[test]
+    fn streaming_empty_db_crlf_and_unterminated_last_line() {
+        let empty = Db::new(demo_configuration());
+        let empty_text = snapshot_data(&empty).unwrap();
+        let mut bytes = Vec::new();
+        write_data_snapshot(&empty, &mut bytes).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), empty_text);
+
+        let mut restored = Db::new(demo_configuration());
+        read_data_snapshot(std::io::Cursor::new(empty_text.as_bytes()), &mut restored).unwrap();
+        assert_eq!(snapshot_data(&restored).unwrap(), empty_text);
+
+        let source = sample_db();
+        let text = snapshot_data(&source).unwrap();
+        let crlf = text.replace('\n', "\r\n");
+        let crlf_no_final = crlf.trim_end_matches("\r\n").to_string();
+        for variant in [crlf, crlf_no_final] {
+            let mut target = Db::new(demo_configuration());
+            read_data_snapshot(std::io::Cursor::new(variant.into_bytes()), &mut target).unwrap();
+            assert_eq!(snapshot_data(&target).unwrap(), text);
+        }
+
+        // Empty input is rejected clearly and leaves the db unchanged.
+        let mut target = Db::new(demo_configuration());
+        let err = read_data_snapshot(std::io::Cursor::new(Vec::<u8>::new()), &mut target).unwrap_err();
+        assert!(err.contains("empty snapshot"), "{}", err);
+        assert_eq!(snapshot_data(&target).unwrap(), empty_text);
+    }
+
+    #[test]
+    fn streaming_reader_rejects_corrupt_input_atomically() {
+        let valid = snapshot_data(&sample_db()).unwrap();
+        let lines: Vec<String> = valid.lines().map(str::to_string).collect();
+        let end_pos = lines.len() - 1;
+        assert!(lines[end_pos].starts_with("end\t"));
+
+        let truncated = lines[..end_pos].join("\n");
+        let wrong_count = {
+            let mut l = lines.clone();
+            l[end_pos] = "end\t999".to_string();
+            l.join("\n")
+        };
+        let trailing = format!("{}\nextra\tdata\n", valid);
+        let bad_header = valid.replace(DATA_SNAPSHOT_HEADER, "remove1c-data-snapshot 2");
+        let bad_utf8 = {
+            let mut bytes = valid.clone().into_bytes();
+            bytes.extend_from_slice(&[b'\n', 0xff, 0xfe, b'\n']);
+            bytes
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("truncated", truncated.into_bytes()),
+            ("wrong end count", wrong_count.into_bytes()),
+            ("trailing after end", trailing.into_bytes()),
+            ("bad header", bad_header.into_bytes()),
+            ("invalid utf8", bad_utf8),
+        ];
+
+        let mut target = Db::new(demo_configuration());
+        target.constants.insert("keep".into(), Value::Number(7.0));
+        let baseline = snapshot_data(&target).unwrap();
+        for (label, bytes) in cases {
+            let err = read_data_snapshot(std::io::Cursor::new(bytes), &mut target)
+                .expect_err(&format!("{} should be rejected", label));
+            assert!(!err.is_empty(), "{}: empty error", label);
+            assert_eq!(
+                snapshot_data(&target).unwrap(),
+                baseline,
+                "{}: db changed after failed streaming apply",
+                label
+            );
+        }
+
+        // A single over-long line is rejected before unbounded buffering.
+        let too_long =
+            "remove1c-data-snapshot 1\nthis-line-is-definitely-longer-than-limit\nend\t1\n";
+        let limit = DATA_SNAPSHOT_HEADER.len() + 1;
+        let err = match parse_snapshot_stream_limited(std::io::Cursor::new(too_long), limit) {
+            Ok(_) => panic!("over-long line should be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.contains("line 2"), "{}", err);
+        assert!(err.contains("byte limit"), "{}", err);
+    }
+
+    #[test]
+    fn atomic_save_failure_leaves_no_temp_files() {
+        // Serialization failure mid-stream: temp is removed and no target exists.
+        let mut db = Db::new(demo_configuration());
+        db.constants.insert("bad".into(), Value::Query(1));
+        let dir = TempDir::new("atomic-fail");
+        let path = dir.0.join("data.snap");
+        let err = save_snapshot(&db, &path).unwrap_err();
+        assert!(err.contains("Query"), "{}", err);
+        assert!(!path.exists());
+        let entries: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.is_empty(), "leftover files: {:?}", entries);
+
+        // Rename failure (target is a directory) also removes the temp file.
+        let valid = sample_db();
+        let target_dir = dir.0.join("target-is-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let err = save_snapshot(&valid, &target_dir).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(target_dir.is_dir());
+        let entries: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["target-is-dir".to_string()]);
+    }
+
+    struct LimitedWriter {
+        remaining: usize,
+    }
+
+    impl std::io::Write for LimitedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "disk full",
+                ));
+            }
+            let n = buf.len().min(self.remaining);
+            self.remaining -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_writer_propagates_io_errors() {
+        let db = sample_db();
+        let mut writer = LimitedWriter { remaining: 64 };
+        let err = write_data_snapshot(&db, &mut writer).unwrap_err();
+        assert!(err.contains("writing data snapshot"), "{}", err);
+        assert!(err.contains("disk full"), "{}", err);
+    }
+
+    #[test]
+    fn older_snapshot_without_optional_fields_loads() {
+        // Early-format snapshot: no optional movement record_kind field, no
+        // session_parameter/rls_template records, none of the newer stores.
+        let text = concat!(
+            "remove1c-data-snapshot 1\n",
+            "session_user\tOldUser\n",
+            "session_date\t20200102030405\n",
+            "catalog\tТовары\n",
+            "catalog_item\tТовары\t0001\tСтарый товар\t0\t0\t0\n",
+            "register\tОстатки\n",
+            "movement\tОстатки\tДокумент\t0001\t0\t0\n",
+            "end\t6\n",
+        );
+        let mut db = Db::new(demo_configuration());
+        read_data_snapshot(std::io::Cursor::new(text.as_bytes()), &mut db).unwrap();
+        assert_eq!(db.session_user(), "OldUser");
+        assert_eq!(db.session_date(), "20200102030405");
+        let items = db.catalog_items("Товары");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].code, "0001");
+        assert_eq!(items[0].description, "Старый товар");
+        assert!(!items[0].marked);
+        let movements = db.register_movements("Остатки");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].record_kind, 0.0);
+        assert_eq!(movements[0].registrar, Ref::new("Документ", "0001"));
+
+        // The string parser accepts the same legacy text.
+        let mut db2 = Db::new(demo_configuration());
+        apply_snapshot(&mut db2, text).unwrap();
+        assert_eq!(snapshot_data(&db2).unwrap(), snapshot_data(&db).unwrap());
+    }
+
+    #[test]
+    fn session_load_snapshot_file_streams_and_is_atomic() {
+        use crate::api::Session;
+
+        let mut source = Session::new();
+        source.seed_gui_demo();
+        let snapshot = source.data_snapshot().unwrap();
+        let dir = TempDir::new("session-stream");
+        let path = dir.0.join("data.snapshot");
+        source.save_data_snapshot(&path).unwrap();
+
+        let mut target = Session::new();
+        assert!(target.load_data_snapshot_file(&path).unwrap());
+        assert_eq!(target.data_snapshot().unwrap(), snapshot);
+
+        // Corrupt/truncated file: clear error and target unchanged.
+        let corrupt_path = dir.0.join("corrupt.snapshot");
+        std::fs::write(&corrupt_path, &snapshot.as_bytes()[..snapshot.len() / 2]).unwrap();
+        let before = target.data_snapshot().unwrap();
+        let err = target.load_data_snapshot_file(&corrupt_path).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(target.data_snapshot().unwrap(), before);
     }
 }
