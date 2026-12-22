@@ -35,10 +35,12 @@ mod tests_w23a;
 mod tests_w24c;
 #[cfg(test)]
 mod tests_w25b;
+#[cfg(test)]
+mod tests_w26a;
 
 pub use interp::{
-    DocumentEvent, DocumentEventOutcome, FormEvent, FormEventInput, FormEventOutcome, Interp,
-    LangError, RunResult,
+    DocumentEvent, DocumentEventOutcome, FormCommandContext, FormContext, FormElementContext,
+    FormEvent, FormEventInput, FormEventOutcome, FormRunOutcome, Interp, LangError, RunResult,
 };
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::{parse_expression, parse_module};
@@ -91,6 +93,36 @@ pub fn run_module_with_db_mut(
     let mut interp = Interp::new();
     interp.run_with_db_mut(db, &module)?;
     Ok(interp.into_result())
+}
+
+/// Parse and execute a 1C module source with a read-only `Db` context and an
+/// applied managed-form context (`ИмяФормы`, `ЭтаФорма`, collections,
+/// attributes/parameters and the object module of a report/data processor).
+pub fn run_module_with_db_with_form(
+    db: &crate::core::Db,
+    source: &str,
+    form: &FormContext,
+) -> Result<FormRunOutcome, LangError> {
+    let module = parse_module(source).map_err(LangError::Parse)?;
+    let mut interp = Interp::new();
+    interp.apply_form_context(form);
+    interp.run_with_db(db, &module)?;
+    Ok(interp.into_form_outcome())
+}
+
+/// Parse and execute a 1C module source with a mutable `Db` working copy and
+/// an applied managed-form context. Returns both the run result and the form
+/// context after the run so the caller can bind changes back to the form.
+pub fn run_module_with_db_mut_with_form(
+    db: &mut crate::core::Db,
+    source: &str,
+    form: &FormContext,
+) -> Result<FormRunOutcome, LangError> {
+    let module = parse_module(source).map_err(LangError::Parse)?;
+    let mut interp = Interp::new();
+    interp.apply_form_context(form);
+    interp.run_with_db_mut(db, &module)?;
+    Ok(interp.into_form_outcome())
 }
 
 /// Run one document object module event (`ПередЗаписью`, `ПриЗаписи`,
