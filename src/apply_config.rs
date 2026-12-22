@@ -51,17 +51,20 @@
 //!
 //! [`apply_model_to_base_schema`] does the same but also materializes the
 //! physical schema the applied configuration needs: objects without a table get
-//! one and new attributes get a column, so a model edit no longer leaves the
-//! data without a place to live. Its default mode is merge (a project on top of
-//! the base); [`apply_model_to_base_schema_with`] can run a full synchronization
-//! instead.
+//! one and new attributes get a column. Its default mode is merge (a project on
+//! top of the base); [`apply_model_to_base_schema_with`] can run a full
+//! synchronization instead.
 //!
-//! The writer rewrites the target's *data* tables only. The `CONFIG` metadata
-//! table is not written back yet, so reopening the written target with
-//! [`crate::core::persist::load_from_cd1`] still describes the source
-//! configuration. Module and form edits applied by this function live in the
-//! resulting `Db` (and are counted in [`ApplyReport`]); the target keeps the
-//! source's metadata and the data written under the applied mapping.
+//! All real-copy apply paths also rewrite the target's `CONFIG` metadata and
+//! its `PARAMS`/`DBSCHEMA` mappings via [`crate::meta::config_edit`]: edited
+//! objects, attributes, tabular sections, forms and modules, added objects and
+//! removed objects are persisted into the copy together with the physical
+//! tables/columns they need. Reopening the written target with
+//! [`crate::core::persist::load_from_cd1`] therefore sees the applied
+//! configuration and its data. Modeled limits remain for form elements,
+//! register roles/accumulation kind and metadata not represented by the model
+//! (see [`crate::meta::config_edit`] and [`ApplyReport`]); remaining unsupported
+//! edits are reported rather than silently dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -739,75 +742,30 @@ pub fn enterprise_db(model: &ConfigModel) -> Result<Db, ApplyError> {
 /// Applies `model` to the infobase stored in `source` and writes the result to
 /// `target`.
 ///
-/// The database is loaded from `source` with
-/// [`crate::core::persist::load_from_cd1`], the model is applied atomically
-/// with [`apply_to_db`] (so an invalid model or a data-losing migration fails
-/// before anything is written), object modules and forms are written into the
-/// configuration metadata, and the result is saved with
-/// [`crate::core::persist::save_database_copy`].
+/// The database is loaded from `source`, the model is applied atomically (a
+/// full synchronization, the model is the source of truth), modules/forms are
+/// reconciled, the physical schema and data are written with
+/// [`crate::core::persist::save_to_cd1_with_schema`], and then the `CONFIG`
+/// metadata (all edited/added/removed objects, attributes, tabular sections,
+/// forms and modules) plus the matching `PARAMS`/`DBSCHEMA` mappings are
+/// rewritten in the copy with [`crate::meta::config_edit`].
 ///
 /// `source` is never modified: `target` resolving to the same file is refused
 /// with [`ApplyError::TargetIsSource`]. The target is written through a
-/// temporary file next to it and renamed only on success, so on any error the
-/// target is left untouched (and a pre-existing target keeps its content).
+/// temporary file next to it and renamed only on success.
 ///
-/// # Model fields that cannot be applied
+/// # Modeled limitations
 ///
-/// The persisted metadata only stores an object's module source and a form's
-/// name and kind. These model fields are applied in memory but have no place in
-/// the written infobase:
-///
-/// * form modules, form synonyms and form elements (name, kind, data path,
-///   title) - [`meta::FormMeta`] has only `name` and `kind`;
-/// * [`ModelFormKind::Other`] - mapped to the closest standard kind by name
-///   (see [`meta_form`]);
-/// * attribute roles and string/number lengths implied by the model types.
-///
-/// The `CONFIG` table of the target is not rewritten by the current writer, so
-/// reopening the target still shows the source configuration; the applied
-/// model is reflected in the returned [`ApplyReport`] and in the data written
-/// under its mapping.
+/// Object/form elements, form synonyms not represented by [`meta::FormMeta`],
+/// attribute roles and the accumulation register kind are still modeled
+/// metadata without a direct CONFIG field; remaining unsupported edits are
+/// listed in the CONFIG [`config_edit::EditReport`] (not silently dropped).
 pub fn apply_model_to_base_copy(
     model: &ConfigModel,
     source: &Path,
     target: &Path,
 ) -> Result<ApplyReport, ApplyError> {
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                ApplyError::Io(format!("creating {}: {}", parent.display(), e))
-            })?;
-        }
-    }
-    refuse_source_target(source, target)?;
-
-    let file = Cd1File::open(source).map_err(|e| {
-        ApplyError::Io(format!("opening source infobase {}: {}", source.display(), e))
-    })?;
-    let (_config, mut db) = persist::load_from_cd1(&file)?;
-    let before = db.config.clone();
-
-    let report = apply_to_db(model, &mut db)?;
-    apply_model_metadata(model, &mut db.config);
-    let report = build_report(&before, &db.config, report.migration);
-
-    let temp = temp_path_for(target);
-    match persist::save_database_copy(&db, source, &temp) {
-        Ok(()) => {}
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(ApplyError::Database(err));
-        }
-    }
-    if let Err(err) = std::fs::rename(&temp, target) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(ApplyError::Io(format!(
-            "replacing {}: {}",
-            target.display(),
-            err
-        )));
-    }
-    Ok(report)
+    apply_model_to_base_internal(model, source, target, ModelApplyMode::Full)
 }
 
 /// How [`apply_model_to_base_schema`] treats base objects the model does not
@@ -828,16 +786,18 @@ pub enum ModelApplyMode {
 /// tables and columns the applied configuration needs, and writes the result to
 /// `target`.
 ///
-/// This is the schema-aware counterpart of [`apply_model_to_base_copy`], which
-/// only rewrites the data tables the source infobase already describes. Here
-/// the applied configuration is also materialized physically:
+/// This is the schema-aware counterpart of [`apply_model_to_base_copy`]: the
+/// applied configuration is materialized physically and written into CONFIG:
 ///
 /// * every catalog/document/register of the applied configuration without a
 ///   physical table gets one, with a schema derived from the metadata
 ///   ([`crate::core::persist::save_to_cd1_with_schema`]);
 /// * attributes of existing objects that have no column yet are appended with
 ///   `add_field` (existing rows get the type default);
-/// * the data rows are written afterwards through the normal save path.
+/// * the data rows are written, then the target's `CONFIG`, `PARAMS/DBNames`,
+///   `PARAMS/*.si` mappings and `DBSCHEMA` are updated with the model's
+///   objects/attributes/tabular sections/forms/modules
+///   ([`crate::meta::config_edit::write_configuration_bundle`]).
 ///
 /// The default mode is [`ModelApplyMode::Merge`] (a project on top of the
 /// base); use [`apply_model_to_base_schema_with`] for a full synchronization.
@@ -848,14 +808,15 @@ pub enum ModelApplyMode {
 ///
 /// # Limitations
 ///
-/// `CONFIG`, `DBSCHEMA` and `PARAMS` are not rewritten (the current writer has
-/// no full `CONFIG` serialization), so reopening the target with
-/// [`crate::core::persist::load_from_cd1`] still shows the source
-/// configuration. The written data is read back with
-/// [`crate::core::persist::load_demo`] and the applied configuration. Physical
-/// ids of modeled objects are allocated deterministically (next free number),
-/// not the GUID-derived ids 1C itself would choose, and indexes, totals and
-/// turnover tables are not created.
+/// Physical ids of modeled objects are allocated deterministically (next free
+/// number, or register order), not the GUID-derived ids 1C itself would
+/// choose; indexes, totals/turnover tables and catalog tabular-section tables
+/// are not created. The CONFIG/PARAMS/DBSCHEMA write-back is done by
+/// [`crate::meta::config_edit`]; its module docs list the modeled/unsupported
+/// edits (form layout element edits, non-text modules on layout resources,
+/// enumeration value edits, preserved-object additions, data-less removal of
+/// mappings, ...). `CONFIG` `versions`/interface/role resource files are left
+/// untouched.
 pub fn apply_model_to_base_schema(
     model: &ConfigModel,
     source: &Path,
@@ -866,6 +827,22 @@ pub fn apply_model_to_base_schema(
 
 /// [`apply_model_to_base_schema`] with an explicit [`ModelApplyMode`].
 pub fn apply_model_to_base_schema_with(
+    model: &ConfigModel,
+    source: &Path,
+    target: &Path,
+    mode: ModelApplyMode,
+) -> Result<ApplyReport, ApplyError> {
+    apply_model_to_base_internal(model, source, target, mode)
+}
+
+fn config_edit_error(error: crate::meta::config_edit::ConfigEditError) -> ApplyError {
+    match error {
+        crate::meta::config_edit::ConfigEditError::Persist(db) => ApplyError::Database(db),
+        other => ApplyError::Database(DbError::Storage(other.to_string())),
+    }
+}
+
+fn apply_model_to_base_internal(
     model: &ConfigModel,
     source: &Path,
     target: &Path,
@@ -894,18 +871,70 @@ pub fn apply_model_to_base_schema_with(
     let mut report = build_report(&before, &db.config, applied.migration);
     report.kept_objects = applied.kept_objects;
 
-    let temp = temp_path_for(target);
-    let result = persist::save_to_cd1_with_schema(&db, &file, &temp)
-        .map_err(ApplyError::Database)
-        .and_then(|()| {
-            persist::replace_file(&temp, target).map_err(|e| {
-                ApplyError::Io(format!("replacing {}: {}", target.display(), e))
-            })
-        });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    // 1) CONFIG/PARAMS/DBSCHEMA write-back (added/removed objects, attributes,
+    //    tabular sections, forms, modules) plus missing physical tables and
+    //    columns. The updated copy is then the source for the data rows, so
+    //    the schema planner writes through the new metadata mapping.
+    let edit_mode = match mode {
+        ModelApplyMode::Merge => crate::meta::config_edit::ConfigEditMode::Merged,
+        ModelApplyMode::Full => crate::meta::config_edit::ConfigEditMode::Full,
+    };
+    let bundle = persist::configuration_text_from_cd1(source).map_err(ApplyError::Database)?;
+    let (edited_text, edit_report) = crate::meta::config_edit::edit_configuration_text_with_mode(
+        &bundle, model, edit_mode,
+    )
+    .map_err(config_edit_error)?;
+    let needs_write = !edit_report.changed_files.is_empty()
+        || !edit_report.added_files.is_empty()
+        || !edit_report.removed_files.is_empty();
+    let meta_tmp = if needs_write {
+        let tmp = temp_path_for(target);
+        if let Err(err) = crate::meta::config_edit::write_configuration_bundle(
+            source,
+            &tmp,
+            &bundle,
+            &edited_text,
+            model,
+            &edit_report,
+            edit_mode,
+        ) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(config_edit_error(err));
+        }
+        Some(tmp)
+    } else {
+        None
+    };
+    let data_source = match meta_tmp.as_ref() {
+        Some(path) => Cd1File::open(path).map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            ApplyError::Io(format!("opening prepared copy {}: {}", path.display(), e))
+        })?,
+        None => file,
+    };
+
+    // 2) Physical schema completion + data rows.
+    let final_tmp = temp_path_for(target);
+    if let Err(err) = persist::save_to_cd1_with_schema(&db, &data_source, &final_tmp) {
+        let _ = std::fs::remove_file(&final_tmp);
+        if let Some(meta) = meta_tmp {
+            let _ = std::fs::remove_file(meta);
+        }
+        return Err(ApplyError::Database(err));
     }
-    result.map(|()| report)
+    if let Some(meta) = meta_tmp {
+        let _ = std::fs::remove_file(meta);
+    }
+
+    if let Err(err) = persist::replace_file(&final_tmp, target) {
+        let _ = std::fs::remove_file(&final_tmp);
+        return Err(ApplyError::Io(format!(
+            "replacing {}: {}",
+            target.display(),
+            err
+        )));
+    }
+    Ok(report)
 }
 
 /// Refuses a target that resolves to the source file.
@@ -993,8 +1022,24 @@ fn apply_object_metadata(
     else {
         return;
     };
-    object.module = module.to_string();
-    object.forms = forms.iter().map(meta_form).collect();
+    if !module.is_empty() {
+        object.module = module.to_string();
+    }
+    for form in forms {
+        let mapped = meta_form(form);
+        match object.forms.iter_mut().find(|f| f.name == mapped.name) {
+            Some(existing) => {
+                existing.kind = mapped.kind;
+                if !mapped.module.is_empty() && mapped.module != existing.module {
+                    existing.module = mapped.module.clone();
+                    if let Some(layout) = &mut existing.layout {
+                        layout.module = mapped.module;
+                    }
+                }
+            }
+            None => object.forms.push(mapped),
+        }
+    }
 }
 
 /// Converts a model form to persisted metadata.
@@ -2233,9 +2278,8 @@ mod tests {
             loaded.documents("Заказы").len()
         );
 
-        // The `CONFIG` table is not rewritten by the current writer, so the
-        // target's metadata still describes the source; reloading its data
-        // with the applied configuration shows the model changes.
+        // The target's CONFIG is rewritten with the model; reloading its data
+        // with the applied configuration shows the same model changes.
         let applied = model.to_configuration();
         let applied_db = persist::load_demo(&target_file, &applied).unwrap();
         assert_eq!(
@@ -2345,11 +2389,25 @@ mod tests {
         let target = dir.0.join("target.1CD");
         let report = apply_model_to_base_copy(&model, &source, &target).unwrap();
         assert!(target.exists());
-        // InfoBaseClone carries two linked forms; full-sync apply recreates
-        // them from the model, so only the module count must stay unchanged.
+        // Unchanged model round-trips forms/layouts/modules without recreating
+        // any of the base's linked forms.
         assert_eq!(report.applied_modules, 0);
-        assert!(report.applied_forms <= 2, "{:?}", report);
+        assert_eq!(report.applied_forms, 0, "{:?}", report);
         assert_eq!(file_hash(&source), source_hash);
+        // The target's CONFIG is now rewritten with the same model and reloads
+        // as an equivalent configuration.
+        let target_config =
+            crate::meta::loader::load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let source_config =
+            crate::meta::loader::load_configuration(&Cd1File::open(&source).unwrap()).unwrap();
+        assert_eq!(target_config.objects.len(), source_config.objects.len());
+        for object in &source_config.objects {
+            let reloaded = target_config.object(&object.name).expect("object kept");
+            assert_eq!(reloaded.forms, object.forms, "forms of {}", object.name);
+            assert_eq!(reloaded.attributes, object.attributes);
+            assert_eq!(reloaded.tabular_sections, object.tabular_sections);
+            assert_eq!(reloaded.module, object.module);
+        }
     }
 
     // ---- merge-style apply ------------------------------------------------
@@ -3176,6 +3234,229 @@ mod tests {
         assert_eq!(
             db.rights().row_restrictions_for("Иванов", "Товары"),
             vec!["Наименование = 'A'".to_string()]
+        );
+    }
+
+    #[test]
+    fn schema_apply_reloads_new_objects_attributes_forms_and_registers_through_config() {
+        use crate::designer::model::{AccKind, RegisterRef};
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-cfg-roundtrip");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, loaded) = persist::load_from_cd1(&file).unwrap();
+        let catalog_name = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Catalog)
+            .unwrap()
+            .name
+            .clone();
+        let mut model = ConfigModel::from_configuration(&config);
+        // New attribute on an existing catalog.
+        model
+            .add_attribute(
+                &ObjectRef::catalog(&catalog_name),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+        // New catalog with an attribute, a form with a module and an object module.
+        model.add_catalog("Валюты", "Валюты").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Валюты"),
+                AttrDef::new(
+                    "Курс",
+                    "Курс",
+                    TypeDef::Number {
+                        precision: 10,
+                        scale: 2,
+                    },
+                ),
+            )
+            .unwrap();
+        model
+            .set_module(
+                &ObjectRef::catalog("Валюты"),
+                "Функция Тест()\nВозврат 1;\nКонецФункции",
+            )
+            .unwrap();
+        let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
+        form.module = "Процедура ПриСозданииНаСервере()\nКонецПроцедуры".into();
+        model
+            .add_form(&ObjectRef::catalog("Валюты"), form)
+            .unwrap();
+        // New accumulation register.
+        model
+            .add_accumulation_register("ОстаткиВалют", "Остатки валют", AccKind::Balances)
+            .unwrap();
+        let register = RegisterRef::accumulation("ОстаткиВалют");
+        model
+            .add_register_dimension(
+                &register,
+                AttrDef::new(
+                    "Валюта",
+                    "Валюта",
+                    TypeDef::Ref {
+                        to: "Валюты".into(),
+                    },
+                ),
+            )
+            .unwrap();
+        model
+            .add_register_resource(
+                &register,
+                AttrDef::new(
+                    "Сумма",
+                    "Сумма",
+                    TypeDef::Number {
+                        precision: 12,
+                        scale: 2,
+                    },
+                ),
+            )
+            .unwrap();
+        // New periodic information register.
+        model
+            .add_information_register("КурсыВалют", "Курсы валют", true)
+            .unwrap();
+        let info = RegisterRef::information("КурсыВалют");
+        model
+            .add_register_dimension(
+                &info,
+                AttrDef::new(
+                    "Валюта",
+                    "Валюта",
+                    TypeDef::Ref {
+                        to: "Валюты".into(),
+                    },
+                ),
+            )
+            .unwrap();
+        model
+            .add_register_resource(
+                &info,
+                AttrDef::new(
+                    "Курс",
+                    "Курс",
+                    TypeDef::Number {
+                        precision: 10,
+                        scale: 4,
+                    },
+                ),
+            )
+            .unwrap();
+        // New document with a header attribute and a tabular section.
+        model.add_document("НовыйДок", "Новый документ").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::document("НовыйДок"),
+                AttrDef::new("Комментарий", "Комментарий", TypeDef::String),
+            )
+            .unwrap();
+        model
+            .add_tabular_section(
+                &ObjectRef::document("НовыйДок"),
+                TabularDef::new("Строки", "Строки"),
+            )
+            .unwrap();
+        model
+            .add_tabular_attribute(
+                &ObjectRef::document("НовыйДок"),
+                "Строки",
+                AttrDef::new(
+                    "Товар",
+                    "Товар",
+                    TypeDef::Ref {
+                        to: "Валюты".into(),
+                    },
+                ),
+            )
+            .unwrap();
+        model
+            .add_tabular_attribute(
+                &ObjectRef::document("НовыйДок"),
+                "Строки",
+                AttrDef::new(
+                    "Сумма",
+                    "Сумма",
+                    TypeDef::Number {
+                        precision: 12,
+                        scale: 2,
+                    },
+                ),
+            )
+            .unwrap();
+
+        let target = dir.0.join("target.1CD");
+        apply_model_to_base_schema(&model, &source, &target).unwrap();
+
+        let target_file = Cd1File::open(&target).unwrap();
+        let (reloaded_config, reloaded_db) = persist::load_from_cd1(&target_file).unwrap();
+        let base_catalog = reloaded_config.object(&catalog_name).unwrap();
+        assert!(
+            base_catalog.attribute("Артикул").is_some(),
+            "new attribute reloads: {:?}",
+            base_catalog.attributes
+        );
+        let currency = reloaded_config
+            .object("Валюты")
+            .expect("new catalog reloads from rewritten CONFIG");
+        assert_eq!(currency.kind, ObjectKind::Catalog);
+        assert_eq!(currency.synonym, "Валюты");
+        assert!(currency.attribute("Курс").is_some());
+        assert!(currency.module.contains("Функция Тест"));
+        assert!(currency
+            .forms
+            .iter()
+            .any(|f| f.name == "ФормаЭлемента" && !f.module.is_empty()));
+        let acc = reloaded_config.object("ОстаткиВалют").expect("register reloads");
+        assert_eq!(acc.kind, ObjectKind::AccumulationRegister);
+        assert_eq!(acc.attributes.len(), 2);
+        let info = reloaded_config.object("КурсыВалют").expect("info register reloads");
+        assert_eq!(info.kind, ObjectKind::InformationRegister);
+        assert!(info.periodic, "periodic flag survives schema+CONFIG write");
+        let new_doc = reloaded_config.object("НовыйДок").expect("new document reloads");
+        assert_eq!(new_doc.kind, ObjectKind::Document);
+        assert!(new_doc.attribute("Комментарий").is_some());
+        let section = new_doc.tabular_section("Строки").expect("new document TS reloads");
+        assert_eq!(section.attributes.len(), 2);
+        // Existing data survives and the new catalog accepts new data.
+        assert_eq!(reloaded_db.catalog_items(&catalog_name).len(), loaded.catalog_items(&catalog_name).len());
+        assert_eq!(reloaded_db.documents("Заказы").len(), loaded.documents("Заказы").len());
+        let mut session = crate::api::Session::with_db(reloaded_db);
+        session.begin_catalog_item("Валюты", None).unwrap();
+        session
+            .item_set_field("Наименование", Value::String("Доллар".into()))
+            .unwrap();
+        let code = session.write_item_and_close().unwrap();
+        assert!(session.db.catalog_item("Валюты", &code).is_some());
+        let mut new_document = session.db.new_document("НовыйДок").unwrap();
+        new_document.attrs.insert("Комментарий".into(), Value::String("Тест".into()));
+        let mut row = TabularRow::new();
+        row.insert("Товар".into(), Value::Ref(crate::core::Ref::new("Валюты", &code)));
+        row.insert("Сумма".into(), Value::Number(12.5));
+        new_document.tabular_rows_mut("Строки").push(row);
+        let new_number = session.db.save_document("НовыйДок", new_document).unwrap();
+        // Save the modified database with schema and reload it.
+        let second = dir.0.join("second.1CD");
+        persist::save_to_cd1_with_schema(&session.db, &target_file, &second).unwrap();
+        let second_db = persist::load_from_cd1(&Cd1File::open(&second).unwrap())
+            .unwrap()
+            .1;
+        assert!(second_db.catalog_item("Валюты", &code).is_some());
+        let reloaded_doc = second_db
+            .document("НовыйДок", &new_number)
+            .expect("saved document with tabular rows reloads");
+        assert_eq!(
+            reloaded_doc.tabular_rows("Строки")[0].get("Сумма"),
+            Some(&Value::Number(12.5))
+        );
+        assert_eq!(
+            reloaded_doc.tabular_rows("Строки")[0].get("Товар"),
+            Some(&Value::Ref(crate::core::Ref::new("Валюты", &code)))
         );
     }
 }

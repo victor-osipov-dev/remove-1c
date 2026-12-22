@@ -20,6 +20,12 @@
 //! g) save the CONFIG of the source edited with the project model into a fourth
 //!    copy ([`meta::config_edit::save_model_to_copy`]) and reload it: a plain
 //!    configuration reload now sees the project's changes.
+//! h) apply a model extended with a new catalog (+ attribute, form and module)
+//!    and register to a fresh copy with
+//!    [`apply_config::apply_model_to_base_schema`], reload the copy with the
+//!    loader (`CONFIG` + `PARAMS`/`DBSCHEMA` + physical schema), launch an
+//!    enterprise session on it, create data in old and new objects, post a
+//!    document, save the copy and reload it again.
 //!
 //! Every step prints one `PASS`/`FAIL` line; the process exits with code 1 when
 //! a step fails and prints a final summary. Documented limitations found on the
@@ -29,7 +35,10 @@ use remove_1c::api::Session;
 use remove_1c::apply_config;
 use remove_1c::core::persist;
 use remove_1c::core::{Db, Ref, Value};
-use remove_1c::designer::model::{AccKind, AttrDef, ConfigModel, RegisterRef, TypeDef};
+use remove_1c::designer::model::{
+    AccKind, AttrDef, ConfigModel, FormDef, FormKind as ModelFormKind, ObjectRef, RegisterRef,
+    TypeDef,
+};
 #[cfg(test)]
 use remove_1c::designer::model::TabularDef;
 use remove_1c::designer::Project;
@@ -471,6 +480,7 @@ fn run(report: &mut Report) -> Result<(), String> {
     let source_cd1 = Cd1File::open(&source).map_err(|e| format!("opening source: {}", e))?;
     let (base_config, db) = persist::load_from_cd1(&source_cd1)
         .map_err(|e| format!("loading the base copy: {}", e))?;
+    let base_catalog_items = db.catalog_items(CATALOG).len();
     // The project is applied as-is on top of the base; the register is only
     // added so the posted document has somewhere to write its movements.
     let mut model = project.clone();
@@ -679,6 +689,132 @@ fn run(report: &mut Report) -> Result<(), String> {
             edit_report.changed_files.len(),
             edit_report.changed_fields,
             matched
+        ),
+    );
+
+    // h) full CONFIG + physical schema edit on a fresh copy ----------------
+    let mut schema_model = model.clone();
+    schema_model
+        .add_catalog("Валюты", "Валюты")
+        .map_err(|e| format!("adding catalog Валюты: {}", e))?;
+    let currency = ObjectRef::catalog("Валюты");
+    schema_model
+        .add_attribute(
+            &currency,
+            AttrDef::new(
+                "Курс",
+                "Курс",
+                TypeDef::Number {
+                    precision: 10,
+                    scale: 2,
+                },
+            ),
+        )
+        .map_err(|e| format!("adding currency attribute: {}", e))?;
+    schema_model
+        .set_module(&currency, "Функция Тест()\nВозврат 1;\nКонецФункции")
+        .map_err(|e| format!("setting currency module: {}", e))?;
+    let mut currency_form = FormDef::new(
+        "ФормаЭлемента",
+        "Форма элемента",
+        ModelFormKind::Item,
+    );
+    currency_form.module = "Процедура ПриСозданииНаСервере()\nКонецПроцедуры".to_string();
+    schema_model
+        .add_form(&currency, currency_form)
+        .map_err(|e| format!("adding currency form: {}", e))?;
+
+    let schema_copy = dir.0.join("schema-copy.1CD");
+    let schema_report = apply_config::apply_model_to_base_schema(&schema_model, &source, &schema_copy)
+        .map_err(|e| format!("applying the model with schema and CONFIG: {}", e))?;
+    let schema_file = Cd1File::open(&schema_copy)
+        .map_err(|e| format!("opening schema copy: {}", e))?;
+    let (schema_config, schema_db) = persist::load_from_cd1(&schema_file)
+        .map_err(|e| format!("reloading the schema copy: {}", e))?;
+    let currency_def = schema_config
+        .object("Валюты")
+        .ok_or_else(|| "added catalog Валюты is missing from the rewritten CONFIG".to_string())?;
+    if currency_def.attribute("Курс").is_none()
+        || currency_def.forms.is_empty()
+        || currency_def.module.is_empty()
+    {
+        return Err(format!(
+            "rewritten catalog Валюты lacks changes: attrs={:?} forms={:?} module={:?}",
+            currency_def.attributes.len(),
+            currency_def.forms.iter().map(|f| &f.name).collect::<Vec<_>>(),
+            currency_def.module
+        ));
+    }
+    if schema_config.object(REGISTER).is_none() {
+        return Err(format!("register {} is missing from the rewritten CONFIG", REGISTER));
+    }
+    if schema_db.catalog_items(CATALOG).len() != base_catalog_items {
+        return Err(format!(
+            "existing {} rows changed by the schema apply: {} -> {}",
+            CATALOG,
+            base_catalog_items,
+            schema_db.catalog_items(CATALOG).len()
+        ));
+    }
+    report.pass(
+        "h)",
+        &format!(
+            "full apply rewrote CONFIG ({} -> {} objects, {} added) and reloads: {} attr, {} form, module, register present",
+            base_config.objects.len(),
+            schema_config.objects.len(),
+            schema_report.migration.added_objects.len(),
+            currency_def.attributes.len(),
+            currency_def.forms.len()
+        ),
+    );
+
+    // Launch enterprise on the reloaded copy, create data in old and new
+    // objects, post a document with register movements, save and reload.
+    let mut schema_session = Session::with_db(schema_db);
+    schema_session
+        .begin_catalog_item("Валюты", None)
+        .map_err(|e| format!("opening a currency item: {}", e))?;
+    schema_session
+        .item_set_field("Наименование", Value::String("Доллар".into()))
+        .map_err(|e| format!("setting the currency name: {}", e))?;
+    let currency_code = schema_session
+        .write_item_and_close()
+        .map_err(|e| format!("writing the currency item: {}", e))?;
+    let (saved_code, saved_number) = create_enterprise_data(&mut schema_session)?;
+    let saved_copy = dir.0.join("schema-saved.1CD");
+    persist::save_to_cd1(&schema_session.db, &schema_file, &saved_copy)
+        .map_err(|e| format!("saving the schema copy: {}", e))?;
+    let saved_file = Cd1File::open(&saved_copy)
+        .map_err(|e| format!("opening the saved schema copy: {}", e))?;
+    let saved_config = remove_1c::meta::loader::load_configuration(&saved_file)
+        .map_err(|e| format!("loading the saved schema CONFIG: {}", e))?;
+    if saved_config.object("Валюты").is_none() {
+        return Err("saved schema copy lost the added catalog in CONFIG".to_string());
+    }
+    let saved_db = persist::load_from_cd1(&saved_file)
+        .map_err(|e| format!("reloading the saved schema copy: {}", e))?
+        .1;
+    let detail = check_saved_data(&saved_db, &saved_code, &saved_number)?;
+    if saved_db.catalog_item("Валюты", &currency_code).is_none() {
+        return Err("currency item did not survive the schema copy reload".to_string());
+    }
+    let saved_item_ref = Ref::new(CATALOG, &saved_code);
+    let saved_registrar = Ref::new(DOCUMENT, &saved_number);
+    let movement_detail = check_register_movements(
+        &saved_db,
+        REGISTER,
+        &saved_registrar,
+        "Номенклатура",
+        &Value::Ref(saved_item_ref),
+        "Количество",
+        NEW_ITEM_QTY,
+    )?;
+    let _second_session = Session::with_db(saved_db);
+    report.pass(
+        "h)",
+        &format!(
+            "enterprise on the rewritten copy: {}, currency item survived, {}",
+            detail, movement_detail
         ),
     );
 
