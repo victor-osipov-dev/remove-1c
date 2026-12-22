@@ -42,7 +42,7 @@
 ### В работе у наших агентов (W25/W26)
 
 - [x] W25-MXL `[done by agent-a]` `src/meta/mxl.rs`, `src/report/mod.rs` — MXL: числовые форматы (`MxlNumberFormat`, форматирование в `render_text/render_rows/render_html/ReportTable`), ячейки-картинки (alt-текст/плейсхолдер `[Рисунок]`), `MxlColor::resolved_rgb/resolved_css` (палитра/темы, неизвестное безопасно), SpreadsheetML 2003 экспорт (`ReportTable::to_spreadsheet_xml*`, `Report::export_spreadsheet_xml`); +7 тестов, guarded-проверка на 253 MOXCEL реальной AccBase.
-- [~] W25-CFG `[claimed by agent-c]` `src/meta/config_edit.rs`, `src/apply_config.rs`, `src/storage/cd1.rs`, `src/designer/model.rs`, `src/bin/loop_check.rs` — полная правка `CONFIG` и схемы: добавление/удаление объектов всех видов модели в `CONFIG`, запись форм/модулей/регистров, round-trip без потерь, сохранение в копию базы и запуск предприятия; `loop_check` зелёный.
+- [x] W25-CFG `[done by agent-c]` `src/meta/config_edit.rs`, `src/apply_config.rs`, `src/designer/model.rs`, `src/bin/loop_check.rs` — полная правка `CONFIG`/`PARAMS`/`DBSCHEMA` и физической схемы: добавление/удаление типизированных объектов (справочники/документы/регистры), реквизитов/ТЧ, форм и модулей, переименования/синонимы, запись новых ресурсов и таблиц/колонок; merge/full режимы; сохранение данных в копию базы, перезагрузка `load_from_cd1` и запуск `Session`/предприятия; round-trip без потерь (строгий тест на InfoBaseClone восстановлен). `loop_check` — 14/14 PASS, lib 1079, gui 110. Ограничения: имя конфигурации/версия/подсистемы/роли/макеты, layout-элементы форм, роли измерений/ресурсов и вид регистра, posting/number_auto в CONFIG, новые ТЧ справочников физически не планируются — перечислены в отчёте.
 
 ## Свободно сейчас (W26+)
 
