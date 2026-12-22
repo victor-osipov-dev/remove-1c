@@ -42,7 +42,8 @@
 - [`docs/UATPRO_2.2_AUDIT.md`](docs/UATPRO_2.2_AUDIT.md) — технический анализ обработки тестовых файлов конфигурации;
 - [`CONFIGURATOR.md`](CONFIGURATOR.md) — архитектура инструментов редактирования метаданных;
 - [`UI_COMPATIBILITY_RESEARCH.md`](UI_COMPATIBILITY_RESEARCH.md) и [`UI_COMPATIBILITY_AUDIT.md`](UI_COMPATIBILITY_AUDIT.md) — результаты сравнительного исследования пользовательских интерфейсов;
-- [`TASKS.md`](TASKS.md) — координация разработки;
+- [`HANDOFF.md`](HANDOFF.md) — как продолжить работу: ветки, тесты, COM-эталон, карта кода, свободные задачи;
+- [`TASKS.md`](TASKS.md) — координация разработки и свободные задачи;
 - [`scripts/check_branches.ps1`](scripts/check_branches.ps1) — информация о состоянии веток разработки;
 - [`README-RUST.md`](README-RUST.md) — история переноса реализации на Rust.
 
