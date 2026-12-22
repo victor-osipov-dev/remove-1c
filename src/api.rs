@@ -437,15 +437,10 @@ impl Session {
     }
 
     /// Load snapshot file into the session if it exists. Returns `Ok(true)` if
-    /// applied, `Ok(false)` if missing.
+    /// applied, `Ok(false)` if missing. Streams the file line by line; on a
+    /// parse error the session's database is unchanged.
     pub fn load_data_snapshot_file(&mut self, path: &Path) -> Result<bool, String> {
-        match crate::core::snapshot::load_snapshot(path)? {
-            Some(text) => {
-                self.load_data_snapshot(&text)?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        crate::core::snapshot::load_snapshot_into(path, &mut self.db)
     }
 
     /// Load a real infobase with the data-driven persistence loader.
