@@ -52,9 +52,26 @@
 //! Palette entries are `{3, kind, [args]}`: `kind = 0` is an RGB/COLORREF
 //! colour (`R = v & 0xFF, G = (v >> 8) & 0xFF, B = (v >> 16) & 0xFF`),
 //! `kind = 2` is a 1C palette index, `kind = 3` is a theme/system colour
-//! (optionally with a style GUID). Only explicit RGB colours are resolved to
-//! CSS; palette/theme colours stay unresolvable (`Option`) rather than being
-//! guessed.
+//! (optionally with a style GUID). Explicit RGB colours are resolved by
+//! [`MxlColor::rgb`]; palette/theme colours additionally resolve through
+//! [`MxlColor::resolved_rgb`] for the small *modeled* subset documented there
+//! (default theme text/background and a legacy 16-colour palette). Unknown
+//! indices stay `None` rather than being guessed.
+//!
+//! Number-format patterns are stored as structured records such as
+//! `{"Pattern", {"N", 17, 2, 0}}` (observed in real accounting templates)
+//! plus `S` (text) and `D` (date) descriptors. [`MxlNumberFormat`] decodes
+//! them; structured `N` patterns apply fixed fractional digits, Russian
+//! decimal comma, an optional modeled grouping flag and a negative sign.
+//! Excel-like mask strings (`#,##0.00`, `0.00%`, `0000`, `0.00" ₽"`,
+//! `#,##0.00;(#,##0.00)`) are supported as a documented fallback for
+//! percent/currency/leading-zero formats; those masks were not observed in
+//! the local real templates and are modeled from common spreadsheet syntax.
+//!
+//! Picture cells (type 4/64) carry no embedded image bytes in the decoded
+//! `MOXCEL` text: real cells are `{64, format}` references and type 4 cells
+//! keep an optional literal alternative text. Rendering shows the alternative
+//! text when present, otherwise the explicit [`PICTURE_PLACEHOLDER`] marker.
 //!
 //! The decoder is intentionally tolerant: unknown cell types, unknown format
 //! bits and malformed trailing tables are skipped rather than causing panics,
@@ -83,8 +100,12 @@ const MAX_HTML_COLS: usize = 2_000;
 /// Maximum number of rendered cells in an HTML table.
 const MAX_HTML_CELLS: usize = 2_000_000;
 
+/// Placeholder rendered for picture cells that carry no literal alternative
+/// text or embedded image in the decoded template.
+pub const PICTURE_PLACEHOLDER: &str = "[Рисунок]";
+
 /// A decoded spreadsheet template.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MxlTemplate {
     pub areas: Vec<MxlArea>,
     pub rows: Vec<MxlRow>,
@@ -96,8 +117,9 @@ pub struct MxlTemplate {
     /// Colour palette referenced by format bits 5 (border), 10 (text) and
     /// 11 (background).
     pub colors: Vec<MxlColor>,
-    /// Number-format patterns (bit 23 indexes this table). Kept as readable
-    /// descriptors, not converted back to 1C format strings.
+    /// Number-format patterns (bit 23 indexes this table), kept as decoded
+    /// descriptors (`N:...`, `S:...`, `D:...`, or mask strings) and parsed on
+    /// demand into [`MxlNumberFormat`] when formatting cells.
     pub number_formats: Vec<String>,
     /// Merged cell ranges (from the merge list before the named areas).
     pub merges: Vec<MergedRange>,
@@ -121,7 +143,7 @@ pub struct MxlArea {
 }
 
 /// One serialized row record.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MxlRow {
     /// Row coordinate stored in the template (0-based).
     pub index: usize,
@@ -142,7 +164,7 @@ pub enum MxlCellKind {
 }
 
 /// One cell of a spreadsheet template.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MxlCell {
     /// Column index (0-based).
     pub col: usize,
@@ -153,6 +175,9 @@ pub struct MxlCell {
     pub format: usize,
     /// Parameter name for `Parameter` cells (type 24/20), if any.
     pub parameter: Option<String>,
+    /// Raw numeric value for literal number cells (type 2 `{"N", v}`); used
+    /// when applying the cell's number-format pattern during rendering.
+    pub number: Option<f64>,
 }
 
 impl MxlCell {
@@ -175,6 +200,9 @@ impl MxlCell {
 
     /// Renders the cell presentation substituting `params`.
     pub fn render(&self, params: &MxlParams) -> String {
+        if self.kind == MxlCellKind::Picture && self.text.trim().is_empty() {
+            return PICTURE_PLACEHOLDER.to_string();
+        }
         if let Some(p) = &self.parameter {
             if let Some(value) = lookup_param(params, p) {
                 return value.to_string();
@@ -231,10 +259,71 @@ impl MxlColor {
         }
     }
 
+    /// RGB value including the *modeled* standard palette/theme subset.
+    ///
+    /// Unlike [`Self::rgb`] (explicit RGB entries only, kept for backwards
+    /// compatibility), this also resolves:
+    /// * old-style fixed palette indices `0..=15` via
+    ///   [`modeled_palette_rgb`];
+    /// * theme codes `-1` (default text, black) and `-3` (default background,
+    ///   white) — the two default theme entries observed first in real
+    ///   accounting palette tables.
+    ///
+    /// Everything else, including style GUID references and palette indices
+    /// `>= 16` (real templates use e.g. `119`, `128`, `143`), stays `None`.
+    pub fn resolved_rgb(&self) -> Option<[u8; 3]> {
+        match self {
+            MxlColor::Rgb(r, g, b) => Some([*r, *g, *b]),
+            MxlColor::Palette(index) => modeled_palette_rgb(*index),
+            MxlColor::Theme(code, _) => match *code {
+                -1 => Some([0, 0, 0]),
+                -3 => Some([255, 255, 255]),
+                _ => None,
+            },
+            MxlColor::Unknown(_) => None,
+        }
+    }
+
     /// CSS colour string for concrete RGB colours.
     pub fn css(&self) -> Option<String> {
         self.rgb().map(|[r, g, b]| format!("#{:02x}{:02x}{:02x}", r, g, b))
     }
+
+    /// CSS colour string including the modeled palette/theme subset.
+    pub fn resolved_css(&self) -> Option<String> {
+        self.resolved_rgb()
+            .map(|[r, g, b]| format!("#{:02x}{:02x}{:02x}", r, g, b))
+    }
+}
+
+/// Modeled legacy 16-colour palette for `MxlColor::Palette(0..=15)`.
+///
+/// The full 1C palette table (indices up to 143 are referenced by real
+/// templates) is not stored in `MOXCEL` resources and was not available
+/// locally, so only this documented small subset is resolved; higher indices
+/// return `None` and stay safe/unresolved. Values are inferred from the
+/// classic 16-colour RGB ordering (black, white, dark/bright primaries,
+/// grey), not verified against the platform.
+pub fn modeled_palette_rgb(index: i64) -> Option<[u8; 3]> {
+    Some(match index {
+        0 => [0, 0, 0],
+        1 => [255, 255, 255],
+        2 => [128, 0, 0],
+        3 => [0, 128, 0],
+        4 => [0, 0, 128],
+        5 => [128, 128, 0],
+        6 => [128, 0, 128],
+        7 => [0, 128, 128],
+        8 => [192, 192, 192],
+        9 => [128, 128, 128],
+        10 => [255, 0, 0],
+        11 => [0, 255, 0],
+        12 => [0, 0, 255],
+        13 => [255, 255, 0],
+        14 => [255, 0, 255],
+        15 => [0, 255, 255],
+        _ => return None,
+    })
 }
 
 /// Horizontal alignment decoded from format bit 8.
@@ -442,6 +531,475 @@ impl MxlCellStyle {
         }
         parts.join(";")
     }
+}
+
+/// Decoded number-format pattern from the MXL pattern table (format bit 23).
+///
+/// Observed real MXL patterns (AccBase 3.0.67.54) use structured records
+/// `["Pattern", {"N", digits, precision, flag}]`, `{"S", len, flag}` and
+/// `{"D", "D"}`. The fourth `N` field is `0` or `1` in real data; it is
+/// modeled here as a grouping flag (`1` = separate thousands with spaces).
+/// The `digits` value is kept as decoded metadata (total digit capacity) and
+/// is not used to truncate values. Excel-like mask strings are parsed as a
+/// documented modeled fallback for percent/currency/leading-zero formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MxlNumberFormat {
+    /// Structured `["N", digits, precision, flag]`.
+    Number {
+        digits: u32,
+        /// Fixed fractional digits (`None` for bare `["N"]` = general).
+        precision: Option<u32>,
+        /// Fourth raw field; modeled as grouping flag when non-zero.
+        flag: u32,
+    },
+    /// Structured `["S", length, flag]` text pattern (no numeric formatting).
+    Text { length: Option<u32>, flag: u32 },
+    /// Structured `["D", ...]` date pattern (kept decoded, not applied here).
+    Date(String),
+    /// Excel-like mask fallback (`#,##0.00`, `0.00%`, `0000`, ...).
+    Mask(String),
+    /// Unrecognised descriptor preserved as text.
+    Unknown(String),
+}
+
+impl MxlNumberFormat {
+    /// Parses the descriptor produced by [`pattern_desc`] / stored in
+    /// [`MxlTemplate::number_formats`].
+    pub fn parse(desc: &str) -> Self {
+        let desc = desc.trim();
+        if desc.is_empty() {
+            return MxlNumberFormat::Unknown(String::new());
+        }
+        let parts: Vec<&str> = desc.split(':').map(str::trim).collect();
+        match parts[0] {
+            "N" => {
+                if parts.len() == 1 {
+                    return MxlNumberFormat::Number {
+                        digits: 0,
+                        precision: None,
+                        flag: 0,
+                    };
+                }
+                let Some(digits) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                    return MxlNumberFormat::Unknown(desc.to_string());
+                };
+                let precision = match parts.get(2) {
+                    Some(token) => match token.parse::<u32>() {
+                        Ok(p) => Some(p.min(18)),
+                        Err(_) => return MxlNumberFormat::Unknown(desc.to_string()),
+                    },
+                    None => None,
+                };
+                let flag = parts.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                MxlNumberFormat::Number {
+                    digits: digits.min(10_000),
+                    precision,
+                    flag,
+                }
+            }
+            "S" => {
+                let length = parts.get(1).and_then(|s| s.parse::<u32>().ok());
+                let flag = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                MxlNumberFormat::Text { length, flag }
+            }
+            "D" => {
+                let rest = if parts.len() > 1 {
+                    parts[1..].join(":")
+                } else {
+                    String::new()
+                };
+                MxlNumberFormat::Date(rest)
+            }
+            _ => {
+                if desc.chars().any(|c| c == '0' || c == '#') {
+                    MxlNumberFormat::Mask(desc.to_string())
+                } else {
+                    MxlNumberFormat::Unknown(desc.to_string())
+                }
+            }
+        }
+    }
+
+    /// Whether this pattern formats numeric values.
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, MxlNumberFormat::Number { .. } | MxlNumberFormat::Mask(_))
+    }
+
+    /// Formats `value` using this pattern, or `None` when the pattern is not a
+    /// numeric pattern / cannot be applied safely.
+    pub fn format_number(&self, value: f64) -> Option<String> {
+        if !value.is_finite() {
+            return None;
+        }
+        match self {
+            MxlNumberFormat::Number {
+                digits,
+                precision,
+                flag,
+            } => format_structured_number(*digits, *precision, *flag, value),
+            MxlNumberFormat::Mask(mask) => format_mask_pattern(mask, value),
+            _ => None,
+        }
+    }
+}
+
+fn format_structured_number(
+    digits: u32,
+    precision: Option<u32>,
+    flag: u32,
+    value: f64,
+) -> Option<String> {
+    let abs = value.abs();
+    let negative = value.is_sign_negative() && abs != 0.0;
+    let _ = digits;
+    let grouping = flag != 0;
+    let mut out = match precision {
+        Some(p) => {
+            let p = p.min(18) as usize;
+            let raw = format!("{:.*}", p, abs);
+            let (int_part, frac_part) = match raw.split_once('.') {
+                Some((int_part, frac_part)) => (int_part.to_string(), frac_part.to_string()),
+                None => (raw, String::new()),
+            };
+            let mut out = if grouping {
+                group_thousands(&int_part)
+            } else {
+                int_part
+            };
+            if p > 0 {
+                out.push(',');
+                out.push_str(&frac_part);
+            }
+            out
+        }
+        None => {
+            let raw = format_number(abs);
+            let (int_part, frac_part) = match raw.split_once('.') {
+                Some((int_part, frac_part)) => (int_part.to_string(), Some(frac_part.to_string())),
+                None => (raw, None),
+            };
+            let int_part = if grouping {
+                group_thousands(&int_part)
+            } else {
+                int_part
+            };
+            let mut out = int_part;
+            if let Some(frac_part) = frac_part {
+                out.push(',');
+                out.push_str(&frac_part);
+            }
+            out
+        }
+    };
+    if negative {
+        out.insert(0, '-');
+    }
+    Some(out)
+}
+
+fn group_thousands(digits: &str) -> String {
+    if digits.len() <= 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let first = digits.len() % 3;
+    let mut pos = 0usize;
+    if first > 0 {
+        out.push_str(&digits[..first]);
+        pos = first;
+    }
+    while pos < digits.len() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&digits[pos..pos + 3]);
+        pos += 3;
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+enum MaskTok {
+    Literal(String),
+    Placeholder(char),
+    Decimal,
+    Grouping,
+    Percent,
+}
+
+fn push_mask_literal(out: &mut Vec<MaskTok>, ch: char) {
+    if let Some(MaskTok::Literal(text)) = out.last_mut() {
+        text.push(ch);
+    } else {
+        out.push(MaskTok::Literal(ch.to_string()));
+    }
+}
+
+fn split_mask_sections(pattern: &str) -> Vec<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            cur.push(c);
+            i += 1;
+            if i < chars.len() {
+                cur.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_quotes = !in_quotes;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ';' && !in_quotes {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+fn tokenize_mask(section: &str) -> Vec<MaskTok> {
+    let chars: Vec<char> = section.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => {
+                i += 1;
+                if i < chars.len() {
+                    push_mask_literal(&mut out, chars[i]);
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    push_mask_literal(&mut out, chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            '_' => {
+                i += 1;
+                if i < chars.len() {
+                    push_mask_literal(&mut out, ' ');
+                    i += 1;
+                }
+            }
+            '*' => {
+                i += 1;
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            '[' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && chars[end] != ']' {
+                    end += 1;
+                }
+                let content: String = chars[start..end.min(chars.len())].iter().collect();
+                if let Some(rest) = content.strip_prefix('$') {
+                    let symbol = rest.split('-').next().unwrap_or("");
+                    for ch in symbol.chars() {
+                        push_mask_literal(&mut out, ch);
+                    }
+                }
+                i = if end < chars.len() { end + 1 } else { end };
+            }
+            '0' | '#' | '?' => {
+                out.push(MaskTok::Placeholder(if c == '0' { '0' } else { '#' }));
+                i += 1;
+            }
+            '.' => {
+                out.push(MaskTok::Decimal);
+                i += 1;
+            }
+            ',' => {
+                out.push(MaskTok::Grouping);
+                i += 1;
+            }
+            '%' => {
+                out.push(MaskTok::Percent);
+                i += 1;
+            }
+            other => {
+                push_mask_literal(&mut out, other);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Applies an Excel-like mask (`#,##0.00`, `0.00%`, `0000`, `0.00" ₽"`,
+/// sections `positive;negative;zero`) with 1C Russian presentation
+/// separators (comma decimal, space thousands). Returns `None` when the mask
+/// has no digit placeholders.
+fn format_mask_pattern(pattern: &str, value: f64) -> Option<String> {
+    let sections = split_mask_sections(pattern);
+    if sections.is_empty() || sections[0].trim().is_empty() {
+        return None;
+    }
+    let negative = value.is_sign_negative() && value != 0.0;
+    let mut explicit_negative = false;
+    let mut section_index = 0usize;
+    if negative && sections.len() >= 2 && !sections[1].trim().is_empty() {
+        section_index = 1;
+        explicit_negative = true;
+    } else if value == 0.0 && sections.len() >= 3 && !sections[2].trim().is_empty() {
+        section_index = 2;
+    }
+    let section = sections[section_index].as_str();
+    let tokens = tokenize_mask(section);
+    let Some(first) = tokens
+        .iter()
+        .position(|t| matches!(t, MaskTok::Placeholder(_)))
+    else {
+        if section_index == 0 {
+            return None;
+        }
+        let literal: String = tokens
+            .iter()
+            .filter_map(|t| match t {
+                MaskTok::Literal(text) => Some(text.as_str()),
+                MaskTok::Percent => Some("%"),
+                _ => None,
+            })
+            .collect();
+        if literal.is_empty() {
+            return None;
+        }
+        let mut out = literal;
+        if negative && !explicit_negative {
+            out.insert(0, '-');
+        }
+        return Some(out);
+    };
+    let last = tokens
+        .iter()
+        .rposition(|t| matches!(t, MaskTok::Placeholder(_)))?;
+    let span_end = last + 1;
+    let decimal_pos = tokens[first..span_end]
+        .iter()
+        .position(|t| matches!(t, MaskTok::Decimal))
+        .map(|p| first + p);
+    let mut int_placeholders = 0usize;
+    let mut min_int_zeros = 0usize;
+    let mut frac_placeholders = 0usize;
+    let mut min_frac_zeros = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().take(span_end).skip(first) {
+        if let MaskTok::Placeholder(ch) = tok {
+            let after_decimal = decimal_pos.map(|d| idx > d).unwrap_or(false);
+            if after_decimal {
+                frac_placeholders += 1;
+                if *ch == '0' {
+                    min_frac_zeros += 1;
+                }
+            } else {
+                int_placeholders += 1;
+                if *ch == '0' {
+                    min_int_zeros += 1;
+                }
+            }
+        }
+    }
+    if int_placeholders == 0 && frac_placeholders == 0 {
+        return None;
+    }
+    let grouping = tokens[first..span_end].iter().any(|t| match t {
+        MaskTok::Grouping => true,
+        MaskTok::Literal(text) => {
+            !text.is_empty() && text.chars().all(|c| c.is_whitespace())
+        }
+        _ => false,
+    });
+    let percent_count = tokens
+        .iter()
+        .filter(|t| matches!(t, MaskTok::Percent))
+        .count()
+        .min(4);
+    let mut scaled = value.abs();
+    for _ in 0..percent_count {
+        scaled *= 100.0;
+    }
+    let max_frac = frac_placeholders.min(10);
+    let raw = format!("{:.*}", max_frac, scaled);
+    let (int_raw, frac_raw) = match raw.split_once('.') {
+        Some((int_part, frac_part)) => (int_part.to_string(), frac_part.to_string()),
+        None => (raw, String::new()),
+    };
+    let mut int_part = int_raw;
+    while int_part.len() < min_int_zeros {
+        int_part.insert(0, '0');
+    }
+    if min_int_zeros == 0 && int_placeholders == 0 && int_part == "0" {
+        int_part.clear();
+    }
+    if grouping {
+        int_part = group_thousands(&int_part);
+    }
+    let mut frac = frac_raw;
+    if frac_placeholders > 0 {
+        while frac.len() > min_frac_zeros && frac.ends_with('0') {
+            frac.pop();
+        }
+    } else {
+        frac.clear();
+    }
+    let mut number = int_part;
+    if !frac.is_empty() {
+        number.push(',');
+        number.push_str(&frac);
+    }
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if i == first {
+            out.push_str(&number);
+            i = span_end;
+            continue;
+        }
+        match &tokens[i] {
+            MaskTok::Literal(text) => out.push_str(text),
+            MaskTok::Percent => out.push('%'),
+            MaskTok::Placeholder(_) | MaskTok::Decimal | MaskTok::Grouping => {}
+        }
+        i += 1;
+    }
+    if negative && !explicit_negative {
+        out.insert(0, '-');
+    }
+    Some(out)
+}
+
+fn parse_rendered_number(text: &str) -> Option<f64> {
+    let mut cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|c| *c != ' ' && *c != '\u{00A0}' && *c != '\u{202F}')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.contains(',') && !cleaned.contains('.') {
+        cleaned = cleaned.replace(',', ".");
+    }
+    cleaned.parse::<f64>().ok()
 }
 
 fn css_font_family(name: &str) -> String {
@@ -860,21 +1418,28 @@ fn pattern_desc(value: &V8Value) -> String {
     let Some(list) = value.as_list() else {
         return scalar_text(value);
     };
-    let inner = list
-        .iter()
-        .find_map(|v| v.as_list())
-        .or_else(|| if list.len() == 2 { list.get(1).and_then(|v| v.as_list()) } else { None });
-    let Some(parts) = inner else {
-        return scalar_text(value);
-    };
-    let tokens: Vec<String> = parts
-        .iter()
-        .map(|v| match v {
-            V8Value::Str(s) | V8Value::Atom(s) => s.clone(),
-            other => scalar_text(other),
-        })
-        .collect();
-    tokens.join(":")
+    if let Some(inner) = list.iter().find_map(|v| v.as_list()) {
+        let tokens: Vec<String> = inner
+            .iter()
+            .map(|v| match v {
+                V8Value::Str(s) | V8Value::Atom(s) => s.clone(),
+                other => scalar_text(other),
+            })
+            .collect();
+        return tokens.join(":");
+    }
+    // Tolerate `{"Pattern", "0.00"}` / a flat scalar descriptor.
+    if list.len() >= 2 {
+        if let Some(text) = match &list[1] {
+            V8Value::Str(s) | V8Value::Atom(s) => Some(s.clone()),
+            _ => None,
+        } {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    scalar_text(value)
 }
 
 /// Parses the merged-cell range list located three entries before the named
@@ -1128,6 +1693,7 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
         kind: MxlCellKind::Empty,
         format,
         parameter: None,
+        number: None,
     };
     match ty {
         0 => {}
@@ -1148,11 +1714,20 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
                                 }
                                 None => "Нет".to_string(),
                             };
+                        } else if tag.eq_ignore_ascii_case("S") || tag.eq_ignore_ascii_case("STRING") {
+                            kind = MxlCellKind::Text;
+                            text = raw.map(scalar_text).unwrap_or_default();
                         } else if let Some(n) = raw.and_then(num_of) {
+                            cell.number = Some(n);
                             text = format_number(n);
                         } else if let Some(s) = raw.and_then(|x| x.as_str()) {
+                            kind = MxlCellKind::Text;
                             text = s.to_string();
                         }
+                    }
+                    V8Value::Num(n) => {
+                        cell.number = Some(*n);
+                        text = format_number(*n);
                     }
                     other => {
                         kind = MxlCellKind::Text;
@@ -1167,8 +1742,14 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
             cell.kind = MxlCellKind::Picture;
             cell.text = list
                 .get(2)
-                .map(scalar_text)
-                .filter(|t| !t.trim_start().starts_with('#'))
+                .and_then(|v| match v {
+                    V8Value::Str(s) | V8Value::Atom(s)
+                        if !s.trim_start().starts_with('#') =>
+                    {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                })
                 .unwrap_or_default();
         }
         8 => {
@@ -1225,7 +1806,17 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
         }
         64 => {
             cell.kind = MxlCellKind::Picture;
-            cell.text = list.get(2).map(scalar_text).unwrap_or_default();
+            cell.text = list
+                .get(2)
+                .and_then(|v| match v {
+                    V8Value::Str(s) | V8Value::Atom(s)
+                        if !s.trim_start().starts_with('#') =>
+                    {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
         }
         _ => {
             cell.kind = MxlCellKind::Other;
@@ -1452,11 +2043,29 @@ impl MxlTemplate {
     }
 
     /// Resolved style of a cell (font, colours, borders, alignment).
+    /// Explicit RGB colours only (kept for backwards compatibility); use
+    /// [`Self::cell_style_resolved`] to also resolve the modeled palette/theme
+    /// subset.
     pub fn cell_style(&self, cell: &MxlCell) -> Option<MxlCellStyle> {
+        self.cell_style_impl(cell, false)
+    }
+
+    /// Resolved style including modeled palette/theme colours.
+    pub fn cell_style_resolved(&self, cell: &MxlCell) -> Option<MxlCellStyle> {
+        self.cell_style_impl(cell, true)
+    }
+
+    fn cell_style_impl(&self, cell: &MxlCell, resolve_modeled: bool) -> Option<MxlCellStyle> {
         let fmt = self.cell_format(cell)?;
         let font = fmt.font.and_then(|i| self.fonts.get(i));
         let color_at = |idx: Option<usize>| -> Option<[u8; 3]> {
-            idx.and_then(|i| self.colors.get(i)).and_then(|c| c.rgb())
+            idx.and_then(|i| self.colors.get(i)).and_then(|c| {
+                if resolve_modeled {
+                    c.resolved_rgb()
+                } else {
+                    c.rgb()
+                }
+            })
         };
         Some(MxlCellStyle {
             font_index: fmt.font,
@@ -1479,6 +2088,34 @@ impl MxlTemplate {
             row_height: fmt.row_height,
             column_width: fmt.column_width,
         })
+    }
+
+    /// Decoded number-format pattern applied to `cell`, if its format record
+    /// sets bit 23 and the pattern table entry exists.
+    pub fn cell_number_format(&self, cell: &MxlCell) -> Option<MxlNumberFormat> {
+        let fmt = self.cell_format(cell)?;
+        let index = fmt.number_format?;
+        let desc = self.number_formats.get(index)?;
+        Some(MxlNumberFormat::parse(desc))
+    }
+
+    /// Renders one cell with parameter substitution, picture placeholder and
+    /// number-format pattern application. Numeric literal cells use their raw
+    /// value; parameter/field cells whose substituted text parses as a number
+    /// are formatted with the same pattern.
+    pub fn render_cell(&self, cell: &MxlCell, params: &MxlParams) -> String {
+        let base = cell.render(params);
+        if let Some(format) = self.cell_number_format(cell) {
+            if format.is_numeric() {
+                let number = cell.number.or_else(|| parse_rendered_number(&base));
+                if let Some(number) = number {
+                    if let Some(formatted) = format.format_number(number) {
+                        return formatted;
+                    }
+                }
+            }
+        }
+        base
     }
 
     /// Merged cell ranges decoded from the template.
@@ -1546,7 +2183,7 @@ impl MxlTemplate {
                                 return None;
                             }
                         }
-                        let text = cell.render(params);
+                        let text = self.render_cell(cell, params);
                         if text.is_empty() {
                             None
                         } else {
@@ -1789,9 +2426,9 @@ impl MxlTemplate {
                             .map(|(lo, hi)| c.col >= lo && c.col <= hi)
                             .unwrap_or(true)
                 });
-                let text = cell.map(|c| c.render(params)).unwrap_or_default();
+                let text = cell.map(|c| self.render_cell(c, params)).unwrap_or_default();
                 let css = cell
-                    .and_then(|c| self.cell_style(c))
+                    .and_then(|c| self.cell_style_resolved(c))
                     .map(|s| s.css())
                     .unwrap_or_default();
                 let (rs, cs) = merges_at.get(&(ri, ci)).copied().unwrap_or((1, 1));
@@ -1825,6 +2462,60 @@ impl MxlTemplate {
     /// Converts the whole template into a [`ReportTable`].
     pub fn to_report_table_all(&self, params: &MxlParams) -> ReportTable {
         ReportTable { columns: Vec::new(), rows: self.render_all(params) }
+    }
+
+    /// Renders a named area (or the whole template for an empty name) to CSV
+    /// with UTF-8 BOM and CRLF line endings (via [`ReportTable::to_csv`]).
+    pub fn to_csv(&self, area: &str, params: &MxlParams) -> Result<String, String> {
+        Ok(self.to_report_table(area, params)?.to_csv())
+    }
+
+    /// Renders a named area to SpreadsheetML 2003 XML (Excel-compatible).
+    pub fn to_spreadsheet_xml(
+        &self,
+        area: &str,
+        params: &MxlParams,
+        sheet_name: &str,
+    ) -> Result<String, String> {
+        Ok(self
+            .to_report_table(area, params)?
+            .to_spreadsheet_xml_with_sheet_name(sheet_name))
+    }
+
+    /// Renders a named area as a standalone HTML document and writes it to
+    /// `path`.
+    pub fn save_html(
+        &self,
+        area: &str,
+        params: &MxlParams,
+        title: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        let html = self.render_html(area, params, title)?;
+        std::fs::write(path, html).map_err(|e| e.to_string())
+    }
+
+    /// Renders a named area to CSV and writes it to `path`.
+    pub fn save_csv(
+        &self,
+        area: &str,
+        params: &MxlParams,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        let csv = self.to_csv(area, params)?;
+        std::fs::write(path, csv).map_err(|e| e.to_string())
+    }
+
+    /// Renders a named area to SpreadsheetML 2003 XML and writes it to `path`.
+    pub fn save_spreadsheet_xml(
+        &self,
+        area: &str,
+        params: &MxlParams,
+        sheet_name: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        let xml = self.to_spreadsheet_xml(area, params, sheet_name)?;
+        std::fs::write(path, xml).map_err(|e| e.to_string())
     }
 }
 
@@ -2262,4 +2953,302 @@ mod tests {
         assert!(!html.contains(">C</td>"));
     }
 
+    fn numbered_text() -> String {
+        let rows = concat!(
+            "0,0,3,0,\r\n",
+            "{2,1,{\"N\",1234.5}},1,\r\n",
+            "{2,2,{\"N\",-50}},2,\r\n",
+            "{2,3,{\"N\",0.5}},\r\n",
+            "1,0,2,0,\r\n",
+            "{2,4,{\"N\",0.25}},1,\r\n",
+            "{16,5,{1,1,{\"ru\",\"[Сумма]\"}},0},\r\n",
+        );
+        let pre_areas = concat!(
+            "{0},\r\n",
+            "{0},\r\n",
+            "{0},\r\n",
+            "{1,\"Данные\",{1,{1,-1,0,-1,-1,00000000-0000-0000-0000-000000000000},0}},\r\n",
+        );
+        // Five format records all setting bit 23 (number-format index).
+        let formats = concat!(
+            "1,0,1,5,\r\n",
+            "{8388608,0},\r\n",
+            "{8388608,1},\r\n",
+            "{8388608,2},\r\n",
+            "{8388608,3},\r\n",
+            "{8388608,4},\r\n",
+        );
+        let fonts = "0,\r\n";
+        let tail = concat!(
+            "0,5,\r\n",
+            "{\"Pattern\",{\"N\",17,2,1}},\r\n",
+            "{\"Pattern\",{\"N\",12,0,0}},\r\n",
+            "{\"Pattern\",{\"N\",10,2,0}},\r\n",
+            "{\"Pattern\",{\"0.00%\"}},\r\n",
+            "{\"Pattern\",{\"0000\"}},\r\n",
+            "0,\r\n",
+            "2,\r\n",
+            "{3,0,{65280}},{3,0,255},\r\n",
+            "0,0,0,\"\",0,\r\n",
+            "{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0},\r\n",
+            "{0},0,0,0,1,0,0\r\n",
+        );
+        format!("{{{}{}{}{}{}}}", rows, pre_areas, formats, fonts, tail)
+    }
+
+    #[test]
+    fn converges_number_format_descriptors_and_modeled_masks() {
+        assert_eq!(
+            MxlNumberFormat::parse("N:17:2:1"),
+            MxlNumberFormat::Number {
+                digits: 17,
+                precision: Some(2),
+                flag: 1
+            }
+        );
+        assert_eq!(
+            MxlNumberFormat::parse("N"),
+            MxlNumberFormat::Number {
+                digits: 0,
+                precision: None,
+                flag: 0
+            }
+        );
+        assert!(matches!(
+            MxlNumberFormat::parse("S:20:1"),
+            MxlNumberFormat::Text {
+                length: Some(20),
+                flag: 1
+            }
+        ));
+        assert_eq!(
+            MxlNumberFormat::parse("D:D"),
+            MxlNumberFormat::Date("D".into())
+        );
+        assert!(matches!(
+            MxlNumberFormat::parse("bad"),
+            MxlNumberFormat::Unknown(_)
+        ));
+
+        let grouped = MxlNumberFormat::parse("N:17:2:1");
+        assert_eq!(grouped.format_number(1234.5).as_deref(), Some("1 234,50"));
+        assert_eq!(
+            grouped.format_number(-1234567.891).as_deref(),
+            Some("-1 234 567,89")
+        );
+        assert_eq!(grouped.format_number(0.0).as_deref(), Some("0,00"));
+
+        let plain = MxlNumberFormat::parse("N:17:2:0");
+        assert_eq!(plain.format_number(1234.5).as_deref(), Some("1234,50"));
+        assert_eq!(plain.format_number(-12.0).as_deref(), Some("-12,00"));
+
+        let integer = MxlNumberFormat::parse("N:12:0:0");
+        assert_eq!(integer.format_number(-50.0).as_deref(), Some("-50"));
+        assert_eq!(integer.format_number(0.6).as_deref(), Some("1"));
+
+        let general = MxlNumberFormat::parse("N");
+        assert_eq!(general.format_number(12.5).as_deref(), Some("12,5"));
+        assert_eq!(general.format_number(12.0).as_deref(), Some("12"));
+
+        // Modeled Excel-like mask fallbacks (separators normalized to 1C).
+        let mask = MxlNumberFormat::parse("#,##0.00");
+        assert_eq!(mask.format_number(1234.5).as_deref(), Some("1 234,50"));
+        assert_eq!(mask.format_number(-1234.5).as_deref(), Some("-1 234,50"));
+
+        let neg = MxlNumberFormat::parse("#,##0.00;(#,##0.00);—");
+        assert_eq!(neg.format_number(-1234.5).as_deref(), Some("(1 234,50)"));
+        assert_eq!(neg.format_number(0.0).as_deref(), Some("—"));
+
+        let pct = MxlNumberFormat::parse("0.00%");
+        assert_eq!(pct.format_number(0.1234).as_deref(), Some("12,34%"));
+        assert_eq!(pct.format_number(-0.05).as_deref(), Some("-5,00%"));
+
+        let zero = MxlNumberFormat::parse("0000");
+        assert_eq!(zero.format_number(42.0).as_deref(), Some("0042"));
+        let zero_frac = MxlNumberFormat::parse("0000.0#");
+        assert_eq!(zero_frac.format_number(4.2).as_deref(), Some("0004,2"));
+
+        let rub = MxlNumberFormat::parse("0.00\" ₽\"");
+        assert_eq!(rub.format_number(1234.5).as_deref(), Some("1234,50 ₽"));
+        let currency = MxlNumberFormat::parse("[$₽-419]#,##0.00");
+        assert_eq!(currency.format_number(1234.5).as_deref(), Some("₽1 234,50"));
+
+        // Non-numeric patterns and non-finite values never produce output.
+        assert_eq!(MxlNumberFormat::parse("S:20:1").format_number(1.0), None);
+        assert_eq!(grouped.format_number(f64::NAN), None);
+    }
+
+    #[test]
+    fn renders_number_formats_in_text_html_report_table_and_exports() {
+        let tpl = parse_mxl_text(&numbered_text()).expect("parse numbered");
+        assert_eq!(tpl.number_formats.len(), 5);
+        assert_eq!(tpl.rows[0].cells[0].number, Some(1234.5));
+        let mut params = MxlParams::new();
+        params.insert("Сумма".into(), "42".into());
+
+        let text = tpl.render_text("", &params).unwrap();
+        assert_eq!(text, "1 234,50\t-50\t0,50\r\n25,00%\t0042");
+
+        let html = tpl.render_html("", &params, "Форма").unwrap();
+        assert!(html.contains(">1 234,50</td>"));
+        assert!(html.contains(">-50</td>"));
+        assert!(html.contains(">25,00%</td>"));
+        assert!(html.contains(">0042</td>"));
+
+        let table = tpl.to_report_table("Данные", &params).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0], vec!["1 234,50", "-50", "0,50"]);
+        assert_eq!(table.rows[1], vec!["25,00%", "0042", ""]);
+
+        let csv = tpl.to_csv("", &params).unwrap();
+        assert!(csv.starts_with(crate::report::UTF8_BOM));
+        assert!(csv.contains("1 234,50"));
+        assert!(csv.contains("0042"));
+
+        let xml = tpl.to_spreadsheet_xml("", &params, "Лист:1").unwrap();
+        assert!(xml.contains("<?mso-application progid=\"Excel.Sheet\"?>"));
+        assert!(xml.contains("<Worksheet ss:Name=\"Лист_1\">"));
+        assert!(xml.contains("<Data ss:Type=\"String\">1 234,50</Data>"));
+        assert!(xml.contains("<Data ss:Type=\"String\">0042</Data>"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c_mxl_export_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("mxl.xml");
+        tpl.save_spreadsheet_xml("", &params, "Лист:1", &xml_path)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&xml_path).unwrap(), xml);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picture_cells_render_alt_text_or_placeholder_without_panicking() {
+        let rows = concat!(
+            "0,0,3,0,\r\n",
+            "{64,1},1,\r\n",
+            "{4,2,\"Логотип\"},2,\r\n",
+            "{4,2,\"#ref\"},\r\n",
+        );
+        let areas = concat!(
+            "{0},{0},{0},\r\n",
+            "{1,\"Картинки\",{1,{1,-1,0,-1,0,00000000-0000-0000-0000-000000000000},0}}\r\n",
+        );
+        let text = format!("{{{}{}}}", rows, areas);
+        let tpl = parse_mxl_text(&text).expect("parse pictures");
+        assert_eq!(tpl.rows.len(), 1);
+        let cells = &tpl.rows[0].cells;
+        assert_eq!(cells.len(), 3);
+        assert!(cells.iter().all(|c| c.kind == MxlCellKind::Picture));
+        assert_eq!(cells[0].text, "");
+        assert_eq!(cells[1].text, "Логотип");
+        assert_eq!(cells[2].text, "");
+
+        let rendered = tpl.render_text("", &MxlParams::new()).unwrap();
+        assert_eq!(
+            rendered,
+            format!("{}\tЛоготип\t{}", PICTURE_PLACEHOLDER, PICTURE_PLACEHOLDER)
+        );
+        let html = tpl.render_html("", &MxlParams::new(), "Рисунки").unwrap();
+        assert!(html.contains("Логотип"));
+        assert!(html.contains(PICTURE_PLACEHOLDER));
+        assert!(!html.contains("#ref"));
+        let table = tpl.to_report_table("Картинки", &MxlParams::new()).unwrap();
+        assert_eq!(table.rows[0][0], PICTURE_PLACEHOLDER);
+        assert_eq!(table.rows[0][1], "Логотип");
+    }
+
+    #[test]
+    fn resolves_modeled_palette_and_theme_colours_and_keeps_unknown_safe() {
+        assert_eq!(MxlColor::Theme(-1, None).resolved_rgb(), Some([0, 0, 0]));
+        assert_eq!(
+            MxlColor::Theme(-3, Some("x".into())).resolved_rgb(),
+            Some([255, 255, 255])
+        );
+        assert_eq!(MxlColor::Theme(-10, None).resolved_rgb(), None);
+        assert_eq!(MxlColor::Palette(0).resolved_rgb(), Some([0, 0, 0]));
+        assert_eq!(MxlColor::Palette(10).resolved_rgb(), Some([255, 0, 0]));
+        assert_eq!(MxlColor::Palette(119).resolved_rgb(), None);
+        assert_eq!(MxlColor::Palette(119).resolved_css(), None);
+        assert_eq!(MxlColor::Palette(143).resolved_css(), None);
+        assert_eq!(
+            MxlColor::Rgb(1, 2, 3).resolved_css().as_deref(),
+            Some("#010203")
+        );
+        // Backwards-compatible rgb() still only resolves explicit RGB.
+        assert_eq!(MxlColor::Palette(0).rgb(), None);
+        assert_eq!(MxlColor::Theme(-1, None).rgb(), None);
+
+        let tpl = parse_mxl_text(&styled_text()).expect("parse styled");
+        let cell = &tpl.rows[0].cells[0];
+        let legacy = tpl.cell_style(cell).unwrap();
+        assert_eq!(legacy.text_color, None);
+        let resolved = tpl.cell_style_resolved(cell).unwrap();
+        assert_eq!(resolved.text_color, Some([0, 0, 0]));
+        let html = tpl.render_html("", &MxlParams::new(), "x").unwrap();
+        assert!(html.contains("color:#000000"));
+    }
+
+    #[test]
+    fn real_accounting_base_mxl_numbers_and_pictures_parse_safely() {
+        let enabled = std::env::var("REMOVE1C_REAL_BASE_TEST")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\AccBase\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = crate::storage::Cd1File::open(path).expect("open AccBase");
+        let entries = crate::meta::loader::load_config_entries(&file).expect("CONFIG entries");
+        let mut parsed = 0usize;
+        let mut with_number_formats = 0usize;
+        let mut with_pictures = 0usize;
+        let mut saw_structured_n = false;
+        for entry in &entries {
+            let Ok(decoded) = crate::storage::deflate::inflate_raw(&entry.data) else {
+                continue;
+            };
+            if !decoded.starts_with(b"MOXCEL") {
+                continue;
+            }
+            let tpl = parse_mxl(&decoded).expect("parse real MXL");
+            parsed += 1;
+            if tpl
+                .number_formats
+                .iter()
+                .any(|p| MxlNumberFormat::parse(p).is_numeric())
+            {
+                with_number_formats += 1;
+            }
+            if tpl
+                .number_formats
+                .iter()
+                .any(|p| p.starts_with("N:") || p.starts_with("N"))
+            {
+                saw_structured_n = true;
+            }
+            if tpl
+                .rows
+                .iter()
+                .any(|r| r.cells.iter().any(|c| c.kind == MxlCellKind::Picture))
+            {
+                with_pictures += 1;
+            }
+            if parsed <= 20 {
+                let _ = tpl.render_all_text(&MxlParams::new());
+                let _ = tpl.render_all_html(&MxlParams::new(), "real");
+            }
+            if parsed >= 300 {
+                break;
+            }
+        }
+        assert!(parsed > 0, "no real MXL templates scanned");
+        assert!(with_number_formats > 0, "expected real number formats");
+        assert!(saw_structured_n, "expected structured N patterns");
+        let _ = with_pictures;
+    }
 }

@@ -165,6 +165,44 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
+/// Escapes text for XML text nodes and attribute values (SpreadsheetML
+/// export), dropping control characters that are illegal in XML 1.0.
+pub fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\n' | '\r' | '\t') => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn sanitize_sheet_name(name: &str) -> String {
+    let replaced: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        "Лист1".to_string()
+    } else {
+        trimmed.chars().take(31).collect()
+    }
+}
+
 /// Escapes one CSV field (RFC 4180): fields containing the delimiter, a double
 /// quote or a line break are wrapped in quotes, inner quotes are doubled.
 pub fn escape_csv_field(field: &str, delimiter: char) -> String {
@@ -324,6 +362,97 @@ impl ReportTable {
         }
         out.push_str("</tbody>\n</table>\n</body>\n</html>\n");
         out
+    }
+
+    /// Renders the table as a SpreadsheetML 2003 XML workbook (`.xml`) that
+    /// Excel/LibreOffice can open, with a header style for the column row.
+    pub fn to_spreadsheet_xml(&self) -> String {
+        self.to_spreadsheet_xml_with_sheet_name("Отчет")
+    }
+
+    /// Renders the table as SpreadsheetML 2003 XML using `sheet_name` as the
+    /// worksheet name (invalid Excel sheet characters are replaced and the
+    /// name is truncated to 31 characters).
+    pub fn to_spreadsheet_xml_with_sheet_name(&self, sheet_name: &str) -> String {
+        let sheet = sanitize_sheet_name(sheet_name);
+        let col_count = self
+            .columns
+            .len()
+            .max(self.rows.iter().map(Vec::len).max().unwrap_or(0));
+        let mut widths = vec![0usize; col_count];
+        for (i, column) in self.columns.iter().enumerate() {
+            widths[i] = widths[i].max(column.chars().count());
+        }
+        for row in &self.rows {
+            for (i, cell) in row.iter().enumerate() {
+                if i < widths.len() {
+                    widths[i] = widths[i].max(cell.chars().count());
+                }
+            }
+        }
+        let mut out = String::new();
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        out.push_str("<?mso-application progid=\"Excel.Sheet\"?>\n");
+        out.push_str("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\"\n");
+        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\"\n");
+        out.push_str(" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"\n");
+        out.push_str(" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"\n");
+        out.push_str(" xmlns:html=\"http://www.w3.org/TR/REC-html40\">\n");
+        out.push_str(" <Styles>\n");
+        out.push_str("  <Style ss:ID=\"Default\" ss:Name=\"Normal\"><Alignment ss:Vertical=\"Top\" ss:WrapText=\"1\"/><Font ss:FontName=\"Arial\" ss:Size=\"10\"/></Style>\n");
+        out.push_str("  <Style ss:ID=\"Header\"><Alignment ss:Vertical=\"Center\" ss:WrapText=\"1\"/><Font ss:FontName=\"Arial\" ss:Size=\"10\" ss:Bold=\"1\"/><Interior ss:Color=\"#F0F0F0\" ss:Pattern=\"Solid\"/></Style>\n");
+        out.push_str(" </Styles>\n");
+        out.push_str(&format!(" <Worksheet ss:Name=\"{}\">\n", escape_xml(&sheet)));
+        out.push_str("  <Table>\n");
+        for width in &widths {
+            let points = ((*width as f64) * 6.0 + 18.0).clamp(42.0, 360.0);
+            out.push_str(&format!(
+                "   <Column ss:AutoFitWidth=\"0\" ss:Width=\"{:.0}\"/>\n",
+                points
+            ));
+        }
+        if !self.columns.is_empty() {
+            out.push_str("   <Row ss:StyleID=\"Header\">\n");
+            for column in &self.columns {
+                out.push_str(&format!(
+                    "    <Cell><Data ss:Type=\"String\">{}</Data></Cell>\n",
+                    escape_xml(column)
+                ));
+            }
+            out.push_str("   </Row>\n");
+        }
+        for row in &self.rows {
+            if row.is_empty() {
+                out.push_str("   <Row/>\n");
+                continue;
+            }
+            out.push_str("   <Row>\n");
+            for cell in row {
+                out.push_str(&format!(
+                    "    <Cell><Data ss:Type=\"String\">{}</Data></Cell>\n",
+                    escape_xml(cell)
+                ));
+            }
+            out.push_str("   </Row>\n");
+        }
+        out.push_str("  </Table>\n");
+        out.push_str(" </Worksheet>\n");
+        out.push_str("</Workbook>\n");
+        out
+    }
+
+    /// Writes the SpreadsheetML 2003 XML export to `path`.
+    pub fn save_spreadsheet_xml(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.to_spreadsheet_xml())
+    }
+
+    /// Writes the SpreadsheetML 2003 XML export with a custom sheet name.
+    pub fn save_spreadsheet_xml_with_sheet_name(
+        &self,
+        path: impl AsRef<Path>,
+        sheet_name: &str,
+    ) -> std::io::Result<()> {
+        std::fs::write(path, self.to_spreadsheet_xml_with_sheet_name(sheet_name))
     }
 
     /// Writes the CSV export (with UTF-8 BOM) to `path`.
@@ -515,6 +644,18 @@ impl Report {
             .to_html_with_title(&self.name))
     }
 
+    /// Executes the schema and exports the result as a SpreadsheetML 2003 XML
+    /// workbook (worksheet named after the report).
+    pub fn export_spreadsheet_xml(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<String, ReportError> {
+        Ok(self
+            .table(db, params)?
+            .to_spreadsheet_xml_with_sheet_name(&self.name))
+    }
+
     /// Executes the schema and writes the CSV export (UTF-8 BOM) to `path`.
     pub fn save_csv(
         &self,
@@ -523,6 +664,18 @@ impl Report {
         path: impl AsRef<Path>,
     ) -> Result<(), ReportError> {
         let content = self.export_csv(db, params)?;
+        std::fs::write(path, content).map_err(|e| ReportError::Io(e.to_string()))
+    }
+
+    /// Executes the schema and writes the SpreadsheetML 2003 XML export to
+    /// `path`.
+    pub fn save_spreadsheet_xml(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+        path: impl AsRef<Path>,
+    ) -> Result<(), ReportError> {
+        let content = self.export_spreadsheet_xml(db, params)?;
         std::fs::write(path, content).map_err(|e| ReportError::Io(e.to_string()))
     }
 
@@ -1132,5 +1285,91 @@ mod tests {
         assert!(csv.contains("Дорогой: Второй,Дорогой,25\r\n"));
         let html = report.export_html(&db, &BTreeMap::new()).unwrap();
         assert!(html.contains("<td>Обычный: Демо-товар</td>"));
+    }
+
+    #[test]
+    fn escapes_xml_and_exports_spreadsheetml_2003() {
+        assert_eq!(
+            escape_xml("<a href=\"x\" title='y'>&</a>"),
+            "&lt;a href=&quot;x&quot; title=&apos;y&apos;&gt;&amp;&lt;/a&gt;"
+        );
+        assert_eq!(escape_xml("a\u{0001}b\nc"), "ab\nc");
+
+        let result = sample_result();
+        let table = ReportTable::from_composition(&result);
+        let xml = table.to_spreadsheet_xml_with_sheet_name("Лист:1/тест*[]'");
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(xml.contains("<?mso-application progid=\"Excel.Sheet\"?>"));
+        assert!(xml.contains("xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\""));
+        assert!(xml.contains("<Worksheet ss:Name=\"Лист_1_тест___\">"));
+        assert!(xml.contains("<Style ss:ID=\"Header\">"));
+        assert!(xml.contains("<Row ss:StyleID=\"Header\">"));
+        assert!(xml.contains("<Data ss:Type=\"String\">Наименование</Data>"));
+        assert!(xml.contains("<Data ss:Type=\"String\">Товар &quot;А&quot;, смена\nстроки</Data>"));
+        assert!(xml.contains("<Column ss:AutoFitWidth=\"0\" ss:Width="));
+        assert!(xml.ends_with("</Workbook>\n"));
+
+        let long_name = "0123456789012345678901234567890123456789";
+        let long_xml = table.to_spreadsheet_xml_with_sheet_name(long_name);
+        assert!(long_xml.contains("<Worksheet ss:Name=\"0123456789012345678901234567890\">"));
+
+        let empty = ReportTable::new().to_spreadsheet_xml();
+        assert!(empty.contains("<Worksheet ss:Name=\"Отчет\">"));
+        assert!(!empty.contains("<Row"));
+        assert!(empty.contains("<Table>\n  </Table>"));
+        assert!(empty.contains("</Workbook>"));
+    }
+
+    #[test]
+    fn report_exports_and_saves_spreadsheet_xml() {
+        let mut db = Db::new(demo_configuration());
+        let item = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        db.catalog_item_mut("Номенклатура", &item.key)
+            .unwrap()
+            .attrs
+            .insert("Цена".into(), Value::Number(100.0));
+        let mut schema = CompositionSchema::new(
+            "Товары",
+            "ВЫБРАТЬ Наименование, Цена ИЗ Номенклатура",
+        );
+        schema.settings.order = vec![crate::query::dcs::OrderItem::asc("Наименование")];
+        let report = Report::new("Список: товаров", schema);
+        let xml = report
+            .export_spreadsheet_xml(&db, &BTreeMap::new())
+            .unwrap();
+        assert!(xml.contains("<?mso-application progid=\"Excel.Sheet\"?>"));
+        assert!(xml.contains("<Worksheet ss:Name=\"Список_ товаров\">"));
+        assert!(xml.contains("<Data ss:Type=\"String\">Демо-товар</Data>"));
+        assert!(xml.contains("<Data ss:Type=\"String\">100</Data>"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c-report-xml-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.xml");
+        report
+            .save_spreadsheet_xml(&db, &BTreeMap::new(), &path)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let table = ReportTable::with_columns(["Колонка"]);
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c-report-table-xml-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("table.xml");
+        table
+            .save_spreadsheet_xml_with_sheet_name(&path, "Данные")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            table.to_spreadsheet_xml_with_sheet_name("Данные")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
