@@ -6,16 +6,20 @@
 //!   dt_info <path-to-dt> rows [N]     row counts per data table (N shown, default 12)
 //!   dt_info <path-to-dt> raw [N]      typed raw-table store stats (all schema
 //!                                     tables with rows, top N tables by rows)
+//!   dt_info <path-to-1cd> export <out.dt>
+//!                                     export a 1Cv8.1CD infobase as a .dt dump
 
-use remove_1c::core::dt_load::flatten_schema_tables;
+use remove_1c::core::dt_load::{dt_document_from_cd1, flatten_schema_tables};
 use remove_1c::core::raw_store::load_raw_tables;
 use remove_1c::core::Value;
 use remove_1c::meta::loader::{load_configuration_from_dt, load_dt_database, load_dt_plans};
 use remove_1c::meta::ObjectKind;
+use remove_1c::storage::cd1::Cd1File;
 use remove_1c::storage::dt::{read_dt_folder, DtReader, DtValue};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom};
+use std::path::Path;
 
 fn describe_value(value: &Option<DtValue>) -> String {
     match value {
@@ -53,6 +57,56 @@ fn main() {
         std::process::exit(2);
     }
     let path = &args[1];
+    if args.get(2).map(String::as_str) == Some("export") {
+        let Some(out_path) = args.get(3) else {
+            eprintln!("usage: dt_info <path-to-1cd> export <out.dt>");
+            std::process::exit(2);
+        };
+        let started = std::time::Instant::now();
+        let result: Result<(usize, usize, usize), String> = (|| {
+            let source = Cd1File::open(Path::new(path)).map_err(|e| e.to_string())?;
+            let document = dt_document_from_cd1(&source)?;
+            let config_entries = document
+                .folders
+                .iter()
+                .find(|folder| folder.name == "Config")
+                .map(|folder| folder.entries.len())
+                .unwrap_or(0);
+            let params_entries = document
+                .folders
+                .iter()
+                .find(|folder| folder.name == "Params")
+                .map(|folder| folder.entries.len())
+                .unwrap_or(0);
+            let table_slots = document
+                .database
+                .as_ref()
+                .map(|database| database.tables.len())
+                .unwrap_or(0);
+            let file = File::create(out_path)
+                .map_err(|e| format!("create {}: {}", out_path, e))?;
+            let mut out = BufWriter::new(file);
+            document.write_to(&mut out)?;
+            use std::io::Write;
+            out.flush().map_err(|e| format!("flush {}: {}", out_path, e))?;
+            Ok((config_entries, params_entries, table_slots))
+        })();
+        match result {
+            Ok((config_entries, params_entries, table_slots)) => {
+                let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                println!(
+                    "exported {} -> {}: config_entries={} params_entries={} table_slots={} bytes={}",
+                    path, out_path, config_entries, params_entries, table_slots, bytes
+                );
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        println!("elapsed: {:.1}s", started.elapsed().as_secs_f64());
+        return;
+    }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {

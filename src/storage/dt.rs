@@ -1,4 +1,4 @@
-//! Reader for 1C infobase dumps (`.dt`).
+//! Reader and writer for 1C infobase dumps (`.dt`).
 //!
 //! A `.dt` file starts with the 9-byte signature `1CIBDmpF3` (the last digit is
 //! the format version) followed by one continuous raw DEFLATE stream. Inflating
@@ -23,11 +23,27 @@
 //! [`DtReader::read_folder`] streams the whole dump and keeps only the rows of
 //! one file store, so a multi-GB `.dt` never has to be inflated into memory.
 //! The `Database` section (all data rows) is skipped token by token.
+//!
+//! [`DtDocument`], [`DtWriter`] and [`write_dt`] implement the inverse side:
+//! they serialize service lists, file stores (`[Folder, name, [0, rows...]]`)
+//! and the `[DataBase, [DBSchema, table...]]` section into the same compiled
+//! token stream (compressed with raw DEFLATE after the `1CIBDmpF3` signature).
+//! The section shapes are taken from what [`DtReader`] parses; real `.dt`
+//! dumps use the same layouts (with open/close flags possibly packed into
+//! neighbouring scalar tags, which the writer emits as separate flag bytes).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
+use std::path::Path;
+
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 
 use super::deflate::Inflater;
+
+/// Signature written at the start of every `.dt` dump (format version 3,
+/// matching the dumps accepted by [`DtReader::new`]).
+pub const DT_SIGNATURE: &[u8; 9] = b"1CIBDmpF3";
 
 /// A value of the DT tag stream (lists nest arbitrarily).
 #[derive(Debug, Clone, PartialEq)]
@@ -352,6 +368,24 @@ impl<R: Read> DtReader<R> {
         }
     }
 
+    /// Collects every top-level value of the dump (all sections, including the
+    /// `DataBase` table rows) into memory. Intended for verification tools and
+    /// tests on small dumps; prefer [`DtReader::read_folders`] and
+    /// [`DtReader::read_database`] for large files.
+    pub fn read_all_values(mut self) -> Result<Vec<DtValue>, String> {
+        let mut out = Vec::new();
+        loop {
+            match self.next_token()? {
+                None => return Ok(out),
+                Some(Token::Open) => out.push(self.collect_list()?),
+                Some(Token::Value(value)) => out.push(value),
+                Some(Token::Close) => {
+                    return Err("unexpected list close at DT top level".to_string())
+                }
+            }
+        }
+    }
+
     /// Convenience wrapper for a single file store.
     pub fn read_folder(self, table: &str) -> Result<Vec<DtEntry>, String> {
         Ok(self
@@ -597,6 +631,446 @@ pub fn read_dt_folder<R: Read>(src: R, table: &str) -> Result<Vec<DtEntry>, Stri
     DtReader::new(src)?.read_folder(table)
 }
 
+/// Converts the 1C display form `ДД.ММ.ГГГГ ЧЧ:ММ:СС` (the same text
+/// [`ticks_to_date`] produces) back into DT date/time ticks: tenths of
+/// milliseconds since 0001-01-01. Returns `None` for malformed dates.
+pub fn date_to_ticks(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = match text.split_once(|c| c == ' ' || c == 'T') {
+        Some((date, time)) => (date, Some(time.trim())),
+        None => (text, None),
+    };
+    let mut dp = date_part.split('.');
+    let day: i64 = dp.next()?.parse().ok()?;
+    let month: i64 = dp.next()?.parse().ok()?;
+    let year: i64 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) || day < 1 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(month - 1) as usize];
+    if day > days_in_month {
+        return None;
+    }
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0i64;
+    if let Some(time) = time_part {
+        if !time.is_empty() {
+            let mut tp = time.split(':');
+            hour = tp.next()?.parse().ok()?;
+            minute = tp.next().unwrap_or("0").parse().ok()?;
+            second = tp.next().unwrap_or("0").parse().ok()?;
+            if tp.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+                return None;
+            }
+        }
+    }
+    // `days_from_civil` counts from 1970-01-01; DT ticks count from 0001-01-01.
+    let days = days_from_civil(year, month, day) + 719_162;
+    if days < 0 {
+        return None;
+    }
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second) * 10_000)
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+const TAG_OPEN: u8 = 0x40;
+const TAG_CLOSE: u8 = 0x20;
+
+/// Encodes one value into the compiled-bracket token stream of a `.dt` dump:
+/// lists become an open flag byte (`0x40`), their items, and a close flag byte
+/// (`0x20`); scalars use the smallest tag that carries them. The output is the
+/// exact inverse of the token decoder in [`DtReader`].
+pub fn encode_dt_value(out: &mut Vec<u8>, value: &DtValue) {
+    match value {
+        DtValue::List(items) => {
+            out.push(TAG_OPEN);
+            for item in items {
+                encode_dt_value(out, item);
+            }
+            out.push(TAG_CLOSE);
+        }
+        scalar => encode_dt_scalar(out, scalar),
+    }
+}
+
+fn encode_dt_scalar(out: &mut Vec<u8>, value: &DtValue) {
+    match value {
+        DtValue::Num(n) => encode_dt_num(out, *n),
+        DtValue::Str(s) => {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let len = units.len();
+            if len <= u8::MAX as usize {
+                out.push(0x17);
+                out.push(len as u8);
+            } else if len <= u16::MAX as usize {
+                out.push(0x18);
+                out.extend_from_slice(&(len as u16).to_le_bytes());
+            } else {
+                out.push(0x19);
+                out.extend_from_slice(&(len as u64).to_le_bytes());
+            }
+            for unit in units {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        DtValue::Bin(bytes) => encode_dt_bin(out, bytes),
+        DtValue::Guid(guid) => {
+            out.push(0x15);
+            out.extend_from_slice(guid);
+        }
+        DtValue::List(_) => unreachable!("lists are handled by encode_dt_value"),
+    }
+}
+
+fn encode_dt_bin(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = bytes.len();
+    if len <= u8::MAX as usize {
+        out.push(0x1A);
+        out.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(0x1B);
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+    } else {
+        out.push(0x1C);
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn encode_dt_num(out: &mut Vec<u8>, n: i64) {
+    match n {
+        0..=9 => out.push(0x01 + n as u8),
+        10..=255 => {
+            out.push(0x0B);
+            out.push(n as u8);
+        }
+        -255..=-1 => {
+            out.push(0x0C);
+            out.push((-n) as u8);
+        }
+        256..=65_535 => {
+            out.push(0x0D);
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        -65_535..=-256 => {
+            out.push(0x0E);
+            out.extend_from_slice(&((-n) as u16).to_le_bytes());
+        }
+        65_536..=4_294_967_295 => {
+            out.push(0x0F);
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        -4_294_967_295..=-65_536 => {
+            out.push(0x10);
+            out.extend_from_slice(&((-n) as u32).to_le_bytes());
+        }
+        other => {
+            out.push(0x11);
+            out.extend_from_slice(&(other as u64).to_le_bytes());
+        }
+    }
+}
+
+/// One data-table slot of the `DataBase` section: rows of field values in
+/// `DBSchema` field order (`None` is a null field; each table list is written
+/// as `[0, row, row, ...]`).
+pub type DtTable = Vec<Vec<Option<DtValue>>>;
+
+/// A file store (`Config`, `Params`, ...) of `[Folder, <name>, [0, rows...]]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DtFolder {
+    pub name: String,
+    pub entries: Vec<DtEntry>,
+}
+
+/// The `DataBase` section: the nested `DBSchema` value
+/// (`[version, [count, table...]]`) followed by one row list per schema table
+/// in flattened depth-first order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DtDatabase {
+    pub schema: DtValue,
+    pub tables: Vec<DtTable>,
+}
+
+/// A complete `.dt` dump: optional service lists, file stores and the
+/// database section.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DtDocument {
+    /// Leading service lists such as `[CompatibilityMode, 80316]`.
+    pub services: Vec<DtValue>,
+    /// File stores (`Config`, `Params`, ...).
+    pub folders: Vec<DtFolder>,
+    /// `DataBase` section with its `DBSchema` and table rows.
+    pub database: Option<DtDatabase>,
+}
+
+impl DtDocument {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a service list `[<name> (byte string), values...]`.
+    pub fn push_service(&mut self, name: &str, values: &[DtValue]) {
+        let mut items = Vec::with_capacity(values.len() + 1);
+        items.push(DtValue::Bin(name.as_bytes().to_vec()));
+        items.extend_from_slice(values);
+        self.services.push(DtValue::List(items));
+    }
+
+    /// Adds (or replaces) a file store with its entries.
+    pub fn set_folder(&mut self, name: impl Into<String>, entries: Vec<DtEntry>) {
+        let name = name.into();
+        if let Some(existing) = self.folders.iter_mut().find(|f| f.name == name) {
+            existing.entries = entries;
+        } else {
+            self.folders.push(DtFolder { name, entries });
+        }
+    }
+
+    pub fn add_folder(&mut self, folder: DtFolder) {
+        self.folders.push(folder);
+    }
+
+    /// Sets the `DataBase` section schema and table row lists.
+    pub fn set_database(&mut self, schema: DtValue, tables: Vec<DtTable>) {
+        self.database = Some(DtDatabase { schema, tables });
+    }
+
+    /// Encodes all sections into the uncompressed token stream (without the
+    /// `1CIBDmpF3` header and without DEFLATE).
+    pub fn encode_tokens(&self) -> Vec<u8> {
+        let mut writer = DtWriter::new();
+        self.write_sections(&mut writer);
+        writer.into_tokens()
+    }
+
+    fn write_sections(&self, writer: &mut DtWriter) {
+        for service in &self.services {
+            writer.write_value(service);
+        }
+        for folder in &self.folders {
+            writer.write_folder(&folder.name, &folder.entries);
+        }
+        if let Some(database) = &self.database {
+            writer.write_database(&database.schema, &database.tables);
+        }
+    }
+
+    /// Serializes the document as `.dt` bytes: the `1CIBDmpF3` signature
+    /// followed by one raw DEFLATE stream of the token stream.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let result = self.write_to(&mut out);
+        debug_assert!(result.is_ok(), "writing DT to Vec cannot fail");
+        out
+    }
+
+    /// Streams the `.dt` document into `out`.
+    pub fn write_to<W: Write>(&self, out: &mut W) -> Result<(), String> {
+        let mut writer = DtWriter::new();
+        self.write_sections(&mut writer);
+        writer.finish_to(out)
+    }
+
+    /// Writes the `.dt` document to a file on disk.
+    pub fn write_file(&self, path: &Path) -> Result<(), String> {
+        let file = std::fs::File::create(path)
+            .map_err(|e| format!("create DT {}: {}", path.display(), e))?;
+        let mut out = std::io::BufWriter::new(file);
+        self.write_to(&mut out)?;
+        out.flush()
+            .map_err(|e| format!("flush DT {}: {}", path.display(), e))
+    }
+}
+
+/// Low-level streaming writer for the compiled-bracket token stream of a
+/// `.dt` dump. Sections are appended in call order; [`DtWriter::finish`] adds
+/// the signature and compresses the tokens with raw DEFLATE.
+#[derive(Debug, Clone, Default)]
+pub struct DtWriter {
+    tokens: Vec<u8>,
+}
+
+impl DtWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        DtWriter {
+            tokens: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Encoded tokens written so far.
+    pub fn tokens(&self) -> &[u8] {
+        &self.tokens
+    }
+
+    /// Consumes the writer and returns the uncompressed token stream.
+    pub fn into_tokens(self) -> Vec<u8> {
+        self.tokens
+    }
+
+    /// Appends one top-level value (normally a [`DtValue::List`]).
+    pub fn write_value(&mut self, value: &DtValue) {
+        encode_dt_value(&mut self.tokens, value);
+    }
+
+    /// Appends a service list `[<name> (byte string), values...]`.
+    pub fn write_service(&mut self, name: &str, values: &[DtValue]) {
+        let mut items = Vec::with_capacity(values.len() + 1);
+        items.push(DtValue::Bin(name.as_bytes().to_vec()));
+        items.extend_from_slice(values);
+        encode_dt_value(&mut self.tokens, &DtValue::List(items));
+    }
+
+    /// Appends a file store: `[Folder, <name>, [0, row, row, ...]]`, where
+    /// every row is
+    /// `[1, name, 1, creation, 1, modified, 1, 0, 1, size, 1, [0, chunks...]]`.
+    pub fn write_folder(&mut self, name: &str, entries: &[DtEntry]) {
+        let out = &mut self.tokens;
+        out.push(TAG_OPEN);
+        encode_dt_scalar(out, &DtValue::Bin(b"Folder".to_vec()));
+        encode_dt_scalar(out, &DtValue::Bin(name.as_bytes().to_vec()));
+        out.push(TAG_OPEN);
+        encode_dt_num(out, 0);
+        for entry in entries {
+            out.push(TAG_OPEN);
+            encode_dt_num(out, 1);
+            encode_dt_scalar(out, &DtValue::Bin(entry.name.as_bytes().to_vec()));
+            encode_dt_num(out, 1);
+            encode_dt_num(out, 0); // creation time
+            encode_dt_num(out, 1);
+            encode_dt_num(out, 0); // modification time
+            encode_dt_num(out, 1);
+            encode_dt_num(out, 0); // attributes
+            encode_dt_num(out, 1);
+            encode_dt_num(out, entry.data.len() as i64);
+            encode_dt_num(out, 1);
+            out.push(TAG_OPEN);
+            encode_dt_num(out, 0);
+            if !entry.data.is_empty() {
+                encode_dt_bin(out, &entry.data);
+            }
+            out.push(TAG_CLOSE);
+            out.push(TAG_CLOSE);
+        }
+        out.push(TAG_CLOSE);
+        out.push(TAG_CLOSE);
+    }
+
+    /// Appends the `DataBase` section:
+    /// `[DataBase, [DBSchema, table0, table1, ...]]`; every table list is
+    /// `[0, row, row, ...]` and every row is a sequence of field pairs
+    /// (`0` for null, `1, value` otherwise; binary scalars are wrapped as
+    /// `[0, chunk...]` like in real dumps).
+    pub fn write_database(&mut self, schema: &DtValue, tables: &[DtTable]) {
+        let out = &mut self.tokens;
+        out.push(TAG_OPEN);
+        encode_dt_scalar(out, &DtValue::Bin(b"DataBase".to_vec()));
+        out.push(TAG_OPEN);
+        encode_dt_value(out, schema);
+        for table in tables {
+            out.push(TAG_OPEN);
+            encode_dt_num(out, 0);
+            for row in table {
+                out.push(TAG_OPEN);
+                for field in row {
+                    match field {
+                        None => encode_dt_num(out, 0),
+                        Some(value) => {
+                            encode_dt_num(out, 1);
+                            encode_dt_row_value(out, value);
+                        }
+                    }
+                }
+                out.push(TAG_CLOSE);
+            }
+            out.push(TAG_CLOSE);
+        }
+        out.push(TAG_CLOSE);
+        out.push(TAG_CLOSE);
+    }
+
+    /// Finishes the dump: `1CIBDmpF3` + raw DEFLATE of the token stream.
+    pub fn finish(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let result = write_dump(&mut out, &self.tokens);
+        debug_assert!(result.is_ok(), "writing DT to Vec cannot fail");
+        out
+    }
+
+    /// Finishes the dump into `out`: `1CIBDmpF3` + raw DEFLATE stream.
+    pub fn finish_to<W: Write>(self, out: &mut W) -> Result<(), String> {
+        write_dump(out, &self.tokens)
+    }
+}
+
+/// Encodes a non-null field value of a table row. Binary blobs use the
+/// documented chunk list `[0, chunk...]`; the reader concatenates the chunks
+/// back into one [`DtValue::Bin`].
+fn encode_dt_row_value(out: &mut Vec<u8>, value: &DtValue) {
+    match value {
+        DtValue::Bin(bytes) => {
+            out.push(TAG_OPEN);
+            encode_dt_num(out, 0);
+            if !bytes.is_empty() {
+                encode_dt_bin(out, bytes);
+            }
+            out.push(TAG_CLOSE);
+        }
+        other => encode_dt_value(out, other),
+    }
+}
+
+fn write_dump<W: Write>(out: &mut W, tokens: &[u8]) -> Result<(), String> {
+    out.write_all(DT_SIGNATURE)
+        .map_err(|e| format!("DT header: {}", e))?;
+    let mut encoder = DeflateEncoder::new(out, Compression::default());
+    encoder
+        .write_all(tokens)
+        .map_err(|e| format!("DT compress: {}", e))?;
+    encoder.finish().map_err(|e| format!("DT compress: {}", e))?;
+    Ok(())
+}
+
+/// Serializes a [`DtDocument`] into `out`.
+pub fn write_dt<W: Write>(document: &DtDocument, out: &mut W) -> Result<(), String> {
+    document.write_to(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +1313,376 @@ mod tests {
         close(&mut tokens);
         let dump = [b"1CIBDmpF3".as_slice(), encode(&tokens).as_slice()].concat();
         assert!(read_dt_folder(dump.as_slice(), "Config").is_err());
+    }
+
+    #[test]
+    fn encodes_scalar_values_with_minimal_tags() {
+        fn encoded(value: DtValue) -> Vec<u8> {
+            let mut out = Vec::new();
+            encode_dt_value(&mut out, &value);
+            out
+        }
+        assert_eq!(encoded(DtValue::Num(0)), vec![0x01]);
+        assert_eq!(encoded(DtValue::Num(9)), vec![0x0A]);
+        assert_eq!(encoded(DtValue::Num(10)), vec![0x0B, 10]);
+        assert_eq!(encoded(DtValue::Num(255)), vec![0x0B, 255]);
+        assert_eq!(encoded(DtValue::Num(256)), vec![0x0D, 0x00, 0x01]);
+        assert_eq!(encoded(DtValue::Num(-1)), vec![0x0C, 1]);
+        assert_eq!(encoded(DtValue::Num(-256)), vec![0x0E, 0x00, 0x01]);
+        assert_eq!(encoded(DtValue::Num(65536)), vec![0x0F, 0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(encoded(DtValue::Num(-65536)), vec![0x10, 0x00, 0x00, 0x01, 0x00]);
+        let mut large = vec![0x11];
+        large.extend_from_slice(&(u32::MAX as i64 + 1).to_le_bytes());
+        assert_eq!(encoded(DtValue::Num(u32::MAX as i64 + 1)), large);
+        assert_eq!(encoded(DtValue::Guid([7; 16]))[0], 0x15);
+        assert_eq!(encoded(DtValue::Str("abc".into()))[..2], [0x17, 3]);
+        let mut medium = encoded(DtValue::Str("x".repeat(300)));
+        assert_eq!(medium[..3], [0x18, 0x2C, 0x01]);
+        medium.truncate(3);
+        let mut big = encoded(DtValue::Str("x".repeat(70_000)));
+        assert_eq!(big[..9], [0x19, 0x70, 0x11, 0x01, 0, 0, 0, 0, 0]);
+        big.truncate(9);
+        assert_eq!(encoded(DtValue::Bin(vec![1, 2]))[..2], [0x1A, 2]);
+        assert_eq!(encoded(DtValue::Bin(vec![1; 300]))[..3], [0x1B, 0x2C, 0x01]);
+        assert_eq!(encoded(DtValue::Bin(vec![1; 70_000]))[..9], [0x1C, 0x70, 0x11, 0x01, 0, 0, 0, 0, 0]);
+        assert_eq!(encoded(DtValue::List(vec![DtValue::Num(1)])), vec![0x40, 0x02, 0x20]);
+    }
+
+    #[test]
+    fn roundtrips_scalar_types_through_the_token_stream() {
+        let large_text = "я".repeat(70_000);
+        let values = vec![
+            DtValue::Num(0),
+            DtValue::Num(9),
+            DtValue::Num(10),
+            DtValue::Num(255),
+            DtValue::Num(256),
+            DtValue::Num(65_535),
+            DtValue::Num(65_536),
+            DtValue::Num(u32::MAX as i64 + 1),
+            DtValue::Num(i64::MAX),
+            DtValue::Num(i64::MIN),
+            DtValue::Num(-1),
+            DtValue::Num(-255),
+            DtValue::Num(-256),
+            DtValue::Num(-65_535),
+            DtValue::Num(-65_536),
+            DtValue::Num(-(u32::MAX as i64)),
+            DtValue::Num(-(u32::MAX as i64) - 1),
+            DtValue::Str("Товары тест".into()),
+            DtValue::Str("x".repeat(300)),
+            DtValue::Str(large_text),
+            DtValue::Str(String::new()),
+            DtValue::Bin(vec![0, 1, 2, 0xff]),
+            DtValue::Bin(vec![7u8; 300]),
+            DtValue::Bin(vec![9u8; 70_000]),
+            DtValue::Bin(Vec::new()),
+            DtValue::Guid([0xab; 16]),
+            DtValue::List(vec![
+                DtValue::Num(1),
+                DtValue::Str("вложенный".into()),
+                DtValue::List(vec![DtValue::Bin(b"deep".to_vec()), DtValue::Guid([1; 16])]),
+            ]),
+        ];
+        let value = DtValue::List(values);
+        let mut writer = DtWriter::new();
+        writer.write_value(&value);
+        let dump = writer.finish();
+        assert_eq!(&dump[..9], b"1CIBDmpF3");
+        let parsed = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_all_values()
+            .expect("read all values");
+        assert_eq!(parsed, vec![value]);
+    }
+
+    #[test]
+    fn roundtrips_folders_and_database_rows() {
+        let schema = DtValue::List(vec![
+            DtValue::Num(1),
+            DtValue::List(vec![
+                DtValue::Num(2),
+                DtValue::List(vec![
+                    DtValue::Str("Reference53".into()),
+                    DtValue::Num(78),
+                    DtValue::Num(53),
+                    DtValue::Num(0),
+                    DtValue::List(vec![DtValue::Num(0)]),
+                    DtValue::List(vec![DtValue::Num(0)]),
+                    DtValue::List(vec![DtValue::Num(0)]),
+                    DtValue::Num(1),
+                    DtValue::Num(82),
+                ]),
+                DtValue::List(vec![
+                    DtValue::Str("Document56".into()),
+                    DtValue::Num(78),
+                    DtValue::Num(56),
+                    DtValue::Num(0),
+                    DtValue::List(vec![DtValue::Num(0)]),
+                    DtValue::List(vec![DtValue::Num(0)]),
+                    DtValue::List(vec![DtValue::Num(0)]),
+                    DtValue::Num(1),
+                    DtValue::Num(82),
+                ]),
+            ]),
+        ]);
+        let config_entries = vec![
+            DtEntry {
+                name: "root".into(),
+                data: b"root-bytes".to_vec(),
+            },
+            DtEntry {
+                name: "0002161a-1fb0-43bf-b737-cee25eedf8be".into(),
+                data: Vec::new(),
+            },
+            DtEntry {
+                name: "вложенный/файл.bin".into(),
+                data: vec![0xde; 300],
+            },
+        ];
+        let params_entries = vec![DtEntry {
+            name: "DBNames".into(),
+            data: b"not-a-config-row".to_vec(),
+        }];
+        let nested_entries = vec![DtEntry {
+            name: "dir/sub/leaf.txt".into(),
+            data: "текст".as_bytes().to_vec(),
+        }];
+        let ticks = 719_162 * 86_400 * 10_000;
+        let wide_bin = vec![0xaa; 70_000];
+        let table0: DtTable = vec![
+            vec![
+                None,
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(42)),
+                Some(DtValue::Num(-7)),
+                Some(DtValue::Str("Товары тест".into())),
+                Some(DtValue::Str("я".repeat(300))),
+                Some(DtValue::Str(String::new())),
+                Some(DtValue::Bin(vec![1, 2, 3, 0xff])),
+                Some(DtValue::Bin(vec![9; 300])),
+                Some(DtValue::Bin(wide_bin.clone())),
+                Some(DtValue::Bin(Vec::new())),
+                Some(DtValue::Guid([0x5a; 16])),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(ticks)),
+                Some(DtValue::List(vec![
+                    DtValue::Num(1),
+                    DtValue::Str("вложенный".into()),
+                ])),
+            ],
+            vec![Some(DtValue::Num(1)), Some(DtValue::Num(2))],
+        ];
+        let table1: DtTable = Vec::new();
+        let table2: DtTable = vec![
+            vec![Some(DtValue::Str("строка".into())), None],
+            vec![None, Some(DtValue::Bin(b"\x00\x01".to_vec()))],
+        ];
+
+        let mut document = DtDocument::new();
+        document.push_service("CompatibilityMode", &[DtValue::Num(80316)]);
+        document.push_service(
+            "CustomFlag",
+            &[
+                DtValue::Bin(b"IndexCompatibility".to_vec()),
+                DtValue::Num(1),
+            ],
+        );
+        document.set_folder("Config", config_entries.clone());
+        document.set_folder("Params", params_entries.clone());
+        document.set_folder("Nested/Folder", nested_entries.clone());
+        document.set_database(
+            schema.clone(),
+            vec![table0.clone(), table1, table2.clone()],
+        );
+        let dump = document.to_bytes();
+        assert_eq!(&dump[..9], b"1CIBDmpF3");
+
+        let sections = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_folders_with_schema(&["Config", "Params", "Nested/Folder"])
+            .expect("read sections");
+        assert_eq!(sections.folders["Config"], config_entries);
+        assert_eq!(sections.folders["Params"], params_entries);
+        assert_eq!(sections.folders["Nested/Folder"], nested_entries);
+        assert_eq!(sections.database_schema, Some(schema.clone()));
+
+        let expected_rows = vec![table0.clone(), Vec::new(), table2.clone()];
+        let mut seen: Vec<(usize, Vec<Option<DtValue>>)> = Vec::new();
+        let names = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_database(|index, row| {
+                seen.push((index, row));
+                Ok(())
+            })
+            .expect("read database");
+        assert_eq!(names, vec!["Reference53".to_string(), "Document56".to_string()]);
+        let mut actual: Vec<DtTable> = vec![Vec::new(); expected_rows.len()];
+        for (index, row) in seen {
+            actual[index].push(row);
+        }
+        assert_eq!(actual, expected_rows);
+
+        // Verify the raw top-level section shapes and row layout.
+        let all = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_all_values()
+            .expect("read all");
+        assert_eq!(all.len(), 6);
+        assert_eq!(
+            all[0],
+            DtValue::List(vec![
+                DtValue::Bin(b"CompatibilityMode".to_vec()),
+                DtValue::Num(80316)
+            ])
+        );
+        assert_eq!(
+            all[1],
+            DtValue::List(vec![
+                DtValue::Bin(b"CustomFlag".to_vec()),
+                DtValue::Bin(b"IndexCompatibility".to_vec()),
+                DtValue::Num(1)
+            ])
+        );
+        let DtValue::List(folder_items) = &all[2] else {
+            panic!("folder section must be a list");
+        };
+        assert_eq!(folder_items[0], DtValue::Bin(b"Folder".to_vec()));
+        assert_eq!(folder_items[1], DtValue::Bin(b"Config".to_vec()));
+        let DtValue::List(folder_body) = &folder_items[2] else {
+            panic!("folder body must be a list");
+        };
+        assert_eq!(folder_body[0], DtValue::Num(0));
+        let DtValue::List(row0) = &folder_body[1] else {
+            panic!("folder row must be a list");
+        };
+        assert_eq!(row0[0], DtValue::Num(1));
+        assert_eq!(row0[1], DtValue::Bin(b"root".to_vec()));
+        assert_eq!(row0[2], DtValue::Num(1));
+        assert_eq!(row0[3], DtValue::Num(0));
+        assert_eq!(row0[9], DtValue::Num(b"root-bytes".len() as i64));
+        assert_eq!(
+            row0[11],
+            DtValue::List(vec![
+                DtValue::Num(0),
+                DtValue::Bin(b"root-bytes".to_vec())
+            ])
+        );
+        let DtValue::List(database_items) = &all[5] else {
+            panic!("database section must be a list");
+        };
+        assert_eq!(database_items[0], DtValue::Bin(b"DataBase".to_vec()));
+        let DtValue::List(container) = &database_items[1] else {
+            panic!("database container must be a list");
+        };
+        assert_eq!(container[0], schema);
+        // Binary scalar in table 0 row 0 field 7 is stored as `[0, chunk]`.
+        let DtValue::List(table0_items) = &container[1] else {
+            panic!("table 0 must be a list");
+        };
+        let DtValue::List(table0_row0) = &table0_items[1] else {
+            panic!("table 0 row 0 must be a list");
+        };
+        // Field 0 is null (`0`), field 1 is `1, 0`, field 7 starts after 6+1 pairs.
+        assert_eq!(table0_row0[0], DtValue::Num(0));
+        assert_eq!(table0_row0[1], DtValue::Num(1));
+        assert_eq!(table0_row0[2], DtValue::Num(0));
+        assert_eq!(table0_row0[13], DtValue::Num(1));
+        assert_eq!(
+            table0_row0[14],
+            DtValue::List(vec![
+                DtValue::Num(0),
+                DtValue::Bin(vec![1, 2, 3, 0xff])
+            ])
+        );
+        assert_eq!(table0_row0[15], DtValue::Num(1));
+        assert_eq!(
+            table0_row0[16],
+            DtValue::List(vec![DtValue::Num(0), DtValue::Bin(vec![9; 300])])
+        );
+    }
+
+    #[test]
+    fn roundtrips_empty_documents_and_replaces_folders() {
+        let empty = DtDocument::new();
+        let dump = empty.to_bytes();
+        assert_eq!(&dump[..9], b"1CIBDmpF3");
+        assert!(DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_all_values()
+            .unwrap()
+            .is_empty());
+
+        let mut document = DtDocument::new();
+        document.set_folder(
+            "Config",
+            vec![DtEntry {
+                name: "old".into(),
+                data: vec![1],
+            }],
+        );
+        document.set_folder(
+            "Config",
+            vec![DtEntry {
+                name: "new".into(),
+                data: vec![2, 3],
+            }],
+        );
+        document.set_database(DtValue::List(vec![DtValue::Num(0), DtValue::List(vec![DtValue::Num(0)])]), Vec::new());
+        assert_eq!(document.folders.len(), 1);
+        let dump = document.to_bytes();
+        assert_eq!(
+            read_dt_folder(dump.as_slice(), "Config").unwrap(),
+            vec![DtEntry {
+                name: "new".into(),
+                data: vec![2, 3]
+            }]
+        );
+        let mut rows = 0usize;
+        let names = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_database(|_, _| {
+                rows += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(names.is_empty());
+        assert_eq!(rows, 0);
+
+        // Writing to a file produces the same bytes as `to_bytes`.
+        let path = std::env::temp_dir().join(format!(
+            "remove1c-dt-writer-{}-{}.dt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        document.write_file(&path).expect("write DT file");
+        let bytes = std::fs::read(&path).expect("read DT file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, dump);
+    }
+
+    #[test]
+    fn converts_display_dates_back_to_dt_ticks() {
+        assert_eq!(date_to_ticks("01.01.0001 00:00:00"), Some(0));
+        assert_eq!(
+            date_to_ticks("01.01.1970 00:00:00"),
+            Some(719_162 * 86_400 * 10_000)
+        );
+        let ticks = (19_723 + 719_162) * 86_400 * 10_000 + (13 * 3600 + 45 * 60 + 30) * 10_000;
+        assert_eq!(date_to_ticks("01.01.2024 13:45:30"), Some(ticks));
+        assert_eq!(ticks_to_date(ticks), "01.01.2024 13:45:30");
+        assert_eq!(
+            date_to_ticks("15.12.2026 9:05:01").map(ticks_to_date),
+            Some("15.12.2026 09:05:01".to_string())
+        );
+        assert_eq!(date_to_ticks("31.02.2024 00:00:00"), None);
+        assert_eq!(date_to_ticks("01.13.2024 00:00:00"), None);
+        assert_eq!(date_to_ticks("01.01.2024 24:00:00"), None);
+        assert_eq!(date_to_ticks("not a date"), None);
+        assert_eq!(date_to_ticks(""), None);
     }
 }
