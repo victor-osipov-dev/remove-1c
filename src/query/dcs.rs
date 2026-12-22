@@ -121,6 +121,14 @@ pub enum FilterTree {
 }
 
 impl FilterTree {
+    /// All leaf comparisons in the tree (the flat AND-list equivalent; OR
+    /// structure is lost).
+    pub fn leaves(&self) -> Vec<FilterItem> {
+        let mut out = Vec::new();
+        self.flatten_leaves(&mut out);
+        out
+    }
+
     fn flatten_leaves(&self, out: &mut Vec<FilterItem>) {
         match self {
             FilterTree::Leaf(item) => out.push(item.clone()),
@@ -242,6 +250,39 @@ impl Appearance {
             && self.vertical_align.is_none()
             && self.format.is_none()
     }
+
+    /// Overlays every field set in `other` onto `self`: used to combine the
+    /// unconditional report appearance with matching conditional rules
+    /// (later rules override earlier ones field by field).
+    pub fn merge_from(&mut self, other: &Appearance) {
+        if other.text.is_some() {
+            self.text = other.text.clone();
+        }
+        if other.color.is_some() {
+            self.color = other.color.clone();
+        }
+        if other.background.is_some() {
+            self.background = other.background.clone();
+        }
+        if other.bold.is_some() {
+            self.bold = other.bold;
+        }
+        if other.italic.is_some() {
+            self.italic = other.italic;
+        }
+        if other.hidden.is_some() {
+            self.hidden = other.hidden;
+        }
+        if other.horizontal_align.is_some() {
+            self.horizontal_align = other.horizontal_align.clone();
+        }
+        if other.vertical_align.is_some() {
+            self.vertical_align = other.vertical_align.clone();
+        }
+        if other.format.is_some() {
+            self.format = other.format.clone();
+        }
+    }
 }
 
 /// One conditional appearance rule: a filter over result fields and the
@@ -272,7 +313,8 @@ pub struct Settings {
     pub calculated_fields: Vec<CalculatedField>,
     /// Parameters visible to calculated-field and total expressions (`&Имя`).
     pub parameters: BTreeMap<String, Value>,
-    /// Conditional appearance rules parsed from settings (modeled).
+    /// Conditional appearance rules parsed from settings (applied to report
+    /// cells by [`resolve_appearance`]).
     pub appearance: Vec<AppearanceRule>,
     /// Unconditional appearance of the whole report.
     pub report_appearance: Appearance,
@@ -292,6 +334,140 @@ impl CompositionResult {
         self.columns
             .iter()
             .position(|c| c.to_lowercase() == wanted)
+    }
+}
+
+/// Appearance resolved for every cell of a [`CompositionResult`] from the
+/// composition [`Settings`].
+///
+/// The unconditional report appearance is the base of every cell; each
+/// conditional rule whose filter matches a result row then overlays its
+/// appearance on the rule's target fields (empty target list = every column;
+/// later rules win field by field). `hidden = true` on every cell of a row
+/// hides the row; on every cell of a column hides the column. A single hidden
+/// cell of a visible row/column is blanked by renderers.
+///
+/// Modeled: rules target result columns by name (resolved case-insensitively
+/// against the result columns; unknown names are skipped) and filters are
+/// evaluated against the result row values. This is the DCS appearance subset
+/// parsed from `<appearance>` / `<conditionalAppearance>` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppearanceGrid {
+    pub columns: Vec<String>,
+    /// Merged appearance for each result cell (`cells[row][column]`), in the
+    /// same shape as [`CompositionResult::rows`].
+    pub cells: Vec<Vec<Appearance>>,
+    /// Rows whose every cell is hidden.
+    pub hidden_rows: Vec<bool>,
+    /// Columns whose every cell is hidden.
+    pub hidden_columns: Vec<bool>,
+}
+
+impl AppearanceGrid {
+    /// Appearance of one result cell (`None` when out of range).
+    pub fn cell(&self, row: usize, column: usize) -> Option<&Appearance> {
+        self.cells.get(row).and_then(|cells| cells.get(column))
+    }
+
+    pub fn is_row_hidden(&self, row: usize) -> bool {
+        self.hidden_rows.get(row).copied().unwrap_or(false)
+    }
+
+    pub fn is_column_hidden(&self, column: usize) -> bool {
+        self.hidden_columns.get(column).copied().unwrap_or(false)
+    }
+
+    /// Indices of the columns that are not hidden, in output order.
+    pub fn visible_columns(&self) -> Vec<usize> {
+        (0..self.columns.len())
+            .filter(|&column| !self.is_column_hidden(column))
+            .collect()
+    }
+
+    /// Indices of the rows that are not hidden, in output order.
+    pub fn visible_rows(&self) -> Vec<usize> {
+        (0..self.cells.len())
+            .filter(|&row| !self.is_row_hidden(row))
+            .collect()
+    }
+}
+
+/// Resolves the per-cell appearance of a composed result from the settings
+/// appearance rules (unconditional report appearance plus conditional rules).
+///
+/// Modeled subset: see [`AppearanceGrid`].
+pub fn resolve_appearance(result: &CompositionResult, settings: &Settings) -> AppearanceGrid {
+    let row_count = result.rows.len();
+    let column_count = result.columns.len();
+    let base = if settings.report_appearance.is_empty() {
+        Appearance::default()
+    } else {
+        settings.report_appearance.clone()
+    };
+    let mut cells = vec![vec![base.clone(); column_count]; row_count];
+    for rule in &settings.appearance {
+        let targets: Vec<usize> = if rule.fields.is_empty() {
+            (0..column_count).collect()
+        } else {
+            rule.fields
+                .iter()
+                .filter_map(|field| result.column_index(field))
+                .collect()
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        for (row_index, row) in result.rows.iter().enumerate() {
+            let matched = match &rule.filter {
+                Some(tree) => matches_filter_tree(row, &result.columns, tree),
+                None => true,
+            };
+            if !matched {
+                continue;
+            }
+            for &column in &targets {
+                cells[row_index][column].merge_from(&rule.appearance);
+            }
+        }
+    }
+    let hidden_rows: Vec<bool> = (0..row_count)
+        .map(|row| column_count > 0 && cells[row].iter().all(|c| c.hidden == Some(true)))
+        .collect();
+    // Hidden rows do not hide columns: a column is hidden only when every
+    // cell of every *visible* row in it is hidden.
+    let has_visible_row = hidden_rows.iter().any(|hidden| !hidden);
+    let hidden_columns: Vec<bool> = (0..column_count)
+        .map(|column| {
+            if has_visible_row {
+                (0..row_count)
+                    .filter(|&row| !hidden_rows[row])
+                    .all(|row| cells[row][column].hidden == Some(true))
+            } else {
+                // Without visible rows only unconditional / unfiltered rules
+                // can be decided: evaluate them against an empty column.
+                let mut probe = base.clone();
+                for rule in &settings.appearance {
+                    if rule.filter.is_some() {
+                        continue;
+                    }
+                    let targeted = rule.fields.is_empty()
+                        || rule
+                            .fields
+                            .iter()
+                            .any(|field| result.column_index(field) == Some(column));
+                    if targeted {
+                        probe.merge_from(&rule.appearance);
+                    }
+                }
+                probe.hidden == Some(true)
+            }
+        })
+        .collect();
+    AppearanceGrid {
+        columns: result.columns.clone(),
+        cells,
+        hidden_rows,
+        hidden_columns,
     }
 }
 
@@ -4953,6 +5129,55 @@ impl DcsSchema {
         }
     }
 
+    /// Default composition settings of the schema: every schema aggregate and
+    /// calculated field, no selection restriction, filter, order or grouping.
+    pub fn default_settings(&self) -> Settings {
+        self.normalize_settings(RawSettings::default()).settings
+    }
+
+    /// Executes the schema data sets on `db` (primary query data set plus
+    /// data sets joined to it through `dataSetLink`s) with `params` merged over
+    /// schema parameter defaults and applies the ready composition `settings`.
+    ///
+    /// Mirrors [`DcsReport::execute`] but takes explicit [`Settings`] instead
+    /// of a settings-variant XML document; used by the BSL objects
+    /// `ПроцессорКомпоновкиДанных` / `ПостроительОтчета`. Modeled: settings
+    /// `grouping` is a single grouping level (nested group levels of parsed
+    /// settings documents are handled by [`DcsReport::execute`]).
+    pub fn execute_with_settings(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+        settings: &Settings,
+    ) -> Result<CompositionResult, DcsError> {
+        let mut merged = self.default_parameters();
+        for (name, value) in &settings.parameters {
+            merged.insert(name.clone(), value.clone());
+        }
+        for (name, value) in params {
+            merged.insert(name.clone(), value.clone());
+        }
+        self.resolve_parameter_expressions(params, &mut merged);
+        let Some(primary_index) = self.primary_data_index() else {
+            return Err(DcsError::Unsupported(
+                "data composition schema has no data set".to_string(),
+            ));
+        };
+        let nodes = self.schema_query_set_nodes();
+        let component = self.execution_component_indices();
+        let data = execute_query_set_nodes(
+            db,
+            &nodes,
+            primary_index,
+            &component,
+            &self.relations,
+            &merged,
+        )?;
+        let mut applied = settings.clone();
+        applied.parameters = merged;
+        Ok(compose(&data, &applied))
+    }
+
     /// Parses a `<Settings>` XML document and links its fields/filters/order/
     /// grouping/aggregates to this schema.
     pub fn parse_settings_xml(&self, xml: &str) -> Result<ParsedSettings, DcsError> {
@@ -6832,5 +7057,212 @@ mod tests {
             filter,
             &FilterItem::new("Цена", Comparison::Lt, n(100.0))
         );
+    }
+
+    #[test]
+    fn resolve_appearance_applies_unconditional_and_conditional_rules() {
+        let result = CompositionResult {
+            columns: vec!["Товар".into(), "Цена".into(), "Сумма".into()],
+            rows: vec![
+                vec![s("Альфа"), n(150.0), n(300.0)],
+                vec![s("Бета"), n(60.0), n(120.0)],
+                vec![s("Гамма"), n(200.0), n(400.0)],
+            ],
+        };
+        let settings = Settings {
+            report_appearance: Appearance {
+                background: Some("#F0F0F0".into()),
+                ..Default::default()
+            },
+            appearance: vec![
+                // Rule 1: Цена >= 100 -> red bold right-aligned formatted text.
+                AppearanceRule {
+                    fields: vec!["Цена".into()],
+                    filter: Some(FilterTree::Leaf(FilterItem::new(
+                        "Цена",
+                        Comparison::Ge,
+                        n(100.0),
+                    ))),
+                    appearance: Appearance {
+                        color: Some("#FF0000".into()),
+                        bold: Some(true),
+                        horizontal_align: Some("Right".into()),
+                        format: Some("ЧДЦ=2".into()),
+                        ..Default::default()
+                    },
+                },
+                // Rule 2: every column of the "Бета" row is hidden.
+                AppearanceRule {
+                    fields: Vec::new(),
+                    filter: Some(FilterTree::Leaf(FilterItem::new(
+                        "Товар",
+                        Comparison::Eq,
+                        s("Бета"),
+                    ))),
+                    appearance: Appearance {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                },
+                // Rule 3: Сумма column hidden unconditionally (no filter).
+                AppearanceRule {
+                    fields: vec!["Сумма".into()],
+                    filter: None,
+                    appearance: Appearance {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let grid = resolve_appearance(&result, &settings);
+        assert_eq!(grid.hidden_rows, vec![false, true, false]);
+        assert_eq!(grid.hidden_columns, vec![false, false, true]);
+        assert_eq!(grid.visible_rows(), vec![0, 2]);
+        assert_eq!(grid.visible_columns(), vec![0, 1]);
+        // Unconditional background plus the conditional override for Цена.
+        let alpha_price = grid.cell(0, 1).unwrap();
+        assert_eq!(alpha_price.background.as_deref(), Some("#F0F0F0"));
+        assert_eq!(alpha_price.color.as_deref(), Some("#FF0000"));
+        assert_eq!(alpha_price.bold, Some(true));
+        assert_eq!(alpha_price.horizontal_align.as_deref(), Some("Right"));
+        assert_eq!(alpha_price.format.as_deref(), Some("ЧДЦ=2"));
+        // Товар column only gets the unconditional appearance.
+        let alpha_name = grid.cell(0, 0).unwrap();
+        assert_eq!(alpha_name.color, None);
+        assert_eq!(alpha_name.background.as_deref(), Some("#F0F0F0"));
+        // Бета row: price does not match rule 1; only base + hidden.
+        let beta_price = grid.cell(1, 1).unwrap();
+        assert_eq!(beta_price.color, None);
+        assert_eq!(beta_price.hidden, Some(true));
+        // Гамма price matches rule 1 again.
+        assert_eq!(grid.cell(2, 1).unwrap().color.as_deref(), Some("#FF0000"));
+        // Out-of-range cells are reported as absent.
+        assert!(grid.cell(3, 0).is_none());
+    }
+
+    #[test]
+    fn resolve_appearance_without_rules_is_transparent() {
+        let result = CompositionResult {
+            columns: vec!["А".into()],
+            rows: vec![vec![n(1.0)]],
+        };
+        let grid = resolve_appearance(&result, &Settings::default());
+        assert_eq!(grid.visible_columns(), vec![0]);
+        assert_eq!(grid.visible_rows(), vec![0]);
+        assert!(grid.cell(0, 0).unwrap().is_empty());
+        assert_eq!(grid.hidden_rows, vec![false]);
+        assert_eq!(grid.hidden_columns, vec![false]);
+        // An unconditional hidden report appearance hides every column/row.
+        let hidden = Settings {
+            report_appearance: Appearance {
+                hidden: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let grid = resolve_appearance(&result, &hidden);
+        assert!(grid.is_row_hidden(0));
+        assert!(grid.is_column_hidden(0));
+        assert!(grid.visible_rows().is_empty());
+        assert!(grid.visible_columns().is_empty());
+    }
+
+    #[test]
+    fn dcs_schema_execute_with_settings_uses_defaults_params_and_ready_settings() {
+        let report = dcs_report_fixture();
+        let mut db = Db::new(demo_configuration());
+        for (name, price) in [("Альфа", 100.0), ("Бета", 60.0), ("Гамма", 200.0)] {
+            let item = db.create_catalog_item("Номенклатура", "", name).unwrap();
+            db.catalog_item_mut("Номенклатура", &item.key)
+                .unwrap()
+                .attrs
+                .insert("Цена".into(), n(price));
+        }
+        // Default settings: no selection restriction, schema aggregates and
+        // calculated fields, query parameter defaults (МинЦена = 50).
+        let defaults = report.schema.default_settings();
+        assert!(defaults.fields.is_empty());
+        assert!(defaults.aggregates.iter().any(|a| a.alias == "СуммаЦены"));
+        assert_eq!(
+            defaults.calculated_fields,
+            vec![CalculatedField::new("Сумма", "Цена * 2")]
+        );
+        let result = report
+            .schema
+            .execute_with_settings(&db, &BTreeMap::new(), &defaults)
+            .expect("execute with default settings");
+        // The schema's calculated field ("Сумма" = Цена * 2) is appended as a
+        // column by default settings; the query parameter default (МинЦена = 50)
+        // keeps all three rows.
+        assert_eq!(result.columns, vec!["Наименование", "Цена", "Сумма"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![s("Альфа"), n(100.0), n(200.0)],
+                vec![s("Бета"), n(60.0), n(120.0)],
+                vec![s("Гамма"), n(200.0), n(400.0)],
+            ]
+        );
+        // Explicit parameter overrides the schema default.
+        let params = BTreeMap::from([("МинЦена".to_string(), n(100.0))]);
+        let result = report
+            .schema
+            .execute_with_settings(&db, &params, &defaults)
+            .unwrap();
+        assert_eq!(result.rows.len(), 2);
+        // Ready settings: selection, filter, grouping, aggregates, totals.
+        let settings = Settings {
+            fields: vec!["Наименование".into(), "СуммаЦены".into()],
+            filter: vec![FilterItem::new("Цена", Comparison::Ge, n(80.0))],
+            grouping: vec!["Наименование".into()],
+            aggregates: vec![Aggregate::new("Цена", AggregateOp::Sum, "СуммаЦены")],
+            include_totals: true,
+            calculated_fields: vec![CalculatedField::new("Сумма", "Цена * 2")],
+            ..Default::default()
+        };
+        let result = report
+            .schema
+            .execute_with_settings(&db, &BTreeMap::new(), &settings)
+            .unwrap();
+        assert_eq!(result.columns, vec!["Наименование", "СуммаЦены"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![s("Альфа"), n(100.0)],
+                vec![s("Гамма"), n(200.0)],
+                vec![s(""), n(300.0)],
+            ]
+        );
+        // Settings parameters act as data parameters (override schema
+        // defaults) and explicit call parameters win over them.
+        let mut with_param = settings.clone();
+        with_param.parameters.insert("МинЦена".into(), n(150.0));
+        let result = report
+            .schema
+            .execute_with_settings(&db, &BTreeMap::new(), &with_param)
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![s("Гамма"), n(200.0)], vec![s(""), n(200.0)]]
+        );
+        let overridden = report
+            .schema
+            .execute_with_settings(&db, &params, &with_param)
+            .unwrap();
+        assert_eq!(
+            overridden.rows,
+            vec![
+                vec![s("Альфа"), n(100.0)],
+                vec![s("Гамма"), n(200.0)],
+                vec![s(""), n(300.0)],
+            ]
+        );
+        // A schema without data sets fails cleanly instead of panicking.
+        let err = DcsSchema::default()
+            .execute_with_settings(&db, &BTreeMap::new(), &Settings::default())
+            .unwrap_err();
+        assert!(matches!(err, DcsError::Unsupported(_)));
     }
 }

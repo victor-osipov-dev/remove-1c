@@ -18,6 +18,10 @@ use crate::core::locks::{LockError, LockKey, LockManager, LockMode};
 use crate::core::{CatalogItem, Db, DocumentObject, Ref, Value};
 use crate::meta::mxl::{self, MxlParams};
 use crate::meta::{CommonModule, MetadataObject, ObjectKind, TypeDef};
+use crate::query::dcs::{
+    self, Appearance, AppearanceGrid, Comparison, CompositionResult, DataSetDef, DataSetKind,
+    DcsSchema, FilterItem, OrderItem, ParameterDef, Settings, SortDirection,
+};
 use crate::query::QueryResult as EngineQueryResult;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -963,6 +967,27 @@ fn canonical_type_name(raw: &str) -> String {
             "ПараметрКомпоновкиДанных".into()
         }
         "параметрвыбора" | "choiceparameter" => "ПараметрВыбора".into(),
+        "табличныйдокумент" | "spreadsheetdocument" => "ТабличныйДокумент".into(),
+        "схемакомпоновкиданных" | "datacompositionschema" => "СхемаКомпоновкиДанных".into(),
+        "настройкикомпоновкиданных" | "datacompositionsettings" => {
+            "НастройкиКомпоновкиДанных".into()
+        }
+        "процессоркомпоновкиданных" | "datacompositionprocessor" => {
+            "ПроцессорКомпоновкиДанных".into()
+        }
+        "построительотчета" | "reportbuilder" => "ПостроительОтчета".into(),
+        "выборкаизрезультатакомпоновкиданных" | "datacompositionresultselection" => {
+            "ВыборкаИзРезультатаКомпоновкиДанных".into()
+        }
+        "наборыданныхсхемыкомпоновкиданных" | "datacompositionschemadatasets" => {
+            "НаборыДанныхСхемыКомпоновкиДанных".into()
+        }
+        "наборданныхзапроссхемыкомпоновкиданных" | "datacompositionschemadatasetquery" => {
+            "НаборДанныхЗапросСхемыКомпоновкиДанных".into()
+        }
+        "параметрысхемыкомпоновкиданных" | "datacompositionschemaparameters" => {
+            "ПараметрыСхемыКомпоновкиДанных".into()
+        }
         "результатdomxpath" | "domxpathresult" => "РезультатDOMXPath".into(),
         "разыменовательпространствименdom" => "РазыменовательПространствИменDOM".into(),
         "параметрычтенияxml" => "ПараметрыЧтенияXML".into(),
@@ -1026,6 +1051,79 @@ struct QueryObject {
     params: BTreeMap<String, Value>,
     /// Optional `МенеджерВременныхТаблиц` handle id.
     temp_manager: Option<usize>,
+}
+
+/// State of a modeled `СхемаКомпоновкиДанных` BSL object: a parsed or
+/// script-built DCS schema plus its default composition settings.
+///
+/// Modeled subset (see `src/query/dcs.rs`): query data sets only (one query
+/// per data set, executed through [`DcsSchema::execute_with_settings`]),
+/// schema parameters, calculated/total fields, multi-data-set links and the
+/// appearance rules parsed from a report template's settings variant.
+#[derive(Debug, Clone, Default)]
+struct DcsSchemaState {
+    schema: DcsSchema,
+    /// Default composition settings (`НастройкиПоУмолчанию`): parsed from the
+    /// first settings variant XML of a report template, or the schema's
+    /// defaults for a script-built schema.
+    settings: Settings,
+}
+
+/// State of a modeled `НастройкиКомпоновкиДанных` BSL object (the simplified
+/// settings subset: fields, filter items, order, grouping, totals and data
+/// parameters).
+#[derive(Debug, Clone, Default)]
+struct DcsSettingsState {
+    settings: Settings,
+}
+
+/// State of a modeled `ПроцессорКомпоновкиДанных` BSL object.
+#[derive(Debug, Clone, Default)]
+struct DcsProcessorState {
+    /// Id of the `СхемаКомпоновкиДанных` object in `Interp::dcs_schemas`.
+    schema: Option<usize>,
+    /// Explicit parameters (structure / `Параметры.Вставить`).
+    parameters: BTreeMap<String, Value>,
+    /// Explicit composition settings (otherwise the schema's default ones).
+    settings: Option<Settings>,
+    /// Cached result of `Выбрать`/`Выполнить`.
+    result: Option<CompositionResult>,
+    /// Settings the cached result was composed with (for appearance).
+    result_settings: Option<Settings>,
+}
+
+/// State of a selection returned by `ПроцессорКомпоновкиДанных.Выбрать()`.
+#[derive(Debug, Clone, Default)]
+struct DcsSelectionState {
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+    /// Modeled record type per row: `ДетальнаяЗапись`, `Итог` (group row) or
+    /// `ОбщийИтог` (grand-total row).
+    record_types: Vec<String>,
+    /// Current row (`None` before the first `Следующий()` or after the end).
+    current: Option<usize>,
+    /// True after `Следующий()` returned `false`; cleared by `Сбросить()` so
+    /// the selection is not silently restarted by a new `Следующий()` call.
+    exhausted: bool,
+}
+
+/// State of a modeled `ПостроительОтчета` BSL object.
+#[derive(Debug, Clone, Default)]
+struct ReportBuilderState {
+    /// `ИсточникДанных` (kept as text; modeled metadata hint only).
+    source: String,
+    /// `ТекстЗапроса` (query text used when no schema is assigned).
+    query_text: String,
+    /// `СхемаКомпоновкиДанных` handle id in `Interp::dcs_schemas`.
+    schema: Option<usize>,
+    /// `Параметры` (structure values passed to the query/schema).
+    parameters: BTreeMap<String, Value>,
+    /// `Настройки` handle id in `Interp::dcs_settings` (lazily created).
+    settings: Option<usize>,
+    /// Result of `Выполнить`/`Вывести`/`ПолучитьТаблицуЗначений`.
+    result: Option<CompositionResult>,
+    /// Settings the cached result was composed with (for appearance).
+    result_settings: Option<Settings>,
 }
 
 /// Modeled `МенеджерВременныхТаблиц`: replayable history of the statements
@@ -1906,6 +2004,16 @@ pub struct Interp {
     html_writers: Vec<String>,
     /// Results of DOM XPath evaluations.
     xpath_results: Vec<XPathResultState>,
+    /// Modeled `СхемаКомпоновкиДанных` objects (СКД).
+    dcs_schemas: Vec<DcsSchemaState>,
+    /// Modeled `НастройкиКомпоновкиДанных` objects.
+    dcs_settings: Vec<DcsSettingsState>,
+    /// Modeled `ПроцессорКомпоновкиДанных` objects.
+    dcs_processors: Vec<DcsProcessorState>,
+    /// Selections returned by `ПроцессорКомпоновкиДанных.Выбрать()`.
+    dcs_selections: Vec<DcsSelectionState>,
+    /// Modeled `ПостроительОтчета` objects.
+    report_builders: Vec<ReportBuilderState>,
 }
 
 impl Default for Interp {
@@ -1994,6 +2102,11 @@ impl Interp {
             html_readers: Vec::new(),
             html_writers: Vec::new(),
             xpath_results: Vec::new(),
+            dcs_schemas: Vec::new(),
+            dcs_settings: Vec::new(),
+            dcs_processors: Vec::new(),
+            dcs_selections: Vec::new(),
+            report_builders: Vec::new(),
         }
     }
 
@@ -3838,6 +3951,10 @@ impl Interp {
                                 | "колонкидеревазначений"
                                 | "списокузловdom"
                                 | "коллекцияатрибутовdom"
+                                | "наборыданныхсхемыкомпоновкиданных"
+                                | "datacompositionschemadatasets"
+                                | "параметрысхемыкомпоновкиданных"
+                                | "datacompositionschemaparameters"
                         );
                         if matches!(
                             collection_kind.as_str(),
@@ -4444,6 +4561,27 @@ impl Interp {
                                     .to_string();
                                 return self.form_collection_field(&k, &own, name);
                             }
+                            if k == "менеджеробъекта"
+                                && matches!(
+                                    norm(name).as_str(),
+                                    "схемакомпоновкиданных" | "datacompositionschema"
+                                )
+                            {
+                                let own = s
+                                    .get(NAME_KEY)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if let Some(schema) =
+                                    self.dcs_schema_from_report_template(&own, None)
+                                {
+                                    return Ok(schema);
+                                }
+                                return Err(LangError::Runtime(format!(
+                                    "у объекта «{}» нет схемы компоновки данных",
+                                    own
+                                )));
+                            }
                             return self.marker_property_of(&s, name);
                         }
                         Err(LangError::Runtime(format!("поле не найдено: {}", name)))
@@ -4560,6 +4698,9 @@ impl Interp {
                     }
                 }
                 let t = self.eval(target)?;
+                if let Some(result) = self.dcs_output_to_document(&t, name, args)? {
+                    return Ok(result);
+                }
                 self.call_method(&t, name, &vals)
             }
             Expr::Index { target, index } => {
@@ -4750,6 +4891,10 @@ impl Interp {
                                 | "колонкидеревазначений"
                                 | "списокузловdom"
                                 | "коллекцияатрибутовdom"
+                                | "наборыданныхсхемыкомпоновкиданных"
+                                | "datacompositionschemadatasets"
+                                | "параметрысхемыкомпоновкиданных"
+                                | "datacompositionschemaparameters"
                         ) {
                             let items = self.marker_collection_items(&s);
                             let idx = n as isize;
@@ -5248,11 +5393,24 @@ impl Interp {
                     object_name
                 )))
             }
+            "схемакомпоновкиданных" | "datacompositionschema" => {
+                self.dcs_schema_from_report_template(object_name, None).ok_or_else(|| {
+                    LangError::Runtime(format!(
+                        "у объекта «{}» нет схемы компоновки данных",
+                        object_name
+                    ))
+                })
+            }
             "получитьмакет" | "getlayout" => {
                 let layout = args
                     .first()
                     .map(|v| v.to_1c_string())
                     .unwrap_or_default();
+                if let Some(schema) =
+                    self.dcs_schema_from_report_template(object_name, Some(&layout))
+                {
+                    return Ok(schema);
+                }
                 Ok(self.make_layout_marker(Some(object_name), &layout))
             }
             _ => self.call_manager_module_exported(kind, object_name, method, args),
@@ -6385,6 +6543,13 @@ impl Interp {
                 } else {
                     Some(self.form_object_name.clone())
                 };
+                if let Some(object_name) = object.as_deref() {
+                    if let Some(schema) =
+                        self.dcs_schema_from_report_template(object_name, Some(&name))
+                    {
+                        return Ok(schema);
+                    }
+                }
                 Ok(self.make_layout_marker(object.as_deref(), &name))
             }
             "монопольныйрежим" | "exclusivemode" => Ok(Value::Bool(false)),
@@ -8829,7 +8994,7 @@ impl Interp {
     /// Field access on modeled platform markers (enumerations, metadata,
     /// constants, registers). The marker's own structure entries are checked
     /// by the caller first.
-    fn marker_property_of(&self, s: &BTreeMap<String, Value>, name: &str) -> Result<Value, LangError> {
+    fn marker_property_of(&mut self, s: &BTreeMap<String, Value>, name: &str) -> Result<Value, LangError> {
         let kind = s
             .get(MARKER_KEY)
             .and_then(|v| v.as_str())
@@ -9901,6 +10066,21 @@ impl Interp {
                     _ => Ok(Value::Undefined),
                 }
             }
+            "схемакомпоновкиданных" | "datacompositionschema" => {
+                self.dcs_schema_property(s, name)
+            }
+            "настройкикомпоновкиданных" | "datacompositionsettings" => {
+                self.dcs_settings_property(s, name)
+            }
+            "наборданныхзапроссхемыкомпоновкиданных"
+            | "datacompositionschemadatasetquery" => self.dcs_dataset_property(s, name),
+            "процессоркомпоновкиданных" | "datacompositionprocessor" => {
+                self.dcs_processor_property(s, name)
+            }
+            "выборкаизрезультатакомпоновкиданных" | "datacompositionresultselection" => {
+                self.dcs_selection_property(s, name)
+            }
+            "построительотчета" | "reportbuilder" => self.report_builder_property(s, name),
             _ => Ok(Value::Undefined),
         }
     }
@@ -10159,12 +10339,22 @@ impl Interp {
                     MARKER_KEY.to_string(),
                     Value::String("ОписаниеОповещения".into()),
                 );
-                s.insert("ИмяПроцедуры".to_string(), vals.first().cloned().unwrap_or(Value::Undefined));
-                s.insert("Модуль".to_string(), vals.get(1).cloned().unwrap_or(Value::Undefined));
-                s.insert("ДополнительныеПараметры".to_string(), vals.get(2).cloned().unwrap_or(Value::Undefined));
-                if let Some(extra) = vals.get(3) {
-                    s.insert("ПараметрыОповещения".to_string(), extra.clone());
-                }
+                s.insert(
+                    "ИмяПроцедуры".to_string(),
+                    vals.first().cloned().unwrap_or(Value::Undefined),
+                );
+                s.insert(
+                    "Модуль".to_string(),
+                    vals.get(1).cloned().unwrap_or(Value::Undefined),
+                );
+                s.insert(
+                    "ДополнительныеПараметры".to_string(),
+                    vals.get(2).cloned().unwrap_or(Value::Undefined),
+                );
+                s.insert(
+                    "ПараметрыОповещения".to_string(),
+                    vals.get(3).cloned().unwrap_or(Value::Undefined),
+                );
                 Ok(Value::Structure(s))
             }
             "полекомпоновкиданных" | "datacompositionfield" => {
@@ -10180,7 +10370,9 @@ impl Interp {
                 );
                 s.insert("ПутьКДанным".to_string(), Value::String(path.clone()));
                 s.insert("ПолноеИмя".to_string(), Value::String(path));
-                s.insert("Имя".to_string(), Value::String(name));
+                s.insert("Имя".to_string(), Value::String(name.clone()));
+                s.insert("Заголовок".to_string(), Value::String(name));
+                s.insert("Видимость".to_string(), Value::Bool(true));
                 Ok(Value::Structure(s))
             }
             "параметркомпоновкиданных" | "datacompositionparameter" => {
@@ -10194,24 +10386,50 @@ impl Interp {
                     Value::String("ПараметрКомпоновкиДанных".into()),
                 );
                 s.insert("Имя".to_string(), Value::String(name.clone()));
-                s.insert("ПутьКДанным".to_string(), Value::String(name));
-                Ok(Value::Structure(s))
-            }
-            "параметрвыбора" | "choiceparameter" => {
-                let mut s = BTreeMap::new();
-                s.insert(
-                    MARKER_KEY.to_string(),
-                    Value::String("ПараметрВыбора".into()),
-                );
-                s.insert(
-                    "Имя".to_string(),
-                    vals.first().cloned().unwrap_or(Value::String(String::new())),
-                );
+                s.insert("ПутьКДанным".to_string(), Value::String(name.clone()));
+                s.insert("Заголовок".to_string(), Value::String(name));
                 s.insert(
                     "Значение".to_string(),
                     vals.get(1).cloned().unwrap_or(Value::Undefined),
                 );
                 Ok(Value::Structure(s))
+            }
+            "параметрвыбора" | "choiceparameter" => {
+                let name = vals
+                    .first()
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ПараметрВыбора".into()),
+                );
+                s.insert("Имя".to_string(), Value::String(name.clone()));
+                s.insert("ПутьКДанным".to_string(), Value::String(name));
+                s.insert(
+                    "Значение".to_string(),
+                    vals.get(1).cloned().unwrap_or(Value::Undefined),
+                );
+                Ok(Value::Structure(s))
+            }
+            "схемакомпоновкиданных" | "datacompositionschema" => {
+                self.new_dcs_schema_object(&vals)
+            }
+            "настройкикомпоновкиданных" | "datacompositionsettings" => {
+                let id = self.dcs_settings.len();
+                self.dcs_settings
+                    .push(DcsSettingsState { settings: Settings::default() });
+                Ok(Self::dcs_settings_marker(id))
+            }
+            "процессоркомпоновкиданных" | "datacompositionprocessor" => {
+                let id = self.dcs_processors.len();
+                self.dcs_processors.push(DcsProcessorState::default());
+                Ok(Self::dcs_processor_marker(id))
+            }
+            "построительотчета" | "reportbuilder" => {
+                let id = self.report_builders.len();
+                self.report_builders.push(ReportBuilderState::default());
+                Ok(Self::report_builder_marker(id))
             }
             "потоквпамяти" | "memorystream" => {
                 let mut data = Vec::new();
@@ -10814,14 +11032,13 @@ impl Interp {
             | "datahashing" | "схемазапроса" | "queryschema"
             | "сочетаниеклавиш"
             | "keycombination" | "моментвремени" | "pointintime" | "расписаниерегламентногозадания"
-            | "процессоркомпоновкиданных"
             | "выражениесхемызапроса"
-            | "значениетодерева" | "диапазон" | "range" | "настройкикомпоновкиданных"
+            | "значениетодерева" | "диапазон" | "range"
             | "рамка" | "frame" | "wsопределения" | "wsdefinition" | "отборкомпоновкиданных"
             | "пользовательскиенастройкикомпоновкиданных" | "построительзапроса"
             | "querybuilder" | "форматированныйдокумент"
             | "интернетпочтовыйпрофиль"
-            | "построительотчета" | "квалификаторыдаты2"
+            | "квалификаторыдаты2"
             | "описаниеисточникаданных" | "параметрызаписиjson" | "параметрызаписиxml"
             | "параметрычтенияxml" | "табличныйдокументтаблицы" => {
                 let display = canonical_type_name(type_key);
@@ -10834,6 +11051,1542 @@ impl Interp {
                 let display = canonical_type_name(type_key);
                 Ok(marker_with_args(&display, &vals))
             }
+        }
+    }
+
+    // ---- Data composition (СКД) BSL objects --------------------------------
+    //
+    // Modeled platform objects backed by `crate::query::dcs`:
+    // - `СхемаКомпоновкиДанных`: loaded from a report's DCS template
+    //   (`Отчеты.X.СхемаКомпоновкиДанных`, `Отчеты.X.ПолучитьМакет(...)`,
+    //   `ОтчетОбъект.ПолучитьМакет(...)`) or built by script
+    //   (`НаборыДанных.Добавить()`, `Параметры.Добавить(...)`, ...).
+    // - `НастройкиКомпоновкиДанных`: simplified settings (selection fields,
+    //   filter items, order, grouping, totals, data parameters).
+    // - `ПроцессорКомпоновкиДанных`: `Инициализировать(Схема, Параметры,
+    //   Настройки)`, `Выбрать()` (selection: `Следующий`, `ТипЗаписи`, field
+    //   access, `Поля`, `Сбросить`), `Выполнить()`, `Вывести(ТабличныйДокумент)`,
+    //   `ПолучитьТаблицуЗначений()`.
+    // - `ПостроительОтчета`: `ИсточникДанных` (modeled text hint),
+    //   `ТекстЗапроса`, `СхемаКомпоновкиДанных`, `Параметры`, `Настройки`,
+    //   `Выполнить()`, `ПолучитьТаблицуЗначений()`,
+    //   `Вывести(ТабличныйДокумент)`.
+    // The appearance resolved from the applied settings is applied to the cells
+    // written into a `ТабличныйДокумент` (`ПолучитьHTML()` and
+    // `Записать("*.html")` render the colors/alignment and styled texts).
+    // Modeled restrictions: one grouping level from the simplified settings;
+    // `Вывести` requires a `ТабличныйДокумент` variable argument; `ИсточникДанных`
+    // of `ПостроительОтчета` is stored but not used to build a query;
+    // `ПараметрКомпоновкиДанных` markers returned by `Схема.Параметры` are
+    // snapshots (editing them does not change the schema parameter defaults).
+
+    fn dcs_schema_marker(id: usize) -> Value {
+        streaming_marker("СхемаКомпоновкиДанных", id)
+    }
+
+    fn dcs_settings_marker(id: usize) -> Value {
+        streaming_marker("НастройкиКомпоновкиДанных", id)
+    }
+
+    fn dcs_processor_marker(id: usize) -> Value {
+        streaming_marker("ПроцессорКомпоновкиДанных", id)
+    }
+
+    fn dcs_selection_marker(id: usize) -> Value {
+        streaming_marker("ВыборкаИзРезультатаКомпоновкиДанных", id)
+    }
+
+    fn report_builder_marker(id: usize) -> Value {
+        streaming_marker("ПостроительОтчета", id)
+    }
+
+    fn dcs_dataset_marker(schema_id: usize, index: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("НаборДанныхЗапросСхемыКомпоновкиДанных".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(schema_id as f64));
+        s.insert(INDEX_KEY.to_string(), Value::Number(index as f64));
+        Value::Structure(s)
+    }
+
+    /// Registers a `СхемаКомпоновкиДанных` object parsed from the DCS template
+    /// of configuration object `object` (optionally by template name/synonym).
+    /// Returns `None` when the object has no matching DCS template.
+    fn dcs_schema_from_report_template(
+        &mut self,
+        object: &str,
+        template_name: Option<&str>,
+    ) -> Option<Value> {
+        let template = {
+            let db = self.db.as_ref()?;
+            match template_name {
+                Some(name) => db.config.data_composition_template_named(object, name),
+                None => db.config.data_composition_template(object),
+            }?
+            .clone()
+        };
+        let report = dcs::DcsReport::from_template(&template).ok()?;
+        let settings = report
+            .settings_xml
+            .first()
+            .and_then(|xml| report.schema.parse_settings_xml(xml).ok())
+            .map(|parsed| parsed.settings)
+            .unwrap_or_else(|| report.schema.default_settings());
+        let state = DcsSchemaState {
+            settings,
+            schema: report.schema,
+        };
+        let id = self.dcs_schemas.len();
+        self.dcs_schemas.push(state);
+        Some(Self::dcs_schema_marker(id))
+    }
+
+    /// Builds a new `СхемаКомпоновкиДанных` object (`Новый СхемаКомпоновкиДанных`;
+    /// a string argument containing XML is parsed as a schema document, a
+    /// plain string sets the schema name; both are modeled conveniences).
+    fn new_dcs_schema_object(&mut self, vals: &[Value]) -> Result<Value, LangError> {
+        let mut state = DcsSchemaState::default();
+        if let Some(first) = vals.first() {
+            let text = first.to_1c_string();
+            if text.contains('<') {
+                let schema = dcs::parse_data_composition_schema(&text)
+                    .map_err(|error| LangError::Runtime(error.to_string()))?;
+                state.settings = schema.default_settings();
+                state.schema = schema;
+            } else if !text.trim().is_empty() {
+                state.schema.name = text.trim().to_string();
+            }
+        }
+        let id = self.dcs_schemas.len();
+        self.dcs_schemas.push(state);
+        Ok(Self::dcs_schema_marker(id))
+    }
+
+    /// Stores a clone of `settings` as a new `НастройкиКомпоновкиДанных` object.
+    fn push_dcs_settings(&mut self, settings: Settings) -> Value {
+        let id = self.dcs_settings.len();
+        self.dcs_settings.push(DcsSettingsState { settings });
+        Self::dcs_settings_marker(id)
+    }
+
+    fn dcs_schema_ref(&self, value: &Value) -> Result<usize, LangError> {
+        let kind = marker_kind(value).map(norm).unwrap_or_default();
+        if !matches!(
+            kind.as_str(),
+            "схемакомпоновкиданных" | "datacompositionschema"
+        ) {
+            return Err(LangError::Runtime(format!(
+                "ожидалась СхемаКомпоновкиДанных, получено {}",
+                value
+            )));
+        }
+        streaming_id(value)
+            .filter(|id| *id < self.dcs_schemas.len())
+            .ok_or_else(|| LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into()))
+    }
+
+    /// Recognizes a `НастройкиКомпоновкиДанных` marker or a plain settings-
+    /// like structure (`Поля`, `Отбор`, `Порядок`, `Группировка`, `Итоги`,
+    /// `ПараметрыДанных`) as composition settings.
+    fn dcs_settings_from_value(&self, value: &Value) -> Option<Settings> {
+        let Value::Structure(fields) = value else {
+            return None;
+        };
+        let kind = marker_kind(value).map(norm).unwrap_or_default();
+        if matches!(
+            kind.as_str(),
+            "настройкикомпоновкиданных" | "datacompositionsettings"
+        ) {
+            let id = streaming_id(value)?;
+            return self
+                .dcs_settings
+                .get(id)
+                .map(|state| state.settings.clone());
+        }
+        if !kind.is_empty() {
+            return None;
+        }
+        dcs_settings_from_structure(fields)
+    }
+
+    /// Executes the schema of a `ПроцессорКомпоновкиДанных` and caches the
+    /// result for `Выбрать`/`ПолучитьТаблицуЗначений`.
+    fn dcs_processor_execute(&mut self, id: usize) -> Result<(), LangError> {
+        let (schema_id, parameters, explicit_settings) = {
+            let processor = self.dcs_processors.get(id).ok_or_else(|| {
+                LangError::Runtime("объект ПроцессорКомпоновкиДанных не найден".into())
+            })?;
+            (
+                processor.schema,
+                processor.parameters.clone(),
+                processor.settings.clone(),
+            )
+        };
+        let Some(schema_id) = schema_id else {
+            return Err(LangError::Runtime(
+                "ПроцессорКомпоновкиДанных не инициализирован: вызовите Инициализировать(Схема, Параметры, Настройки)"
+                    .into(),
+            ));
+        };
+        let state = self.dcs_schemas.get(schema_id).cloned().ok_or_else(|| {
+            LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into())
+        })?;
+        let settings = explicit_settings.unwrap_or_else(|| state.settings.clone());
+        let result = {
+            let db = self
+                .db
+                .as_ref()
+                .ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?;
+            state
+                .schema
+                .execute_with_settings(db, &parameters, &settings)
+                .map_err(|error| LangError::Runtime(error.to_string()))?
+        };
+        let processor = self.dcs_processors.get_mut(id).ok_or_else(|| {
+            LangError::Runtime("объект ПроцессорКомпоновкиДанных не найден".into())
+        })?;
+        processor.result = Some(result);
+        processor.result_settings = Some(settings);
+        Ok(())
+    }
+
+    /// Result of a `ПроцессорКомпоновкиДанных` and the settings it was
+    /// composed with (executes the schema on first use).
+    fn dcs_processor_result(
+        &mut self,
+        id: usize,
+    ) -> Result<(CompositionResult, Settings), LangError> {
+        let cached = self.dcs_processors.get(id).and_then(|processor| {
+            processor
+                .result
+                .clone()
+                .map(|result| (result, processor.result_settings.clone().unwrap_or_default()))
+        });
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        self.dcs_processor_execute(id)?;
+        let processor = self.dcs_processors.get(id).ok_or_else(|| {
+            LangError::Runtime("объект ПроцессорКомпоновкиДанных не найден".into())
+        })?;
+        let result = processor.result.clone().ok_or_else(|| {
+            LangError::Runtime("результат компоновки не сформирован".into())
+        })?;
+        Ok((
+            result,
+            processor.result_settings.clone().unwrap_or_default(),
+        ))
+    }
+
+    /// `ПроцессорКомпоновкиДанных.Выбрать()`: creates a selection over the
+    /// composed result (before the first row; `Следующий()` advances it).
+    fn dcs_processor_choose(&mut self, id: usize) -> Result<Value, LangError> {
+        let (result, settings) = self.dcs_processor_result(id)?;
+        let record_types = dcs_record_types(result.rows.len(), &settings);
+        let selection_id = self.dcs_selections.len();
+        self.dcs_selections.push(DcsSelectionState {
+            columns: result.columns,
+            rows: result.rows,
+            record_types,
+            current: None,
+            exhausted: false,
+        });
+        Ok(Self::dcs_selection_marker(selection_id))
+    }
+
+    /// Converts a composed result into a modeled `ТаблицаЗначений`.
+    fn dcs_value_table_from_result(
+        &mut self,
+        result: &CompositionResult,
+    ) -> Result<Value, LangError> {
+        let table = self.vt_new_table();
+        let Value::ValueTable(table_id) = table else {
+            return Err(LangError::Runtime(
+                "не удалось создать таблицу значений".into(),
+            ));
+        };
+        for column in &result.columns {
+            self.vt_columns_add(table_id, column)?;
+        }
+        for row in &result.rows {
+            let handle = self.vt_add_row(table_id)?;
+            let Value::ValueTableRow(row_handle) = handle else {
+                continue;
+            };
+            for (index, column) in result.columns.iter().enumerate() {
+                let value = row.get(index).cloned().unwrap_or(Value::Undefined);
+                self.vt_row_set(row_handle, column, value)?;
+            }
+        }
+        Ok(Value::ValueTable(table_id))
+    }
+
+    /// Executes a `ПостроительОтчета`: uses the assigned `СхемаКомпоновкиДанных`
+    /// or builds a one-data-set schema from `ТекстЗапроса`.
+    fn report_builder_execute(&mut self, id: usize) -> Result<(), LangError> {
+        let (schema_id, query_text, parameters, settings_id) = {
+            let builder = self.report_builders.get(id).ok_or_else(|| {
+                LangError::Runtime("объект ПостроительОтчета не найден".into())
+            })?;
+            (
+                builder.schema,
+                builder.query_text.clone(),
+                builder.parameters.clone(),
+                builder.settings,
+            )
+        };
+        let state = if let Some(schema_id) = schema_id {
+            self.dcs_schemas.get(schema_id).cloned().ok_or_else(|| {
+                LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into())
+            })?
+        } else {
+            let text = query_text.trim().to_string();
+            if text.is_empty() {
+                return Err(LangError::Runtime(
+                    "ПостроительОтчета: не заданы ТекстЗапроса или СхемаКомпоновкиДанных".into(),
+                ));
+            }
+            let mut schema = DcsSchema::default();
+            schema.name = "ПостроительОтчета".into();
+            schema.data_sets.push(DataSetDef {
+                name: "НаборДанных1".into(),
+                kind: DataSetKind::Query,
+                data_source: String::new(),
+                object_name: None,
+                query: Some(text),
+                fields: Vec::new(),
+                items: Vec::new(),
+            });
+            DcsSchemaState {
+                settings: schema.default_settings(),
+                schema,
+            }
+        };
+        let settings = match settings_id {
+            Some(settings_id) => self
+                .dcs_settings
+                .get(settings_id)
+                .map(|state| state.settings.clone())
+                .unwrap_or_else(|| state.settings.clone()),
+            None => state.settings.clone(),
+        };
+        let result = {
+            let db = self
+                .db
+                .as_ref()
+                .ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?;
+            state
+                .schema
+                .execute_with_settings(db, &parameters, &settings)
+                .map_err(|error| LangError::Runtime(error.to_string()))?
+        };
+        let builder = self.report_builders.get_mut(id).ok_or_else(|| {
+            LangError::Runtime("объект ПостроительОтчета не найден".into())
+        })?;
+        builder.result = Some(result);
+        builder.result_settings = Some(settings);
+        Ok(())
+    }
+
+    /// Result of a `ПостроительОтчета` and the settings it was composed with
+    /// (executes on first use).
+    fn report_builder_result(
+        &mut self,
+        id: usize,
+    ) -> Result<(CompositionResult, Settings), LangError> {
+        let cached = self.report_builders.get(id).and_then(|builder| {
+            builder
+                .result
+                .clone()
+                .map(|result| (result, builder.result_settings.clone().unwrap_or_default()))
+        });
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        self.report_builder_execute(id)?;
+        let builder = self.report_builders.get(id).ok_or_else(|| {
+            LangError::Runtime("объект ПостроительОтчета не найден".into())
+        })?;
+        let result = builder.result.clone().ok_or_else(|| {
+            LangError::Runtime("результат ПостроителяОтчета не сформирован".into())
+        })?;
+        Ok((
+            result,
+            builder.result_settings.clone().unwrap_or_default(),
+        ))
+    }
+
+    /// `ПостроительОтчета.Вывести(ТабДок)` / `ПроцессорКомпоновкиДанных.Вывести(ТабДок)`:
+    /// appends the composed result to a `ТабличныйДокумент` variable as one
+    /// area carrying styled texts (`Строки`), visible `Колонки` and the cell
+    /// appearance grid (`Оформление`), with hidden rows/columns removed.
+    fn dcs_output_to_document(
+        &mut self,
+        target: &Value,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Option<Value>, LangError> {
+        if norm(method) != "вывести" {
+            return Ok(None);
+        }
+        let kind = marker_kind(target).map(norm).unwrap_or_default();
+        if !matches!(
+            kind.as_str(),
+            "построительотчета"
+                | "reportbuilder"
+                | "процессоркомпоновкиданных"
+                | "datacompositionprocessor"
+        ) {
+            return Ok(None);
+        }
+        let Some(Expr::Var(document_var)) = args.first() else {
+            return Ok(None);
+        };
+        let Some(Value::Structure(document)) = self.get_var(document_var) else {
+            return Ok(None);
+        };
+        if !document
+            .get(MARKER_KEY)
+            .and_then(|k| k.as_str())
+            .map(|k| names_eq(k, "ТабличныйДокумент") || names_eq(k, "SpreadsheetDocument"))
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let target_id = streaming_id(target)
+            .ok_or_else(|| LangError::Runtime("объект не найден".into()))?;
+        let (result, settings) = if kind == "построительотчета" || kind == "reportbuilder" {
+            self.report_builder_result(target_id)?
+        } else {
+            self.dcs_processor_result(target_id)?
+        };
+        let (columns, rows, cells) = dcs_styled_grid(&result, &settings);
+        let area = dcs_result_area_marker(&columns, &rows, &cells);
+        let Some(Value::Structure(document)) = self.var_mut(document_var) else {
+            return Ok(None);
+        };
+        match document
+            .entry("Области".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            Value::Array(items) => items.push(area),
+            other => *other = Value::Array(vec![area]),
+        }
+        Ok(Some(Value::Undefined))
+    }
+
+    /// Mutates a field of a `ПостроительОтчета`/`ПроцессорКомпоновкиДанных`
+    /// holding a structure of values (`Объект.Параметры.Вставить(...)`).
+    fn dcs_parameters_field_mutation(
+        &mut self,
+        id: usize,
+        builder: bool,
+        member: &str,
+        m: &str,
+        args: &[Value],
+    ) -> Result<bool, LangError> {
+        if !matches!(member, "параметры" | "parameters") {
+            return Ok(false);
+        }
+        let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+        let arg1 = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let params = if builder {
+            let Some(builder) = self.report_builders.get_mut(id) else {
+                return Ok(false);
+            };
+            &mut builder.parameters
+        } else {
+            let Some(processor) = self.dcs_processors.get_mut(id) else {
+                return Ok(false);
+            };
+            &mut processor.parameters
+        };
+        match m {
+            "вставить" | "insert" => {
+                let key = dcs_field_name(&arg0);
+                if key.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "Параметры.Вставить: не указано имя параметра".into(),
+                    ));
+                }
+                let existing = params.keys().find(|k| names_eq(k, &key)).cloned();
+                params.insert(existing.unwrap_or(key), arg1);
+                Ok(true)
+            }
+            "удалить" | "delete" => {
+                let key = dcs_field_name(&arg0);
+                let existing = params.keys().find(|k| names_eq(k, &key)).cloned();
+                if let Some(existing) = existing {
+                    params.remove(&existing);
+                }
+                Ok(true)
+            }
+            "очистить" | "clear" => {
+                params.clear();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Mutates a collection-valued property of a `НастройкиКомпоновкиДанных`
+    /// object (`Настройки.Отбор.Вставить(...)`, `Настройки.Поля.Добавить(...)`,
+    /// `Настройки.Порядок.Добавить(...)`, ...). Returns `false` when the
+    /// member/method is not a modeled settings collection operation.
+    fn dcs_settings_field_mutation(
+        &mut self,
+        id: usize,
+        member: &str,
+        m: &str,
+        args: &[Value],
+    ) -> Result<bool, LangError> {
+        let Some(state) = self.dcs_settings.get_mut(id) else {
+            return Ok(false);
+        };
+        let settings = &mut state.settings;
+        let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+        let mut arg1 = args.get(1).cloned().unwrap_or(Value::Undefined);
+        match member {
+            "поля" | "выбранныеполя" | "fields" => match m {
+                "добавить" | "add" => {
+                    for name in dcs_field_list(&arg0) {
+                        if !settings.fields.iter().any(|field| names_eq(field, &name)) {
+                            settings.fields.push(name);
+                        }
+                    }
+                    Ok(true)
+                }
+                "удалить" | "delete" => {
+                    match arg0.as_number() {
+                        Some(index) if index >= 0.0 => {
+                            let index = index as usize;
+                            if index < settings.fields.len() {
+                                settings.fields.remove(index);
+                            }
+                        }
+                        _ => {
+                            let name = dcs_field_name(&arg0);
+                            settings.fields.retain(|field| !names_eq(field, &name));
+                        }
+                    }
+                    Ok(true)
+                }
+                "очистить" | "clear" => {
+                    settings.fields.clear();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            "отбор" | "filter" => match m {
+                "вставить" | "insert" => {
+                    let field = dcs_filter_field_name(&arg0);
+                    if field.trim().is_empty() {
+                        return Err(LangError::Runtime(
+                            "Настройки.Отбор.Вставить: не указано поле".into(),
+                        ));
+                    }
+                    if marker_kind(&arg1)
+                        .map(|k| names_eq(k, "ПараметрВыбора"))
+                        .unwrap_or(false)
+                    {
+                        if let Value::Structure(choice) = &arg1 {
+                            arg1 = choice.get("Значение").cloned().unwrap_or(Value::Undefined);
+                        }
+                    }
+                    settings.filter_tree = None;
+                    if let Some(existing) = settings
+                        .filter
+                        .iter_mut()
+                        .find(|item| names_eq(&item.field, &field) && item.comparison == Comparison::Eq)
+                    {
+                        existing.value = arg1;
+                    } else {
+                        settings
+                            .filter
+                            .push(FilterItem::new(field, Comparison::Eq, arg1));
+                    }
+                    Ok(true)
+                }
+                "удалить" | "delete" => {
+                    let field = dcs_filter_field_name(&arg0);
+                    settings.filter.retain(|item| !names_eq(&item.field, &field));
+                    if let Some(tree) = &settings.filter_tree {
+                        let mut leaves = tree.leaves();
+                        leaves.retain(|item| !names_eq(&item.field, &field));
+                        settings.filter_tree = None;
+                        for leaf in leaves {
+                            settings.filter.push(leaf);
+                        }
+                    }
+                    Ok(true)
+                }
+                "очистить" | "clear" => {
+                    settings.filter.clear();
+                    settings.filter_tree = None;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            "порядок" | "order" => match m {
+                "добавить" | "add" => {
+                    settings.order.extend(dcs_order_list(&arg0));
+                    Ok(true)
+                }
+                "удалить" | "delete" => {
+                    let name = dcs_field_name(&arg0);
+                    settings.order.retain(|item| !names_eq(&item.field, &name));
+                    Ok(true)
+                }
+                "очистить" | "clear" => {
+                    settings.order.clear();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            "группировка" | "grouping" => match m {
+                "добавить" | "add" => {
+                    for name in dcs_field_list(&arg0) {
+                        if !settings.grouping.iter().any(|field| names_eq(field, &name)) {
+                            settings.grouping.push(name);
+                        }
+                    }
+                    Ok(true)
+                }
+                "удалить" | "delete" => {
+                    let name = dcs_field_name(&arg0);
+                    settings.grouping.retain(|field| !names_eq(field, &name));
+                    Ok(true)
+                }
+                "очистить" | "clear" => {
+                    settings.grouping.clear();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            "параметрыданных" | "dataparameters" | "параметры" | "parameters" => match m {
+                "вставить" | "insert" => {
+                    let key = dcs_field_name(&arg0);
+                    if !key.trim().is_empty() {
+                        let existing = settings
+                            .parameters
+                            .keys()
+                            .find(|k| names_eq(k, &key))
+                            .cloned();
+                        settings.parameters.insert(existing.unwrap_or(key), arg1);
+                    }
+                    Ok(true)
+                }
+                "удалить" | "delete" => {
+                    let key = dcs_field_name(&arg0);
+                    let existing = settings
+                        .parameters
+                        .keys()
+                        .find(|k| names_eq(k, &key))
+                        .cloned();
+                    if let Some(existing) = existing {
+                        settings.parameters.remove(&existing);
+                    }
+                    Ok(true)
+                }
+                "очистить" | "clear" => {
+                    settings.parameters.clear();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    /// Property assignment for the stateful DCS BSL objects
+    /// (`СхемаКомпоновкиДанных.Имя`, `Набор.Запрос`,
+    /// `ПостроительОтчета.ТекстЗапроса`, `Настройки.Поля = ...`, ...).
+    /// Returns `false` when `kind` is not a DCS object.
+    fn assign_dcs_marker_property(
+        &mut self,
+        kind: &str,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+        value: Value,
+    ) -> Result<bool, LangError> {
+        let prop = norm(name);
+        match kind {
+            "схемакомпоновкиданных" | "datacompositionschema" => {
+                let id = self.dcs_schema_ref(&Value::Structure(s.clone()))?;
+                match prop.as_str() {
+                    "имя" | "name" => {
+                        self.dcs_schemas[id].schema.name = value.to_1c_string();
+                        Ok(true)
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у СхемаКомпоновкиДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "наборданныхзапроссхемыкомпоновкиданных"
+            | "datacompositionschemadatasetquery" => {
+                let (schema_id, index) = dcs_dataset_parts(s)?;
+                let dataset = self
+                    .dcs_schemas
+                    .get_mut(schema_id)
+                    .and_then(|state| state.schema.data_sets.get_mut(index))
+                    .ok_or_else(|| {
+                        LangError::Runtime("набор данных схемы компоновки не найден".into())
+                    })?;
+                match prop.as_str() {
+                    "имя" | "name" => dataset.name = value.to_1c_string(),
+                    "запрос" | "query" | "текстзапроса" => {
+                        dataset.query = Some(value.to_1c_string())
+                    }
+                    _ => {
+                        return Err(LangError::Runtime(format!(
+                            "у набора данных схемы компоновки нет свойства {}",
+                            name
+                        )))
+                    }
+                }
+                Ok(true)
+            }
+            "настройкикомпоновкиданных" | "datacompositionsettings" => {
+                let id = dcs_settings_state_id(s)?;
+                let state = self.dcs_settings.get_mut(id).ok_or_else(|| {
+                    LangError::Runtime("объект НастройкиКомпоновкиДанных не найден".into())
+                })?;
+                dcs_settings_set_value(&mut state.settings, name, &value)
+                    .map_err(LangError::Runtime)?;
+                Ok(true)
+            }
+            "процессоркомпоновкиданных" | "datacompositionprocessor" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.dcs_processors.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ПроцессорКомпоновкиДанных не найден".into())
+                    })?;
+                match prop.as_str() {
+                    "параметры" | "parameters" => {
+                        let mut params = BTreeMap::new();
+                        if let Value::Structure(fields) = &value {
+                            for (key, val) in fields {
+                                if !key.starts_with('\u{1}') {
+                                    params.insert(key.clone(), val.clone());
+                                }
+                            }
+                        }
+                        self.dcs_processors[id].parameters = params;
+                        Ok(true)
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у ПроцессорКомпоновкиДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "построительотчета" | "reportbuilder" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.report_builders.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ПостроительОтчета не найден".into())
+                    })?;
+                match prop.as_str() {
+                    "источникданных" | "datasource" => {
+                        self.report_builders[id].source = value.to_1c_string();
+                    }
+                    "текстзапроса" | "querytext" => {
+                        self.report_builders[id].query_text = value.to_1c_string();
+                    }
+                    "схемакомпоновкиданных" | "datacompositionschema" => {
+                        let schema = match &value {
+                            Value::Undefined | Value::Null => None,
+                            other => Some(self.dcs_schema_ref(other).map_err(|error| {
+                                LangError::Runtime(format!(
+                                    "ПостроительОтчета.СхемаКомпоновкиДанных: {}",
+                                    error
+                                ))
+                            })?),
+                        };
+                        self.report_builders[id].schema = schema;
+                    }
+                    "параметры" | "parameters" => {
+                        let mut params = BTreeMap::new();
+                        if let Value::Structure(fields) = &value {
+                            for (key, val) in fields {
+                                if !key.starts_with('\u{1}') {
+                                    params.insert(key.clone(), val.clone());
+                                }
+                            }
+                        }
+                        self.report_builders[id].parameters = params;
+                    }
+                    "настройки" | "settings" => {
+                        let settings_id = match &value {
+                            Value::Undefined | Value::Null => None,
+                            Value::Structure(_) => {
+                                let settings = if let Some(settings) =
+                                    self.dcs_settings_from_value(&value)
+                                {
+                                    settings
+                                } else if marker_kind(&value).is_none() {
+                                    Settings::default()
+                                } else {
+                                    return Err(LangError::Runtime(
+                                        "ПостроительОтчета.Настройки: ожидались НастройкиКомпоновкиДанных или структура настроек".into(),
+                                    ));
+                                };
+                                let id = self.dcs_settings.len();
+                                self.dcs_settings.push(DcsSettingsState { settings });
+                                Some(id)
+                            }
+                            other => {
+                                return Err(LangError::Runtime(format!(
+                                    "ПостроительОтчета.Настройки: ожидались НастройкиКомпоновкиДанных, получено {}",
+                                    other
+                                )))
+                            }
+                        };
+                        self.report_builders[id].settings = settings_id;
+                    }
+                    _ => {
+                        return Err(LangError::Runtime(format!(
+                            "у ПостроительОтчета нет свойства {}",
+                            name
+                        )))
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn dcs_schema_property(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_schemas.len())
+            .ok_or_else(|| LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into()))?;
+        match norm(name).as_str() {
+            "имя" | "name" => Ok(Value::String(self.dcs_schemas[id].schema.name.clone())),
+            "наборыданных" | "datasets" => {
+                let items: Vec<Value> = (0..self.dcs_schemas[id].schema.data_sets.len())
+                    .map(|index| Self::dcs_dataset_marker(id, index))
+                    .collect();
+                Ok(dcs_collection_marker(
+                    "НаборыДанныхСхемыКомпоновкиДанных",
+                    id,
+                    items,
+                ))
+            }
+            "параметры" | "parameters" => {
+                let items: Vec<Value> = self.dcs_schemas[id]
+                    .schema
+                    .parameters
+                    .iter()
+                    .map(dcs_parameter_marker)
+                    .collect();
+                Ok(dcs_collection_marker(
+                    "ПараметрыСхемыКомпоновкиДанных",
+                    id,
+                    items,
+                ))
+            }
+            "настройкипоумолчанию" | "defaultsettings" | "настройки" | "settings" => {
+                let settings = self.dcs_schemas[id].settings.clone();
+                Ok(self.push_dcs_settings(settings))
+            }
+            "тип" | "type" => Ok(Value::String("СхемаКомпоновкиДанных".into())),
+            _ => Err(LangError::Runtime(format!(
+                "у СхемаКомпоновкиДанных нет свойства {}",
+                name
+            ))),
+        }
+    }
+
+    fn dcs_dataset_property(
+        &self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let (schema_id, index) = dcs_dataset_parts(s)?;
+        let dataset = self
+            .dcs_schemas
+            .get(schema_id)
+            .and_then(|state| state.schema.data_sets.get(index))
+            .ok_or_else(|| {
+                LangError::Runtime("набор данных схемы компоновки не найден".into())
+            })?;
+        match norm(name).as_str() {
+            "имя" | "name" => Ok(Value::String(dataset.name.clone())),
+            "запрос" | "query" | "текстзапроса" => {
+                Ok(Value::String(dataset.query.clone().unwrap_or_default()))
+            }
+            "тип" | "type" => Ok(Value::String(
+                "НаборДанныхЗапросСхемыКомпоновкиДанных".into(),
+            )),
+            _ => Err(LangError::Runtime(format!(
+                "у набора данных схемы компоновки нет свойства {}",
+                name
+            ))),
+        }
+    }
+
+    fn dcs_settings_property(
+        &self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = dcs_settings_state_id(s)?;
+        let state = self.dcs_settings.get(id).ok_or_else(|| {
+            LangError::Runtime("объект НастройкиКомпоновкиДанных не найден".into())
+        })?;
+        dcs_settings_get_value(&state.settings, name)
+    }
+
+    fn dcs_processor_property(
+        &self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_processors.len())
+            .ok_or_else(|| {
+                LangError::Runtime("объект ПроцессорКомпоновкиДанных не найден".into())
+            })?;
+        let processor = &self.dcs_processors[id];
+        match norm(name).as_str() {
+            "схема" | "схемакомпоновкиданных" | "datacompositionschema" => match processor.schema {
+                Some(schema_id) => Ok(Self::dcs_schema_marker(schema_id)),
+                None => Ok(Value::Undefined),
+            },
+            "параметры" | "parameters" => Ok(Value::Structure(processor.parameters.clone())),
+            "настройки" | "settings" => Ok(processor
+                .settings
+                .as_ref()
+                .map(dcs_settings_to_value)
+                .unwrap_or(Value::Undefined)),
+            _ => Err(LangError::Runtime(format!(
+                "у ПроцессорКомпоновкиДанных нет свойства {}",
+                name
+            ))),
+        }
+    }
+
+    fn dcs_selection_property(
+        &self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_selections.len())
+            .ok_or_else(|| {
+                LangError::Runtime("выборка из результата компоновки не найдена".into())
+            })?;
+        let selection = &self.dcs_selections[id];
+        match norm(name).as_str() {
+            "количество" | "count" => Ok(Value::Number(selection.rows.len() as f64)),
+            "поля" | "fields" => {
+                let row = dcs_selection_current_row(selection)?;
+                let mut fields = BTreeMap::new();
+                for (index, column) in selection.columns.iter().enumerate() {
+                    fields.insert(
+                        column.clone(),
+                        row.get(index).cloned().unwrap_or(Value::Undefined),
+                    );
+                }
+                Ok(Value::Structure(fields))
+            }
+            "типзаписи" | "recordtype" => {
+                let current = selection.current.ok_or_else(|| {
+                    LangError::Runtime(
+                        "выборка не позиционирована на записи (вызовите Следующий())".into(),
+                    )
+                })?;
+                Ok(Value::String(
+                    selection
+                        .record_types
+                        .get(current)
+                        .cloned()
+                        .unwrap_or_else(|| "ДетальнаяЗапись".into()),
+                ))
+            }
+            other => {
+                let row = dcs_selection_current_row(selection)?;
+                let index = selection
+                    .columns
+                    .iter()
+                    .position(|column| column.to_lowercase() == other)
+                    .ok_or_else(|| {
+                        LangError::Runtime(format!("у выборки нет поля {}", name))
+                    })?;
+                Ok(row.get(index).cloned().unwrap_or(Value::Undefined))
+            }
+        }
+    }
+
+    fn report_builder_property(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.report_builders.len())
+            .ok_or_else(|| LangError::Runtime("объект ПостроительОтчета не найден".into()))?;
+        match norm(name).as_str() {
+            "источникданных" | "datasource" => {
+                Ok(Value::String(self.report_builders[id].source.clone()))
+            }
+            "текстзапроса" | "querytext" => {
+                Ok(Value::String(self.report_builders[id].query_text.clone()))
+            }
+            "схемакомпоновкиданных" | "datacompositionschema" => {
+                match self.report_builders[id].schema {
+                    Some(schema_id) => Ok(Self::dcs_schema_marker(schema_id)),
+                    None => Ok(Value::Undefined),
+                }
+            }
+            "параметры" | "parameters" => Ok(Value::Structure(
+                self.report_builders[id].parameters.clone(),
+            )),
+            "настройки" | "settings" => {
+                if let Some(settings_id) = self.report_builders[id].settings {
+                    return Ok(Self::dcs_settings_marker(settings_id));
+                }
+                let base = self.report_builders[id]
+                    .schema
+                    .and_then(|schema_id| self.dcs_schemas.get(schema_id))
+                    .map(|state| state.settings.clone())
+                    .unwrap_or_default();
+                let settings_id = self.dcs_settings.len();
+                self.dcs_settings.push(DcsSettingsState { settings: base });
+                self.report_builders[id].settings = Some(settings_id);
+                Ok(Self::dcs_settings_marker(settings_id))
+            }
+            "тип" | "type" => Ok(Value::String("ПостроительОтчета".into())),
+            _ => Err(LangError::Runtime(format!(
+                "у ПостроительОтчета нет свойства {}",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_object_method(
+        &mut self,
+        kind: &str,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        match norm(kind).as_str() {
+            "схемакомпоновкиданных" | "datacompositionschema" => {
+                self.call_dcs_schema_method(s, m, name)
+            }
+            "настройкикомпоновкиданных" | "datacompositionsettings" => {
+                self.call_dcs_settings_method(s, m, name, args)
+            }
+            "наборыданныхсхемыкомпоновкиданных" | "datacompositionschemadatasets" => {
+                self.call_dcs_datasets_method(s, m, name, args)
+            }
+            "наборданныхзапроссхемыкомпоновкиданных"
+            | "datacompositionschemadatasetquery" => self.call_dcs_dataset_method(s, m, name),
+            "параметрысхемыкомпоновкиданных" | "datacompositionschemaparameters" => {
+                self.call_dcs_schema_parameters_method(s, m, name, args)
+            }
+            "процессоркомпоновкиданных" | "datacompositionprocessor" => {
+                self.call_dcs_processor_method(s, m, name, args)
+            }
+            "выборкаизрезультатакомпоновкиданных"
+            | "datacompositionresultselection" => {
+                self.call_dcs_selection_method(s, m, name, args)
+            }
+            "построительотчета" | "reportbuilder" => {
+                self.report_builder_method(s, m, name)
+            }
+            other => Err(LangError::Runtime(format!(
+                "метод {} у объекта {} не поддерживается",
+                name, other
+            ))),
+        }
+    }
+
+    fn call_dcs_schema_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_schemas.len())
+            .ok_or_else(|| LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into()))?;
+        match m {
+            "скопировать" | "copy" => {
+                let state = self.dcs_schemas[id].clone();
+                let new_id = self.dcs_schemas.len();
+                self.dcs_schemas.push(state);
+                Ok(Self::dcs_schema_marker(new_id))
+            }
+            "тип" | "type" => Ok(Value::String("СхемаКомпоновкиДанных".into())),
+            _ => Err(LangError::Runtime(format!(
+                "метод СхемаКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_settings_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = dcs_settings_state_id(s)?;
+        if self.dcs_settings.get(id).is_none() {
+            return Err(LangError::Runtime(
+                "объект НастройкиКомпоновкиДанных не найден".into(),
+            ));
+        }
+        match m {
+            "скопировать" | "copy" => {
+                let state = self.dcs_settings[id].clone();
+                let new_id = self.dcs_settings.len();
+                self.dcs_settings.push(state);
+                Ok(Self::dcs_settings_marker(new_id))
+            }
+            "очистить" | "clear" => {
+                self.dcs_settings[id].settings = Settings::default();
+                Ok(Value::Undefined)
+            }
+            "заполнить" | "fill" => {
+                if let Some(Value::Structure(fields)) = args.first() {
+                    for (key, value) in fields {
+                        if key.starts_with('\u{1}') {
+                            continue;
+                        }
+                        dcs_settings_set_value(&mut self.dcs_settings[id].settings, key, value)
+                            .map_err(LangError::Runtime)?;
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "тип" | "type" => Ok(Value::String("НастройкиКомпоновкиДанных".into())),
+            _ => Err(LangError::Runtime(format!(
+                "метод НастройкиКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_datasets_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let schema_id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_schemas.len())
+            .ok_or_else(|| LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into()))?;
+        match m {
+            "количество" | "count" => Ok(Value::Number(
+                self.dcs_schemas[schema_id].schema.data_sets.len() as f64,
+            )),
+            "добавить" | "add" => {
+                let count = self.dcs_schemas[schema_id].schema.data_sets.len();
+                let base = format!("НаборДанных{}", count + 1);
+                let mut name_candidate = base.clone();
+                let mut suffix = 2usize;
+                while self.dcs_schemas[schema_id]
+                    .schema
+                    .data_sets
+                    .iter()
+                    .any(|dataset| names_eq(&dataset.name, &name_candidate))
+                {
+                    name_candidate = format!("{}_{}", base, suffix);
+                    suffix += 1;
+                }
+                self.dcs_schemas[schema_id]
+                    .schema
+                    .data_sets
+                    .push(DataSetDef {
+                        name: name_candidate,
+                        kind: DataSetKind::Query,
+                        data_source: String::new(),
+                        object_name: None,
+                        query: Some(String::new()),
+                        fields: Vec::new(),
+                        items: Vec::new(),
+                    });
+                let index = self.dcs_schemas[schema_id].schema.data_sets.len() - 1;
+                Ok(Self::dcs_dataset_marker(schema_id, index))
+            }
+            "удалить" | "delete" => {
+                if let Some(index) = args.first().and_then(dcs_dataset_arg_index) {
+                    let datasets = &mut self.dcs_schemas[schema_id].schema.data_sets;
+                    if index < datasets.len() {
+                        datasets.remove(index);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "очистить" | "clear" => {
+                self.dcs_schemas[schema_id].schema.data_sets.clear();
+                Ok(Value::Undefined)
+            }
+            "получить" | "get" => {
+                let index = args
+                    .first()
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as isize)
+                    .unwrap_or(-1);
+                if index >= 0
+                    && (index as usize) < self.dcs_schemas[schema_id].schema.data_sets.len()
+                {
+                    Ok(Self::dcs_dataset_marker(schema_id, index as usize))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "найти" | "find" => {
+                let wanted = dcs_field_name(args.first().unwrap_or(&Value::Undefined));
+                let found = self.dcs_schemas[schema_id]
+                    .schema
+                    .data_sets
+                    .iter()
+                    .position(|dataset| names_eq(&dataset.name, &wanted));
+                Ok(found
+                    .map(|index| Self::dcs_dataset_marker(schema_id, index))
+                    .unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => Ok(Value::Structure(s.clone())),
+            _ => Err(LangError::Runtime(format!(
+                "метод НаборыДанныхСхемыКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_dataset_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        match m {
+            "скопировать" | "copy" => Ok(Value::Structure(s.clone())),
+            "тип" | "type" => Ok(Value::String(
+                "НаборДанныхЗапросСхемыКомпоновкиДанных".into(),
+            )),
+            _ => Err(LangError::Runtime(format!(
+                "метод НаборДанныхЗапросСхемыКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_schema_parameters_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let schema_id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_schemas.len())
+            .ok_or_else(|| LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into()))?;
+        match m {
+            "количество" | "count" => Ok(Value::Number(
+                self.dcs_schemas[schema_id].schema.parameters.len() as f64,
+            )),
+            "добавить" | "add" => {
+                let param_name = dcs_field_name(args.first().unwrap_or(&Value::Undefined));
+                if param_name.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "Параметры схемы.Добавить: не указано имя параметра".into(),
+                    ));
+                }
+                let default = args
+                    .get(1)
+                    .cloned()
+                    .filter(|value| !matches!(value, Value::Undefined));
+                let params = &mut self.dcs_schemas[schema_id].schema.parameters;
+                if let Some(existing) = params
+                    .iter_mut()
+                    .find(|parameter| names_eq(&parameter.name, &param_name))
+                {
+                    if let Some(value) = default {
+                        existing.default_value = Some(value);
+                    }
+                    let marker = dcs_parameter_marker(existing);
+                    return Ok(marker);
+                }
+                params.push(ParameterDef {
+                    name: param_name,
+                    title: None,
+                    default_value: default,
+                    expression: None,
+                    value_type: None,
+                    use_restriction: None,
+                });
+                let marker = dcs_parameter_marker(params.last().expect("pushed parameter"));
+                Ok(marker)
+            }
+            "удалить" | "delete" => {
+                let params = &mut self.dcs_schemas[schema_id].schema.parameters;
+                match args.first().and_then(|v| v.as_number()) {
+                    Some(index) if index >= 0.0 => {
+                        let index = index as usize;
+                        if index < params.len() {
+                            params.remove(index);
+                        }
+                    }
+                    _ => {
+                        let param_name =
+                            dcs_field_name(args.first().unwrap_or(&Value::Undefined));
+                        params.retain(|parameter| !names_eq(&parameter.name, &param_name));
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "очистить" | "clear" => {
+                self.dcs_schemas[schema_id].schema.parameters.clear();
+                Ok(Value::Undefined)
+            }
+            "получить" | "get" => {
+                let index = args
+                    .first()
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as isize)
+                    .unwrap_or(-1);
+                let params = &self.dcs_schemas[schema_id].schema.parameters;
+                if index >= 0 && (index as usize) < params.len() {
+                    Ok(dcs_parameter_marker(&params[index as usize]))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "найти" | "find" => {
+                let wanted = dcs_field_name(args.first().unwrap_or(&Value::Undefined));
+                let found = self.dcs_schemas[schema_id]
+                    .schema
+                    .parameters
+                    .iter()
+                    .find(|parameter| names_eq(&parameter.name, &wanted));
+                Ok(found.map(dcs_parameter_marker).unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => Ok(Value::Structure(s.clone())),
+            _ => Err(LangError::Runtime(format!(
+                "метод ПараметрыСхемыКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_processor_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_processors.len())
+            .ok_or_else(|| {
+                LangError::Runtime("объект ПроцессорКомпоновкиДанных не найден".into())
+            })?;
+        match m {
+            "инициализировать" | "initialize" => {
+                let schema_pos = args.iter().position(|value| {
+                    marker_kind(value)
+                        .map(|kind| names_eq(kind, "СхемаКомпоновкиДанных"))
+                        .unwrap_or(false)
+                });
+                let schema_pos = schema_pos.ok_or_else(|| {
+                    LangError::Runtime(
+                        "ПроцессорКомпоновкиДанных.Инициализировать: не передана СхемаКомпоновкиДанных"
+                            .into(),
+                    )
+                })?;
+                let schema_id = self.dcs_schema_ref(&args[schema_pos])?;
+                let mut params = BTreeMap::new();
+                let mut settings: Option<Settings> = None;
+                for value in &args[schema_pos + 1..] {
+                    if matches!(value, Value::Undefined | Value::Null) {
+                        continue;
+                    }
+                    if let Some(parsed) = self.dcs_settings_from_value(value) {
+                        settings = Some(parsed);
+                        continue;
+                    }
+                    if let Value::Structure(fields) = value {
+                        if !fields.contains_key(MARKER_KEY) {
+                            for (key, val) in fields {
+                                if !key.starts_with('\u{1}') {
+                                    params.insert(key.clone(), val.clone());
+                                }
+                            }
+                        }
+                        // Other markers (МенеджерВременныхТаблиц, ...) are
+                        // accepted and modeled as no-ops.
+                    }
+                }
+                let processor = &mut self.dcs_processors[id];
+                processor.schema = Some(schema_id);
+                processor.parameters = params;
+                processor.settings = settings;
+                processor.result = None;
+                processor.result_settings = None;
+                Ok(Value::Undefined)
+            }
+            "выбрать" | "select" | "choose" => self.dcs_processor_choose(id),
+            "выполнить" | "execute" => {
+                self.dcs_processor_execute(id)?;
+                Ok(Value::Undefined)
+            }
+            "получитьтаблицузначений" | "getvaluetable" | "получитьтаблицу" | "gettable" => {
+                let (result, _) = self.dcs_processor_result(id)?;
+                self.dcs_value_table_from_result(&result)
+            }
+            "скопировать" | "copy" => {
+                let state = self.dcs_processors[id].clone();
+                let new_id = self.dcs_processors.len();
+                self.dcs_processors.push(state);
+                Ok(Self::dcs_processor_marker(new_id))
+            }
+            "очистить" | "clear" => {
+                self.dcs_processors[id] = DcsProcessorState::default();
+                Ok(Value::Undefined)
+            }
+            "тип" | "type" => Ok(Value::String("ПроцессорКомпоновкиДанных".into())),
+            _ => Err(LangError::Runtime(format!(
+                "метод ПроцессорКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_selection_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_selections.len())
+            .ok_or_else(|| {
+                LangError::Runtime("выборка из результата компоновки не найдена".into())
+            })?;
+        match m {
+            "следующий" | "next" => {
+                let selection = &mut self.dcs_selections[id];
+                if selection.exhausted {
+                    return Ok(Value::Bool(false));
+                }
+                let next = match selection.current {
+                    None => 0usize,
+                    Some(index) => index + 1,
+                };
+                if next < selection.rows.len() {
+                    selection.current = Some(next);
+                    Ok(Value::Bool(true))
+                } else {
+                    selection.current = None;
+                    selection.exhausted = true;
+                    Ok(Value::Bool(false))
+                }
+            }
+            "сбросить" | "reset" => {
+                let selection = &mut self.dcs_selections[id];
+                selection.current = None;
+                selection.exhausted = false;
+                Ok(Value::Undefined)
+            }
+            "типзаписи" | "recordtype" => {
+                let selection = &self.dcs_selections[id];
+                let current = selection.current.ok_or_else(|| {
+                    LangError::Runtime(
+                        "выборка не позиционирована на записи (вызовите Следующий())".into(),
+                    )
+                })?;
+                Ok(Value::String(
+                    selection
+                        .record_types
+                        .get(current)
+                        .cloned()
+                        .unwrap_or_else(|| "ДетальнаяЗапись".into()),
+                ))
+            }
+            "получитьзначение" | "getvalue" => {
+                let field = dcs_field_name(args.first().unwrap_or(&Value::Undefined));
+                let selection = &self.dcs_selections[id];
+                let row = dcs_selection_current_row(selection)?;
+                let index = selection
+                    .columns
+                    .iter()
+                    .position(|column| names_eq(column, &field))
+                    .ok_or_else(|| {
+                        LangError::Runtime(format!("у выборки нет поля {}", field))
+                    })?;
+                Ok(row.get(index).cloned().unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => {
+                let state = self.dcs_selections[id].clone();
+                let new_id = self.dcs_selections.len();
+                self.dcs_selections.push(state);
+                Ok(Self::dcs_selection_marker(new_id))
+            }
+            "тип" | "type" => Ok(Value::String(
+                "ВыборкаИзРезультатаКомпоновкиДанных".into(),
+            )),
+            _ => Err(LangError::Runtime(format!(
+                "метод ВыборкаИзРезультатаКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn report_builder_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.report_builders.len())
+            .ok_or_else(|| LangError::Runtime("объект ПостроительОтчета не найден".into()))?;
+        match m {
+            "выполнить" | "execute" => {
+                self.report_builder_execute(id)?;
+                Ok(Value::Undefined)
+            }
+            "получитьтаблицузначений" | "getvaluetable" | "получитьтаблицу" | "gettable" => {
+                let (result, _) = self.report_builder_result(id)?;
+                self.dcs_value_table_from_result(&result)
+            }
+            "вывести" | "output" | "append" => Err(LangError::Runtime(
+                "ПостроительОтчета.Вывести: ожидался ТабличныйДокумент (переменная)".into(),
+            )),
+            "скопировать" | "copy" => {
+                let state = self.report_builders[id].clone();
+                let new_id = self.report_builders.len();
+                self.report_builders.push(state);
+                Ok(Self::report_builder_marker(new_id))
+            }
+            "очистить" | "clear" => {
+                self.report_builders[id].result = None;
+                self.report_builders[id].result_settings = None;
+                Ok(Value::Undefined)
+            }
+            "тип" | "type" => Ok(Value::String("ПостроительОтчета".into())),
+            _ => Err(LangError::Runtime(format!(
+                "метод ПостроительОтчета.{} не поддерживается",
+                name
+            ))),
         }
     }
 
@@ -12620,6 +14373,9 @@ impl Interp {
                     .and_then(|v| v.as_str())
                     .map(|k| norm(k))
                     .unwrap_or_default();
+                if self.assign_dcs_marker_property(&kind, s, name, value.clone())? {
+                    return Ok(());
+                }
                 match kind.as_str() {
                     "параметрысеанса" | "sessionparameters" => {
                         // 1C session parameters are normally read-only in
@@ -12944,6 +14700,42 @@ impl Interp {
         ) {
             return Ok(None);
         }
+        // `Построитель.Настройки.<collection>.<method>(...)`: lazily creates
+        // the builder's settings and mutates them in place.
+        if let Expr::Field {
+            target: inner_base,
+            name: inner_member,
+        } = base
+        {
+            if names_eq(inner_member, "настройки") || names_eq(inner_member, "settings") {
+                if let Expr::Var(inner_var) = inner_base.as_ref() {
+                    if let Some(Value::Structure(builder)) = self.get_var(inner_var) {
+                        let builder_kind = builder
+                            .get(MARKER_KEY)
+                            .and_then(|v| v.as_str())
+                            .map(norm)
+                            .unwrap_or_default();
+                        if matches!(
+                            builder_kind.as_str(),
+                            "построительотчета" | "reportbuilder"
+                        ) {
+                            let settings_value =
+                                self.report_builder_property(&builder, "Настройки")?;
+                            if let Some(settings_id) = streaming_id(&settings_value) {
+                                if self.dcs_settings_field_mutation(
+                                    settings_id,
+                                    &norm(member),
+                                    &m,
+                                    args,
+                                )? {
+                                    return Ok(Some(Value::Undefined));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Expr::Var(var) = base else {
             return Ok(None);
         };
@@ -13005,6 +14797,34 @@ impl Interp {
                     .and_then(|v| v.as_str())
                     .map(|k| k.to_string())
                     .unwrap_or_default();
+                let kind_norm = norm(&kind);
+                if matches!(kind_norm.as_str(), "построительотчета" | "reportbuilder") {
+                    if let Some(id) = streaming_id(&Value::Structure(current_s.clone())) {
+                        if self.dcs_parameters_field_mutation(id, true, &mem, &m, args)? {
+                            return Ok(Some(Value::Undefined));
+                        }
+                    }
+                }
+                if matches!(
+                    kind_norm.as_str(),
+                    "процессоркомпоновкиданных" | "datacompositionprocessor"
+                ) {
+                    if let Some(id) = streaming_id(&Value::Structure(current_s.clone())) {
+                        if self.dcs_parameters_field_mutation(id, false, &mem, &m, args)? {
+                            return Ok(Some(Value::Undefined));
+                        }
+                    }
+                }
+                if matches!(
+                    kind_norm.as_str(),
+                    "настройкикомпоновкиданных" | "datacompositionsettings"
+                ) {
+                    if let Some(id) = streaming_id(&Value::Structure(current_s.clone())) {
+                        if self.dcs_settings_field_mutation(id, &mem, &m, args)? {
+                            return Ok(Some(Value::Undefined));
+                        }
+                    }
+                }
                 let Some(Value::Structure(s)) = self.var_mut(var) else {
                     return Ok(None);
                 };
@@ -13277,11 +15097,7 @@ impl Interp {
                                 let result = if lower.ends_with(".html")
                                     || lower.ends_with(".htm")
                                 {
-                                    let html = format!(
-                                        "<!DOCTYPE html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\"></head><body><pre>{}</pre></body></html>\n",
-                                        crate::report::escape_html(&text)
-                                    );
-                                    std::fs::write(&path, html)
+                                    std::fs::write(&path, spreadsheet_html(s))
                                 } else {
                                     std::fs::write(&path, text)
                                 };
@@ -18772,6 +20588,7 @@ impl Interp {
                             "получитьтекст" | "gettext" => {
                                 Ok(Value::String(Self::spreadsheet_text(s)))
                             }
+                            "получитьhtml" | "gethtml" => Ok(Value::String(spreadsheet_html(s))),
                             "скопировать" | "copy" => Ok(target.clone()),
                             _ => Err(LangError::Runtime(format!(
                                 "метод ТабличныйДокумент.{} не поддерживается",
@@ -19574,6 +21391,17 @@ impl Interp {
                                 name
                             ))),
                         },
+                        "схемакомпоновкиданных" | "datacompositionschema"
+                        | "настройкикомпоновкиданных" | "datacompositionsettings"
+                        | "наборыданныхсхемыкомпоновкиданных" | "datacompositionschemadatasets"
+                        | "наборданныхзапроссхемыкомпоновкиданных"
+                        | "datacompositionschemadatasetquery"
+                        | "параметрысхемыкомпоновкиданных" | "datacompositionschemaparameters"
+                        | "процессоркомпоновкиданных" | "datacompositionprocessor"
+                        | "выборкаизрезультатакомпоновкиданных" | "datacompositionresultselection"
+                        | "построительотчета" | "reportbuilder" => {
+                            self.call_dcs_object_method(kind, s, m.as_str(), name, args)
+                        }
                         _ => {
                             let k = norm(kind);
                             if k == "объектформы"
@@ -19588,9 +21416,20 @@ impl Interp {
                                         } else {
                                             Some(self.form_object_name.clone())
                                         };
+                                        let layout = arg(0).to_1c_string();
+                                        if let Some(object_name) = object.as_deref() {
+                                            if let Some(schema) = self
+                                                .dcs_schema_from_report_template(
+                                                    object_name,
+                                                    Some(&layout),
+                                                )
+                                            {
+                                                return Ok(schema);
+                                            }
+                                        }
                                         Ok(self.make_layout_marker(
                                             object.as_deref(),
-                                            &arg(0).to_1c_string(),
+                                            &layout,
                                         ))
                                     }
                                     "получитьобъект" | "getobject" => {
@@ -20387,6 +22226,644 @@ impl Interp {
     }
 }
 
+/// Marker structure of a DCS collection (`НаборыДанных`, `Параметры`).
+fn dcs_collection_marker(kind: &str, id: usize, items: Vec<Value>) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+    s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+    s.insert(ITEMS_KEY.to_string(), Value::Array(items));
+    Value::Structure(s)
+}
+
+/// Marker structure of a schema parameter definition (`ПараметрКомпоновкиДанных`).
+fn dcs_parameter_marker(def: &ParameterDef) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(
+        MARKER_KEY.to_string(),
+        Value::String("ПараметрКомпоновкиДанных".into()),
+    );
+    s.insert("Имя".to_string(), Value::String(def.name.clone()));
+    s.insert("ПутьКДанным".to_string(), Value::String(def.name.clone()));
+    s.insert(
+        "Заголовок".to_string(),
+        Value::String(def.title.clone().unwrap_or_else(|| def.name.clone())),
+    );
+    s.insert(
+        "Значение".to_string(),
+        def.default_value.clone().unwrap_or(Value::Undefined),
+    );
+    s.insert(
+        "ТипЗначения".to_string(),
+        Value::String(def.value_type.clone().unwrap_or_default()),
+    );
+    Value::Structure(s)
+}
+
+fn dcs_dataset_parts(s: &BTreeMap<String, Value>) -> Result<(usize, usize), LangError> {
+    let schema_id = s
+        .get(ID_KEY)
+        .and_then(|v| v.as_number())
+        .map(|n| n as usize);
+    let index = s
+        .get(INDEX_KEY)
+        .and_then(|v| v.as_number())
+        .map(|n| n as usize);
+    match (schema_id, index) {
+        (Some(schema_id), Some(index)) => Ok((schema_id, index)),
+        _ => Err(LangError::Runtime(
+            "набор данных схемы компоновки не найден".into(),
+        )),
+    }
+}
+
+fn dcs_dataset_arg_index(value: &Value) -> Option<usize> {
+    if let Value::Structure(s) = value {
+        if let Some(index) = s.get(INDEX_KEY).and_then(|v| v.as_number()) {
+            return Some(index as usize);
+        }
+    }
+    value
+        .as_number()
+        .filter(|n| *n >= 0.0)
+        .map(|n| n as usize)
+}
+
+fn dcs_settings_state_id(s: &BTreeMap<String, Value>) -> Result<usize, LangError> {
+    s.get(ID_KEY)
+        .and_then(|v| v.as_number())
+        .map(|n| n as usize)
+        .ok_or_else(|| LangError::Runtime("объект НастройкиКомпоновкиДанных не найден".into()))
+}
+
+/// Name/path of a DCS field argument (`ПолеКомпоновкиДанных`/`ПараметрВыбора`
+/// marker or a plain string/number).
+fn dcs_field_name(value: &Value) -> String {
+    match value {
+        Value::Structure(s) => {
+            let kind = s
+                .get(MARKER_KEY)
+                .and_then(|v| v.as_str())
+                .map(norm)
+                .unwrap_or_default();
+            if matches!(
+                kind.as_str(),
+                "полекомпоновкиданных" | "datacompositionfield"
+            ) {
+                s.get("ПутьКДанным")
+                    .or_else(|| s.get("ПолноеИмя"))
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default()
+            } else if matches!(kind.as_str(), "параметркомпоновкиданных" | "datacompositionparameter")
+            {
+                s.get("Имя")
+                    .or_else(|| s.get("ПутьКДанным"))
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default()
+            } else if matches!(kind.as_str(), "параметрвыбора" | "choiceparameter") {
+                s.get("Имя").map(|v| v.to_1c_string()).unwrap_or_default()
+            } else {
+                value.to_1c_string()
+            }
+        }
+        other => other.to_1c_string(),
+    }
+}
+
+/// Filter field name from a `ПолеКомпоновкиДанных`/`ПараметрВыбора` argument;
+/// the 1C `Отбор.<Поле>` prefix of choice parameters is stripped (modeled).
+fn dcs_filter_field_name(value: &Value) -> String {
+    let name = dcs_field_name(value);
+    for prefix in ["Отбор.", "Filter."] {
+        if let Some(head) = name.get(..prefix.len()) {
+            if head.to_lowercase() == prefix.to_lowercase() {
+                return name.get(prefix.len()..).unwrap_or("").to_string();
+            }
+        }
+    }
+    name
+}
+
+/// Parses one order spec (`"Цена Убыв"`, `"Наименование"`, `"Цена Desc"`).
+fn dcs_parse_order_item(spec: &str) -> Option<OrderItem> {
+    let tokens: Vec<&str> = spec.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let last = tokens[tokens.len() - 1].to_lowercase();
+    let is_desc = matches!(
+        last.as_str(),
+        "убыв" | "desc" | "убыванию" | "поубыванию"
+    );
+    let is_asc = matches!(
+        last.as_str(),
+        "возр" | "asc" | "возрастанию" | "повозрастанию"
+    );
+    if tokens.len() > 1 && (is_desc || is_asc) {
+        Some(OrderItem {
+            field: tokens[..tokens.len() - 1].join(" "),
+            direction: if is_desc {
+                SortDirection::Desc
+            } else {
+                SortDirection::Asc
+            },
+        })
+    } else {
+        Some(OrderItem {
+            field: spec.trim().to_string(),
+            direction: SortDirection::Asc,
+        })
+    }
+}
+
+fn dcs_order_item_text(item: &OrderItem) -> String {
+    format!(
+        "{} {}",
+        item.field,
+        match item.direction {
+            SortDirection::Asc => "Возр",
+            SortDirection::Desc => "Убыв",
+        }
+    )
+}
+
+/// Field-name list from an array of names/`ПолеКомпоновкиДанных`, a
+/// comma-separated string or a single field marker/string.
+fn dcs_field_list(value: &Value) -> Vec<String> {
+    let clean = |name: String| -> Option<String> {
+        let trimmed = name.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .flat_map(dcs_field_list)
+            .collect(),
+        Value::String(text) => text
+            .split(',')
+            .filter_map(|part| clean(part.to_string()))
+            .collect(),
+        Value::Structure(_) => {
+            let kind = marker_kind(value).map(norm).unwrap_or_default();
+            if matches!(
+                kind.as_str(),
+                "полекомпоновкиданных" | "datacompositionfield"
+            ) {
+                clean(dcs_field_name(value)).into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Value::Undefined | Value::Null => Vec::new(),
+        other => clean(dcs_field_name(other)).into_iter().collect(),
+    }
+}
+
+fn dcs_order_list(value: &Value) -> Vec<OrderItem> {
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(item) = dcs_parse_order_item(&item.to_1c_string()) {
+                    out.push(item);
+                }
+            }
+        }
+        Value::String(text) => {
+            for part in text.split(',') {
+                if let Some(item) = dcs_parse_order_item(part) {
+                    out.push(item);
+                }
+            }
+        }
+        Value::Structure(fields) => {
+            if marker_kind(value).is_none() {
+                for (field, direction) in fields {
+                    if field.starts_with('\u{1}') {
+                        continue;
+                    }
+                    let text = direction.to_1c_string().to_lowercase();
+                    let direction = if matches!(text.as_str(), "убыв" | "desc" | "убывание") {
+                        SortDirection::Desc
+                    } else {
+                        SortDirection::Asc
+                    };
+                    out.push(OrderItem {
+                        field: field.clone(),
+                        direction,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Filter items from a plain `Структура` (`{Поле: Значение}` = equality) or
+/// an array of `ПараметрВыбора` markers.
+fn dcs_filter_items_from_value(value: &Value) -> Vec<FilterItem> {
+    let mut out = Vec::new();
+    match value {
+        Value::Structure(fields) => {
+            let kind = marker_kind(value).map(norm).unwrap_or_default();
+            if matches!(kind.as_str(), "параметрвыбора" | "choiceparameter") {
+                let field = dcs_filter_field_name(value);
+                let val = fields.get("Значение").cloned().unwrap_or(Value::Undefined);
+                if !field.trim().is_empty() {
+                    out.push(FilterItem::new(field, Comparison::Eq, val));
+                }
+            } else if kind.is_empty() {
+                for (field, val) in fields {
+                    if field.starts_with('\u{1}') {
+                        continue;
+                    }
+                    out.push(FilterItem::new(field.clone(), Comparison::Eq, val.clone()));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                out.extend(dcs_filter_items_from_value(item));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[allow(clippy::needless_return)]
+fn dcs_settings_is_settings_key(key: &str) -> bool {
+    matches!(
+        norm(key).as_str(),
+        "поля"
+            | "выбранныеполя"
+            | "fields"
+            | "selection"
+            | "отбор"
+            | "filter"
+            | "порядок"
+            | "order"
+            | "группировка"
+            | "grouping"
+            | "итоги"
+            | "общиеитоги"
+            | "totals"
+            | "includetotals"
+            | "параметрыданных"
+            | "dataparameters"
+            | "параметры"
+            | "parameters"
+    )
+}
+
+/// Applies one modeled `НастройкиКомпоновкиДанных` property to `settings`.
+fn dcs_settings_set_value(
+    settings: &mut Settings,
+    name: &str,
+    value: &Value,
+) -> Result<(), String> {
+    match norm(name).as_str() {
+        "поля" | "выбранныеполя" | "fields" | "selection" => {
+            settings.fields = dcs_field_list(value);
+        }
+        "отбор" | "filter" => {
+            settings.filter = dcs_filter_items_from_value(value);
+            settings.filter_tree = None;
+        }
+        "порядок" | "order" => {
+            settings.order = dcs_order_list(value);
+        }
+        "группировка" | "grouping" => {
+            settings.grouping = dcs_field_list(value);
+        }
+        "итоги" | "общиеитоги" | "totals" | "includetotals" => {
+            settings.include_totals = value.truthy();
+        }
+        "параметрыданных" | "dataparameters" | "параметры" | "parameters" => {
+            let mut parameters = BTreeMap::new();
+            if let Value::Structure(fields) = value {
+                for (key, val) in fields {
+                    if !key.starts_with('\u{1}') {
+                        parameters.insert(key.clone(), val.clone());
+                    }
+                }
+            } else if !matches!(value, Value::Undefined | Value::Null) {
+                return Err("параметры настроек должны быть структурой".into());
+            }
+            settings.parameters = parameters;
+        }
+        _ => {
+            return Err(format!(
+                "у НастройкиКомпоновкиДанных нет свойства {}",
+                name
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// Reads one modeled `НастройкиКомпоновкиДанных` property.
+fn dcs_settings_get_value(settings: &Settings, name: &str) -> Result<Value, LangError> {
+    match norm(name).as_str() {
+        "поля" | "выбранныеполя" | "fields" | "selection" => Ok(Value::Array(
+            settings.fields.iter().cloned().map(Value::String).collect(),
+        )),
+        "отбор" | "filter" => {
+            let leaves = match &settings.filter_tree {
+                Some(tree) => tree.leaves(),
+                None => settings.filter.clone(),
+            };
+            let mut fields = BTreeMap::new();
+            for item in leaves {
+                if item.comparison == Comparison::Eq {
+                    fields.insert(item.field, item.value);
+                }
+            }
+            Ok(Value::Structure(fields))
+        }
+        "порядок" | "order" => Ok(Value::Array(
+            settings
+                .order
+                .iter()
+                .map(|item| Value::String(dcs_order_item_text(item)))
+                .collect(),
+        )),
+        "группировка" | "grouping" => Ok(Value::Array(
+            settings
+                .grouping
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        )),
+        "итоги" | "общиеитоги" | "totals" | "includetotals" => {
+            Ok(Value::Bool(settings.include_totals))
+        }
+        "параметрыданных" | "dataparameters" | "параметры" | "parameters" => {
+            Ok(Value::Structure(settings.parameters.clone()))
+        }
+        _ => Err(LangError::Runtime(format!(
+            "у НастройкиКомпоновкиДанных нет свойства {}",
+            name
+        ))),
+    }
+}
+
+/// Structure snapshot of the modeled settings properties.
+fn dcs_settings_to_value(settings: &Settings) -> Value {
+    let mut fields = BTreeMap::new();
+    for key in [
+        "Поля",
+        "Отбор",
+        "Порядок",
+        "Группировка",
+        "Итоги",
+        "ПараметрыДанных",
+    ] {
+        if let Ok(value) = dcs_settings_get_value(settings, key) {
+            fields.insert(key.to_string(), value);
+        }
+    }
+    Value::Structure(fields)
+}
+
+/// Builds composition settings from a plain structure when it contains at
+/// least one recognized settings key (otherwise `None`: the structure is
+/// treated as query parameters).
+fn dcs_settings_from_structure(fields: &BTreeMap<String, Value>) -> Option<Settings> {
+    if !fields
+        .iter()
+        .any(|(key, _)| !key.starts_with('\u{1}') && dcs_settings_is_settings_key(key))
+    {
+        return None;
+    }
+    let mut settings = Settings::default();
+    for (key, value) in fields {
+        if key.starts_with('\u{1}') {
+            continue;
+        }
+        if dcs_settings_is_settings_key(key) {
+            let _ = dcs_settings_set_value(&mut settings, key, value);
+        }
+    }
+    Some(settings)
+}
+
+/// Modeled record types of a composed result: detail rows are
+/// `ДетальнаяЗапись`; with grouping the rows are `Итог` and a trailing
+/// grand-total row (when `include_totals`) is `ОбщийИтог`.
+fn dcs_record_types(row_count: usize, settings: &Settings) -> Vec<String> {
+    if settings.grouping.is_empty() {
+        vec!["ДетальнаяЗапись".to_string(); row_count]
+    } else {
+        (0..row_count)
+            .map(|index| {
+                if settings.include_totals && index + 1 == row_count {
+                    "ОбщийИтог".to_string()
+                } else {
+                    "Итог".to_string()
+                }
+            })
+            .collect()
+    }
+}
+
+fn dcs_selection_current_row(selection: &DcsSelectionState) -> Result<&Vec<Value>, LangError> {
+    let current = selection.current.ok_or_else(|| {
+        LangError::Runtime(
+            "выборка не позиционирована на записи (вызовите Следующий())".into(),
+        )
+    })?;
+    selection
+        .rows
+        .get(current)
+        .ok_or_else(|| LangError::Runtime("строка выборки не найдена".into()))
+}
+
+/// Displays a composed result honoring the resolved appearance: returns the
+/// visible column names, visible rows of styled texts (hidden cells blanked)
+/// and the matching grid of cell appearances.
+fn dcs_styled_grid(
+    result: &CompositionResult,
+    settings: &Settings,
+) -> (Vec<String>, Vec<Vec<String>>, Vec<Vec<Appearance>>) {
+    let grid: AppearanceGrid = dcs::resolve_appearance(result, settings);
+    let visible_columns = grid.visible_columns();
+    let visible_rows = grid.visible_rows();
+    let columns: Vec<String> = visible_columns
+        .iter()
+        .map(|&column| result.columns.get(column).cloned().unwrap_or_default())
+        .collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cells: Vec<Vec<Appearance>> = Vec::new();
+    for &row_index in &visible_rows {
+        let mut text_row = Vec::new();
+        let mut appearance_row = Vec::new();
+        for &column in &visible_columns {
+            let appearance = grid.cell(row_index, column).cloned().unwrap_or_default();
+            let value = result
+                .rows
+                .get(row_index)
+                .and_then(|row| row.get(column))
+                .unwrap_or(&Value::Undefined);
+            let text = if appearance.hidden == Some(true) {
+                String::new()
+            } else {
+                crate::report::appearance_value_text(value, &appearance)
+            };
+            text_row.push(text);
+            appearance_row.push(appearance);
+        }
+        rows.push(text_row);
+        cells.push(appearance_row);
+    }
+    (columns, rows, cells)
+}
+
+/// Cell style structure of a `ТабличныйДокумент` area (`Оформление` grid).
+fn appearance_to_value(appearance: &Appearance) -> Value {
+    let mut s = BTreeMap::new();
+    if let Some(color) = &appearance.color {
+        s.insert("ЦветТекста".to_string(), Value::String(color.clone()));
+    }
+    if let Some(background) = &appearance.background {
+        s.insert(
+            "ЦветФона".to_string(),
+            Value::String(background.clone()),
+        );
+    }
+    if appearance.bold == Some(true) {
+        s.insert("Жирный".to_string(), Value::Bool(true));
+    }
+    if appearance.italic == Some(true) {
+        s.insert("Курсив".to_string(), Value::Bool(true));
+    }
+    if appearance.hidden == Some(true) {
+        s.insert("Скрытый".to_string(), Value::Bool(true));
+    }
+    if let Some(align) = &appearance.horizontal_align {
+        s.insert(
+            "ГоризонтальноеПоложение".to_string(),
+            Value::String(align.clone()),
+        );
+    }
+    if let Some(align) = &appearance.vertical_align {
+        s.insert(
+            "ВертикальноеПоложение".to_string(),
+            Value::String(align.clone()),
+        );
+    }
+    Value::Structure(s)
+}
+
+fn appearance_from_value(value: &Value) -> Appearance {
+    let Value::Structure(s) = value else {
+        return Appearance::default();
+    };
+    let mut appearance = Appearance::default();
+    for (key, val) in s {
+        match norm(key).as_str() {
+            "цветтекста" | "textcolor" | "color" => {
+                appearance.color = Some(val.to_1c_string());
+            }
+            "цветфона" | "backgroundcolor" | "background" => {
+                appearance.background = Some(val.to_1c_string());
+            }
+            "жирный" | "bold" => appearance.bold = Some(val.truthy()),
+            "курсив" | "italic" => appearance.italic = Some(val.truthy()),
+            "скрытый" | "hidden" => appearance.hidden = Some(val.truthy()),
+            "горизонтальноеположение" | "horizontalalign" => {
+                appearance.horizontal_align = Some(val.to_1c_string());
+            }
+            "вертикальноеположение" | "verticalalign" => {
+                appearance.vertical_align = Some(val.to_1c_string());
+            }
+            _ => {}
+        }
+    }
+    appearance
+}
+
+/// Area structure appended to a `ТабличныйДокумент` by `ПостроительОтчета` /
+/// `ПроцессорКомпоновкиДанных.Вывести`: visible columns, styled text rows
+/// and the appearance grid.
+fn dcs_result_area_marker(
+    columns: &[String],
+    rows: &[Vec<String>],
+    cells: &[Vec<Appearance>],
+) -> Value {
+    let mut area = BTreeMap::new();
+    area.insert(NAME_KEY.to_string(), Value::String("Отчет".into()));
+    area.insert("Имя".to_string(), Value::String("Отчет".into()));
+    area.insert(
+        "Колонки".to_string(),
+        Value::Array(columns.iter().cloned().map(Value::String).collect()),
+    );
+    area.insert("Строки".to_string(), Interp::grid_to_value(rows));
+    let style_rows: Vec<Value> = cells
+        .iter()
+        .map(|row| Value::Array(row.iter().map(appearance_to_value).collect()))
+        .collect();
+    area.insert("Оформление".to_string(), Value::Array(style_rows));
+    Value::Structure(area)
+}
+
+/// HTML rendering of a `ТабличныйДокумент` marker. Areas produced by the DCS
+/// objects (`Оформление` present) become HTML tables with inline colors,
+/// bold/italic and alignment; other areas render as escaped `<pre>` blocks.
+fn spreadsheet_html(s: &BTreeMap<String, Value>) -> String {
+    let mut body = String::new();
+    if let Some(Value::Array(areas)) = s.get("Области") {
+        for area in areas {
+            let Value::Structure(a) = area else {
+                continue;
+            };
+            if a.contains_key("Оформление") {
+                let columns: Vec<String> = match a.get("Колонки") {
+                    Some(Value::Array(items)) => items.iter().map(|v| v.to_1c_string()).collect(),
+                    _ => Vec::new(),
+                };
+                let rows = Interp::grid_from_value(a.get("Строки"));
+                let cells: Vec<Vec<Appearance>> = match a.get("Оформление") {
+                    Some(Value::Array(style_rows)) => style_rows
+                        .iter()
+                        .map(|row| match row {
+                            Value::Array(style_cells) => {
+                                style_cells.iter().map(appearance_from_value).collect()
+                            }
+                            _ => Vec::new(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                body.push_str(&crate::report::html_table_fragment(&columns, &rows, &cells));
+                continue;
+            }
+            let text = match a.get("Строки") {
+                Some(_) => {
+                    let rows = Interp::grid_from_value(a.get("Строки"));
+                    let params = Interp::params_from_value(a.get("Параметры"));
+                    mxl::render_grid_text(&rows, &params)
+                }
+                None => a
+                    .get("Текст")
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default(),
+            };
+            if !text.is_empty() {
+                body.push_str(&format!(
+                    "<pre>{}</pre>\n",
+                    crate::report::escape_html(&text)
+                ));
+            }
+        }
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n<meta charset=\"utf-8\">\n<title>ТабличныйДокумент</title>\n<style>table{{border-collapse:collapse}}th,td{{border:1px solid #999;padding:4px 8px;text-align:left;vertical-align:top;white-space:pre-wrap}}th{{background:#f0f0f0}}</style>\n</head>\n<body>\n{}</body>\n</html>\n",
+        body
+    )
+}
+
 fn names_eq(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -20467,14 +22944,22 @@ fn assign_nested_structure_field(
                 | "domnodelist"
                 | "коллекцияатрибутовdom"
                 | "domattributecollection"
-                | "полекомпоновкиданных"
-                | "datacompositionfield"
-                | "параметркомпоновкиданных"
-                | "datacompositionparameter"
-                | "параметрвыбора"
-                | "choiceparameter"
-                | "описаниеоповещения"
-                | "notificationdescription"
+                | "схемакомпоновкиданных"
+                | "datacompositionschema"
+                | "настройкикомпоновкиданных"
+                | "datacompositionsettings"
+                | "наборыданныхсхемыкомпоновкиданных"
+                | "datacompositionschemadatasets"
+                | "наборданныхзапроссхемыкомпоновкиданных"
+                | "datacompositionschemadatasetquery"
+                | "параметрысхемыкомпоновкиданных"
+                | "datacompositionschemaparameters"
+                | "процессоркомпоновкиданных"
+                | "datacompositionprocessor"
+                | "выборкаизрезультатакомпоновкиданных"
+                | "datacompositionresultselection"
+                | "построительотчета"
+                | "reportbuilder"
                 | "результатdomxpath"
                 | "domxpathresult"
                 | "разыменовательпространствименdom"
