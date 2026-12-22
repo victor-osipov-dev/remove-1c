@@ -676,28 +676,48 @@ impl App {
 }
 
 /// Explicit warning shown in the apply confirmation and result toast when the
-/// model carries form layout data (attributes, commands or elements) that
-/// CONFIG write-back does not store yet.
+/// model carries form data the CONFIG layout writer cannot store faithfully
+/// (unsupported element kinds or data paths on kinds that have no data-path
+/// field). Form attributes, commands and basic field/group/button/table
+/// elements are written to CONFIG and produce no warning.
 fn form_layout_apply_notice(model: &ConfigModel) -> Option<String> {
+    use remove_1c::meta::config_edit::{
+        form_element_data_path_written_to_config, form_element_kind_written_to_config,
+    };
     let mut names: Vec<String> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    let mut check_form = |object: &str, form: &remove_1c::designer::model::FormDef| {
+        let mut problems = Vec::new();
+        for element in &form.elements {
+            if !form_element_kind_written_to_config(&element.kind) {
+                problems.push(format!(
+                    "элемент {}: вид «{}» не записывается",
+                    element.name, element.kind
+                ));
+            } else if element.data_path.is_some()
+                && !form_element_data_path_written_to_config(&element.kind)
+            {
+                problems.push(format!(
+                    "элемент {}: путь данных для вида «{}» не записывается",
+                    element.name, element.kind
+                ));
+            }
+        }
+        if !problems.is_empty() {
+            names.push(format!("{}.{}", object, form.name));
+            for problem in problems {
+                details.push(format!("{}.{}: {}", object, form.name, problem));
+            }
+        }
+    };
     for catalog in &model.catalogs {
         for form in &catalog.forms {
-            if !form.attributes.is_empty()
-                || !form.commands.is_empty()
-                || !form.elements.is_empty()
-            {
-                names.push(format!("{}.{}", catalog.name, form.name));
-            }
+            check_form(&catalog.name, form);
         }
     }
     for document in &model.documents {
         for form in &document.forms {
-            if !form.attributes.is_empty()
-                || !form.commands.is_empty()
-                || !form.elements.is_empty()
-            {
-                names.push(format!("{}.{}", document.name, form.name));
-            }
+            check_form(&document.name, form);
         }
     }
     if names.is_empty() {
@@ -708,10 +728,14 @@ fn form_layout_apply_notice(model: &ConfigModel) -> Option<String> {
     } else {
         names.join(", ")
     };
+    let detail_text = if details.len() > 3 {
+        format!("{} и ещё {}", details[..3].join("; "), details.len() - 3)
+    } else {
+        details.join("; ")
+    };
     Some(format!(
-        "Внимание: реквизиты/команды/элементы форм ({}) сохранены в project.txt и модели, \
-         но в CONFIG не записываются — W25-CFG переносит только имя, синоним, вид и модуль формы",
-        shown
+        "Внимание: часть элементов форм ({}) не записываются в CONFIG: {}",
+        shown, detail_text
     ))
 }
 
@@ -721,27 +745,32 @@ mod tests {
     use remove_1c::designer::model::{FormDef, FormElementDef, FormKind};
 
     #[test]
-    fn apply_notice_is_absent_without_form_layout_data() {
+    fn apply_notice_is_absent_for_supported_form_layout_data() {
+        use remove_1c::designer::model::{FormAttrDef, FormCommandDef};
         let mut model = ConfigModel::new("Тест", "Тест");
         model.add_catalog("Номенклатура", "Номенклатура").unwrap();
         let object = remove_1c::designer::model::ObjectRef::catalog("Номенклатура");
-        model
-            .add_form(
-                &object,
-                FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item),
-            )
-            .unwrap();
+        let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
+        form.attributes.push(FormAttrDef::new("Заголовок", "Заголовок"));
+        form.commands.push(FormCommandDef::new("Записать", "Записать"));
+        form.elements.push(FormElementDef {
+            name: "ПолеНаименование".into(),
+            kind: "field".into(),
+            data_path: Some("Наименование".into()),
+            title: Some("Наименование".into()),
+        });
+        model.add_form(&object, form).unwrap();
         assert!(form_layout_apply_notice(&model).is_none());
     }
 
     #[test]
-    fn apply_notice_lists_forms_with_layout_data() {
+    fn apply_notice_lists_forms_with_unsupported_layout_data() {
         let mut model = ConfigModel::new("Тест", "Тест");
         model.add_catalog("Номенклатура", "Номенклатура").unwrap();
         let object = remove_1c::designer::model::ObjectRef::catalog("Номенклатура");
         let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
         form.elements
-            .push(FormElementDef::new("ПолеНаименование", "field"));
+            .push(FormElementDef::new("Необычный", "custom_widget"));
         model.add_form(&object, form).unwrap();
         let notice = form_layout_apply_notice(&model).expect("notice");
         assert!(notice.contains("Номенклатура.ФормаЭлемента"));

@@ -16,9 +16,21 @@
 //!   (with their new attributes, tabular sections, form references and module
 //!   resources) and removing bundle objects the model no longer describes;
 //! * object modules (`<object guid>.0` plain BSL text) and forms: form metadata
-//!   files (`<form guid>`, name/synonym), form module resources
-//!   (`<form guid>.0` when there is no layout resource), added/removed/renamed
+//!   files (`<form guid>`, name/synonym), form resources
+//!   (`<form guid>.0` module text or V8 layout JSON), added/removed/renamed
 //!   forms and form references in the object file;
+//! * form layout write-back in the `<form guid>.0` resource (real CONFIG form
+//!   descriptors carry only name/synonym): form attributes (name, title,
+//!   synonym, type hint, main flag), form commands (name, title, action) and
+//!   basic UI elements (field, group/pages/command bar, button, table, label,
+//!   decoration: name, kind, title, data path). Existing layout ASTs are
+//!   edited in place so columns, events, geometry, helper elements and
+//!   conditional-appearance settings survive; unsupported element kinds and
+//!   data paths that a kind cannot store are listed in
+//!   [`EditReport::skipped`]. When a form with a layout is edited its module
+//!   string is updated inside the layout; a form whose `.0` resource was a
+//!   plain BSL module is upgraded to a layout resource when layout data is
+//!   added;
 //! * preserved (other-kind) objects matched by name/kind: descriptor
 //!   name/synonym, attributes/tabular sections when they use the ordinary
 //!   attribute collection, module resources; removing an unmatched preserved
@@ -79,14 +91,30 @@
 //!   already existing information register is not written to `DBSCHEMA` by
 //!   this editor.
 //! * Forms: new forms get a metadata file with the model name/synonym and a
-//!   `.0` module resource when a module is set (no layout). Existing forms keep
-//!   their layout resource untouched; module changes on a form that has an
-//!   existing layout resource are reported in `skipped` rather than
-//!   overwriting the layout. Form kind is inferred from the form name by the
-//!   loader (a modeled kind that differs from that inference is reported);
-//!   `meta::FormMeta` does not carry a form synonym or elements.
-//! * Existing form/object module resources are only rewritten when they are
-//!   plain BSL text; binary/layout resources are left alone and reported.
+//!   `.0` resource: a layout V8 tree when form attributes/commands/elements
+//!   are set (with the form module embedded in the layout), otherwise a plain
+//!   module resource when a module is set. Existing layout resources are
+//!   edited in place for attributes/commands/elements and module changes;
+//!   layouts that are not V8 text (or plain module resources with no layout
+//!   data) keep the previous module-only handling and report unsupported
+//!   edits in `skipped`. Form kind is inferred from the form name by the
+//!   loader (a modeled kind that differs from that inference is reported).
+//!   `meta::FormMeta` itself carries no form synonym; form layout data is
+//!   carried in `FormMeta::layout` and imported/exported by the designer model.
+//! * Layout elements: supported kinds are field/input, checkbox, group,
+//!   button_group, pages, page, command_bar, button, table, label, decoration.
+//!   Changing an element's kind when it contains nested controls is reported
+//!   in `skipped` instead of dropping them; unsupported kinds and data paths
+//!   on kinds without a data-path slot are reported too. Tabular attribute
+//!   columns are not modeled by `FormAttrDef`: they are preserved in existing
+//!   layout records but not created for new tabular attributes.
+//! * Generated layouts use the observed V8 layout record shapes. Arbitrary
+//!   edited data paths that cannot be expressed by attribute/column ids are
+//!   stored as modeled `{"Path","..."}` (empty: `{"NoPath"}`) path records that
+//!   [`crate::meta::form_layout`] decodes back losslessly; real 1C records are
+//!   left untouched. Existing form layout metadata is only rewritten when the
+//!   model differs from the decoded layout, so an unchanged model keeps the
+//!   bundle byte-identical.
 //! * Preserved objects: editing enumeration values is not implemented
 //!   (reported); adding a new preserved object has no CONFIG template and is
 //!   reported (`adding preserved objects is not supported`). Preserved objects
@@ -110,8 +138,10 @@ use std::path::Path;
 
 use crate::core::DbError;
 use crate::designer::model::{
-    AttrDef, ConfigModel, FormKind as ModelFormKind, TabularDef, TypeDef as ModelTypeDef,
+    AttrDef, ConfigModel, FormAttrDef, FormCommandDef, FormElementDef, FormKind as ModelFormKind,
+    TabularDef, TypeDef as ModelTypeDef,
 };
+use crate::meta::form_layout;
 use crate::meta::v8text::{self, V8TextError, V8Value};
 use crate::storage::Cd1File;
 
@@ -359,6 +389,9 @@ pub struct EditReport {
     pub removed_forms: usize,
     /// Object/form descriptors whose module source changed.
     pub changed_modules: usize,
+    /// Form layout resources (`<form guid>.0`) whose attributes, commands or
+    /// elements were written or removed.
+    pub changed_form_layouts: usize,
     /// Details of objects generated by this edit (for PARAMS/DBSCHEMA updates).
     pub added_object_info: Vec<AddedObjectInfo>,
     /// Details of attributes generated by this edit.
@@ -746,6 +779,26 @@ struct FormEdit {
     synonym: String,
     module: String,
     kind: ModelFormKind,
+    attributes: Vec<FormAttrDef>,
+    commands: Vec<FormCommandDef>,
+    elements: Vec<FormElementDef>,
+    /// Whether the model owns this form's layout data. Forms of preserved
+    /// (opaque) objects keep their CONFIG layout untouched.
+    layout_editable: bool,
+}
+
+/// Snapshots a model form for CONFIG editing.
+fn form_edit_from_model(form: &crate::designer::model::FormDef) -> FormEdit {
+    FormEdit {
+        name: form.name.clone(),
+        synonym: form.synonym.clone(),
+        module: form.module.clone(),
+        kind: form.kind.clone(),
+        attributes: form.attributes.clone(),
+        commands: form.commands.clone(),
+        elements: form.elements.clone(),
+        layout_editable: true,
+    }
 }
 
 /// Form kind the loader infers from a form name (CONFIG form metadata carries
@@ -867,16 +920,7 @@ impl<'a> ModelObject<'a> {
                 attributes: c.attributes.clone(),
                 tabular_sections: c.tabular_sections.clone(),
                 module: c.module.clone(),
-                forms: c
-                    .forms
-                    .iter()
-                    .map(|f| FormEdit {
-                        name: f.name.clone(),
-                        synonym: f.synonym.clone(),
-                        module: f.module.clone(),
-                        kind: f.kind.clone(),
-                    })
-                    .collect(),
+                forms: c.forms.iter().map(form_edit_from_model).collect(),
                 preserved: false,
                 enum_values: false,
             },
@@ -888,16 +932,7 @@ impl<'a> ModelObject<'a> {
                 attributes: d.attributes.clone(),
                 tabular_sections: d.tabular_sections.clone(),
                 module: d.module.clone(),
-                forms: d
-                    .forms
-                    .iter()
-                    .map(|f| FormEdit {
-                        name: f.name.clone(),
-                        synonym: f.synonym.clone(),
-                        module: f.module.clone(),
-                        kind: f.kind.clone(),
-                    })
-                    .collect(),
+                forms: d.forms.iter().map(form_edit_from_model).collect(),
                 preserved: false,
                 enum_values: false,
             },
@@ -965,6 +1000,10 @@ impl<'a> ModelObject<'a> {
                                 crate::meta::FormKind::List => ModelFormKind::List,
                                 crate::meta::FormKind::Choice => ModelFormKind::Choice,
                             },
+                            attributes: Vec::new(),
+                            commands: Vec::new(),
+                            elements: Vec::new(),
+                            layout_editable: false,
                         })
                         .collect();
                 }
@@ -2227,23 +2266,6 @@ fn original_object_module(
         .map(|meta| meta.module)
 }
 
-fn original_form_module(
-    model: &ConfigModel,
-    kind: &crate::meta::ObjectKind,
-    object_name: &str,
-    form_name: &str,
-) -> Option<String> {
-    let meta = model
-        .source_objects
-        .iter()
-        .find(|p| &p.kind == kind && p.name.eq_ignore_ascii_case(object_name))?
-        .to_metadata()?;
-    meta.forms
-        .iter()
-        .find(|f| f.name.eq_ignore_ascii_case(form_name))
-        .map(|f| f.module.clone())
-}
-
 fn collect_form_refs_in(value: &V8Value, forms_by_guid: &HashMap<String, (usize, String, String)>, out: &mut Vec<String>) {
     match value {
         V8Value::Atom(text) | V8Value::String(text) => {
@@ -2399,13 +2421,13 @@ fn generate_new_object(
             };
             let ast = form_metadata_ast(&form_guid, &form.name, synonym);
             new_files.push((form_guid.clone(), v8text::write(&ast)));
-            if !form.module.is_empty() {
-                new_files.push((
-                    format!("{}.0", form_guid),
-                    form.module.clone(),
-                ));
-                report.changed_modules += 1;
-            }
+            push_new_form_resource(
+                form,
+                &form_guid,
+                &format!("{} {}", edit.kind, edit.model_name),
+                report,
+                new_files,
+            );
             report.added_forms += 1;
             form_refs.push(V8Value::Atom(form_guid));
         }
@@ -2464,6 +2486,1356 @@ fn generate_new_object(
         type_guid: type_guid.to_string(),
     });
     V8Value::List(top)
+}
+
+// ---------------------------------------------------------------------------
+// Form layout writer (form `.0` resource)
+//
+// In real CONFIG form metadata descriptors carry only the form name/synonym.
+// Form attributes, commands and elements live in the form's layout resource
+// (`<form guid>.0`), a V8 text tree decoded by `meta::form_layout`. The writer
+// below edits that layout AST losslessly: attributes/commands are rebuilt in
+// their observed record shapes and existing UI element records are updated in
+// place (preserving geometry, events, columns, helper elements and conditional
+// appearance). Kinds the model cannot express faithfully are reported in
+// `EditReport::skipped` instead of being silently dropped.
+// ---------------------------------------------------------------------------
+
+/// Observed namespace GUID stored next to generated element ids in layouts.
+const LAYOUT_ELEMENT_ID_NAMESPACE: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
+
+fn v8_atom(text: impl Into<String>) -> V8Value {
+    V8Value::Atom(text.into())
+}
+
+fn v8_pair_zero() -> V8Value {
+    V8Value::List(vec![v8_atom("0"), v8_atom("0")])
+}
+
+fn v8_synonym_ru(text: &str) -> V8Value {
+    if text.is_empty() {
+        V8Value::List(vec![v8_atom("1"), v8_atom("0")])
+    } else {
+        V8Value::List(vec![
+            v8_atom("1"),
+            v8_atom("1"),
+            V8Value::List(vec![V8Value::String("ru".to_string()), V8Value::String(text.to_string())]),
+        ])
+    }
+}
+
+fn v8_type_pattern(hint: Option<&str>) -> V8Value {
+    let Some(hint) = hint.filter(|hint| !hint.is_empty()) else {
+        return v8_atom("");
+    };
+    let pattern = |code: &str, len: Option<i64>| {
+        let mut spec = vec![V8Value::String(code.to_string())];
+        if let Some(len) = len {
+            spec.push(v8_atom(len.to_string()));
+        }
+        V8Value::List(vec![v8_atom("Pattern"), V8Value::List(spec)])
+    };
+    if hint == "String" {
+        return pattern("S", None);
+    }
+    if hint == "Number" {
+        return pattern("N", None);
+    }
+    if let Some(len) = hint
+        .strip_prefix("String(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.parse::<i64>().ok())
+    {
+        return pattern("S", Some(len));
+    }
+    if let Some(len) = hint
+        .strip_prefix("Number(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.parse::<i64>().ok())
+    {
+        return pattern("N", Some(len));
+    }
+    match hint {
+        "Boolean" => pattern("B", None),
+        "Date" => pattern("D", None),
+        "UUID" => pattern("U", None),
+        _ => V8Value::List(vec![
+            v8_atom("Pattern"),
+            V8Value::List(vec![V8Value::String(hint.to_string())]),
+        ]),
+    }
+}
+
+fn is_layout_attr_record(value: &V8Value) -> Option<String> {
+    let items = value.as_list()?;
+    if items.first().and_then(V8Value::as_atom).and_then(|s| s.parse::<i64>().ok()) != Some(9) {
+        return None;
+    }
+    match items.get(3) {
+        Some(V8Value::String(name)) if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn is_layout_command_record(value: &V8Value) -> Option<String> {
+    let items = value.as_list()?;
+    let tag = items.first().and_then(V8Value::as_atom).and_then(|s| s.parse::<i64>().ok())?;
+    if !matches!(tag, 8 | 9) {
+        return None;
+    }
+    match items.get(2) {
+        Some(V8Value::String(name)) if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn collect_layout_attr_records(value: &V8Value, out: &mut Vec<V8Value>) -> bool {
+    if is_layout_attr_record(value).is_some() {
+        out.push(value.clone());
+        return true;
+    }
+    let Some(items) = value.as_list() else {
+        return false;
+    };
+    let mut found = false;
+    for item in items {
+        if collect_layout_attr_records(item, out) {
+            found = true;
+        }
+    }
+    found
+}
+
+fn collect_layout_command_records(value: &V8Value, out: &mut Vec<V8Value>) -> bool {
+    if is_layout_command_record(value).is_some() {
+        out.push(value.clone());
+        return true;
+    }
+    let Some(items) = value.as_list() else {
+        return false;
+    };
+    let mut found = false;
+    for item in items {
+        if collect_layout_command_records(item, out) {
+            found = true;
+        }
+    }
+    found
+}
+
+fn layout_record_id(record: &V8Value) -> Option<i64> {
+    let items = record.as_list()?;
+    match items.get(1)? {
+        V8Value::List(list) => list
+            .iter()
+            .find_map(|item| item.as_atom().and_then(|s| s.parse::<i64>().ok())),
+        V8Value::Atom(text) => text.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn layout_attr_record_new(attr: &FormAttrDef, id: i64) -> V8Value {
+    V8Value::List(vec![
+        v8_atom("9"),
+        V8Value::List(vec![v8_atom(id.to_string())]),
+        v8_atom("0"),
+        V8Value::String(attr.name.clone()),
+        v8_synonym_ru(&attr.title),
+        v8_type_pattern(attr.ty_hint.as_deref()),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_atom(if attr.main { "1" } else { "0" }),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_pair_zero(),
+        v8_pair_zero(),
+    ])
+}
+
+fn update_layout_attr_record(record: &mut V8Value, attr: &FormAttrDef) {
+    let V8Value::List(items) = record else {
+        return;
+    };
+    while items.len() < 16 {
+        items.push(v8_atom("0"));
+    }
+    items[0] = v8_atom("9");
+    items[3] = V8Value::String(attr.name.clone());
+    items[4] = v8_synonym_ru(&attr.title);
+    items[5] = v8_type_pattern(attr.ty_hint.as_deref());
+    items[10] = v8_atom(if attr.main { "1" } else { "0" });
+}
+
+/// Ensures a layout root has the canonical top-level slots (attributes,
+/// parameters, commands, trailing flags).
+fn ensure_layout_top(ast: &mut V8Value) {
+    if let V8Value::List(top) = ast {
+        while top.len() < 10 {
+            top.push(v8_atom("0"));
+        }
+    }
+}
+
+fn rebuild_layout_attributes(ast: &mut V8Value, attrs: &[FormAttrDef]) {
+    ensure_layout_top(ast);
+    let V8Value::List(top) = ast else {
+        return;
+    };
+    let old_block = top.get(3).cloned();
+    let mut records = Vec::new();
+    let mut extras = Vec::new();
+    if let Some(block) = &old_block {
+        if let Some(items) = block.as_list() {
+            for item in items.iter().skip(2) {
+                if is_layout_attr_record(item).is_some() {
+                    continue;
+                }
+                let mut nested = Vec::new();
+                if collect_layout_attr_records(item, &mut nested) && !nested.is_empty() {
+                    continue;
+                }
+                extras.push(item.clone());
+            }
+        }
+        collect_layout_attr_records(block, &mut records);
+    }
+    let mut max_id = records
+        .iter()
+        .filter_map(layout_record_id)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let mut by_name: HashMap<String, V8Value> = HashMap::new();
+    for record in records {
+        if let Some(name) = is_layout_attr_record(&record) {
+            by_name.entry(name.to_lowercase()).or_insert(record);
+        }
+    }
+    let mut new_records = Vec::with_capacity(attrs.len());
+    for attr in attrs {
+        let key = attr.name.to_lowercase();
+        let mut record = if let Some(existing) = by_name.remove(&key) {
+            existing
+        } else {
+            max_id += 1;
+            layout_attr_record_new(attr, max_id)
+        };
+        update_layout_attr_record(&mut record, attr);
+        new_records.push(record);
+    }
+    let mut block = vec![v8_atom("4"), v8_atom(attrs.len().to_string())];
+    block.extend(new_records);
+    block.extend(extras);
+    top[3] = V8Value::List(block);
+}
+
+fn layout_command_record_new(command: &FormCommandDef, id: i64) -> V8Value {
+    V8Value::List(vec![
+        v8_atom("9"),
+        V8Value::List(vec![
+            v8_atom(id.to_string()),
+            v8_atom(form_layout::FORM_COMMAND_NAMESPACE.to_string()),
+        ]),
+        V8Value::String(command.name.clone()),
+        v8_synonym_ru(&command.title),
+        v8_synonym_ru(&command.title),
+        v8_pair_zero(),
+        V8Value::List(vec![v8_atom("0"), v8_atom("0"), v8_atom("0")]),
+        v8_atom("0"),
+        V8Value::String(command.action.clone().unwrap_or_default()),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_pair_zero(),
+        v8_atom("1"),
+        v8_atom("0"),
+        v8_atom("1"),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("1"),
+    ])
+}
+
+fn looks_like_bsl_identifier(text: &str) -> bool {
+    if text.is_empty() || text.len() > 160 {
+        return false;
+    }
+    if text.len() == 36
+        && text.as_bytes().iter().enumerate().all(|(index, &byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+    {
+        return false;
+    }
+    let mut has_letter = false;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            has_letter = true;
+        } else if !(ch.is_numeric() || ch == '_') {
+            return false;
+        }
+    }
+    has_letter
+}
+
+fn update_layout_command_record(record: &mut V8Value, command: &FormCommandDef) {
+    let V8Value::List(items) = record else {
+        return;
+    };
+    while items.len() < 9 {
+        items.push(v8_atom("0"));
+    }
+    items[0] = v8_atom("9");
+    items[2] = V8Value::String(command.name.clone());
+    items[3] = v8_synonym_ru(&command.title);
+    if !matches!(items.get(4), Some(V8Value::List(_))) {
+        items[4] = v8_synonym_ru(&command.title);
+    }
+    items[8] = V8Value::String(command.action.clone().unwrap_or_default());
+    for item in items.iter_mut().skip(9) {
+        if let V8Value::String(text) = item {
+            if looks_like_bsl_identifier(text) {
+                *item = v8_atom("0");
+            }
+        }
+    }
+}
+
+fn rebuild_layout_commands(ast: &mut V8Value, commands: &[FormCommandDef]) {
+    ensure_layout_top(ast);
+    let V8Value::List(top) = ast else {
+        return;
+    };
+    let old_block = top.get(5).cloned();
+    let mut records = Vec::new();
+    let mut extras = Vec::new();
+    let mut block_tag = "0".to_string();
+    if let Some(block) = &old_block {
+        if let Some(items) = block.as_list() {
+            if let Some(tag) = items.first().and_then(V8Value::as_atom) {
+                block_tag = tag.to_string();
+            }
+            for item in items.iter().skip(2) {
+                if is_layout_command_record(item).is_some() {
+                    continue;
+                }
+                let mut nested = Vec::new();
+                if collect_layout_command_records(item, &mut nested) && !nested.is_empty() {
+                    continue;
+                }
+                extras.push(item.clone());
+            }
+        }
+        collect_layout_command_records(block, &mut records);
+    }
+    let mut max_id = records
+        .iter()
+        .filter_map(layout_record_id)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let mut by_name: HashMap<String, V8Value> = HashMap::new();
+    for record in records {
+        if let Some(name) = is_layout_command_record(&record) {
+            by_name.entry(name.to_lowercase()).or_insert(record);
+        }
+    }
+    let mut new_records = Vec::with_capacity(commands.len());
+    for command in commands {
+        let key = command.name.to_lowercase();
+        let mut record = if let Some(existing) = by_name.remove(&key) {
+            existing
+        } else {
+            max_id += 1;
+            layout_command_record_new(command, max_id)
+        };
+        update_layout_command_record(&mut record, command);
+        new_records.push(record);
+    }
+    let mut block = vec![v8_atom(block_tag), v8_atom(commands.len().to_string())];
+    block.extend(new_records);
+    block.extend(extras);
+    top[5] = V8Value::List(block);
+}
+
+fn layout_attribute_ids(ast: &V8Value) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    let Some(top) = ast.as_list() else {
+        return out;
+    };
+    let Some(block) = top.get(3) else {
+        return out;
+    };
+    let mut records = Vec::new();
+    collect_layout_attr_records(block, &mut records);
+    for record in records {
+        if let (Some(name), Some(id)) = (is_layout_attr_record(&record), layout_record_id(&record)) {
+            out.insert(name, id);
+        }
+    }
+    out
+}
+
+fn v8_path_record(
+    path: Option<&str>,
+    element_name: &str,
+    attr_ids: &HashMap<String, i64>,
+) -> V8Value {
+    let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
+        return V8Value::List(vec![v8_atom("NoPath")]);
+    };
+    if path == element_name {
+        return V8Value::List(vec![v8_atom("0")]);
+    }
+    if let Some(id) = attr_ids.get(path) {
+        return V8Value::List(vec![
+            v8_atom("1"),
+            V8Value::List(vec![v8_atom(id.to_string())]),
+        ]);
+    }
+    V8Value::List(vec![v8_atom("Path"), V8Value::String(path.to_string())])
+}
+
+fn v8_element_id(id: i64) -> V8Value {
+    V8Value::List(vec![
+        v8_atom(id.to_string()),
+        v8_atom(LAYOUT_ELEMENT_ID_NAMESPACE.to_string()),
+    ])
+}
+
+fn layout_kind_subtype(kind: form_layout::FormLayoutElementKind) -> i64 {
+    use form_layout::FormLayoutElementKind as K;
+    match kind {
+        K::ButtonGroup => 6,
+        K::Pages => 3,
+        K::Page => 4,
+        K::CommandBar => 9,
+        _ => 0,
+    }
+}
+
+fn v8_element_record_new(
+    id: i64,
+    element: &FormElementDef,
+    attrs: &[FormAttrDef],
+    attr_ids: &HashMap<String, i64>,
+    report: &mut EditReport,
+    form_label: &str,
+) -> Option<V8Value> {
+    let (kind, tag) = crate::designer::model::model_element_kind_to_layout(&element.kind)?;
+    use form_layout::FormLayoutElementKind as K;
+    if element.data_path.is_some()
+        && !crate::designer::model::form_element_kind_supports_data_path(&element.kind)
+    {
+        report.skipped.push(format!(
+            "{}: element {}: data_path {:?} is not stored in CONFIG layout for kind {:?}",
+            form_label, element.name, element.data_path, element.kind
+        ));
+    }
+    let title = v8_synonym_ru(element.title.as_deref().unwrap_or(""));
+    let path = if crate::designer::model::form_element_kind_supports_data_path(&element.kind) {
+        v8_path_record(element.data_path.as_deref(), &element.name, attr_ids)
+    } else {
+        v8_atom("")
+    };
+    let record = match (kind, tag) {
+        (K::Field | K::CheckBox, 37) => V8Value::List(vec![
+            v8_atom("37"),
+            v8_element_id(id),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("1"),
+            V8Value::String(element.name.clone()),
+            v8_atom("0"),
+            v8_atom("0"),
+            title,
+            v8_synonym_ru(""),
+            path,
+            V8Value::List(vec![v8_atom("0")]),
+            v8_atom("1"),
+            v8_atom("0"),
+            v8_atom("2"),
+            v8_atom("0"),
+            v8_atom("2"),
+            v8_synonym_ru(""),
+            v8_synonym_ru(""),
+            v8_atom("1"),
+            v8_atom("1"),
+            v8_atom("0"),
+            v8_atom("3"),
+            v8_atom("0"),
+            v8_atom("3"),
+            v8_atom("1"),
+            v8_atom("3"),
+            v8_atom("0"),
+        ]),
+        (K::Table, 55) => V8Value::List(vec![
+            v8_atom("55"),
+            v8_element_id(id),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("0"),
+            V8Value::String(element.name.clone()),
+            title,
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_synonym_ru(""),
+            v8_synonym_ru(""),
+            path,
+            v8_atom("0"),
+            v8_atom("1"),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("1"),
+            v8_atom("1"),
+            v8_atom("1"),
+            v8_atom("0"),
+        ]),
+        (K::Button, 31) => V8Value::List(vec![
+            v8_atom("31"),
+            v8_element_id(id),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("0"),
+            V8Value::String(element.name.clone()),
+            title,
+            v8_atom("1"),
+            V8Value::List(vec![v8_atom("0")]),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("2"),
+            v8_atom("2"),
+            v8_atom("0"),
+            v8_atom("0"),
+            v8_atom("0"),
+        ]),
+        (K::Group | K::ButtonGroup | K::Pages | K::Page | K::CommandBar, 22) => {
+            let subtype = layout_kind_subtype(kind);
+            V8Value::List(vec![
+                v8_atom("22"),
+                v8_element_id(id),
+                v8_atom("0"),
+                v8_atom("0"),
+                v8_atom("0"),
+                v8_atom(subtype.to_string()),
+                V8Value::String(element.name.clone()),
+                title,
+                v8_synonym_ru(""),
+                v8_synonym_ru(""),
+                v8_atom("0"),
+                v8_atom("1"),
+                v8_atom("0"),
+                v8_atom("0"),
+                v8_atom("0"),
+                v8_atom("2"),
+                v8_atom("2"),
+                V8Value::List(vec![v8_atom("3"), v8_atom("4"), V8Value::List(vec![v8_atom("0")])]),
+                V8Value::List(vec![v8_atom("7"), v8_atom("3"), v8_atom("0"), v8_atom("1"), v8_atom("100")]),
+                V8Value::List(vec![v8_atom("0"), v8_atom("0"), v8_atom("0")]),
+                v8_atom("1"),
+            ])
+        }
+        (K::Label | K::Decoration, 10) => {
+            let subtype = if kind == K::Decoration { "1" } else { "0" };
+            V8Value::List(vec![
+                v8_atom("10"),
+                v8_element_id(id),
+                v8_atom("0"),
+                v8_atom("0"),
+                v8_atom("0"),
+                v8_atom(subtype),
+                V8Value::String(element.name.clone()),
+                title,
+                v8_synonym_ru(""),
+                v8_synonym_ru(""),
+                v8_atom("1"),
+                v8_atom("0"),
+                v8_atom("0"),
+            ])
+        }
+        _ => return None,
+    };
+    let _ = attrs;
+    Some(record)
+}
+
+/// Classifies a layout element record into `(name, model kind token, tag)`.
+fn layout_element_record_model_kind(value: &V8Value) -> Option<(String, String, i64)> {
+    let items = value.as_list()?;
+    let tag = items.first()?.as_atom()?.parse::<i64>().ok()?;
+    let id = items.get(1)?;
+    match id {
+        V8Value::List(list)
+            if list
+                .first()
+                .and_then(V8Value::as_atom)
+                .and_then(|s| s.parse::<i64>().ok())
+                .is_some() => {}
+        _ => return None,
+    }
+    let name_at = |index: usize| -> Option<&str> {
+        match items.get(index) {
+            Some(V8Value::String(name)) if !name.is_empty() && name != "Pattern" => {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
+    };
+    let subtype = items
+        .get(5)
+        .and_then(V8Value::as_atom)
+        .and_then(|s| s.parse::<i64>().ok());
+    match tag {
+        17..=22 => {
+            let name = name_at(6)?;
+            let lower = name.to_lowercase();
+            let kind = match subtype {
+                Some(3) => "pages",
+                Some(4) => "page",
+                Some(6) => "button_group",
+                Some(9) => "command_bar",
+                Some(8) => return None,
+                Some(0)
+                    if lower.ends_with("команднаяпанель") || lower.ends_with("компанель") =>
+                {
+                    "command_bar"
+                }
+                _ if lower.ends_with("контекстноеменю") => return None,
+                _ if lower.ends_with("команднаяпанель") || lower.ends_with("компанель") => {
+                    "command_bar"
+                }
+                _ => "group",
+            };
+            Some((name.to_string(), kind.to_string(), tag))
+        }
+        8 | 10 | 11 | 12 => {
+            let name = name_at(6)?;
+            let lower = name.to_lowercase();
+            if lower.ends_with("расширеннаяподсказка") || lower.ends_with("extendedtooltip") {
+                return None;
+            }
+            let kind = if subtype == Some(1) { "decoration" } else { "label" };
+            Some((name.to_string(), kind.to_string(), tag))
+        }
+        32 | 33 | 34 | 35 | 37 => Some((name_at(6)?.to_string(), "field".to_string(), tag)),
+        47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 => {
+            let name = name_at(5).or_else(|| name_at(6))?;
+            Some((name.to_string(), "table".to_string(), tag))
+        }
+        28 | 29 | 30 | 31 => {
+            let name = name_at(5).or_else(|| name_at(6))?;
+            Some((name.to_string(), "button".to_string(), tag))
+        }
+        _ => None,
+    }
+}
+
+fn max_layout_element_id(value: &V8Value) -> i64 {
+    let mut max = 0i64;
+    if let Some(items) = value.as_list() {
+        let tag = items
+            .first()
+            .and_then(V8Value::as_atom)
+            .and_then(|s| s.parse::<i64>().ok());
+        if let Some(tag) = tag {
+            if matches!(
+                tag,
+                3 | 4 | 5 | 8 | 10 | 11 | 12 | 17..=22 | 28..=35 | 37 | 47..=51 | 53..=55
+            ) {
+                if let Some(id) = layout_record_id(value) {
+                    max = max.max(id);
+                }
+            }
+        }
+        for item in items {
+            max = max.max(max_layout_element_id(item));
+        }
+    }
+    max
+}
+
+fn update_layout_element_record(
+    record: &mut V8Value,
+    wanted: &FormElementDef,
+    attrs: &[FormAttrDef],
+    attr_ids: &HashMap<String, i64>,
+    next_id: &mut i64,
+    report: &mut EditReport,
+    form_label: &str,
+) {
+    let Some((_, current_kind, current_tag)) = layout_element_record_model_kind(record) else {
+        return;
+    };
+    let Some((desired_layout_kind, desired_tag)) =
+        crate::designer::model::model_element_kind_to_layout(&wanted.kind)
+    else {
+        report.skipped.push(format!(
+            "{}: element {} kind {:?} is not written to CONFIG layout (unsupported kind)",
+            form_label, wanted.name, wanted.kind
+        ));
+        return;
+    };
+    if wanted.data_path.is_some()
+        && !crate::designer::model::form_element_kind_supports_data_path(&wanted.kind)
+    {
+        report.skipped.push(format!(
+            "{}: element {}: data_path {:?} is not stored in CONFIG layout for kind {:?}",
+            form_label, wanted.name, wanted.data_path, wanted.kind
+        ));
+    }
+    let same_category = matches!(
+        (current_kind.as_str(), desired_layout_kind),
+        ("field", form_layout::FormLayoutElementKind::Field | form_layout::FormLayoutElementKind::CheckBox)
+            | ("table", form_layout::FormLayoutElementKind::Table)
+            | ("button", form_layout::FormLayoutElementKind::Button)
+            | ("group" | "button_group" | "pages" | "page" | "command_bar", form_layout::FormLayoutElementKind::Group | form_layout::FormLayoutElementKind::ButtonGroup | form_layout::FormLayoutElementKind::Pages | form_layout::FormLayoutElementKind::Page | form_layout::FormLayoutElementKind::CommandBar)
+            | ("label" | "decoration", form_layout::FormLayoutElementKind::Label | form_layout::FormLayoutElementKind::Decoration)
+    );
+    let id = layout_record_id(record).unwrap_or_else(|| {
+        *next_id += 1;
+        *next_id
+    });
+    let replace = !same_category
+        || (matches!(current_tag, 28..=31) && desired_tag != current_tag)
+        || (matches!(current_tag, 47..=55) && desired_tag != current_tag);
+    if replace {
+        let nested_elements = {
+            let mut count = 0usize;
+            fn count_children(value: &V8Value, count: &mut usize) {
+                if let Some(items) = value.as_list() {
+                    for item in items {
+                        if layout_element_record_model_kind(item).is_some() {
+                            *count += 1;
+                        } else {
+                            count_children(item, count);
+                        }
+                    }
+                }
+            }
+            count_children(record, &mut count);
+            count
+        };
+        if nested_elements > 0 {
+            report.skipped.push(format!(
+                "{}: element {}: changing kind from {:?} to {:?} would drop nested controls (skipped)",
+                form_label, wanted.name, current_kind, wanted.kind
+            ));
+            return;
+        }
+        if let Some(new_record) = v8_element_record_new(
+            id, wanted, attrs, attr_ids, report, form_label,
+        ) {
+            *record = new_record;
+        }
+        return;
+    }
+
+    let V8Value::List(items) = record else {
+        return;
+    };
+    while items.len() < 13 {
+        items.push(v8_atom("0"));
+    }
+    // Determine shape-dependent name/title/path indexes for real records.
+    let name_is_at5 = matches!(items.get(5), Some(V8Value::String(name)) if !name.is_empty() && name != "Pattern");
+    let name_is_at6 = matches!(items.get(6), Some(V8Value::String(name)) if !name.is_empty() && name != "Pattern");
+    let (name_idx, title_idx, path_idx, subtype_idx) = match current_tag {
+        17..=22 => (6, 7, None, Some(5)),
+        8 | 10 | 11 | 12 => (6, 7, None, Some(5)),
+        32..=37 => (6, 9, Some(11), None),
+        47..=55 => {
+            if name_is_at5 {
+                (5, 6, Some(11), None)
+            } else if name_is_at6 {
+                (6, 7, Some(12), None)
+            } else {
+                (5, 6, Some(11), None)
+            }
+        }
+        28..=31 => {
+            if name_is_at5 {
+                (5, 6, None, None)
+            } else if name_is_at6 {
+                (6, 7, None, None)
+            } else if items.get(5).and_then(V8Value::as_atom).is_some() {
+                (6, 7, None, None)
+            } else {
+                (6, 7, None, None)
+            }
+        }
+        _ => return,
+    };
+    items[name_idx] = V8Value::String(wanted.name.clone());
+    items[title_idx] = v8_synonym_ru(wanted.title.as_deref().unwrap_or(""));
+    if let Some(subtype_idx) = subtype_idx {
+        items[subtype_idx] = v8_atom(layout_kind_subtype(desired_layout_kind).to_string());
+    }
+    if let Some(path_idx) = path_idx {
+        if path_idx >= items.len() {
+            items.resize(path_idx + 1, v8_atom("0"));
+        }
+        items[path_idx] =
+            v8_path_record(wanted.data_path.as_deref(), &wanted.name, attr_ids);
+    }
+}
+
+fn sync_layout_elements_recursive(
+    value: &mut V8Value,
+    wanted: &HashMap<String, FormElementDef>,
+    keep_names: &HashSet<String>,
+    unchanged: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    next_id: &mut i64,
+    attrs: &[FormAttrDef],
+    attr_ids: &HashMap<String, i64>,
+    report: &mut EditReport,
+    form_label: &str,
+) -> bool {
+    // Returns true when this value is a supported element record removed from
+    // the model (the parent list drops it).
+    let record_info = layout_element_record_model_kind(value);
+    if let Some((name, _kind, _tag)) = record_info {
+        let key = name.to_lowercase();
+        if let Some(target) = wanted.get(&key) {
+            if seen.insert(key.clone()) && !unchanged.contains(&key) {
+                update_layout_element_record(
+                    value,
+                    target,
+                    attrs,
+                    attr_ids,
+                    next_id,
+                    report,
+                    form_label,
+                );
+            }
+        } else if keep_names.contains(&key) {
+            // Model carries an unsupported kind with this name: keep the
+            // original record untouched.
+        } else {
+            return true;
+        }
+    }
+    if let V8Value::List(items) = value {
+        let mut new_items = Vec::with_capacity(items.len());
+        for mut item in std::mem::take(items) {
+            if !sync_layout_elements_recursive(
+                &mut item,
+                wanted,
+                keep_names,
+                unchanged,
+                seen,
+                next_id,
+                attrs,
+                attr_ids,
+                report,
+                form_label,
+            ) {
+                new_items.push(item);
+            }
+        }
+        *items = new_items;
+    }
+    false
+}
+
+fn sync_layout_elements(
+    ast: &mut V8Value,
+    elements: &[FormElementDef],
+    attrs: &[FormAttrDef],
+    attr_ids: &HashMap<String, i64>,
+    unchanged: &HashSet<String>,
+    report: &mut EditReport,
+    form_label: &str,
+) {
+    let mut wanted: HashMap<String, FormElementDef> = HashMap::new();
+    let mut keep_names: HashSet<String> = HashSet::new();
+    for element in elements {
+        if crate::designer::model::model_element_kind_to_layout(&element.kind).is_some() {
+            wanted
+                .entry(element.name.to_lowercase())
+                .or_insert_with(|| element.clone());
+        } else {
+            report.skipped.push(format!(
+                "{}: element {} kind {:?} is not written to CONFIG layout (unsupported kind)",
+                form_label, element.name, element.kind
+            ));
+            keep_names.insert(element.name.to_lowercase());
+        }
+    }
+    let mut next_id = max_layout_element_id(ast) + 1;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut root = std::mem::replace(ast, v8_atom(""));
+    let removed = sync_layout_elements_recursive(
+        &mut root,
+        &wanted,
+        &keep_names,
+        unchanged,
+        &mut seen,
+        &mut next_id,
+        attrs,
+        attr_ids,
+        report,
+        form_label,
+    );
+    let _ = removed;
+    *ast = root;
+    // Append newly added model elements as root children (the parser walks the
+    // whole root tree; real nested elements keep their original positions).
+    let mut appended: Vec<(String, V8Value)> = Vec::new();
+    if let V8Value::List(top) = ast {
+        for element in elements {
+            let key = element.name.to_lowercase();
+            if seen.contains(&key) || keep_names.contains(&key) {
+                continue;
+            }
+            if crate::designer::model::model_element_kind_to_layout(&element.kind).is_none() {
+                continue;
+            }
+            let mut id = next_id;
+            next_id += 1;
+            if let Some(record) = v8_element_record_new(
+                id, element, attrs, attr_ids, report, form_label,
+            ) {
+                appended.push((key, record));
+            }
+            let _ = &mut id;
+        }
+        if !appended.is_empty() {
+            if top.get(1).and_then(V8Value::as_list).is_some() {
+                if let Some(V8Value::List(root_items)) = top.get_mut(1) {
+                    root_items.extend(appended.into_iter().map(|(_, record)| record));
+                }
+            } else {
+                top.extend(appended.into_iter().map(|(_, record)| record));
+            }
+        }
+    }
+}
+
+fn replace_layout_module_strings(
+    value: &mut V8Value,
+    old_module: &str,
+    new_module: &str,
+) -> bool {
+    let mut changed = false;
+    match value {
+        V8Value::String(text) | V8Value::Atom(text) => {
+            let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+            if trimmed == old_module || text == old_module {
+                *text = new_module.to_string();
+                changed = true;
+            }
+        }
+        V8Value::List(items) => {
+            for item in items {
+                changed |= replace_layout_module_strings(item, old_module, new_module);
+            }
+        }
+    }
+    changed
+}
+
+fn set_layout_module_slot(ast: &mut V8Value, module: &str) -> bool {
+    let V8Value::List(top) = ast else {
+        return false;
+    };
+    if top.len() > 2 {
+        let empty = matches!(&top[2], V8Value::String(s) | V8Value::Atom(s) if s.is_empty());
+        if empty {
+            top[2] = V8Value::String(module.to_string());
+            return true;
+        }
+    }
+    top.push(V8Value::String(module.to_string()));
+    true
+}
+
+fn update_layout_module(ast: &mut V8Value, old_module: &str, new_module: &str) -> bool {
+    if old_module == new_module {
+        return false;
+    }
+    let mut changed = false;
+    if !old_module.is_empty() {
+        changed = replace_layout_module_strings(ast, old_module, new_module);
+    }
+    if !changed && !new_module.is_empty() {
+        changed = set_layout_module_slot(ast, new_module);
+    }
+    changed
+}
+
+/// `true` when the configurator's layout writer supports an element kind.
+pub fn form_element_kind_written_to_config(kind: &str) -> bool {
+    crate::designer::model::model_element_kind_to_layout(kind).is_some()
+}
+
+/// `true` when a data path is stored in the layout for an element kind.
+pub fn form_element_data_path_written_to_config(kind: &str) -> bool {
+    crate::designer::model::form_element_kind_supports_data_path(kind)
+}
+
+fn form_layout_label(object_label: &str, form_name: &str) -> String {
+    format!("{}: form {}", object_label, form_name)
+}
+
+/// Creates a complete synthetic layout AST for a new form (or for a form whose
+/// plain module resource is upgraded to a layout resource).
+fn build_form_layout_ast(
+    form: &FormEdit,
+    module: &str,
+    report: &mut EditReport,
+    form_label: &str,
+) -> V8Value {
+    let root = V8Value::List(vec![
+        v8_atom("50"),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("1"),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("00000000-0000-0000-0000-000000000000"),
+        v8_atom("1"),
+        v8_pair_zero(),
+        v8_atom("0"),
+        v8_atom("0"),
+        v8_atom("1"),
+        v8_atom("1"),
+        v8_atom("1"),
+        v8_atom("0"),
+        v8_atom("1"),
+        v8_atom("0"),
+        V8Value::List(vec![v8_atom("0"), v8_atom("1"), v8_atom("0")]),
+        V8Value::List(vec![v8_atom("0")]),
+        v8_atom("1"),
+    ]);
+    let mut ast = V8Value::List(vec![
+        v8_atom("4"),
+        root,
+        V8Value::String(module.to_string()),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_pair_zero(),
+        v8_atom("0"),
+        v8_atom("0"),
+    ]);
+    rebuild_layout_attributes(&mut ast, &form.attributes);
+    rebuild_layout_commands(&mut ast, &form.commands);
+    let attr_ids = layout_attribute_ids(&ast);
+    let unchanged = HashSet::new();
+    sync_layout_elements(
+        &mut ast,
+        &form.elements,
+        &form.attributes,
+        &attr_ids,
+        &unchanged,
+        report,
+        form_label,
+    );
+    ast
+}
+
+/// Queues the `.0` resource of a newly created form (layout JSON when the
+/// form carries attributes/commands/elements, otherwise a plain module file).
+fn push_new_form_resource(
+    form: &FormEdit,
+    form_guid: &str,
+    object_label: &str,
+    report: &mut EditReport,
+    new_files: &mut Vec<(String, String)>,
+) {
+    let has_layout = !form.attributes.is_empty()
+        || !form.commands.is_empty()
+        || !form.elements.is_empty();
+    if has_layout && form.layout_editable {
+        let label = form_layout_label(object_label, &form.name);
+        let ast = build_form_layout_ast(form, &form.module, report, &label);
+        new_files.push((format!("{}.0", form_guid), v8text::write(&ast)));
+        report.changed_form_layouts += 1;
+        if !form.module.is_empty() {
+            report.changed_modules += 1;
+        }
+    } else if !form.module.is_empty() {
+        new_files.push((format!("{}.0", form_guid), form.module.clone()));
+        report.changed_modules += 1;
+    }
+}
+
+struct FormLayoutChanges {
+    attributes: bool,
+    commands: bool,
+    elements: bool,
+}
+
+impl FormLayoutChanges {
+    fn any(&self) -> bool {
+        self.attributes || self.commands || self.elements
+    }
+}
+
+fn layout_changes_against(
+    form: &FormEdit,
+    baseline: &crate::designer::model::FormDef,
+) -> FormLayoutChanges {
+    FormLayoutChanges {
+        attributes: form.attributes != baseline.attributes,
+        commands: form.commands != baseline.commands,
+        elements: form.elements != baseline.elements,
+    }
+}
+
+fn baseline_form_from_layout(
+    form: &FormEdit,
+    layout: Option<&form_layout::FormLayout>,
+    module: &str,
+) -> crate::designer::model::FormDef {
+    let meta_form = crate::meta::FormMeta {
+        name: form.name.clone(),
+        kind: crate::meta::FormKind::Item,
+        module: module.to_string(),
+        layout: layout.cloned(),
+    };
+    crate::designer::model::form_from_meta(&meta_form)
+}
+
+/// Applies the model form's layout/module data to its CONFIG resource.
+///
+/// Returns `true` when the resource was changed (existing entry edited,
+/// removed or a new resource queued in `new_files`).
+fn apply_form_resource_change(
+    entries: &mut [ConfigFileEntry],
+    form_guid: &str,
+    form: &FormEdit,
+    object_label: &str,
+    form_name: &str,
+    mode: ConfigEditMode,
+    report: &mut EditReport,
+    new_files: &mut Vec<(String, String)>,
+) -> bool {
+    if !form.layout_editable {
+        let original = original_form_module_from_entries(entries, form_guid);
+        let before_modules = report.changed_modules;
+        apply_form_module_change(
+            entries,
+            form_guid,
+            &form.module,
+            original.as_deref(),
+            mode,
+            report,
+            new_files,
+        );
+        let changed_resource = entries
+            .iter()
+            .any(|entry| entry.changed && entry.name.eq_ignore_ascii_case(&format!("{}.0", form_guid)));
+        return report.changed_modules != before_modules || changed_resource;
+    }
+    let resource_name = format!("{}.0", form_guid);
+    let form_label = form_layout_label(object_label, form_name);
+    let resource_index = entries
+        .iter()
+        .position(|entry| entry.name.eq_ignore_ascii_case(&resource_name) && !entry.removed);
+    let existing_text = resource_index.map(|index| entries[index].text.clone());
+    let is_module_text = existing_text
+        .as_deref()
+        .map(looks_like_module_text)
+        .unwrap_or(false);
+    let is_layout_text = existing_text
+        .as_deref()
+        .map(|text| {
+            !looks_like_module_text(text)
+                && text.trim_start_matches('\u{feff}').trim_start().starts_with('{')
+        })
+        .unwrap_or(false);
+    let existing_layout = if is_layout_text {
+        existing_text
+            .as_deref()
+            .and_then(|text| form_layout::parse_form_layout_text(text).ok())
+    } else {
+        None
+    };
+    if existing_text.is_some() && !is_module_text && existing_layout.is_none() {
+        if !form.attributes.is_empty()
+            || !form.commands.is_empty()
+            || !form.elements.is_empty()
+            || !form.module.is_empty()
+        {
+            report.skipped.push(format!(
+                "{}: resource {} is not a V8 layout or BSL module text; layout/module edits were not written",
+                form_label, resource_name
+            ));
+        }
+        return false;
+    }
+    let existing_module_text = if is_module_text {
+        existing_text
+            .as_deref()
+            .map(|text| text.trim_start_matches('\u{feff}').to_string())
+    } else {
+        None
+    };
+    let original_module = existing_layout
+        .as_ref()
+        .map(|layout| layout.module.clone())
+        .or_else(|| existing_module_text.clone())
+        .unwrap_or_default();
+    let desired_module = match mode {
+        ConfigEditMode::Merged if form.module.is_empty() => original_module.clone(),
+        _ => form.module.clone(),
+    };
+    let module_changed = desired_module != original_module;
+    let changes = if let Some(layout) = &existing_layout {
+        let baseline = baseline_form_from_layout(form, Some(layout), &original_module);
+        layout_changes_against(form, &baseline)
+    } else {
+        let baseline = baseline_form_from_layout(form, None, &original_module);
+        layout_changes_against(form, &baseline)
+    };
+
+    if let Some(layout) = &existing_layout {
+        if !changes.any() && !module_changed {
+            return false;
+        }
+        let Some(mut ast) = existing_text.as_deref().and_then(|text| v8text::parse(text).ok())
+        else {
+            report.skipped.push(format!(
+                "{}: layout resource {} cannot be parsed as V8 text; edits were not written",
+                form_label, resource_name
+            ));
+            return false;
+        };
+        if changes.attributes {
+            rebuild_layout_attributes(&mut ast, &form.attributes);
+        }
+        if changes.commands {
+            rebuild_layout_commands(&mut ast, &form.commands);
+        }
+        if changes.elements {
+            let attr_ids = layout_attribute_ids(&ast);
+            let mut unchanged = HashSet::new();
+            for original_element in &layout.elements {
+                if let Some(model_element) =
+                    crate::designer::model::layout_element_to_model(original_element)
+                {
+                    if form.elements.iter().any(|element| {
+                        element.name.eq_ignore_ascii_case(&model_element.name)
+                            && *element == model_element
+                    }) {
+                        unchanged.insert(model_element.name.to_lowercase());
+                    }
+                }
+            }
+            sync_layout_elements(
+                &mut ast,
+                &form.elements,
+                &form.attributes,
+                &attr_ids,
+                &unchanged,
+                report,
+                &form_label,
+            );
+        }
+        if module_changed {
+            if !update_layout_module(&mut ast, &layout.module, &desired_module) {
+                report.skipped.push(format!(
+                    "{}: form module location was not found in layout resource {}",
+                    form_label, resource_name
+                ));
+            }
+        }
+        let new_text = v8text::write(&ast);
+        let old_text = existing_text.unwrap_or_default();
+        if new_text != old_text {
+            if let Some(index) = resource_index {
+                entries[index].text = new_text;
+                entries[index].changed = true;
+            }
+            if changes.any() {
+                report.changed_form_layouts += 1;
+            }
+            if module_changed {
+                report.changed_modules += 1;
+            }
+            return true;
+        }
+        if changes.any() || module_changed {
+            report.changed_form_layouts += 1;
+        }
+        return false;
+    }
+
+    // No existing layout resource: either no resource, or a plain BSL module.
+    if !changes.any() && !module_changed {
+        return false;
+    }
+    if changes.any() {
+        let module = if desired_module.is_empty() && !existing_module_text.as_deref().unwrap_or("").is_empty() {
+            existing_module_text.clone().unwrap_or_default()
+        } else {
+            desired_module.clone()
+        };
+        let ast = build_form_layout_ast(form, &module, report, &form_label);
+        let text = v8text::write(&ast);
+        match resource_index {
+            Some(index) => {
+                entries[index].text = text;
+                entries[index].changed = true;
+            }
+            None => {
+                new_files.push((resource_name.clone(), text));
+            }
+        }
+        report.changed_form_layouts += 1;
+        if module_changed {
+            report.changed_modules += 1;
+        }
+        return true;
+    }
+    // Module-only change on a plain module resource / absent resource.
+    match resource_index {
+        Some(index) => {
+            if desired_module.is_empty() {
+                if mode == ConfigEditMode::Merged {
+                    return false;
+                }
+                entries[index].removed = true;
+            } else {
+                entries[index].text = desired_module;
+                entries[index].changed = true;
+            }
+            report.changed_modules += 1;
+            true
+        }
+        None => {
+            if !desired_module.is_empty() {
+                new_files.push((resource_name, desired_module));
+                report.changed_modules += 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Original BSL module text of a form resource, if the resource is plain text.
+fn original_form_module_from_entries(entries: &[ConfigFileEntry], form_guid: &str) -> Option<String> {
+    let name = format!("{}.0", form_guid);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&name) && !entry.removed)?;
+    if looks_like_module_text(&entry.text) {
+        Some(entry.text.trim_start_matches('\u{feff}').to_string())
+    } else {
+        None
+    }
 }
 
 fn apply_form_module_change(
@@ -2578,7 +3950,7 @@ fn edit_existing_forms(
     entries: &mut [ConfigFileEntry],
     object_entry_index: usize,
     edit: &ObjectEdit,
-    model: &ConfigModel,
+    _model: &ConfigModel,
     mode: ConfigEditMode,
     forms_by_guid: &HashMap<String, (usize, String, String)>,
     name_to_guid: &HashMap<String, String>,
@@ -2664,17 +4036,14 @@ fn edit_existing_forms(
                 }
             }
         }
-        let original =
-            original_form_module(model, &edit.object_kind, &edit.model_name, old_name)
-                .or_else(|| {
-                    original_form_module(model, &edit.object_kind, &edit.model_name, &wanted.name)
-                });
         let before_modules = report.changed_modules;
-        apply_form_module_change(
+        let object_label = format!("{} {}", edit.kind, edit.model_name);
+        apply_form_resource_change(
             entries,
             guid,
-            &wanted.module,
-            original.as_deref(),
+            wanted,
+            &object_label,
+            old_name,
             mode,
             report,
             new_files,
@@ -2739,10 +4108,13 @@ fn edit_existing_forms(
         };
         let ast = form_metadata_ast(&form_guid, &form.name, synonym);
         new_files.push((form_guid.clone(), v8text::write(&ast)));
-        if !form.module.is_empty() {
-            new_files.push((format!("{}.0", form_guid), form.module.clone()));
-            report.changed_modules += 1;
-        }
+        push_new_form_resource(
+            form,
+            &form_guid,
+            &format!("{} {}", edit.kind, edit.model_name),
+            report,
+            new_files,
+        );
         report.added_forms += 1;
         if let Some(ast) = entries[object_entry_index].ast.as_mut() {
             if add_form_ref(ast, &edit.object_kind, &form_guid) {
@@ -6720,5 +8092,241 @@ mod tests {
         let (removed, report) = edit_configuration_text(&edited, &sample_model()).unwrap();
         assert_eq!(report.removed_objects, 1);
         assert!(!removed.contains("\"Перечисление\""));
+    }
+
+    // -------------------------------------------------------------------
+    // Form layout write-back (attributes/commands/elements)
+    // -------------------------------------------------------------------
+
+    fn form_layout_from_bundle(bundle: &str, form_name: &str) -> (String, form_layout::FormLayout) {
+        let parsed = ConfigBundle::parse(bundle).unwrap();
+        let form_guid = parsed
+            .files()
+            .iter()
+            .find_map(|(name, text)| {
+                if name.contains('.') {
+                    return None;
+                }
+                let ast = v8text::parse(text).ok()?;
+                let (guid, found, _) = form_metadata_desc(&ast)?;
+                (found == form_name).then_some(guid)
+            })
+            .unwrap_or_else(|| panic!("form metadata {:?} not found", form_name));
+        let resource = format!("{}.0", form_guid);
+        let layout_text = parsed
+            .get(&resource)
+            .unwrap_or_else(|| panic!("form layout resource {} not found", resource));
+        let layout = form_layout::parse_form_layout_text(layout_text).unwrap();
+        (resource, layout)
+    }
+
+    #[test]
+    fn synthetic_form_layout_round_trip_writes_attributes_commands_elements() {
+        use crate::designer::model::{
+            FormAttrDef, FormCommandDef, FormDef, FormElementDef, FormKind, ObjectRef,
+        };
+        let mut model = sample_model();
+        let object = ObjectRef::catalog("Товары");
+        let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
+        form.attributes.push(FormAttrDef {
+            name: "Заголовок".into(),
+            title: "Заголовок товара".into(),
+            ty_hint: Some("Строка".into()),
+            main: true,
+        });
+        form.attributes.push(FormAttrDef {
+            name: "Цена".into(),
+            title: "Цена".into(),
+            ty_hint: Some("Число(15,2)".into()),
+            main: false,
+        });
+        form.commands.push(FormCommandDef {
+            name: "Записать".into(),
+            title: "Записать товар".into(),
+            action: Some("ЗаписатьОбработка".into()),
+        });
+        form.commands.push(FormCommandDef::new("Закрыть", "Закрыть"));
+        form.elements.push(FormElementDef {
+            name: "ПолеЗаголовок".into(),
+            kind: "field".into(),
+            data_path: Some("Заголовок".into()),
+            title: Some("Заголовок".into()),
+        });
+        let mut group = FormElementDef::new("ГруппаШапка", "group");
+        group.title = Some("Шапка".into());
+        form.elements.push(group);
+        let mut button = FormElementDef::new("КнопкаЗаписать", "button");
+        button.title = Some("Записать".into());
+        form.elements.push(button);
+        let mut table = FormElementDef::new("ТаблицаТовары", "table");
+        table.data_path = Some("Товары".into());
+        table.title = Some("Товары".into());
+        form.elements.push(table);
+        model.add_form(&object, form).unwrap();
+
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_forms, 1, "skipped: {:?}", report.skipped);
+        assert_eq!(report.changed_form_layouts, 1, "skipped: {:?}", report.skipped);
+        assert!(report.skipped.is_empty(), "skipped: {:?}", report.skipped);
+
+        let (_resource, layout) = form_layout_from_bundle(&edited, "ФормаЭлемента");
+        assert_eq!(layout.attributes.len(), 2);
+        let title_attr = layout
+            .attributes
+            .iter()
+            .find(|a| a.name == "Заголовок")
+            .expect("title attribute");
+        assert_eq!(title_attr.title.as_deref(), Some("Заголовок товара"));
+        assert_eq!(title_attr.ty_hint.as_deref(), Some("Строка"));
+        assert!(title_attr.main);
+        let price_attr = layout.attributes.iter().find(|a| a.name == "Цена").unwrap();
+        assert_eq!(price_attr.ty_hint.as_deref(), Some("Число(15,2)"));
+        assert!(!price_attr.main);
+
+        assert_eq!(layout.commands.len(), 2);
+        let write_cmd = layout
+            .commands
+            .iter()
+            .find(|c| c.name == "Записать")
+            .expect("command");
+        assert_eq!(write_cmd.title, "Записать товар");
+        assert_eq!(write_cmd.action.as_deref(), Some("ЗаписатьОбработка"));
+        let close_cmd = layout
+            .commands
+            .iter()
+            .find(|c| c.name == "Закрыть")
+            .unwrap();
+        assert_eq!(close_cmd.action, None);
+
+        let field = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "ПолеЗаголовок")
+            .expect("field element");
+        assert_eq!(field.kind, form_layout::FormLayoutElementKind::Field);
+        assert_eq!(field.title.as_deref(), Some("Заголовок"));
+        assert_eq!(field.data_path.as_deref(), Some("Заголовок"));
+        let group = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "ГруппаШапка")
+            .expect("group element");
+        assert_eq!(group.kind, form_layout::FormLayoutElementKind::Group);
+        assert_eq!(group.title.as_deref(), Some("Шапка"));
+        let button = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "КнопкаЗаписать")
+            .expect("button element");
+        assert_eq!(button.kind, form_layout::FormLayoutElementKind::Button);
+        assert_eq!(button.title.as_deref(), Some("Записать"));
+        let table = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "ТаблицаТовары")
+            .expect("table element");
+        assert_eq!(table.kind, form_layout::FormLayoutElementKind::Table);
+        assert_eq!(table.title.as_deref(), Some("Товары"));
+        assert_eq!(table.data_path.as_deref(), Some("Товары"));
+
+        // Unchanged re-edit is byte-identical.
+        let (same, same_report) = edit_configuration_text(&edited, &model).unwrap();
+        assert_eq!(same, edited);
+        assert_eq!(same_report.changed_form_layouts, 0);
+
+        // Editing an existing layout updates it through the same AST writer.
+        let mut changed = model.clone();
+        changed
+            .set_form_attribute_title(&object, "ФормаЭлемента", "Заголовок", "Новый заголовок")
+            .unwrap();
+        changed
+            .set_form_command_action(&object, "ФормаЭлемента", "Закрыть", Some("ЗакрытьОбработка".into()))
+            .unwrap();
+        changed
+            .set_form_element_title(&object, "ФормаЭлемента", "ПолеЗаголовок", Some("Поле".into()))
+            .unwrap();
+        changed
+            .set_form_element_data_path(
+                &object,
+                "ФормаЭлемента",
+                "ПолеЗаголовок",
+                Some("Цена".into()),
+            )
+            .unwrap();
+        changed
+            .add_form_element(
+                &object,
+                "ФормаЭлемента",
+                FormElementDef {
+                    name: "ПолеЦена".into(),
+                    kind: "field".into(),
+                    data_path: Some("Цена".into()),
+                    title: Some("Цена".into()),
+                },
+            )
+            .unwrap();
+        let (edited2, report2) = edit_configuration_text(&edited, &changed).unwrap();
+        assert_eq!(report2.changed_form_layouts, 1, "skipped: {:?}", report2.skipped);
+        assert!(report2.skipped.is_empty(), "skipped: {:?}", report2.skipped);
+        let (_resource2, layout2) = form_layout_from_bundle(&edited2, "ФормаЭлемента");
+        assert_eq!(
+            layout2
+                .attributes
+                .iter()
+                .find(|a| a.name == "Заголовок")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Новый заголовок")
+        );
+        assert_eq!(
+            layout2
+                .commands
+                .iter()
+                .find(|c| c.name == "Закрыть")
+                .unwrap()
+                .action
+                .as_deref(),
+            Some("ЗакрытьОбработка")
+        );
+        let field2 = layout2
+            .elements
+            .iter()
+            .find(|e| e.name == "ПолеЗаголовок")
+            .unwrap();
+        assert_eq!(field2.title.as_deref(), Some("Поле"));
+        assert_eq!(field2.data_path.as_deref(), Some("Цена"));
+        let added = layout2
+            .elements
+            .iter()
+            .find(|e| e.name == "ПолеЦена")
+            .expect("added element");
+        assert_eq!(added.data_path.as_deref(), Some("Цена"));
+        let (same2, same_report2) = edit_configuration_text(&edited2, &changed).unwrap();
+        assert_eq!(same2, edited2);
+        assert_eq!(same_report2.changed_form_layouts, 0);
+    }
+
+    #[test]
+    fn synthetic_form_layout_reports_unsupported_element_kind() {
+        use crate::designer::model::{FormDef, FormElementDef, FormKind, ObjectRef};
+        let mut model = sample_model();
+        let object = ObjectRef::catalog("Товары");
+        let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
+        form.elements
+            .push(FormElementDef::new("Необычный", "custom_widget"));
+        model.add_form(&object, form).unwrap();
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_forms, 1);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.contains("Необычный") && s.contains("unsupported")),
+            "skipped: {:?}",
+            report.skipped
+        );
+        let (_, layout) = form_layout_from_bundle(&edited, "ФормаЭлемента");
+        assert!(!layout.elements.iter().any(|e| e.name == "Необычный"));
     }
 }

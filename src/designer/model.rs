@@ -99,7 +99,7 @@
 //! values: `none` (`Непериодический`), `year` (`Год`), `quarter` (`Квартал`),
 //! `month` (`Месяц`) and `day` (`День`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -3387,10 +3387,13 @@ impl ConfigModel {
     /// the numbering periodicity is not in `meta` and defaults to
     /// [`NumberPeriodicity::NonPeriodic`]. Within an object the following
     /// `meta` fields are dropped: attribute `role`, `periodic`, and string
-    /// lengths / number lengths (see [`TypeDef`]). `meta::FormMeta` only
-    /// carries a form name and kind, so an
-    /// imported form gets an empty synonym, module and element list; the
-    /// configuration `version` and `subsystems` are not modeled either.
+    /// lengths / number lengths (see [`TypeDef`]). Form attributes, commands
+    /// and basic UI elements (field/group/button/table/label/decoration/...) are
+    /// imported from the decoded form layout ([`meta::FormMeta::layout`] /
+    /// [`crate::meta::form_layout`]) when available; form synonym/parameters
+    /// and tabular attribute columns are not modeled, and a form without a
+    /// layout keeps empty attribute/command/element lists. The configuration
+    /// `version` and `subsystems` are not modeled either.
     pub fn from_configuration(config: &meta::Configuration) -> ConfigModel {
         let mut model = ConfigModel::new(config.name.clone(), config.synonym.clone());
         for object in &config.objects {
@@ -3998,15 +4001,281 @@ fn form_kind_to_meta(kind: &FormKind) -> meta::FormKind {
     }
 }
 
-fn form_from_meta(form: &meta::FormMeta) -> FormDef {
+/// Maps a decoded layout element kind to the editable model's kind token.
+///
+/// Only user-level controls are modeled; helper records (context menus,
+/// tooltips, search controls, view state) stay layout-only and are preserved
+/// untouched when a form layout is rewritten.
+pub(crate) fn layout_element_kind_to_model(
+    kind: crate::meta::form_layout::FormLayoutElementKind,
+) -> Option<&'static str> {
+    use crate::meta::form_layout::FormLayoutElementKind as K;
+    match kind {
+        K::Group => Some("group"),
+        K::ButtonGroup => Some("button_group"),
+        K::Pages => Some("pages"),
+        K::Page => Some("page"),
+        K::CommandBar => Some("command_bar"),
+        K::Button => Some("button"),
+        K::Field => Some("field"),
+        K::CheckBox => Some("checkbox"),
+        K::Table => Some("table"),
+        K::Label => Some("label"),
+        K::Decoration => Some("decoration"),
+        K::Unknown
+        | K::ContextMenu
+        | K::SearchString
+        | K::ViewState
+        | K::SearchControl
+        | K::ExtendedTooltip => None,
+    }
+}
+
+/// Maps a model element kind token to its layout kind and record tag.
+pub(crate) fn model_element_kind_to_layout(
+    kind: &str,
+) -> Option<(crate::meta::form_layout::FormLayoutElementKind, i64)> {
+    use crate::meta::form_layout::FormLayoutElementKind as K;
+    match kind.trim().to_lowercase().as_str() {
+        "field" | "input" => Some((K::Field, 37)),
+        "checkbox" => Some((K::CheckBox, 37)),
+        "group" => Some((K::Group, 22)),
+        "button_group" | "buttongroup" => Some((K::ButtonGroup, 22)),
+        "pages" => Some((K::Pages, 22)),
+        "page" => Some((K::Page, 22)),
+        "command_bar" | "commandbar" => Some((K::CommandBar, 22)),
+        "button" => Some((K::Button, 31)),
+        "table" => Some((K::Table, 55)),
+        "label" => Some((K::Label, 10)),
+        "decoration" => Some((K::Decoration, 10)),
+        _ => None,
+    }
+}
+
+/// Whether an element kind stores a data path in the layout record.
+pub(crate) fn form_element_kind_supports_data_path(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_lowercase().as_str(),
+        "field" | "input" | "checkbox" | "table"
+    )
+}
+
+/// Converts one decoded layout element to the editable model representation.
+pub(crate) fn layout_element_to_model(
+    element: &crate::meta::form_layout::FormLayoutElement,
+) -> Option<FormElementDef> {
+    let kind = layout_element_kind_to_model(element.kind)?;
+    Some(FormElementDef {
+        name: element.name.clone(),
+        kind: kind.to_string(),
+        data_path: element.data_path.clone(),
+        title: element.title.clone(),
+    })
+}
+
+/// Builds a metadata layout from a model form, updating `base` in place where
+/// possible: ids, tabular attribute columns, events, geometry, unsupported
+/// helper elements and conditional appearance of `base` are preserved.
+pub(crate) fn form_def_to_layout(
+    form: &FormDef,
+    base: Option<&meta::form_layout::FormLayout>,
+) -> meta::form_layout::FormLayout {
+    use meta::form_layout::{
+        FormLayoutAttribute, FormLayoutCommand, FormLayoutElement,
+    };
+    let mut layout = base.cloned().unwrap_or_default();
+    if base.is_none() {
+        layout.module = form.module.clone();
+        if !form.synonym.is_empty() {
+            layout.title = Some(form.synonym.clone());
+        }
+    }
+
+    let old_attrs = layout.attributes.clone();
+    let mut next_attr_id = old_attrs.iter().map(|a| a.id).max().unwrap_or(0).max(0) + 1;
+    layout.attributes = form
+        .attributes
+        .iter()
+        .map(|attribute| {
+            let existing = old_attrs
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&attribute.name));
+            let id = existing
+                .map(|a| a.id)
+                .filter(|id| *id > 0)
+                .unwrap_or_else(|| {
+                    let id = next_attr_id;
+                    next_attr_id += 1;
+                    id
+                });
+            FormLayoutAttribute {
+                id,
+                name: attribute.name.clone(),
+                title: if attribute.title.is_empty() {
+                    None
+                } else {
+                    Some(attribute.title.clone())
+                },
+                ty_hint: attribute.ty_hint.clone(),
+                main: attribute.main,
+                columns: existing.map(|a| a.columns.clone()).unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let old_commands = layout.commands.clone();
+    let mut next_command_id = old_commands.iter().map(|c| c.id).max().unwrap_or(0).max(0) + 1;
+    layout.commands = form
+        .commands
+        .iter()
+        .map(|command| {
+            let existing = old_commands
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&command.name));
+            let id = existing
+                .map(|c| c.id)
+                .filter(|id| *id > 0)
+                .unwrap_or_else(|| {
+                    let id = next_command_id;
+                    next_command_id += 1;
+                    id
+                });
+            FormLayoutCommand {
+                id,
+                name: command.name.clone(),
+                title: command.title.clone(),
+                tooltip: existing.and_then(|c| c.tooltip.clone()),
+                action: Some(
+                    command
+                        .action
+                        .clone()
+                        .unwrap_or_else(|| command.name.clone()),
+                ),
+                visible: existing.and_then(|c| c.visible),
+                enabled: existing.and_then(|c| c.enabled),
+            }
+        })
+        .collect();
+
+    let old_elements = layout.elements.clone();
+    let mut wanted: HashMap<String, &FormElementDef> = HashMap::new();
+    for element in &form.elements {
+        wanted
+            .entry(element.name.to_lowercase())
+            .or_insert(element);
+    }
+    let mut used_wanted: HashSet<String> = HashSet::new();
+    let mut new_elements: Vec<FormLayoutElement> = Vec::new();
+    for old in &old_elements {
+        let key = old.name.to_lowercase();
+        if let Some(element) = wanted.get(&key).copied().filter(|_| !used_wanted.contains(&key)) {
+            used_wanted.insert(key);
+            if let Some((kind, tag)) = model_element_kind_to_layout(&element.kind) {
+                let data_path = if form_element_kind_supports_data_path(&element.kind) {
+                    element.data_path.clone()
+                } else {
+                    old.data_path.clone()
+                };
+                new_elements.push(FormLayoutElement {
+                    tag,
+                    name: element.name.clone(),
+                    geometry: old.geometry,
+                    parent: old.parent,
+                    kind,
+                    title: element.title.clone(),
+                    data_path,
+                    visible: old.visible,
+                    enabled: old.enabled,
+                    command: old.command.clone(),
+                    events: old.events.clone(),
+                });
+            } else {
+                new_elements.push(old.clone());
+            }
+            continue;
+        }
+        // Helper/unsupported elements are not part of the model; keep them in
+        // place. Supported model elements no longer present are removed.
+        if layout_element_kind_to_model(old.kind).is_none() {
+            new_elements.push(old.clone());
+        }
+    }
+    let mut next_element_id = 0i64;
+    for element in &form.elements {
+        let key = element.name.to_lowercase();
+        if used_wanted.contains(&key) {
+            continue;
+        }
+        if let Some((kind, tag)) = model_element_kind_to_layout(&element.kind) {
+            let data_path = if form_element_kind_supports_data_path(&element.kind) {
+                element.data_path.clone()
+            } else {
+                None
+            };
+            let _ = &mut next_element_id;
+            new_elements.push(FormLayoutElement {
+                tag,
+                name: element.name.clone(),
+                geometry: None,
+                parent: None,
+                kind,
+                title: element.title.clone(),
+                data_path,
+                visible: None,
+                enabled: None,
+                command: None,
+                events: Vec::new(),
+            });
+        }
+    }
+    layout.elements = new_elements;
+    layout
+}
+
+pub(crate) fn form_from_meta(form: &meta::FormMeta) -> FormDef {
+    let mut attributes = Vec::new();
+    let mut commands = Vec::new();
+    let mut elements: Vec<FormElementDef> = Vec::new();
+    if let Some(layout) = &form.layout {
+        attributes = layout
+            .attributes
+            .iter()
+            .map(|attribute| FormAttrDef {
+                name: attribute.name.clone(),
+                title: attribute.title.clone().unwrap_or_default(),
+                ty_hint: attribute.ty_hint.clone(),
+                main: attribute.main,
+            })
+            .collect();
+        commands = layout
+            .commands
+            .iter()
+            .map(|command| FormCommandDef {
+                name: command.name.clone(),
+                title: command.title.clone(),
+                action: command.action.clone(),
+            })
+            .collect();
+        for element in &layout.elements {
+            if let Some(model_element) = layout_element_to_model(element) {
+                if elements
+                    .iter()
+                    .any(|existing: &FormElementDef| existing.name.eq_ignore_ascii_case(&model_element.name))
+                {
+                    continue;
+                }
+                elements.push(model_element);
+            }
+        }
+    }
     FormDef {
         name: form.name.clone(),
         synonym: String::new(),
         kind: form_kind_from_meta(form.kind),
         module: form.module.clone(),
-        attributes: Vec::new(),
-        commands: Vec::new(),
-        elements: Vec::new(),
+        attributes,
+        commands,
+        elements,
     }
 }
 
@@ -4025,20 +4294,33 @@ fn merge_forms(
                     .iter()
                     .find(|f| f.name.eq_ignore_ascii_case(&form.name))
             }) {
-                if form.module.is_empty() && form.elements.is_empty() {
+                let baseline = form_from_meta(original);
+                let module_changed =
+                    !form.module.is_empty() && form.module != original.module;
+                let layout_changed = form.attributes != baseline.attributes
+                    || form.commands != baseline.commands
+                    || form.elements != baseline.elements;
+                let kind = form_kind_to_meta(&form.kind);
+                let kind_changed = merged_kind_changed(original.kind, kind);
+                if !module_changed && !layout_changed && !kind_changed {
                     return original.clone();
                 }
                 let mut merged = original.clone();
-                let module_changed =
-                    !form.module.is_empty() && form.module != original.module;
-                if module_changed {
-                    merged.module = form.module.clone();
-                }
-                let kind = form_kind_to_meta(&form.kind);
-                if merged.kind != kind {
+                if kind_changed {
                     merged.kind = kind;
                 }
                 if module_changed {
+                    merged.module = form.module.clone();
+                }
+                if layout_changed {
+                    let mut layout = form_def_to_layout(form, original.layout.as_ref());
+                    if module_changed {
+                        layout.module = form.module.clone();
+                    } else if original.layout.is_none() && layout.module.is_empty() {
+                        layout.module = original.module.clone();
+                    }
+                    merged.layout = Some(layout);
+                } else if module_changed {
                     if let Some(layout) = &mut merged.layout {
                         layout.module = form.module.clone();
                     }
@@ -4051,12 +4333,24 @@ fn merge_forms(
         .collect()
 }
 
+fn merged_kind_changed(original: meta::FormKind, wanted: meta::FormKind) -> bool {
+    original != wanted
+}
+
 fn form_to_meta(form: &FormDef) -> meta::FormMeta {
+    let has_layout = !form.attributes.is_empty()
+        || !form.commands.is_empty()
+        || !form.elements.is_empty();
+    let layout = if has_layout {
+        Some(form_def_to_layout(form, None))
+    } else {
+        None
+    };
     meta::FormMeta {
         name: form.name.clone(),
         kind: form_kind_to_meta(&form.kind),
         module: form.module.clone(),
-        layout: None,
+        layout,
     }
 }
 
@@ -7399,6 +7693,81 @@ mod tests {
         assert_eq!(document.forms.len(), 2);
         assert_eq!(document.forms[1].name, "ФормаДокумента");
         assert_eq!(document.forms[1].kind, FormKind::Item);
+    }
+
+    #[test]
+    fn from_configuration_imports_form_layout_attributes_commands_and_elements() {
+        let layout_text = r##"{4,
+            {50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},0,0,1,1,1,0,1,0,{0,1,0},{0},1,
+                {37,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,1,"ПолеЗаголовок",0,0,
+                    {1,1,{"ru","Заголовок формы"}},{1,0},{Path,"Заголовок"},0}},
+            "",
+            {4,2,
+                {9,{1},0,"Объект",{1,1,{"ru","Объект"}},{"Pattern",{"S"}},
+                    {0,0},{0,0},{0,0},{0,0},1,0,0,0,{0,0},{0,0}},
+                {9,{2},0,"Заголовок",{1,1,{"ru","Заголовок"}},{"Pattern",{"S"}},
+                    {0,0},{0,0},{0,0},{0,0},0,0,0,0,{0,0},{0,0}}},
+            {0,0},
+            {0,2,
+                {9,{6,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Записать",{1,1,{"ru","Записать"}},
+                    {1,0},{0,0},{0,0,0},0,"ОбработчикЗаписи",0,0,{0,0},1},
+                {9,7,"Закрыть",{1,1,{"ru","Закрыть"}},{1,0},{0,0},{0,0,0},0,"",0,0,{0,0},1}},
+            0,0,0,0}"##;
+        let layout = crate::meta::form_layout::parse_form_layout_text(layout_text).unwrap();
+        assert_eq!(layout.attributes.len(), 2);
+        let mut config = demo_configuration();
+        let catalog = config
+            .objects
+            .iter_mut()
+            .find(|object| object.kind == ObjectKind::Catalog)
+            .expect("demo catalog");
+        catalog.forms = vec![meta::FormMeta {
+            name: "ФормаЭлемента".into(),
+            kind: meta::FormKind::Item,
+            module: String::new(),
+            layout: Some(layout.clone()),
+        }];
+
+        let model = ConfigModel::from_configuration(&config);
+        let form = model
+            .catalog("Номенклатура")
+            .unwrap()
+            .forms
+            .iter()
+            .find(|form| form.name == "ФормаЭлемента")
+            .expect("imported form");
+        assert_eq!(form.attributes.len(), 2);
+        assert_eq!(form.attributes[0].name, "Объект");
+        assert_eq!(form.attributes[0].title, "Объект");
+        assert_eq!(form.attributes[0].ty_hint.as_deref(), Some("String"));
+        assert!(form.attributes[0].main);
+        assert_eq!(form.attributes[1].name, "Заголовок");
+        assert!(!form.attributes[1].main);
+        assert_eq!(form.commands.len(), 2);
+        assert_eq!(form.commands[0].name, "Записать");
+        assert_eq!(form.commands[0].action.as_deref(), Some("ОбработчикЗаписи"));
+        assert_eq!(form.commands[1].name, "Закрыть");
+        assert_eq!(form.commands[1].action, None);
+        assert_eq!(form.elements.len(), 1);
+        assert_eq!(form.elements[0].name, "ПолеЗаголовок");
+        assert_eq!(form.elements[0].kind, "field");
+        assert_eq!(form.elements[0].title.as_deref(), Some("Заголовок формы"));
+        assert_eq!(form.elements[0].data_path.as_deref(), Some("Заголовок"));
+
+        // The unchanged imported form keeps its original layout on export.
+        let exported = model.to_configuration();
+        let exported_form = exported
+            .object("Номенклатура")
+            .unwrap()
+            .forms
+            .iter()
+            .find(|form| form.name == "ФормаЭлемента")
+            .unwrap();
+        assert_eq!(exported_form.layout.as_ref(), Some(&layout));
+
+        // Project text format keeps the imported form layout data.
+        let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+        assert_eq!(loaded, model);
     }
 
     #[test]

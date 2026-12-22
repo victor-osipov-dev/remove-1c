@@ -61,7 +61,9 @@
 //! removed objects are persisted into the copy together with the physical
 //! tables/columns they need. Reopening the written target with
 //! [`crate::core::persist::load_from_cd1`] therefore sees the applied
-//! configuration and its data. Modeled limits remain for form elements,
+//! configuration and its data. Form attributes, commands and basic elements
+//! are written into the form layout resource (`<form guid>.0`) and imported
+//! back by [`ConfigModel::from_configuration`]. Modeled limits remain for
 //! register roles/accumulation kind and metadata not represented by the model
 //! (see [`crate::meta::config_edit`] and [`ApplyReport`]); remaining unsupported
 //! edits are reported rather than silently dropped.
@@ -103,6 +105,10 @@ pub struct ApplyReport {
     /// unchanged. Filled only by [`apply_model_merged`] (a full synchronization
     /// removes them, so [`apply_to_db`] leaves it at 0).
     pub kept_objects: usize,
+    /// Model edits that the CONFIG writer could not persist faithfully, copied
+    /// from the CONFIG [`config_edit::EditReport::skipped`] list (unsupported
+    /// form element kinds/data paths, non-text modules, ...).
+    pub skipped_edits: Vec<String>,
 }
 
 impl ApplyReport {
@@ -712,12 +718,24 @@ fn merge_tabular_sections(
     merged
 }
 
-/// Forms merged by name (the model's kind wins), base-only forms kept.
+/// Forms merged by name (the model's kind, module and layout win), base-only
+/// forms kept.
 fn merge_forms(base: &[meta::FormMeta], model: &[meta::FormMeta]) -> Vec<meta::FormMeta> {
     let mut merged = base.to_vec();
     for form in model {
         match merged.iter_mut().find(|f| f.name == form.name) {
-            Some(existing) => existing.kind = form.kind,
+            Some(existing) => {
+                existing.kind = form.kind;
+                if !form.module.is_empty() {
+                    existing.module = form.module.clone();
+                    if let Some(layout) = &mut existing.layout {
+                        layout.module = form.module.clone();
+                    }
+                }
+                if let Some(layout) = &form.layout {
+                    existing.layout = Some(layout.clone());
+                }
+            }
             None => merged.push(form.clone()),
         }
     }
@@ -756,10 +774,13 @@ pub fn enterprise_db(model: &ConfigModel) -> Result<Db, ApplyError> {
 ///
 /// # Modeled limitations
 ///
-/// Object/form elements, form synonyms not represented by [`meta::FormMeta`],
-/// attribute roles and the accumulation register kind are still modeled
-/// metadata without a direct CONFIG field; remaining unsupported edits are
-/// listed in the CONFIG [`config_edit::EditReport`] (not silently dropped).
+/// Form attributes/commands/elements are written into the form's CONFIG
+/// layout resource (unsupported element kinds/data paths are listed in the
+/// CONFIG [`config_edit::EditReport`]); form synonyms not represented by
+/// [`meta::FormMeta`] are updated in the metadata descriptor, attribute roles
+/// and the accumulation register kind are still modeled metadata without a
+/// direct CONFIG field; remaining unsupported edits are listed in `skipped`
+/// (not silently dropped).
 pub fn apply_model_to_base_copy(
     model: &ConfigModel,
     source: &Path,
@@ -813,10 +834,10 @@ pub enum ModelApplyMode {
 /// choose; indexes, totals/turnover tables and catalog tabular-section tables
 /// are not created. The CONFIG/PARAMS/DBSCHEMA write-back is done by
 /// [`crate::meta::config_edit`]; its module docs list the modeled/unsupported
-/// edits (form layout element edits, non-text modules on layout resources,
-/// enumeration value edits, preserved-object additions, data-less removal of
-/// mappings, ...). `CONFIG` `versions`/interface/role resource files are left
-/// untouched.
+/// edits (unsupported form element kinds, data paths on kinds without a
+/// data-path slot, non-text modules on layout resources, enumeration value
+/// edits, preserved-object additions, data-less removal of mappings, ...).
+/// `CONFIG` `versions`/interface/role resource files are left untouched.
 pub fn apply_model_to_base_schema(
     model: &ConfigModel,
     source: &Path,
@@ -867,7 +888,7 @@ fn apply_model_to_base_internal(
         ModelApplyMode::Merge => apply_model_merged(model, &mut db)?,
         ModelApplyMode::Full => apply_to_db(model, &mut db)?,
     };
-    apply_model_metadata(model, &mut db.config);
+    apply_model_metadata(model, &mut db.config, mode);
     let mut report = build_report(&before, &db.config, applied.migration);
     report.kept_objects = applied.kept_objects;
 
@@ -884,6 +905,7 @@ fn apply_model_to_base_internal(
         &bundle, model, edit_mode,
     )
     .map_err(config_edit_error)?;
+    report.skipped_edits = edit_report.skipped.clone();
     let needs_write = !edit_report.changed_files.is_empty()
         || !edit_report.added_files.is_empty()
         || !edit_report.removed_files.is_empty();
@@ -987,7 +1009,7 @@ fn temp_path_for(target: &Path) -> PathBuf {
 /// The migration already copies the exported model metadata; this pass makes
 /// the module/form intent explicit and keeps the model's own form-kind mapping
 /// (the export maps [`ModelFormKind::Other`] by name too).
-fn apply_model_metadata(model: &ConfigModel, config: &mut Configuration) {
+fn apply_model_metadata(model: &ConfigModel, config: &mut Configuration, mode: ModelApplyMode) {
     for catalog in &model.catalogs {
         apply_object_metadata(
             config,
@@ -995,6 +1017,7 @@ fn apply_model_metadata(model: &ConfigModel, config: &mut Configuration) {
             ObjectKind::Catalog,
             &catalog.module,
             &catalog.forms,
+            mode,
         );
     }
     for document in &model.documents {
@@ -1004,6 +1027,7 @@ fn apply_model_metadata(model: &ConfigModel, config: &mut Configuration) {
             ObjectKind::Document,
             &document.module,
             &document.forms,
+            mode,
         );
     }
 }
@@ -1014,6 +1038,7 @@ fn apply_object_metadata(
     kind: ObjectKind,
     module: &str,
     forms: &[FormDef],
+    mode: ModelApplyMode,
 ) {
     let Some(object) = config
         .objects
@@ -1030,8 +1055,41 @@ fn apply_object_metadata(
         match object.forms.iter_mut().find(|f| f.name == mapped.name) {
             Some(existing) => {
                 existing.kind = mapped.kind;
+                let mut module_changed = false;
                 if !mapped.module.is_empty() && mapped.module != existing.module {
                     existing.module = mapped.module.clone();
+                    module_changed = true;
+                }
+                let has_layout_data = !form.attributes.is_empty()
+                    || !form.commands.is_empty()
+                    || !form.elements.is_empty();
+                let layout_changed = match &existing.layout {
+                    Some(layout) => {
+                        let baseline = crate::designer::model::form_from_meta(&meta::FormMeta {
+                            name: form.name.clone(),
+                            kind: mapped.kind,
+                            module: existing.module.clone(),
+                            layout: Some(layout.clone()),
+                        });
+                        form.attributes != baseline.attributes
+                            || form.commands != baseline.commands
+                            || form.elements != baseline.elements
+                    }
+                    None => has_layout_data,
+                };
+                // In merge mode an all-empty model form keeps the base layout
+                // (the project did not describe layout data; backward
+                // compatible with projects saved before form layout modeling).
+                let keep_base_layout =
+                    mode == ModelApplyMode::Merge && !has_layout_data && existing.layout.is_some();
+                if !keep_base_layout && layout_changed {
+                    let layout = crate::designer::model::form_def_to_layout(
+                        form,
+                        existing.layout.as_ref(),
+                    );
+                    existing.layout = Some(layout);
+                }
+                if module_changed {
                     if let Some(layout) = &mut existing.layout {
                         layout.module = mapped.module;
                     }
@@ -1064,11 +1122,19 @@ fn meta_form(form: &FormDef) -> meta::FormMeta {
             }
         }
     };
+    let has_layout = !form.attributes.is_empty()
+        || !form.commands.is_empty()
+        || !form.elements.is_empty();
+    let layout = if has_layout {
+        Some(crate::designer::model::form_def_to_layout(form, None))
+    } else {
+        None
+    };
     meta::FormMeta {
         name: form.name.clone(),
         kind,
         module: form.module.clone(),
-        layout: None,
+        layout,
     }
 }
 
@@ -1085,6 +1151,7 @@ fn build_report(
         applied_modules,
         applied_forms,
         kept_objects: 0,
+        skipped_edits: Vec::new(),
     };
     for new in &target.objects {
         let Some(old) = before.object(&new.name) else {
@@ -2411,6 +2478,210 @@ mod tests {
     }
 
     // ---- merge-style apply ------------------------------------------------
+
+    #[test]
+    fn base_copy_form_layout_edits_reload_from_config() {
+        use crate::designer::model::{FormAttrDef, FormCommandDef, FormElementDef};
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("form-layout");
+        let source = temp_source(&dir);
+        let source_hash = file_hash(&source);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let mut model = ConfigModel::from_configuration(&config);
+
+        let mut picked: Option<(ObjectRef, String, String, String, usize, usize)> = None;
+        for catalog in &model.catalogs {
+            if let Some(form) = catalog
+                .forms
+                .iter()
+                .find(|form| !form.attributes.is_empty() && !form.elements.is_empty())
+            {
+                let attribute = form.attributes[0].name.clone();
+                let field = form
+                    .elements
+                    .iter()
+                    .find(|element| element.kind == "field")
+                    .map(|element| element.name.clone())
+                    .or_else(|| form.elements.first().map(|element| element.name.clone()))
+                    .unwrap();
+                picked = Some((
+                    ObjectRef::catalog(&catalog.name),
+                    form.name.clone(),
+                    attribute,
+                    field,
+                    form.attributes.len(),
+                    form.elements.len(),
+                ));
+                break;
+            }
+        }
+        if picked.is_none() {
+            for document in &model.documents {
+                if let Some(form) = document
+                    .forms
+                    .iter()
+                    .find(|form| !form.attributes.is_empty() && !form.elements.is_empty())
+                {
+                    let attribute = form.attributes[0].name.clone();
+                    let field = form
+                        .elements
+                        .iter()
+                        .find(|element| element.kind == "field")
+                        .map(|element| element.name.clone())
+                        .or_else(|| form.elements.first().map(|element| element.name.clone()))
+                        .unwrap();
+                    picked = Some((
+                        ObjectRef::document(&document.name),
+                        form.name.clone(),
+                        attribute,
+                        field,
+                        form.attributes.len(),
+                        form.elements.len(),
+                    ));
+                    break;
+                }
+            }
+        }
+        let Some((
+            object,
+            form_name,
+            original_attribute,
+            original_element,
+            original_attributes,
+            original_elements,
+        )) = picked
+        else {
+            // The cloned base has no layout-bearing form: nothing to check here.
+            return;
+        };
+
+        // Edit an existing attribute and element of the real layout in place.
+        model
+            .set_form_attribute_title(
+                &object,
+                &form_name,
+                &original_attribute,
+                "Изменённый реквизит",
+            )
+            .unwrap();
+        model
+            .set_form_element_title(
+                &object,
+                &form_name,
+                &original_element,
+                Some("Изменённый элемент".into()),
+            )
+            .unwrap();
+        model
+            .set_form_element_data_path(
+                &object,
+                &form_name,
+                &original_element,
+                Some("РеквизитФормыТест".into()),
+            )
+            .unwrap();
+
+        model
+            .add_form_attribute(
+                &object,
+                &form_name,
+                FormAttrDef {
+                    name: "РеквизитФормыТест".into(),
+                    title: "Реквизит формы (тест)".into(),
+                    ty_hint: Some("Строка".into()),
+                    main: false,
+                },
+            )
+            .unwrap();
+        model
+            .add_form_command(
+                &object,
+                &form_name,
+                FormCommandDef {
+                    name: "КомандаФормыТест".into(),
+                    title: "Команда формы (тест)".into(),
+                    action: Some("ОбработчикКомандыТест".into()),
+                },
+            )
+            .unwrap();
+        model
+            .add_form_element(
+                &object,
+                &form_name,
+                FormElementDef {
+                    name: "ПолеФормыТест".into(),
+                    kind: "field".into(),
+                    data_path: Some("РеквизитФормыТест".into()),
+                    title: Some("Поле формы (тест)".into()),
+                },
+            )
+            .unwrap();
+
+        let target = dir.0.join("target.1CD");
+        let report = apply_model_to_base_copy(&model, &source, &target).unwrap();
+        assert_eq!(file_hash(&source), source_hash, "source must not change");
+        assert!(report.applied_forms >= 1, "{:?}", report);
+
+        let target_config =
+            crate::meta::loader::load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let reloaded = ConfigModel::from_configuration(&target_config);
+        let object_name = match &object {
+            ObjectRef::Catalog(name) | ObjectRef::Document(name) => name.clone(),
+        };
+        let reloaded_object = match &object {
+            ObjectRef::Catalog(_) => reloaded.catalog(&object_name).map(|c| &c.forms),
+            ObjectRef::Document(_) => reloaded.document(&object_name).map(|d| &d.forms),
+        }
+        .expect("object present after reload");
+        let form = reloaded_object
+            .iter()
+            .find(|form| form.name.eq_ignore_ascii_case(&form_name))
+            .expect("form present after reload");
+        assert_eq!(form.attributes.len(), original_attributes + 1);
+        let attribute = form
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == "РеквизитФормыТест")
+            .expect("added form attribute visible after reload");
+        assert_eq!(attribute.title, "Реквизит формы (тест)");
+        assert_eq!(attribute.ty_hint.as_deref(), Some("Строка"));
+        assert!(!attribute.main);
+        let edited_attribute = form
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == original_attribute)
+            .expect("existing attribute kept after reload");
+        assert_eq!(edited_attribute.title, "Изменённый реквизит");
+        let edited_element = form
+            .elements
+            .iter()
+            .find(|element| element.name == original_element)
+            .expect("existing element kept after reload");
+        assert_eq!(edited_element.title.as_deref(), Some("Изменённый элемент"));
+        assert_eq!(
+            edited_element.data_path.as_deref(),
+            Some("РеквизитФормыТест")
+        );
+        let command = form
+            .commands
+            .iter()
+            .find(|command| command.name == "КомандаФормыТест")
+            .expect("added form command visible after reload");
+        assert_eq!(command.title, "Команда формы (тест)");
+        assert_eq!(command.action.as_deref(), Some("ОбработчикКомандыТест"));
+        assert_eq!(form.elements.len(), original_elements + 1);
+        let element = form
+            .elements
+            .iter()
+            .find(|element| element.name == "ПолеФормыТест")
+            .expect("added form element visible after reload");
+        assert_eq!(element.kind, "field");
+        assert_eq!(element.title.as_deref(), Some("Поле формы (тест)"));
+        assert_eq!(element.data_path.as_deref(), Some("РеквизитФормыТест"));
+    }
 
     fn project_with_catalog(name: &str) -> ConfigModel {
         let mut model = ConfigModel::new("Проект", "Проект");

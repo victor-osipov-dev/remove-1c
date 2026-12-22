@@ -21,7 +21,7 @@
 use super::loader::{parse_v8_json, V8Value};
 
 const DYNAMIC_LIST_TYPE_GUID: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
-const FORM_COMMAND_NAMESPACE: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+pub(crate) const FORM_COMMAND_NAMESPACE: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
 
 /// One event binding from the form layout.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1402,8 +1402,7 @@ fn parse_command_record(list: &[V8Value]) -> Option<FormLayoutCommand> {
                 .filter_map(as_text)
                 .find(|s| looks_like_identifier(s))
                 .map(str::to_string)
-        })
-        .or_else(|| Some(name.to_string()));
+        });
     Some(FormLayoutCommand {
         id,
         name: name.to_string(),
@@ -1568,6 +1567,23 @@ fn path_column_id(raw: Option<&V8Value>) -> Option<i64> {
 }
 
 fn resolve_data_path(raw: Option<&V8Value>, field_name: &str, ctx: &AttrContext) -> Option<String> {
+    // Explicit path records written by the configurator (`{"Path","..."}` and
+    // the empty-path marker `{"NoPath"}`). Real 1C layouts encode paths via
+    // attribute/column ids; these markers keep arbitrary edited data paths
+    // lossless in generated layouts without changing how real records decode.
+    if let Some(list) = raw.and_then(|v| v.as_list()) {
+        match list.first().and_then(token) {
+            Some("Path") => {
+                return list
+                    .get(1)
+                    .and_then(as_text)
+                    .filter(|path| !path.trim().is_empty())
+                    .map(str::to_string);
+            }
+            Some("NoPath") => return None,
+            _ => {}
+        }
+    }
     let attr_ref = raw.and_then(|v| v.as_list()).and_then(|list| {
         let code = list.first()?.as_f64()? as i64;
         if matches!(code, 1 | 2 | 3) {
@@ -1583,14 +1599,24 @@ fn resolve_data_path(raw: Option<&V8Value>, field_name: &str, ctx: &AttrContext)
     });
     let path = if let Some((code, id)) = attr_ref {
         if let Some(attr_name) = ctx.name_by_id(id) {
-            if code != 1 {
-                if let Some(column_id) = path_column_id(raw) {
-                    if let Some((column_name, _)) = ctx.column(id, column_id) {
-                        return Some(format!("{}.{}", attr_name, column_name));
+            if code == 1 {
+                attr_name.to_string()
+            } else if let Some(column_id) = path_column_id(raw) {
+                if let Some((column_name, _)) = ctx.column(id, column_id) {
+                    format!("{}.{}", attr_name, column_name)
+                } else if attr_name == field_name {
+                    attr_name.to_string()
+                } else if let Some(suffix) = field_name.strip_prefix(attr_name) {
+                    let suffix = suffix.trim_start_matches('_');
+                    if suffix.is_empty() {
+                        attr_name.to_string()
+                    } else {
+                        format!("{}.{}", attr_name, suffix)
                     }
+                } else {
+                    format!("{}.{}", attr_name, field_name)
                 }
-            }
-            if attr_name == field_name {
+            } else if attr_name == field_name {
                 attr_name.to_string()
             } else if let Some(suffix) = field_name.strip_prefix(attr_name) {
                 let suffix = suffix.trim_start_matches('_');
@@ -1784,6 +1810,15 @@ fn parse_element_record(
         47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 => {
             let raw_path = path_idx.and_then(|idx| items.get(idx));
             element.data_path = resolve_data_path(raw_path, &name, ctx);
+            // Tables have no dedicated title slot in the observed layout
+            // records; generated layouts store the caption as a direct
+            // localized synonym entry (real records keep numeric placeholders).
+            if element.title.is_none() {
+                element.title = items
+                    .iter()
+                    .find_map(parse_synonym)
+                    .filter(|title| !title.trim().is_empty());
+            }
         }
         28 | 29 | 30 | 31 => {
             if let Some(pos) = command_idx {
