@@ -77,7 +77,31 @@ use crate::meta::{
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
 use crate::storage::dt::DtValue;
-use crate::storage::{Cd1File, Cd1Table, Cd1Value, DateTime};
+use crate::storage::{Cd1BlobRef, Cd1File, Cd1Row, Cd1Table, Cd1Value, DateTime};
+
+/// Stream table rows through the paged 1CD reader; the callback gets the row
+/// index and a borrowed reusable row buffer. Callback errors (`String`) are
+/// returned verbatim, reader errors are stringified.
+fn visit_rows_checked<F>(file: &Cd1File, table: &Cd1Table, mut f: F) -> Result<(), String>
+where
+    F: FnMut(usize, &Cd1Row) -> Result<(), String>,
+{
+    let mut error: Option<String> = None;
+    let mut index = 0usize;
+    let res = file.visit_rows(table, |row| {
+        let current = index;
+        index += 1;
+        if let Err(e) = f(current, row) {
+            error = Some(e);
+            return Err(crate::storage::cd1::Cd1Error::BadValue("row visitor aborted".into()));
+        }
+        Ok(())
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    res.map_err(|e| e.to_string())
+}
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
@@ -828,15 +852,17 @@ pub fn load_dbschema(file: &Cd1File) -> Result<String, String> {
     let table = file
         .table("DBSCHEMA")
         .ok_or_else(|| "DBSCHEMA table not found".to_string())?;
-    let rows = file
-        .table_rows(table)
-        .map_err(|e| format!("DBSCHEMA rows: {}", e))?;
-    let row = rows
-        .iter()
-        .find(|r| !r.is_empty())
-        .ok_or_else(|| "DBSCHEMA has no non-empty rows".to_string())?;
+    let mut first: Option<Cd1Row> = None;
+    visit_rows_checked(file, table, |_, row| {
+        if !row.is_empty() && first.is_none() {
+            first = Some(row.clone());
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("DBSCHEMA rows: {}", e))?;
+    let row = first.ok_or_else(|| "DBSCHEMA has no non-empty rows".to_string())?;
     let value = file
-        .value(table, row, "SERIALIZEDDATA")
+        .value(table, &row, "SERIALIZEDDATA")
         .map_err(|e| format!("DBSCHEMA.SERIALIZEDDATA: {}", e))?;
     let bytes = match file.resolve_blob(table, &value) {
         Some(Ok(b)) => b,
@@ -1429,13 +1455,10 @@ pub fn load_params(file: &Cd1File) -> Result<Vec<DbParamInfo>, String> {
         Some(t) => t,
         None => return Ok(Vec::new()),
     };
-    let rows = file
-        .table_rows(table)
-        .map_err(|e| format!("PARAMS rows: {}", e))?;
     let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
+    visit_rows_checked(file, table, |i, row| {
         if row.is_empty() {
-            continue;
+            return Ok(());
         }
         let filename = match file
             .value(table, row, "FILENAME")
@@ -1490,7 +1513,9 @@ pub fn load_params(file: &Cd1File) -> Result<Vec<DbParamInfo>, String> {
             partno,
             payload,
         });
-    }
+        Ok(())
+    })
+    .map_err(|e| format!("PARAMS rows: {}", e))?;
     Ok(out)
 }
 
@@ -1529,11 +1554,17 @@ pub fn inspect_database(file: &Cd1File) -> Result<DatabaseInfo, String> {
 
     let mut tables = Vec::with_capacity(file.tables.len());
     for t in &file.tables {
-        let rows = file
-            .table_rows(t)
+        let total_rows = file
+            .row_count(t)
             .map_err(|e| format!("table {} rows: {}", t.name, e))?;
-        let total_rows = rows.len();
-        let used_rows = rows.iter().filter(|r| !r.is_empty()).count();
+        let mut used_rows = 0usize;
+        visit_rows_checked(file, t, |_, row| {
+            if !row.is_empty() {
+                used_rows += 1;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("table {} rows: {}", t.name, e))?;
         tables.push(DbTableSummary {
             name: t.name.clone(),
             field_count: t.fields.len(),
@@ -1610,13 +1641,10 @@ pub(crate) fn load_config_entries(
         Some(t) => t,
         None => return Ok(Vec::new()),
     };
-    let rows = file
-        .table_rows(table)
-        .map_err(|e| format!("CONFIG rows: {}", e))?;
     let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
+    visit_rows_checked(file, table, |i, row| {
         if row.is_empty() {
-            continue;
+            return Ok(());
         }
         let filename = match file
             .value(table, row, "FILENAME")
@@ -1642,8 +1670,69 @@ pub(crate) fn load_config_entries(
             name: filename,
             data: raw,
         });
-    }
+        Ok(())
+    })
+    .map_err(|e| format!("CONFIG rows: {}", e))?;
     Ok(out)
+}
+
+/// Lightweight reference to one `CONFIG` row (name + blob location); the raw
+/// payload is resolved from the paged 1CD reader only when a pass needs it.
+struct ConfigEntryRef {
+    name: String,
+    blob: Option<Cd1BlobRef>,
+}
+
+fn load_config_entry_refs(file: &Cd1File) -> Result<Vec<ConfigEntryRef>, String> {
+    let table = match file.table("CONFIG") {
+        Some(t) => t,
+        None => return Ok(Vec::new()),
+    };
+    let mut out = Vec::new();
+    visit_rows_checked(file, table, |i, row| {
+        if row.is_empty() {
+            return Ok(());
+        }
+        let filename = match file
+            .value(table, row, "FILENAME")
+            .map_err(|e| format!("CONFIG row {} FILENAME: {}", i, e))?
+        {
+            Cd1Value::Text(s) => s,
+            other => {
+                return Err(format!(
+                    "CONFIG row {} FILENAME: expected text, got {:?}",
+                    i, other
+                ))
+            }
+        };
+        let blob_value = file
+            .value(table, row, "BINARYDATA")
+            .map_err(|e| format!("CONFIG row {} BINARYDATA: {}", i, e))?;
+        let blob = match blob_value {
+            Cd1Value::Blob(b) => Some(b),
+            _ => None,
+        };
+        out.push(ConfigEntryRef {
+            name: filename,
+            blob,
+        });
+        Ok(())
+    })
+    .map_err(|e| format!("CONFIG rows: {}", e))?;
+    Ok(out)
+}
+
+fn resolve_config_entry(
+    file: &Cd1File,
+    table: &Cd1Table,
+    entry: &ConfigEntryRef,
+) -> Result<Vec<u8>, String> {
+    match entry.blob {
+        Some(b) => file
+            .read_blob_data(table.blob_page, b.chunk, b.size)
+            .map_err(|e| format!("CONFIG {} BINARYDATA: {}", entry.name, e)),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
@@ -4052,7 +4141,7 @@ fn build_configuration_with_resources(
     files: &[ConfigFile],
     mappings: &[MetaObjectMapping],
     schema: Option<&DbSchema>,
-    resources: Option<&DecodedConfigResources>,
+    mut resources: Option<&mut DecodedConfigResources>,
 ) -> Result<Configuration, String> {
     // Scan each metadata file once for its form and object headers. Both
     // header recognisers walk the decoded V8 tree, so do it in parallel for
@@ -4136,20 +4225,18 @@ fn build_configuration_with_resources(
             });
         }
     }
-    if let Some(form_resources) = resources.map(|r| &r.form_resources) {
+    if let Some(form_resources) = resources.as_deref_mut().map(|r| &mut r.form_resources) {
         for (guid_key, form) in forms_by_guid.iter_mut() {
-            match form_resources.get(guid_key) {
+            match form_resources.get_mut(guid_key) {
                 Some(resource) => {
-                    form.layout = resource.layout.clone();
+                    // Move the parsed layout/module out of the resource map
+                    // instead of cloning it: the resource copy has no further
+                    // use for owned forms after this point.
+                    form.layout = resource.layout.take();
                     form.module = resource
                         .standalone_module
-                        .clone()
-                        .or_else(|| {
-                            resource
-                                .layout
-                                .as_ref()
-                                .map(|layout| layout.module.clone())
-                        })
+                        .take()
+                        .or_else(|| form.layout.as_ref().map(|layout| layout.module.clone()))
                         .unwrap_or_default();
                 }
                 None => form.module.clear(),
@@ -4191,8 +4278,8 @@ fn build_configuration_with_resources(
         }
         map
     };
-    let object_modules = resources.map(|r| &r.object_modules);
-    let suffix_modules = resources.map(|r| &r.suffix_modules);
+    let object_modules = resources.as_deref().map(|r| &r.object_modules);
+    let suffix_modules = resources.as_deref().map(|r| &r.suffix_modules);
     let modules_by_name = name_fallback_map(object_modules);
     let suffix_by_name: HashMap<u32, HashMap<String, String>> = suffix_modules
         .map(|by_suffix| {
@@ -4434,6 +4521,7 @@ fn build_configuration_with_resources(
         indexed.sort_by_key(|(index, _)| *index);
         indexed.into_iter().map(|(_, item)| item).collect()
     };
+    drop(forms_by_guid);
     let mut objects_by_guid: HashMap<String, (MetadataObject, String, String)> =
         HashMap::new();
     for item in extracted {
@@ -4445,24 +4533,43 @@ fn build_configuration_with_resources(
         }
     }
 
+    // Lightweight metadata maps for the extras/module passes keep only names,
+    // kinds and the auxiliary module strings, so the full MetadataObjects
+    // (including all form layouts) can be moved into `objects` without cloning.
+    let mut object_meta: HashMap<String, (String, ObjectKind)> =
+        HashMap::with_capacity(objects_by_guid.len());
+    let mut object_module_map: HashMap<String, (String, String)> = HashMap::new();
+    for (key, (obj, manager_module, record_set_module)) in &objects_by_guid {
+        object_meta.insert(key.clone(), (obj.name.clone(), obj.kind.clone()));
+        if !manager_module.is_empty() || !record_set_module.is_empty() {
+            object_module_map.insert(
+                key.clone(),
+                (manager_module.clone(), record_set_module.clone()),
+            );
+        }
+    }
+
     let mut objects = Vec::new();
     let mut used = std::collections::HashSet::new();
     for mapping in mappings {
         let key = mapping.object_guid.to_ascii_lowercase();
-        if let Some((obj, _, _)) = objects_by_guid.get(&key) {
-            if used.insert(key) {
-                objects.push(obj.clone());
+        if objects_by_guid.contains_key(&key) && used.insert(key.clone()) {
+            if let Some((obj, _, _)) = objects_by_guid.remove(&key) {
+                objects.push(obj);
             }
         }
     }
     for draft in &drafts {
         let key = draft.desc.guid.to_ascii_lowercase();
-        if let Some((obj, _, _)) = objects_by_guid.get(&key) {
-            if used.insert(key) {
-                objects.push(obj.clone());
+        if objects_by_guid.contains_key(&key) && used.insert(key.clone()) {
+            if let Some((obj, _, _)) = objects_by_guid.remove(&key) {
+                objects.push(obj);
             }
         }
     }
+    // Objects not referenced by any mapping/draft are not part of the
+    // configuration; release them before building the extras.
+    drop(objects_by_guid);
 
     // Object-specific extras: embedded commands, referenced templates and the
     // functional options whose content includes each loaded object.
@@ -4473,8 +4580,8 @@ fn build_configuration_with_resources(
             if !used.contains(&key) {
                 return None;
             }
-            let (obj, _, _) = objects_by_guid.get(&key)?;
-            Some((key, obj.name.clone()))
+            let (name, _) = object_meta.get(&key)?;
+            Some((key, name.clone()))
         })
         .collect();
     let extras_source: Vec<(String, ObjectKind, &V8Value)> = drafts
@@ -4484,8 +4591,8 @@ fn build_configuration_with_resources(
             if !used.contains(&key) {
                 return None;
             }
-            let (obj, _, _) = objects_by_guid.get(&key)?;
-            Some((key, obj.kind.clone(), draft.value))
+            let (_, kind) = object_meta.get(&key)?;
+            Some((key, kind.clone(), draft.value))
         })
         .collect();
     let extras_objects: Vec<ExtrasObject> = extras_source
@@ -4497,7 +4604,7 @@ fn build_configuration_with_resources(
         })
         .collect();
     let mut object_extras = collect_object_extras(files, &extras_objects, &guid_to_name, mappings);
-    if let Some(resources) = resources {
+    if let Some(resources) = resources.as_deref() {
         attach_dcs_templates(
             &mut object_extras,
             &extras_objects,
@@ -4510,13 +4617,16 @@ fn build_configuration_with_resources(
         if !used.contains(&key) {
             continue;
         }
-        let Some((obj, manager_module, record_set_module)) = objects_by_guid.get(&key) else {
+        let Some((obj_name, _)) = object_meta.get(&key) else {
+            continue;
+        };
+        let Some((manager_module, record_set_module)) = object_module_map.get(&key) else {
             continue;
         };
         if manager_module.is_empty() && record_set_module.is_empty() {
             continue;
         }
-        let extras = object_extras.entry(obj.name.clone()).or_default();
+        let extras = object_extras.entry(obj_name.clone()).or_default();
         if !manager_module.is_empty() {
             extras.manager_module = manager_module.clone();
         }
@@ -4529,7 +4639,7 @@ fn build_configuration_with_resources(
     // plus the full GUID-indexed metadata descriptor list for «Общие».
     let (subsystem_defs, metadata_refs) = parse_subsystems_impl(files);
     let common_modules = extract_common_modules(files, object_modules);
-    let common_forms = extract_common_forms(files, resources);
+    let common_forms = extract_common_forms(files, resources.as_deref());
     if !common_forms.is_empty() {
         let extras = object_extras
             .entry(COMMON_FORMS_EXTRAS_KEY.to_string())
@@ -4557,7 +4667,7 @@ fn build_configuration_with_resources(
         object_extras,
         common_modules,
         templates: resources
-            .map(|r| r.templates.clone())
+            .map(|r| std::mem::take(&mut r.templates))
             .unwrap_or_default(),
     })
 }
@@ -4607,11 +4717,8 @@ fn config_resource_guid_maps(
 
 /// Append decoded role-rights resources (`<role_guid>.0`, class 6 metadata
 /// V8 data, not BSL) to the metadata files list.
-fn append_role_rights_files(
-    files: &mut Vec<ConfigFile>,
-    config_entries: &[crate::storage::dt::DtEntry],
-) {
-    let role_guids: std::collections::HashSet<String> = files
+fn role_metadata_guids(files: &[ConfigFile]) -> std::collections::HashSet<String> {
+    files
         .iter()
         .filter(|cf| is_role_metadata(&cf.value))
         .filter_map(|cf| {
@@ -4619,7 +4726,14 @@ fn append_role_rights_files(
                 .map(|(d, _, _)| d.guid.to_ascii_lowercase())
                 .or_else(|| Some(cf.filename.to_ascii_lowercase()))
         })
-        .collect();
+        .collect()
+}
+
+fn append_role_rights_files(
+    files: &mut Vec<ConfigFile>,
+    config_entries: &[crate::storage::dt::DtEntry],
+) {
+    let role_guids = role_metadata_guids(files);
     for entry in config_entries {
         let Some(base) = entry.name.strip_suffix(".0") else {
             continue;
@@ -4631,6 +4745,33 @@ fn append_role_rights_files(
             files.push(cf);
         }
     }
+}
+
+/// Streaming variant of [`append_role_rights_files`] for the paged 1CD
+/// reader: only matching `.0` role payloads are resolved.
+fn append_role_rights_files_cd1(
+    file: &Cd1File,
+    table: &Cd1Table,
+    entries: &[ConfigEntryRef],
+    files: &mut Vec<ConfigFile>,
+) -> Result<(), String> {
+    let role_guids = role_metadata_guids(files);
+    if role_guids.is_empty() {
+        return Ok(());
+    }
+    for entry in entries {
+        let Some(base) = entry.name.strip_suffix(".0") else {
+            continue;
+        };
+        if !role_guids.contains(&base.to_ascii_lowercase()) {
+            continue;
+        }
+        let data = resolve_config_entry(file, table, entry)?;
+        if let Some(cf) = decode_config_file(entry.name.clone(), &data) {
+            files.push(cf);
+        }
+    }
+    Ok(())
 }
 
 fn record_module_resource(
@@ -5057,27 +5198,101 @@ fn decode_config_resources(
 /// Load the real configuration from `CONFIG` metadata files, using raw DEFLATE
 /// inflation and the PARAMS `.si` object-name mapping discovered by content.
 pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
-    let config_entries = load_config_entries(file)?;
-    let mut files: Vec<ConfigFile> = config_entries
-        .iter()
-        .filter(|entry| !entry.name.contains('.'))
-        .filter_map(|entry| decode_config_file(entry.name.clone(), &entry.data))
-        .collect();
+    let config_table = file.table("CONFIG");
+    let entry_refs = load_config_entry_refs(file)?;
+    let mut files: Vec<ConfigFile> = Vec::new();
+    if let Some(table) = config_table {
+        for entry in &entry_refs {
+            if entry.name.contains('.') {
+                continue;
+            }
+            let data = resolve_config_entry(file, table, entry)?;
+            if let Some(cf) = decode_config_file(entry.name.clone(), &data) {
+                files.push(cf);
+            }
+        }
+    }
     if files.is_empty() {
         return Err("CONFIG table has no metadata files".to_string());
     }
-    append_role_rights_files(&mut files, &config_entries);
+    if let Some(table) = config_table {
+        append_role_rights_files_cd1(file, table, &entry_refs, &mut files)?;
+    }
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-    let mut resources =
-        decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
-    resources.templates = decode_templates(&files, &config_entries);
-    resources.dcs_templates = decode_dcs_templates(&files, &config_entries);
+    let mut resources = if let Some(table) = config_table {
+        // Resources pass: `.0` layouts/modules + numeric-suffix modules.
+        // Only the entries those decoders can consume are resolved, and the
+        // raw payloads are released as soon as the pass finishes.
+        let mut resource_entries: Vec<crate::storage::dt::DtEntry> = Vec::new();
+        for entry in &entry_refs {
+            if entry.name.ends_with(".0") || auxiliary_resource_suffix(&entry.name).is_some() {
+                let data = resolve_config_entry(file, table, entry)?;
+                resource_entries.push(crate::storage::dt::DtEntry {
+                    name: entry.name.clone(),
+                    data,
+                });
+            }
+        }
+        let decoded =
+            decode_config_resources(&resource_entries, &file_to_guid, &form_file_to_guid);
+        drop(resource_entries);
+        decoded
+    } else {
+        DecodedConfigResources::default()
+    };
+    // Templates / DCS resources are the largest payloads in real bases:
+    // resolve only the matching `.0` entries instead of keeping every CONFIG
+    // payload alive while MXL/DCS documents are parsed.
+    let template_guids = template_and_dcs_resource_guids(&files);
+    let mut template_entries: Vec<crate::storage::dt::DtEntry> = Vec::new();
+    if let Some(table) = config_table {
+        for entry in &entry_refs {
+            if !entry.name.ends_with(".0") {
+                continue;
+            }
+            if !template_guids.contains(&config_file_base_lower(&entry.name)) {
+                continue;
+            }
+            let data = resolve_config_entry(file, table, entry)?;
+            template_entries.push(crate::storage::dt::DtEntry {
+                name: entry.name.clone(),
+                data,
+            });
+        }
+    }
+    resources.templates = decode_templates(&files, &template_entries);
+    resources.dcs_templates = decode_dcs_templates(&files, &template_entries);
+    drop(template_entries);
+    drop(entry_refs);
     let params = load_params(file)?;
     let mappings = extract_name_mappings(&params);
     let schema = load_dbschema(file)
         .ok()
         .and_then(|text| parse_db_schema(&text).ok());
-    build_configuration_with_resources(&files, &mappings, schema.as_ref(), Some(&resources))
+    let out = build_configuration_with_resources(&files, &mappings, schema.as_ref(), Some(&mut resources));
+    out
+}
+
+fn template_and_dcs_resource_guids(files: &[ConfigFile]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for cf in files {
+        match Class2Header::decode(&cf.value) {
+            Some(Class2Header::Template(desc)) | Some(Class2Header::OtherTemplate(desc, _)) => {
+                out.insert(desc.guid.to_ascii_lowercase());
+            }
+            Some(Class2Header::DcsTemplate(desc)) => {
+                out.insert(desc.guid.to_ascii_lowercase());
+            }
+            _ => {
+                if let Ok(header) = CommonFormHeader::decode(&cf.value) {
+                    if header.kind() == CommonFormKind::Template {
+                        out.insert(header.descriptor().guid.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Loads the configuration from a `.dt` infobase dump (see
@@ -5128,7 +5343,7 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
         &files,
         &mappings,
         schema.as_ref(),
-        Some(&resources),
+        Some(&mut resources),
     )?;
     apply_interface_panel_from_entries(&mut config, &files, &config_entries);
     if let Some(schema) = schema.as_ref() {
@@ -5411,7 +5626,7 @@ fn build_configuration_from_cf_entries(
         dcs_templates.len(),
         dcs_with_schema
     ));
-    let resources = DecodedConfigResources {
+    let mut resources = DecodedConfigResources {
         object_modules,
         suffix_modules,
         form_resources,
@@ -5422,7 +5637,7 @@ fn build_configuration_from_cf_entries(
         &files,
         &[],
         None,
-        Some(&resources),
+        Some(&mut resources),
     )?;
     crate::core::dt_load::timing_log(&format!(
         "timing cf.build_configuration: {:.2}s",
@@ -5825,7 +6040,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         aux_count
     ));
     let started = std::time::Instant::now();
-    let resources = DecodedConfigResources {
+    let mut resources = DecodedConfigResources {
         object_modules,
         suffix_modules,
         form_resources,
@@ -5836,7 +6051,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         &files,
         &mappings,
         Some(&schema),
-        Some(&resources),
+        Some(&mut resources),
     )?;
     // Root configuration `.a` resource holds the command interface section
     // panel order (visible subsystems for the modern interface).
@@ -6060,67 +6275,87 @@ fn collect_attr_guids(value: &V8Value, out: &mut Vec<ConfigNamedGuid>) {
 /// These GUIDs match `DBNames` entries (`VT`/`LineNo`/`Fld`), which gives a
 /// confirmed metadata <-> physical column mapping.
 pub fn load_config_object_guids(file: &Cd1File) -> Result<Vec<ConfigObjectGuid>, String> {
-    let files = load_config_files(file)?;
-    Ok(config_object_guids(&files))
+    // Stream metadata files only (names without a `.` suffix): the old path
+    // decoded every CONFIG resource entry (form layouts, templates, modules)
+    // into V8 trees just to throw them away, which dominated both load time
+    // and peak memory on real bases.
+    let config_table = file.table("CONFIG");
+    let entry_refs = load_config_entry_refs(file)?;
+    let mut out = Vec::new();
+    if let Some(table) = config_table {
+        for entry in &entry_refs {
+            if entry.name.contains('.') {
+                continue;
+            }
+            let data = resolve_config_entry(file, table, entry)?;
+            let Some(cf) = decode_config_file(entry.name.clone(), &data) else {
+                continue;
+            };
+            if let Some(guid) = config_object_guid_entry(&cf.filename, &cf.value) {
+                out.push(guid);
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// [`load_config_object_guids`] over already decoded CONFIG files.
-pub(crate) fn config_object_guids(files: &[ConfigFile]) -> Vec<ConfigObjectGuid> {
-    let mut out = Vec::new();
-    for cf in files {
-        let Some((desc, type_guid, _code)) = object_metadata_info(&cf.value) else {
-            continue;
-        };
-        let mut attributes = Vec::new();
-        let mut tabular_sections = Vec::new();
-        if let Some(top) = cf.value.as_list() {
-            if top.len() > 3 {
-                for collection in &top[3..] {
-                    let Some(coll) = collection.as_list() else {
-                        continue;
-                    };
-                    if coll.len() < 2 {
-                        continue;
-                    }
-                    let has_ts = coll[2..].iter().any(|item| find_ts_desc(item).is_some());
-                    if has_ts {
-                        for item in &coll[2..] {
-                            if let Some(ts) = find_ts_desc(item) {
-                                let mut ts_attrs = Vec::new();
-                                collect_attr_guids(item, &mut ts_attrs);
-                                tabular_sections.push(ConfigTabularGuid {
-                                    name: ts.name,
-                                    guid: ts.guid,
-                                    attributes: ts_attrs,
-                                });
-                            }
+fn config_object_guid_entry(filename: &str, value: &V8Value) -> Option<ConfigObjectGuid> {
+    let (desc, type_guid, _code) = object_metadata_info(value)?;
+    let mut attributes = Vec::new();
+    let mut tabular_sections = Vec::new();
+    if let Some(top) = value.as_list() {
+        if top.len() > 3 {
+            for collection in &top[3..] {
+                let Some(coll) = collection.as_list() else {
+                    continue;
+                };
+                if coll.len() < 2 {
+                    continue;
+                }
+                let has_ts = coll[2..].iter().any(|item| find_ts_desc(item).is_some());
+                if has_ts {
+                    for item in &coll[2..] {
+                        if let Some(ts) = find_ts_desc(item) {
+                            let mut ts_attrs = Vec::new();
+                            collect_attr_guids(item, &mut ts_attrs);
+                            tabular_sections.push(ConfigTabularGuid {
+                                name: ts.name,
+                                guid: ts.guid,
+                                attributes: ts_attrs,
+                            });
                         }
-                    } else {
-                        for item in &coll[2..] {
-                            if item.as_list().is_some() {
-                                collect_attr_guids(item, &mut attributes);
-                            }
+                    }
+                } else {
+                    for item in &coll[2..] {
+                        if item.as_list().is_some() {
+                            collect_attr_guids(item, &mut attributes);
                         }
                     }
                 }
             }
         }
-        let file_guid = cf
-            .filename
-            .split('.')
-            .next()
-            .unwrap_or(&cf.filename)
-            .to_ascii_lowercase();
-        out.push(ConfigObjectGuid {
-            object_name: desc.name,
-            object_guid: desc.guid,
-            type_guid: type_guid.unwrap_or_default(),
-            file_guid,
-            attributes,
-            tabular_sections,
-        });
     }
-    out
+    let file_guid = filename
+        .split('.')
+        .next()
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    Some(ConfigObjectGuid {
+        object_name: desc.name,
+        object_guid: desc.guid,
+        type_guid: type_guid.unwrap_or_default(),
+        file_guid,
+        attributes,
+        tabular_sections,
+    })
+}
+
+/// [`load_config_object_guids`] over already decoded CONFIG files.
+pub(crate) fn config_object_guids(files: &[ConfigFile]) -> Vec<ConfigObjectGuid> {
+    files
+        .iter()
+        .filter_map(|cf| config_object_guid_entry(&cf.filename, &cf.value))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6369,19 +6604,21 @@ pub fn derive_physical_mapping(
             ObjectKind::Document => "Document",
             _ => continue,
         };
-        let object_guid = config_guids
+        // Auxiliary metadata descriptors can share an object's name; keep all
+        // candidates and prefer the GUID matching the `.si` mapping.
+        let guid_candidates: Vec<&ConfigObjectGuid> = config_guids
             .iter()
-            .find(|g| g.object_name == object.name)
-            .map(|g| g.object_guid.clone());
+            .filter(|g| g.object_name == object.name)
+            .collect();
         let mapping = name_mappings
             .iter()
             .find(|m| {
                 m.kind == prefix
                     && m.name == object.name
-                    && object_guid
-                        .as_deref()
-                        .map(|g| m.object_guid.eq_ignore_ascii_case(g))
-                        .unwrap_or(true)
+                    && (guid_candidates.is_empty()
+                        || guid_candidates
+                            .iter()
+                            .any(|g| m.object_guid.eq_ignore_ascii_case(&g.object_guid)))
             })
             .or_else(|| {
                 name_mappings
@@ -6413,7 +6650,12 @@ pub fn derive_physical_mapping(
                 physical_expected, prefix, object.name
             )
         })?;
-        let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
+        let guid_info = guid_candidates
+            .iter()
+            .copied()
+            .find(|g| g.object_guid.eq_ignore_ascii_case(&mapping.object_guid))
+            .or_else(|| guid_candidates.iter().copied().find(|g| !g.attributes.is_empty()))
+            .or_else(|| guid_candidates.first().copied());
 
         match object.kind {
             ObjectKind::Catalog => {
@@ -7170,7 +7412,7 @@ mod tests {
             form_file_to_guid.get(form_guid),
             Some(&form_guid.to_string())
         );
-        let resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
         assert!(resources
             .suffix_modules
             .get(&3)
@@ -7185,7 +7427,7 @@ mod tests {
             &files,
             &mappings,
             None,
-            Some(&resources),
+            Some(&mut resources),
         )
         .unwrap();
         let catalog = config.object("ТоварыТест").unwrap();
@@ -7232,12 +7474,12 @@ mod tests {
             },
         ];
         let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-        let resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
         let config = build_configuration_with_resources(
             &files,
             &[],
             None,
-            Some(&resources),
+            Some(&mut resources),
         )
         .unwrap();
         let object = config.object("РегистрТест").expect("register loaded");
@@ -7287,13 +7529,13 @@ mod tests {
             data: crate::storage::deflate::encode(module_source.as_bytes()),
         }];
         let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-        let resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
         assert!(resources.object_modules.contains_key(aux_guid));
         let config = build_configuration_with_resources(
             &files,
             &mappings,
             None,
-            Some(&resources),
+            Some(&mut resources),
         )
         .unwrap();
         let object = config.object("ТоварыТест").unwrap();
@@ -7419,8 +7661,8 @@ mod tests {
         assert!(form_file_to_guid.contains_key(report_form_guid));
         assert!(form_file_to_guid.contains_key(report_form14_guid));
         assert!(form_file_to_guid.contains_key(dp_form_guid));
-        let resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
-        let config = build_configuration_with_resources(&files, &[], None, Some(&resources)).unwrap();
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let config = build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
         let report = config.object("ОтчетТест").expect("report loaded");
         assert_eq!(report.kind, ObjectKind::Report);
         assert_eq!(report.forms.len(), 2);
@@ -10519,7 +10761,7 @@ mod tests {
             guid.to_string(),
             "Функция Тест() Экспорт\nВозврат 1;\nКонецФункции".to_string(),
         );
-        let resources = DecodedConfigResources {
+        let mut resources = DecodedConfigResources {
             object_modules: modules,
             ..Default::default()
         };
@@ -10527,7 +10769,7 @@ mod tests {
             &files,
             &[],
             None,
-            Some(&resources),
+            Some(&mut resources),
         )
         .unwrap();
         assert_eq!(config.common_modules.len(), 1);
@@ -10914,12 +11156,12 @@ mod tests {
                 layout: Some(layout),
             },
         );
-        let resources = DecodedConfigResources {
+        let mut resources = DecodedConfigResources {
             form_resources,
             ..Default::default()
         };
         let config =
-            build_configuration_with_resources(&files, &[], None, Some(&resources)).unwrap();
+            build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
         let form = config.common_form("CommonForm1").unwrap();
         assert_eq!(form.module, "Процедура Тест()\nКонецПроцедуры");
         assert!(form.layout.is_some());

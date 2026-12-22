@@ -19,7 +19,10 @@
 //!   reference (offset,size) into the table blob object;
 //! * optional NULL prefix byte for fields with the null flag (0 = NULL).
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::File;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cd1Error {
@@ -435,8 +438,181 @@ impl Cd1Row {
     }
 }
 
+/// Default page cache budget in MiB. Overridden by the
+/// `REMOVE1C_PAGE_CACHE_MB` environment variable.
+const DEFAULT_PAGE_CACHE_MB: usize = 64;
+const PAGE_CACHE_ENV: &str = "REMOVE1C_PAGE_CACHE_MB";
+
+/// Read exactly `buf.len()` bytes at `offset` without changing the file's
+/// current seek position (positional reads via `OVERLAPPED` on Windows /
+/// `pread` on Unix).
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short read",
+                ))
+            }
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short read",
+                ))
+            }
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positional file reads are not supported on this platform",
+    ))
+}
+
+enum Backend {
+    File { file: File, len: u64 },
+    Memory(Vec<u8>),
+}
+
+impl Backend {
+    fn len(&self) -> u64 {
+        match self {
+            Backend::File { len, .. } => *len,
+            Backend::Memory(data) => data.len() as u64,
+        }
+    }
+}
+
+struct CacheEntry {
+    page: Arc<Vec<u8>>,
+    tick: u64,
+}
+
+/// Bounded page cache with exact LRU eviction (page number -> page bytes).
+struct PageCache {
+    map: HashMap<u32, CacheEntry>,
+    order: BTreeMap<u64, u32>,
+    tick: u64,
+    bytes: usize,
+    capacity: usize,
+}
+
+impl PageCache {
+    fn new(capacity: usize) -> PageCache {
+        PageCache {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            tick: 0,
+            bytes: 0,
+            capacity,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    fn get(&mut self, page: u32) -> Option<Arc<Vec<u8>>> {
+        let old_tick = self.map.get(&page)?.tick;
+        self.order.remove(&old_tick);
+        let tick = self.next_tick();
+        let entry = self.map.get_mut(&page)?;
+        entry.tick = tick;
+        let data = entry.page.clone();
+        self.order.insert(tick, page);
+        Some(data)
+    }
+
+    fn insert(&mut self, page: u32, data: Arc<Vec<u8>>) {
+        if let Some(old) = self.map.remove(&page) {
+            self.order.remove(&old.tick);
+            self.bytes = self.bytes.saturating_sub(old.page.len());
+        }
+        let tick = self.next_tick();
+        self.bytes += data.len();
+        self.map.insert(
+            page,
+            CacheEntry {
+                page: data,
+                tick,
+            },
+        );
+        self.order.insert(tick, page);
+        while self.bytes > self.capacity && self.map.len() > 1 {
+            let Some((&oldest_tick, &oldest_page)) = self.order.iter().next() else {
+                break;
+            };
+            self.order.remove(&oldest_tick);
+            if let Some(old) = self.map.remove(&oldest_page) {
+                self.bytes = self.bytes.saturating_sub(old.page.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Page list and byte length of one object stored in the 1CD file.
+struct ObjectIndex {
+    fat_level: u16,
+    length: usize,
+    pages: Vec<u32>,
+}
+
+fn page_cache_capacity_bytes(page_size: u32) -> usize {
+    let mb = std::env::var(PAGE_CACHE_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_PAGE_CACHE_MB);
+    let requested = mb.saturating_mul(1024 * 1024);
+    requested.max(page_size as usize)
+}
+
+/// File-backed reader for `1Cv8.1CD`.
+///
+/// The file is never loaded into memory as a whole: pages are fetched on
+/// demand with positional reads and kept in a bounded LRU page cache
+/// (`REMOVE1C_PAGE_CACHE_MB`, default 64 MiB), and object page lists are
+/// cached once per object. [`Cd1File::from_bytes`] keeps the same API for
+/// in-memory images (tests, freshly written buffers) over the same cache.
 pub struct Cd1File {
-    data: Vec<u8>,
+    backend: Backend,
+    cache: Mutex<PageCache>,
+    object_index: Mutex<HashMap<u32, Arc<ObjectIndex>>>,
     pub version: [u8; 4],
     pub total_pages: u32,
     pub page_size: u32,
@@ -447,37 +623,48 @@ pub struct Cd1File {
 
 impl Cd1File {
     pub fn open(path: &std::path::Path) -> Result<Cd1File> {
-        let data = std::fs::read(path).map_err(|e| Cd1Error::Io(e.to_string()))?;
-        Cd1File::from_bytes(data)
+        let file = File::open(path).map_err(|e| Cd1Error::Io(e.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| Cd1Error::Io(e.to_string()))?
+            .len();
+        let mut header = [0u8; PAGE_HEADER_SIZE];
+        read_exact_at(&file, &mut header, 0).map_err(|e| Cd1Error::Io(e.to_string()))?;
+        let (_version, _total_pages, page_size) = parse_header(&header, len)?;
+        let cache_bytes = page_cache_capacity_bytes(page_size);
+        Cd1File::from_backend(Backend::File { file, len }, cache_bytes)
+    }
+
+    /// Open with an explicit page cache budget (for tests / embedded tuning).
+    pub fn open_with_cache_bytes(path: &std::path::Path, cache_bytes: usize) -> Result<Cd1File> {
+        let file = File::open(path).map_err(|e| Cd1Error::Io(e.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| Cd1Error::Io(e.to_string()))?
+            .len();
+        Cd1File::from_backend(Backend::File { file, len }, cache_bytes)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Cd1File> {
-        if data.len() < PAGE_HEADER_SIZE {
-            return Err(Cd1Error::Truncated);
-        }
-        if &data[0..8] != b"1CDBMSV8" {
-            return Err(Cd1Error::BadSignature(data[0..8].to_vec()));
-        }
-        let version = [data[8], data[9], data[10], data[11]];
-        let version_str = format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3]);
-        if version_str != "8.3.8.0" && version_str != "8.2.14.0" {
-            return Err(Cd1Error::UnsupportedVersion(version_str));
-        }
-        let total_pages = u32::from_le_bytes([data[0x0C], data[0x0D], data[0x0E], data[0x0F]]);
-        let page_size = if version_str == "8.3.8.0" {
-            u32::from_le_bytes([data[0x14], data[0x15], data[0x16], data[0x17]])
-        } else {
-            4096
-        };
-        if page_size < 4096 || page_size % 4 != 0 {
-            return Err(Cd1Error::BadTableDescription(format!(
-                "bad page size {}",
-                page_size
-            )));
-        }
+        let page_size = parse_header_page_size(&data)?;
+        let cache_bytes = page_cache_capacity_bytes(page_size);
+        Cd1File::from_backend(Backend::Memory(data), cache_bytes)
+    }
 
+    /// In-memory image with an explicit page cache budget (for tests).
+    pub fn from_bytes_with_cache_bytes(data: Vec<u8>, cache_bytes: usize) -> Result<Cd1File> {
+        Cd1File::from_backend(Backend::Memory(data), cache_bytes)
+    }
+
+    fn from_backend(backend: Backend, cache_bytes: usize) -> Result<Cd1File> {
+        let mut header = [0u8; PAGE_HEADER_SIZE];
+        read_backend_at(&backend, 0, &mut header)?;
+        let (version, total_pages, page_size) = parse_header(&header, backend.len())?;
+        let cache_bytes = cache_bytes.max(page_size as usize);
         let mut file = Cd1File {
-            data,
+            backend,
+            cache: Mutex::new(PageCache::new(cache_bytes)),
+            object_index: Mutex::new(HashMap::new()),
             version,
             total_pages,
             page_size,
@@ -496,9 +683,160 @@ impl Cd1File {
         )
     }
 
+    /// Page cache budget in bytes.
+    pub fn cache_capacity_bytes(&self) -> usize {
+        self.lock_cache().capacity
+    }
+
+    /// Number of pages currently held in the cache.
+    pub fn cached_pages(&self) -> usize {
+        self.lock_cache().map.len()
+    }
+
+    /// Bytes currently held in the cache.
+    pub fn cached_bytes(&self) -> usize {
+        self.lock_cache().bytes
+    }
+
+    /// Drop all cached pages (object page lists stay cached).
+    pub fn clear_page_cache(&self) {
+        self.lock_cache().clear();
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, PageCache> {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Fetch one page (cached, or read from the backend on demand).
+    fn read_page(&self, n: u32) -> Result<Arc<Vec<u8>>> {
+        let ps = self.page_size as u64;
+        let start = (n as u64)
+            .checked_mul(ps)
+            .ok_or(Cd1Error::Truncated)?;
+        let end = start.checked_add(ps).ok_or(Cd1Error::Truncated)?;
+        if end > self.backend.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut cache = self.lock_cache();
+        if let Some(page) = cache.get(n) {
+            return Ok(page);
+        }
+        let mut data = vec![0u8; self.page_size as usize];
+        read_backend_at(&self.backend, start, &mut data)?;
+        let data = Arc::new(data);
+        cache.insert(n, data.clone());
+        Ok(data)
+    }
+
+    /// Raw right-hand side for [`Cd1Writer::new`].
+    fn all_bytes(&self) -> Vec<u8> {
+        match &self.backend {
+            Backend::Memory(data) => data.clone(),
+            Backend::File { file, len } => {
+                let mut out = vec![0u8; *len as usize];
+                read_exact_at(file, &mut out, 0)
+                    .expect("Cd1File: re-reading backing file for writer failed");
+                out
+            }
+        }
+    }
+
+    /// Page list + declared byte length of the object at `page_num`.
+    fn object_index(&self, page_num: u32) -> Result<Arc<ObjectIndex>> {
+        {
+            let map = self
+                .object_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(idx) = map.get(&page_num) {
+                return Ok(idx.clone());
+            }
+        }
+        let header = self.read_page(page_num)?;
+        if header.len() < PAGE_HEADER_SIZE || header[0] != 0x1C || header[1] != 0xFD {
+            return Err(Cd1Error::BadSignature(
+                header[..2.min(header.len())].to_vec(),
+            ));
+        }
+        let fat_level = u16::from_le_bytes([header[2], header[3]]);
+        let length = u64::from_le_bytes([
+            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+            header[23],
+        ]) as usize;
+        let page_size = self.page_size as usize;
+        let n_entries = (page_size - PAGE_HEADER_SIZE) / 4;
+        let mut fat = Vec::with_capacity(n_entries);
+        for i in 0..n_entries {
+            let o = PAGE_HEADER_SIZE + i * 4;
+            fat.push(u32::from_le_bytes([
+                header[o],
+                header[o + 1],
+                header[o + 2],
+                header[o + 3],
+            ]));
+        }
+        let mut pages: Vec<u32> = Vec::new();
+        match fat_level {
+            0 => {
+                let need = (length + page_size - 1) / page_size;
+                pages.extend(fat.iter().take(need).copied());
+            }
+            1 => {
+                for ip in fat {
+                    if ip == 0 {
+                        break;
+                    }
+                    let buf = self.read_page(ip)?;
+                    for chunk in buf.chunks_exact(4) {
+                        let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if v == 0 {
+                            break;
+                        }
+                        pages.push(v);
+                    }
+                }
+            }
+            other => {
+                return Err(Cd1Error::BadValue(format!(
+                    "unsupported fat level {}",
+                    other
+                )))
+            }
+        }
+        let idx = Arc::new(ObjectIndex {
+            fat_level,
+            length,
+            pages,
+        });
+        let mut map = self
+            .object_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(map.entry(page_num).or_insert_with(|| idx.clone()).clone())
+    }
+
+    /// FAT level (0 = direct page list, 1 = indirect FAT pages) of the object
+    /// whose header lives at `page_num`.
+    pub fn object_fat_level(&self, page_num: u32) -> Result<u16> {
+        Ok(self.object_index(page_num)?.fat_level)
+    }
+
     /// Read a database object whose pages are described by the header at `page`.
     pub fn read_object(&self, page_num: u32) -> Result<Vec<u8>> {
-        read_object_from(&self.data, self.page_size, page_num)
+        let idx = self.object_index(page_num)?;
+        let ps = self.page_size as usize;
+        let available = idx.pages.len().saturating_mul(ps).min(idx.length);
+        let mut out = Vec::with_capacity(available);
+        for &p in &idx.pages {
+            if out.len() >= available {
+                break;
+            }
+            let page = self.read_page(p)?;
+            let take = ps.min(available - out.len());
+            out.extend_from_slice(&page[..take]);
+        }
+        out.truncate(available);
+        Ok(out)
     }
 
     fn read_root_blob(&self, offset: usize) -> Result<Vec<u8>> {
@@ -540,19 +878,76 @@ impl Cd1File {
         self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
     }
 
-    /// All rows of a table's data object (including empty slots).
-    pub fn table_rows(&self, table: &Cd1Table) -> Result<Vec<Cd1Row>> {
-        let data = self.read_object(table.data_page)?;
+    /// Visit every row (including empty slots) of a table's data object
+    /// without materializing the whole table object. The same row buffer is
+    /// reused between calls; clone `row.bytes` if it must outlive the callback.
+    pub fn visit_rows<F>(&self, table: &Cd1Table, mut f: F) -> Result<()>
+    where
+        F: FnMut(&Cd1Row) -> Result<()>,
+    {
         let rl = table.row_length;
         if rl == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut rows = Vec::with_capacity(data.len() / rl);
-        for chunk in data.chunks_exact(rl) {
-            rows.push(Cd1Row {
-                bytes: chunk.to_vec(),
-            });
+        let idx = self.object_index(table.data_page)?;
+        let ps = self.page_size as usize;
+        let mut remaining = idx.length;
+        if let Some(max) = idx.pages.len().checked_mul(ps) {
+            remaining = remaining.min(max);
         }
+        let mut row = Cd1Row {
+            bytes: vec![0u8; rl],
+        };
+        let mut filled = 0usize;
+        for &p in &idx.pages {
+            if remaining == 0 {
+                break;
+            }
+            let page = self.read_page(p)?;
+            let take = ps.min(remaining);
+            let mut off = 0usize;
+            while off < take {
+                let n = (rl - filled).min(take - off);
+                row.bytes[filled..filled + n].copy_from_slice(&page[off..off + n]);
+                filled += n;
+                off += n;
+                if filled == rl {
+                    f(&row)?;
+                    filled = 0;
+                }
+            }
+            remaining -= take;
+        }
+        Ok(())
+    }
+
+    /// Number of `row_length` rows in a table's data object (including empty
+    /// slots), computed from the object header without reading row data.
+    pub fn row_count(&self, table: &Cd1Table) -> Result<usize> {
+        let rl = table.row_length;
+        if rl == 0 {
+            return Ok(0);
+        }
+        let idx = self.object_index(table.data_page)?;
+        let ps = self.page_size as usize;
+        let mut len = idx.length;
+        if let Some(max) = idx.pages.len().checked_mul(ps) {
+            len = len.min(max);
+        }
+        Ok(len / rl)
+    }
+
+    /// All rows of a table's data object (including empty slots).
+    ///
+    /// Kept API-compatible for callers that need owned rows; read-only paths
+    /// should prefer [`Cd1File::visit_rows`] to avoid holding a copy of the
+    /// whole table in memory.
+    pub fn table_rows(&self, table: &Cd1Table) -> Result<Vec<Cd1Row>> {
+        let mut rows = Vec::new();
+        self.visit_rows(table, |row| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
         Ok(rows)
     }
 
@@ -591,21 +986,32 @@ impl Cd1File {
         Ok(out)
     }
 
-    /// Read a blob (256-byte chunk chain) from a table's blob object.
+    /// Stream the payload of a blob (256-byte chunk chain) from a table's blob
+    /// object through the page cache, calling `f` for each contiguous chunk
+    /// piece without materializing the whole blob. Returns the bytes emitted
+    /// (at most `size`).
     ///
-    /// The blob object is addressed page by page instead of being read into
-    /// memory first: real infobases keep this object huge (the accounting
-    /// base's `CONFIG` blob object is ~557 MB) and resolving one small blob
-    /// would otherwise copy all of it. Each 256-byte chunk lies inside one
-    /// page because the page size is a multiple of 256.
-    pub fn read_blob_data(&self, blob_page: u32, chunk_offset: u32, size: u32) -> Result<Vec<u8>> {
+    /// The object page list is cached by header page, so resolving many blobs
+    /// of the same table does not rebuild it (the accounting base's `CONFIG`
+    /// blob object is ~557 MB with a level-1 FAT).
+    pub fn visit_blob_chunks<F>(
+        &self,
+        blob_page: u32,
+        chunk_offset: u32,
+        size: u32,
+        mut f: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
         if size == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
-        let (_fat_level, length, pages) =
-            object_page_list(&self.data, self.page_size, blob_page)?;
+        let idx = self.object_index(blob_page)?;
+        let length = idx.length;
         let page_size = self.page_size as usize;
-        let mut out = Vec::with_capacity(size as usize);
+        let mut written = 0u64;
+        let target = size as u64;
         let mut pos = chunk_offset as usize;
         for _ in 0..1_000_000 {
             let start = pos.checked_mul(BLOB_CHUNK).ok_or(Cd1Error::Truncated)?;
@@ -614,8 +1020,11 @@ impl Cd1File {
             }
             let page_index = start / page_size;
             let within = start % page_size;
-            let page_num = *pages.get(page_index).ok_or(Cd1Error::Truncated)?;
-            let page = page_at(&self.data, self.page_size, page_num)?;
+            if within + BLOB_CHUNK > page_size {
+                return Err(Cd1Error::Truncated);
+            }
+            let page_num = *idx.pages.get(page_index).ok_or(Cd1Error::Truncated)?;
+            let page = self.read_page(page_num)?;
             let block = &page[within..within + BLOB_CHUNK];
             let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
             let chunk_size = i16::from_le_bytes([block[4], block[5]]);
@@ -626,12 +1035,34 @@ impl Cd1File {
             if 6 + chunk_size > block.len() {
                 return Err(Cd1Error::Truncated);
             }
-            out.extend_from_slice(&block[6..6 + chunk_size]);
-            if out.len() >= size as usize || next == 0 {
+            let remaining = (target - written) as usize;
+            let take = chunk_size.min(remaining);
+            if take > 0 {
+                f(&block[6..6 + take])?;
+                written += take as u64;
+            }
+            if written >= target || next == 0 {
                 break;
             }
             pos = next as usize;
         }
+        Ok(written)
+    }
+
+    /// Read a blob (256-byte chunk chain) from a table's blob object.
+    ///
+    /// The blob object is addressed page by page through the page cache and
+    /// its page list is cached per object; the payload is accumulated into
+    /// the returned buffer (use [`Cd1File::visit_blob_chunks`] to stream).
+    pub fn read_blob_data(&self, blob_page: u32, chunk_offset: u32, size: u32) -> Result<Vec<u8>> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(size as usize);
+        self.visit_blob_chunks(blob_page, chunk_offset, size, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
         out.truncate(size as usize);
         Ok(out)
     }
@@ -641,6 +1072,61 @@ impl Cd1File {
         match value {
             Cd1Value::Blob(b) => Some(self.read_blob_data(table.blob_page, b.chunk, b.size)),
             _ => None,
+        }
+    }
+}
+
+fn parse_header_page_size(data: &[u8]) -> Result<u32> {
+    if data.len() < PAGE_HEADER_SIZE {
+        return Err(Cd1Error::Truncated);
+    }
+    let header: [u8; PAGE_HEADER_SIZE] = data[..PAGE_HEADER_SIZE].try_into().unwrap();
+    let (_version, _total, page_size) = parse_header(&header, data.len() as u64)?;
+    Ok(page_size)
+}
+
+fn parse_header(header: &[u8; PAGE_HEADER_SIZE], len: u64) -> Result<([u8; 4], u32, u32)> {
+    if len < PAGE_HEADER_SIZE as u64 {
+        return Err(Cd1Error::Truncated);
+    }
+    if &header[0..8] != b"1CDBMSV8" {
+        return Err(Cd1Error::BadSignature(header[0..8].to_vec()));
+    }
+    let version = [header[8], header[9], header[10], header[11]];
+    let version_str = format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3]);
+    if version_str != "8.3.8.0" && version_str != "8.2.14.0" {
+        return Err(Cd1Error::UnsupportedVersion(version_str));
+    }
+    let total_pages = u32::from_le_bytes([header[0x0C], header[0x0D], header[0x0E], header[0x0F]]);
+    let page_size = if version_str == "8.3.8.0" {
+        u32::from_le_bytes([header[0x14], header[0x15], header[0x16], header[0x17]])
+    } else {
+        4096
+    };
+    if page_size < 4096 || page_size % 4 != 0 {
+        return Err(Cd1Error::BadTableDescription(format!(
+            "bad page size {}",
+            page_size
+        )));
+    }
+    Ok((version, total_pages, page_size))
+}
+
+fn read_backend_at(backend: &Backend, offset: u64, buf: &mut [u8]) -> Result<()> {
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .ok_or(Cd1Error::Truncated)?;
+    if end > backend.len() {
+        return Err(Cd1Error::Truncated);
+    }
+    match backend {
+        Backend::Memory(data) => {
+            let start = offset as usize;
+            buf.copy_from_slice(&data[start..start + buf.len()]);
+            Ok(())
+        }
+        Backend::File { file, .. } => {
+            read_exact_at(file, buf, offset).map_err(|e| Cd1Error::Io(e.to_string()))
         }
     }
 }
@@ -825,11 +1311,15 @@ pub struct Cd1Writer {
 
 impl Cd1Writer {
     /// Clone the raw bytes of an opened file into a writable buffer.
+    ///
+    /// This is the one writer path that materializes the whole infobase image
+    /// (write-back rewrites it in memory, exactly as before).
     pub fn new(file: &Cd1File) -> Cd1Writer {
-        let total_pages = (file.data.len() / file.page_size as usize) as u32;
-        let free_pages = scan_free_pages(&file.data, file.page_size, total_pages);
+        let data = file.all_bytes();
+        let total_pages = (data.len() / file.page_size as usize) as u32;
+        let free_pages = scan_free_pages(&data, file.page_size, total_pages);
         Cd1Writer {
-            data: file.data.clone(),
+            data,
             page_size: file.page_size,
             total_pages,
             free_pages,
@@ -2429,8 +2919,10 @@ mod tests {
         let target = file
             .tables
             .iter()
-            .filter_map(|t| match object_page_list(&file.data, file.page_size, t.data_page) {
-                Ok((0, len, _)) if len > 0 => Some((len, t.clone())),
+            .filter_map(|t| match file.object_index(t.data_page) {
+                Ok(idx) if idx.fat_level == 0 && idx.length > 0 => {
+                    Some((idx.length, t.clone()))
+                }
                 _ => None,
             })
             .min_by_key(|(len, _)| *len)
@@ -2597,7 +3089,7 @@ mod tests {
                 &[FieldSpec::new("bad\"name", FieldType::Bool, 0, 0)]
             )
             .is_err());
-        assert_eq!(w.bytes(), &file.data[..]);
+        assert_eq!(w.bytes(), &file.all_bytes()[..]);
     }
 
     #[test]
@@ -2624,7 +3116,7 @@ mod tests {
         assert!(matches!(err, Cd1Error::BadValue(_)));
         // Matching is case-insensitive, like Cd1File::table.
         assert!(w.create_table("_t1").is_err());
-        assert_eq!(w.bytes(), &file.data[..]);
+        assert_eq!(w.bytes(), &file.all_bytes()[..]);
     }
 
     #[test]
@@ -2634,17 +3126,17 @@ mod tests {
         assert!(w.create_table("").is_err());
         assert!(w.create_table("bad\"name").is_err());
         assert!(w.create_table("bad\nname").is_err());
-        assert_eq!(w.bytes(), &file.data[..]);
+        assert_eq!(w.bytes(), &file.all_bytes()[..]);
     }
 
     #[test]
     fn create_table_does_not_touch_the_source_file() {
         let file = open_test_file(&["_T1"]);
-        let original = file.data.clone();
+        let original = file.all_bytes();
         let tables_before = file.tables.len();
         let mut w = Cd1Writer::new(&file);
         w.create_table("_NEW").unwrap();
-        assert_eq!(file.data, original);
+        assert_eq!(file.all_bytes(), original);
         assert_eq!(file.tables.len(), tables_before);
     }
 
@@ -2853,7 +3345,7 @@ mod tests {
         assert!(w
             .add_field("_T1", FieldSpec::new("_NUMBER", FieldType::Bool, 0, 0))
             .is_err());
-        assert_eq!(w.bytes(), &file.data[..]);
+        assert_eq!(w.bytes(), &file.all_bytes()[..]);
     }
 
     #[test]
@@ -2871,7 +3363,7 @@ mod tests {
         assert!(w
             .add_field("_T1", FieldSpec::new("bad\"name", FieldType::Bool, 0, 0))
             .is_err());
-        assert_eq!(w.bytes(), &file.data[..]);
+        assert_eq!(w.bytes(), &file.all_bytes()[..]);
     }
 
     #[test]
@@ -2882,18 +3374,18 @@ mod tests {
             .add_field("_NOPE", FieldSpec::new("_X", FieldType::Bool, 0, 0))
             .unwrap_err();
         assert!(matches!(err, Cd1Error::BadValue(_)));
-        assert_eq!(w.bytes(), &file.data[..]);
+        assert_eq!(w.bytes(), &file.all_bytes()[..]);
     }
 
     #[test]
     fn add_field_does_not_touch_the_source_file() {
         let file = open_test_file(&["_T1"]);
-        let original = file.data.clone();
+        let original = file.all_bytes();
         let tables_before = file.tables.len();
         let mut w = Cd1Writer::new(&file);
         w.add_field("_T1", FieldSpec::new("_X", FieldType::Bool, 0, 0))
             .unwrap();
-        assert_eq!(file.data, original);
+        assert_eq!(file.all_bytes(), original);
         assert_eq!(file.tables.len(), tables_before);
     }
 
@@ -3007,6 +3499,205 @@ mod tests {
         );
     }
 
+    // -- paged reader / page cache ------------------------------------------
+
+    fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "remove1c-cd1-{}-{}-{}.1CD",
+            std::process::id(),
+            tag,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn page_cache_evicts_lru_and_keeps_reads_correct() {
+        let rows = 300;
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let expected = test_rows(&table, rows, 7);
+        let content: Vec<u8> = expected.iter().flat_map(|r| r.bytes.clone()).collect();
+        assert!(content.len() > TEST_PAGE * 2);
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &content).unwrap();
+        assert_eq!(w.read_object(table.data_page).unwrap(), content);
+
+        // Cache budget of exactly two pages forces eviction while reading the
+        // multi-page data object.
+        let image = w.bytes().to_vec();
+        let paged = Cd1File::from_bytes_with_cache_bytes(image.clone(), TEST_PAGE * 2).unwrap();
+        let t = test_table(&paged, "_T1");
+        let got = paged.table_rows(&t).unwrap();
+        assert_eq!(row_bytes(&got), row_bytes(&expected));
+        assert!(paged.cached_pages() <= 2);
+        assert!(paged.cached_bytes() <= TEST_PAGE * 2);
+        assert_eq!(paged.row_count(&t).unwrap(), rows);
+
+        // Streaming visit yields the same rows with a reused buffer.
+        let mut visited = Vec::new();
+        paged
+            .visit_rows(&t, |row| {
+                visited.push(row.bytes.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, row_bytes(&expected));
+
+        // Clearing the cache and re-reading from the in-memory image is exact.
+        paged.clear_page_cache();
+        assert_eq!(paged.cached_pages(), 0);
+        assert_eq!(row_bytes(&paged.table_rows(&t).unwrap()), row_bytes(&expected));
+
+        // LRU order: with a two-page cache, touching page A before loading C
+        // must evict B, not A.
+        let paged2 = Cd1File::from_bytes_with_cache_bytes(image, TEST_PAGE * 2).unwrap();
+        let idx = paged2.object_index(t.data_page).unwrap();
+        assert!(idx.pages.len() >= 3);
+        let (a, b, c) = (idx.pages[0], idx.pages[1], idx.pages[2]);
+        let page_a = paged2.read_page(a).unwrap();
+        let _page_b = paged2.read_page(b).unwrap();
+        // Touch A again so B becomes the least recently used page.
+        let _page_a_again = paged2.read_page(a).unwrap();
+        let _page_c = paged2.read_page(c).unwrap();
+        assert_eq!(paged2.cached_pages(), 2);
+        {
+            let cache = paged2.lock_cache();
+            assert!(cache.map.contains_key(&a), "recently used page was evicted");
+            assert!(!cache.map.contains_key(&b), "least recently used page stayed");
+            assert!(cache.map.contains_key(&c));
+        }
+        // The Arc kept by the caller remains valid after eviction.
+        assert_eq!(page_a.len(), TEST_PAGE);
+    }
+
+    #[test]
+    fn row_and_page_boundaries_are_exact() {
+        // Row length 37 does not divide the 4096-byte page size, so rows
+        // straddle page boundaries.
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let rows = 450;
+        let expected = test_rows(&table, rows, 91);
+        let content: Vec<u8> = expected.iter().flat_map(|r| r.bytes.clone()).collect();
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &content).unwrap();
+        let path = unique_temp_path("bounds");
+        w.save(&path).unwrap();
+        let opened = Cd1File::open_with_cache_bytes(&path, TEST_PAGE * 3).unwrap();
+        let t = test_table(&opened, "_T1");
+        assert_eq!(opened.read_object(t.data_page).unwrap(), content);
+        assert_eq!(row_bytes(&opened.table_rows(&t).unwrap()), row_bytes(&expected));
+        assert_eq!(opened.row_count(&t).unwrap(), rows);
+        assert!(opened.cached_pages() <= 3);
+        // Truncated/trailing partial rows are ignored, like the old chunker.
+        let mut short = content.clone();
+        short.extend_from_slice(&[0xAA; 5]);
+        let mut w2 = Cd1Writer::new(&opened);
+        w2.write_object(t.data_page, &short).unwrap();
+        let reloaded = Cd1File::from_bytes(w2.bytes().to_vec()).unwrap();
+        let t2 = test_table(&reloaded, "_T1");
+        assert_eq!(reloaded.table_rows(&t2).unwrap().len(), rows);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blob_streaming_matches_vec_read_and_handles_chunk_boundaries() {
+        let file = open_test_file(&[]);
+        let mut w = Cd1Writer::new(&file);
+        let table = w
+            .create_table_with_schema(
+                "_BLOBS",
+                &[
+                    FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+                    FieldSpec::new("_DATA", FieldType::Integer64, 0, 0),
+                    FieldSpec::new("_NOTE", FieldType::TextVar, 20, 0),
+                ],
+            )
+            .unwrap();
+        let mut row = w
+            .write_row(&table, &[("_IDRREF", Cd1Value::Binary(vec![0x5A; 16]))])
+            .unwrap();
+        let payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        w.rewrite_blob_field(&table, &mut row, "_DATA", &payload)
+            .unwrap();
+        w.write_table_rows(&table, std::slice::from_ref(&row)).unwrap();
+        let path = unique_temp_path("blob");
+        w.save(&path).unwrap();
+
+        let opened = Cd1File::open_with_cache_bytes(&path, TEST_PAGE * 2).unwrap();
+        let t = test_table(&opened, "_BLOBS");
+        let rows = opened.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 1);
+        let value = opened.value(&t, &rows[0], "_DATA").unwrap();
+        let Cd1Value::Blob(blob) = &value else {
+            panic!("expected blob value, got {:?}", value);
+        };
+        assert_eq!(blob.size as usize, payload.len());
+        assert_eq!(
+            opened.read_blob_data(t.blob_page, blob.chunk, blob.size).unwrap(),
+            payload
+        );
+        assert_eq!(
+            opened.resolve_blob(&t, &value).unwrap().unwrap(),
+            payload
+        );
+        let mut streamed = Vec::new();
+        let written = opened
+            .visit_blob_chunks(t.blob_page, blob.chunk, blob.size, |chunk| {
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(written as usize, payload.len());
+        assert_eq!(streamed, payload);
+        assert!(opened.cached_pages() <= 2);
+
+        // Truncated blob size returns exactly the requested prefix.
+        let prefix_len = payload.len() - 17;
+        assert_eq!(
+            opened
+                .read_blob_data(t.blob_page, blob.chunk, prefix_len as u32)
+                .unwrap(),
+            payload[..prefix_len]
+        );
+
+        // Out-of-range chunk reference is rejected, not panicking.
+        assert!(opened.read_blob_data(t.blob_page, u32::MAX / 128, 10).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn file_backed_reader_matches_in_memory_and_writer_round_trip() {
+        let base = open_test_file(&["_T1", "_T2"]);
+        let table = test_table(&base, "_T1");
+        let expected = test_rows(&table, 260, 33);
+        let mut w = Cd1Writer::new(&base);
+        w.write_table_rows(&table, &expected).unwrap();
+        let path = unique_temp_path("file");
+        w.save(&path).unwrap();
+
+        let disk = Cd1File::open_with_cache_bytes(&path, TEST_PAGE * 2).unwrap();
+        let memory = Cd1File::from_bytes_with_cache_bytes(w.bytes().to_vec(), TEST_PAGE * 2).unwrap();
+        assert_eq!(disk.tables.len(), memory.tables.len());
+        for t in &disk.tables {
+            let mt = memory.table(&t.name).unwrap();
+            assert_eq!(
+                row_bytes(&disk.table_rows(t).unwrap()),
+                row_bytes(&memory.table_rows(mt).unwrap())
+            );
+        }
+        let dt = disk.table("_T1").unwrap();
+        assert_eq!(row_bytes(&disk.table_rows(dt).unwrap()), row_bytes(&expected));
+
+        // A writer cloned from the file-backed reader sees the same bytes.
+        let from_disk_writer = Cd1Writer::new(&disk);
+        assert_eq!(from_disk_writer.bytes(), w.bytes());
+        assert_eq!(from_disk_writer.total_pages(), w.total_pages());
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn real_infobase_add_field_keeps_reader_working() {
         // Optional: only runs where the demo infobase copy is available.
@@ -3018,8 +3709,10 @@ mod tests {
         let target = file
             .tables
             .iter()
-            .filter_map(|t| match object_page_list(&file.data, file.page_size, t.data_page) {
-                Ok((0, len, _)) if len > 0 => Some((len, t.clone())),
+            .filter_map(|t| match file.object_index(t.data_page) {
+                Ok(idx) if idx.fat_level == 0 && idx.length > 0 => {
+                    Some((idx.length, t.clone()))
+                }
                 _ => None,
             })
             .min_by_key(|(len, _)| *len)

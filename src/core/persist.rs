@@ -44,6 +44,29 @@ fn non_empty_rows(file: &Cd1File, table: &Cd1Table) -> Result<Vec<Cd1Row>, DbErr
     Ok(rows.into_iter().filter(|r| !r.is_empty()).collect())
 }
 
+/// Read-only streaming variant of [`non_empty_rows`]: visits live rows through
+/// the paged reader's reusable row buffer without materializing the table.
+fn visit_non_empty_rows<F>(file: &Cd1File, table: &Cd1Table, mut f: F) -> Result<(), DbError>
+where
+    F: FnMut(&Cd1Row) -> Result<(), DbError>,
+{
+    let mut error: Option<DbError> = None;
+    let res = file.visit_rows(table, |row| {
+        if row.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = f(row) {
+            error = Some(e);
+            return Err(Cd1Error::BadValue("row visitor aborted".into()));
+        }
+        Ok(())
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    res.map_err(|e| storage_err(&format!("table {}", table.name), e))
+}
+
 fn read_field(
     file: &Cd1File,
     table: &Cd1Table,
@@ -59,6 +82,9 @@ fn expect_text(v: &Cd1Value, what: &str) -> Result<String, DbError> {
     match v {
         Cd1Value::Text(s) => Ok(s.clone()),
         Cd1Value::Null => Ok(String::new()),
+        // Empty NT (text blob) cells are the 1C representation of a long
+        // empty string.
+        Cd1Value::Blob(b) if b.size == 0 => Ok(String::new()),
         other => Err(DbError::Storage(format!(
             "{}: expected text, got {:?}",
             what, other
@@ -108,6 +134,9 @@ fn expect_date(v: &Cd1Value, what: &str) -> Result<String, DbError> {
     match v {
         Cd1Value::DateTime(d) => Ok(d.to_string()),
         Cd1Value::Null => Ok(String::new()),
+        // Real bases occasionally keep date-typed attributes in text columns
+        // (or store an empty date as an empty string).
+        Cd1Value::Text(s) => Ok(s.clone()),
         other => Err(DbError::Storage(format!(
             "{}: expected date, got {:?}",
             what, other
@@ -156,6 +185,36 @@ fn resolve_ref_value(
         .unwrap_or(Value::Undefined)
 }
 
+/// Decode a `1C` `NT` (text blob) payload: UTF-16LE code units (empty payload
+/// is the empty string). Real bases store long strings (for example long XML
+/// or description attributes) this way behind an 8-byte blob reference.
+fn decode_cd1_text_blob(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() % 2 == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn read_blob_text(
+    file: &Cd1File,
+    table: &Cd1Table,
+    column: &str,
+    blob: &crate::storage::Cd1BlobRef,
+) -> Result<String, DbError> {
+    let bytes = file.read_blob_data(table.blob_page, blob.chunk, blob.size).map_err(|e| {
+        storage_err(&format!("table {} field {} blob", table.name, column), e)
+    })?;
+    Ok(decode_cd1_text_blob(&bytes))
+}
+
 fn read_typed_value(
     file: &Cd1File,
     table: &Cd1Table,
@@ -168,13 +227,26 @@ fn read_typed_value(
 ) -> Result<Value, DbError> {
     let raw = read_field(file, table, row, column)?;
     match ty {
-        TypeDef::String { .. } => Ok(Value::String(expect_text(&raw, column)?)),
+        TypeDef::String { .. } => match &raw {
+            Cd1Value::Blob(blob) if blob.text => {
+                Ok(Value::String(read_blob_text(file, table, column, blob)?))
+            }
+            _ => Ok(Value::String(expect_text(&raw, column)?)),
+        },
         TypeDef::Number { .. } => Ok(Value::Number(expect_number(&raw, column)?)),
         TypeDef::Date => Ok(Value::Date(expect_date(&raw, column)?)),
         TypeDef::Boolean => Ok(Value::Bool(expect_bool(&raw, column)?)),
         TypeDef::Ref { object } => {
             let bytes = match raw {
                 Cd1Value::Binary(b) => b,
+                // Some real bases store a reference-typed attribute in a
+                // text column (usually an empty placeholder, occasionally a
+                // textual key); keep it as a reference by its text key.
+                Cd1Value::Text(s) => return Ok(Value::Ref(Ref::new(object, &s))),
+                Cd1Value::Blob(b) if b.text => {
+                    let s = read_blob_text(file, table, column, &b)?;
+                    return Ok(Value::Ref(Ref::new(object, &s)));
+                }
                 // A raw NULL cell (as opposed to an empty reference) is SQL
                 // NULL in the 1C query language: `ЕСТЬ NULL` is true and any
                 // comparison yields NULL.
@@ -396,18 +468,19 @@ fn enumeration_values(
         .iter()
         .find(|f| f.name.eq_ignore_ascii_case("_ENUMORDER"))
         .map(|f| f.name.clone())?;
-    let rows = file.table_rows(table).ok()?;
     let mut items: Vec<(f64, Vec<u8>)> = Vec::new();
-    for row in rows.iter().filter(|r| !r.is_empty()) {
+    visit_non_empty_rows(file, table, |row| {
         let Ok(Cd1Value::Binary(id)) = file.value(table, row, &id_col) else {
-            continue;
+            return Ok(());
         };
         let order = match file.value(table, row, &order_col) {
             Ok(Cd1Value::Number(n)) => n,
             _ => 0.0,
         };
         items.push((order, id));
-    }
+        Ok(())
+    })
+    .ok()?;
     items.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let names: Vec<String> = obj.attributes.iter().map(|a| a.name.clone()).collect();
     Some(
@@ -753,12 +826,9 @@ fn load_mapped_items(
                 columns.push((attr_name.clone(), column, attr.ty.clone()));
             }
         }
-        let rows = file
-            .table_rows(table)
-            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
         let mut items = Vec::new();
         let mut id_index: HashMap<Vec<u8>, usize> = HashMap::new();
-        for row in rows.iter().filter(|r| !r.is_empty()) {
+        visit_non_empty_rows(file, table, |row| {
             let id = match id_col.as_deref() {
                 Some(col) => match read_field(file, table, row, col) {
                     Ok(Cd1Value::Binary(id)) => id,
@@ -773,7 +843,7 @@ fn load_mapped_items(
                 .unwrap_or_default();
             let key = if raw_key.is_empty() {
                 if id.is_empty() {
-                    continue;
+                    return Ok(());
                 }
                 format!("#{}", hex_bytes(&id))
             } else {
@@ -814,7 +884,8 @@ fn load_mapped_items(
                 attrs,
                 tabular: BTreeMap::new(),
             });
-        }
+            Ok(())
+        })?;
         // Tabular sections (`VT` sub-tables) of the mapped object.
         if let Some(object) = &object {
             for tm in &mapping.tabular {
@@ -857,18 +928,15 @@ fn load_mapped_items(
                     };
                     ts_columns.push((attr.name.clone(), column, attr.ty.clone()));
                 }
-                let Ok(ts_rows) = file.table_rows(sub) else {
-                    continue;
-                };
                 let mut by_owner: HashMap<Vec<u8>, Vec<(i64, TabularRow)>> = HashMap::new();
-                for row in ts_rows.iter().filter(|r| !r.is_empty()) {
+                visit_non_empty_rows(file, sub, |row| {
                     let parent = match read_field(file, sub, row, &parent_col) {
                         Ok(Cd1Value::Binary(bytes)) if !is_zero_ref(&bytes) => bytes,
-                        _ => continue,
+                        _ => return Ok(()),
                     };
                     let line_no = match read_field(file, sub, row, &line_col) {
                         Ok(v) => expect_number(&v, &line_col)? as i64,
-                        Err(_) => continue,
+                        Err(_) => return Ok(()),
                     };
                     let mut tab_row = TabularRow::new();
                     for (attr_name, column, ty) in &ts_columns {
@@ -886,7 +954,8 @@ fn load_mapped_items(
                         }
                     }
                     by_owner.entry(parent).or_default().push((line_no, tab_row));
-                }
+                    Ok(())
+                })?;
                 for (owner, lines) in by_owner {
                     if let Some(index) = id_index.get(&owner) {
                         items[*index]
@@ -1254,11 +1323,8 @@ fn load_sequences(
                 ));
             }
         }
-        let rows = file
-            .table_rows(table)
-            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
         let mut boundaries = Vec::new();
-        for row in rows.iter().filter(|r| !r.is_empty()) {
+        visit_non_empty_rows(file, table, |row| {
             let period = period_col
                 .as_deref()
                 .and_then(|col| read_field(file, table, row, col).ok())
@@ -1297,7 +1363,8 @@ fn load_sequences(
                 dims,
                 resources,
             });
-        }
+            Ok(())
+        })?;
         db.sequences.insert(mapping.object.clone(), boundaries);
     }
     Ok(())
@@ -1478,12 +1545,9 @@ fn mapped_object_rows(file: &Cd1File, config: &Configuration) -> Vec<(String, Ve
         ) else {
             continue;
         };
-        let Ok(rows) = file.table_rows(table) else {
-            continue;
-        };
-        for row in rows.iter().filter(|r| !r.is_empty()) {
+        let _ = visit_non_empty_rows(file, table, |row| {
             let Ok(Cd1Value::Binary(id)) = file.value(table, row, &id_col) else {
-                continue;
+                return Ok(());
             };
             let key = match file.value(table, row, &key_col) {
                 Ok(Cd1Value::Text(s)) => s,
@@ -1495,7 +1559,7 @@ fn mapped_object_rows(file: &Cd1File, config: &Configuration) -> Vec<(String, Ve
                     }
                 }
                 Ok(Cd1Value::Null) => String::new(),
-                _ => continue,
+                _ => return Ok(()),
             };
             let key = if key.is_empty() {
                 format!("#{}", hex_bytes(&id))
@@ -1503,7 +1567,8 @@ fn mapped_object_rows(file: &Cd1File, config: &Configuration) -> Vec<(String, Ve
                 key
             };
             out.push((m.object.clone(), id, key));
-        }
+            Ok(())
+        });
     }
     out
 }
@@ -1576,9 +1641,8 @@ fn load_with_mapping(
     // ---- Catalogs ----------------------------------------------------------
     for cat in &mapping.catalogs {
         let table = find_table(file, &cat.physical_table)?;
-        let rows = non_empty_rows(file, table)?;
         let mut ids: HashMap<Vec<u8>, String> = HashMap::new();
-        for row in &rows {
+        visit_non_empty_rows(file, table, |row| {
             let id = expect_binary(
                 &read_field(file, table, row, &cat.id_column)?,
                 &cat.id_column,
@@ -1613,7 +1677,33 @@ fn load_with_mapping(
                     &cat.marked_column,
                 )?
             };
-            any_refs.insert(id.clone(), Value::Ref(Ref::new(&cat.object_name, &code)));
+            // Real bases can contain several catalog rows with the same code
+            // or description (code-less/hierarchical catalogs, items marked
+            // for deletion). The runtime `Db` keys catalog items by this
+            // string, so keep every row reachable under a deterministic
+            // disambiguated key; references still resolve by raw row id.
+            let mut key = code;
+            if db
+                .catalog_items(&cat.object_name)
+                .iter()
+                .any(|i| i.code == key)
+            {
+                let base = key.clone();
+                let mut n = 2u32;
+                loop {
+                    let candidate = format!("{}#{}", base, n);
+                    if !db
+                        .catalog_items(&cat.object_name)
+                        .iter()
+                        .any(|i| i.code == candidate)
+                    {
+                        key = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            any_refs.insert(id.clone(), Value::Ref(Ref::new(&cat.object_name, &key)));
             let mut attrs = BTreeMap::new();
             for col in &cat.columns {
                 let value = read_typed_value(
@@ -1628,14 +1718,15 @@ fn load_with_mapping(
                 )?;
                 attrs.insert(col.attribute_name.clone(), value);
             }
-            db.create_catalog_item(&cat.object_name, &code, &description)?;
-            if let Some(item) = db.catalog_item_mut(&cat.object_name, &code) {
+            db.create_catalog_item(&cat.object_name, &key, &description)?;
+            if let Some(item) = db.catalog_item_mut(&cat.object_name, &key) {
                 item.marked = marked;
                 item.attrs = attrs;
             }
-            ref_by_id.insert(id.clone(), Ref::new(&cat.object_name, &code));
-            ids.insert(id, code);
-        }
+            ref_by_id.insert(id.clone(), Ref::new(&cat.object_name, &key));
+            ids.insert(id, key);
+            Ok(())
+        })?;
         ref_maps.insert(cat.object_name.to_lowercase(), ids);
         let next = next_counter_from_codes(
             db.catalog_items(&cat.object_name)
@@ -1650,10 +1741,9 @@ fn load_with_mapping(
     let mut document_ids_by_name: HashMap<String, HashMap<Vec<u8>, String>> = HashMap::new();
     for doc_map in &mapping.documents {
         let table = find_table(file, &doc_map.physical_table)?;
-        let rows = non_empty_rows(file, table)?;
         let mut ids: HashMap<Vec<u8>, String> = HashMap::new();
         let mut max_width = 0usize;
-        for row in &rows {
+        visit_non_empty_rows(file, table, |row| {
             let id = expect_binary(
                 &read_field(file, table, row, &doc_map.id_column)?,
                 &doc_map.id_column,
@@ -1721,7 +1811,8 @@ fn load_with_mapping(
             db.push_loaded_document(&doc_map.object_name, doc)?;
             ref_by_id.insert(id.clone(), Ref::new(&doc_map.object_name, &number));
             ids.insert(id, number);
-        }
+            Ok(())
+        })?;
         ref_maps.insert(doc_map.object_name.to_lowercase(), ids.clone());
         document_ids_by_name.insert(doc_map.object_name.clone(), ids);
         if max_width > 0 {
@@ -1750,15 +1841,14 @@ fn load_with_mapping(
             .unwrap_or_default();
         for ts in &doc_map.tabular_sections {
             let table = find_table(file, &ts.physical_table)?;
-            let rows = non_empty_rows(file, table)?;
             let mut lines_by_document: HashMap<String, Vec<(i64, TabularRow)>> = HashMap::new();
-            for row in &rows {
+            visit_non_empty_rows(file, table, |row| {
                 let doc_raw = expect_binary(
                     &read_field(file, table, row, &ts.document_id_column)?,
                     &ts.document_id_column,
                 )?;
                 let Some(doc_number) = doc_ids.get(&doc_raw) else {
-                    continue;
+                    return Ok(());
                 };
                 let line_no = expect_number(
                     &read_field(file, table, row, &ts.line_no_column)?,
@@ -1782,7 +1872,8 @@ fn load_with_mapping(
                     .entry(doc_number.clone())
                     .or_default()
                     .push((line_no, tab_row));
-            }
+                Ok(())
+            })?;
             for (doc_number, lines) in lines_by_document {
                 if let Some(doc) = db.document_mut(&doc_map.object_name, &doc_number) {
                     doc.tabular
@@ -1830,24 +1921,21 @@ fn load_with_mapping(
             let Some(section) = object.tabular_section(&tm.section) else {
                 continue;
             };
-            let Ok(rows) = file.table_rows(table) else {
-                continue;
-            };
             let mut lines_by_owner: HashMap<String, Vec<(i64, TabularRow)>> = HashMap::new();
-            for row in rows.iter().filter(|r| !r.is_empty()) {
+            visit_non_empty_rows(file, table, |row| {
                 let parent = match read_field(file, table, row, &parent_col) {
                     Ok(Cd1Value::Binary(bytes)) if !is_zero_ref(&bytes) => bytes,
-                    _ => continue,
+                    _ => return Ok(()),
                 };
                 let Some(code) = ref_maps
                     .get(&object_mapping.object.to_lowercase())
                     .and_then(|m| m.get(&parent))
                 else {
-                    continue;
+                    return Ok(());
                 };
                 let line_no = match read_field(file, table, row, &line_col) {
                     Ok(value) => expect_number(&value, &line_col)? as i64,
-                    Err(_) => continue,
+                    Err(_) => return Ok(()),
                 };
                 let mut tab_row = TabularRow::new();
                 for attr in &section.attributes {
@@ -1874,7 +1962,8 @@ fn load_with_mapping(
                     .entry(code.clone())
                     .or_default()
                     .push((line_no, tab_row));
-            }
+                Ok(())
+            })?;
             for (code, lines) in lines_by_owner {
                 if let Some(item) = db.catalog_item_mut(&object_mapping.object, &code) {
                     item.tabular
@@ -2053,19 +2142,20 @@ fn derive_physical_mapping_lenient(
             ObjectKind::Document => "Document",
             _ => continue,
         };
-        let object_guid = config_guids
+        let guid_candidates: Vec<crate::meta::loader::ConfigObjectGuid> = config_guids
             .iter()
-            .find(|g| g.object_name == object.name)
-            .map(|g| g.object_guid.clone());
+            .filter(|g| g.object_name == object.name)
+            .cloned()
+            .collect();
         let Some(mapping) = name_mappings
             .iter()
             .find(|m| {
                 m.kind == prefix
                     && m.name == object.name
-                    && object_guid
-                        .as_deref()
-                        .map(|g| m.object_guid.eq_ignore_ascii_case(g))
-                        .unwrap_or(true)
+                    && (guid_candidates.is_empty()
+                        || guid_candidates
+                            .iter()
+                            .any(|g| m.object_guid.eq_ignore_ascii_case(&g.object_guid)))
             })
             .or_else(|| {
                 name_mappings
@@ -2088,7 +2178,11 @@ fn derive_physical_mapping_lenient(
         let Some(id_column) = optional_column(st, file_table, "ID") else {
             continue;
         };
-        let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
+        let guid_info = guid_candidates
+            .iter()
+            .find(|g| g.object_guid.eq_ignore_ascii_case(&mapping.object_guid))
+            .or_else(|| guid_candidates.iter().find(|g| !g.attributes.is_empty()))
+            .or_else(|| guid_candidates.first());
         let attr_guids = guid_info
             .map(|g| g.attributes.as_slice())
             .unwrap_or(&[]);
@@ -2575,9 +2669,9 @@ fn build_ref_ids(
     for cat in &mapping.catalogs {
         let table = find_table(file, &cat.physical_table)?;
         let mut ids = HashMap::new();
-        for row in non_empty_rows(file, table)? {
+        visit_non_empty_rows(file, table, |row| {
             let id = expect_binary(
-                &read_field(file, table, &row, &cat.id_column)?,
+                &read_field(file, table, row, &cat.id_column)?,
                 &cat.id_column,
             )?;
             let code = if cat.code_column.is_empty() {
@@ -2585,7 +2679,7 @@ fn build_ref_ids(
                     String::new()
                 } else {
                     expect_text(
-                        &read_field(file, table, &row, &cat.description_column)?,
+                        &read_field(file, table, row, &cat.description_column)?,
                         &cat.description_column,
                     )?
                 };
@@ -2596,32 +2690,34 @@ fn build_ref_ids(
                 }
             } else {
                 expect_text_or_number(
-                    &read_field(file, table, &row, &cat.code_column)?,
+                    &read_field(file, table, row, &cat.code_column)?,
                     &cat.code_column,
                 )?
             };
             ids.insert(code, id);
-        }
+            Ok(())
+        })?;
         out.insert(cat.object_name.to_lowercase(), ids);
     }
     for doc in &mapping.documents {
         let table = find_table(file, &doc.physical_table)?;
         let mut ids = HashMap::new();
-        for row in non_empty_rows(file, table)? {
+        visit_non_empty_rows(file, table, |row| {
             let id = expect_binary(
-                &read_field(file, table, &row, &doc.id_column)?,
+                &read_field(file, table, row, &doc.id_column)?,
                 &doc.id_column,
             )?;
             let number = if doc.number_column.is_empty() {
                 format!("#{}", hex_bytes(&id))
             } else {
                 expect_text_or_number(
-                    &read_field(file, table, &row, &doc.number_column)?,
+                    &read_field(file, table, row, &doc.number_column)?,
                     &doc.number_column,
                 )?
             };
             ids.insert(number, id);
-        }
+            Ok(())
+        })?;
         out.insert(doc.object_name.to_lowercase(), ids);
     }
     for obj in &config.objects {
@@ -4428,13 +4524,37 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
         };
         let mapping = name_mappings
             .iter()
-            .find(|m| m.kind == prefix && m.name == object.name);
+            .find(|m| {
+                m.kind == prefix
+                    && m.name == object.name
+                    && config_guids.iter().any(|g| {
+                        g.object_name == object.name
+                            && g.object_guid.eq_ignore_ascii_case(&m.object_guid)
+                    })
+            })
+            .or_else(|| {
+                name_mappings
+                    .iter()
+                    .find(|m| m.kind == prefix && m.name == object.name)
+            });
         let schema_table = mapping.and_then(|m| {
             schema
                 .as_ref()
                 .and_then(|s| s.table(&m.table_name))
         });
-        let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
+        let guid_candidates: Vec<&crate::meta::loader::ConfigObjectGuid> = config_guids
+            .iter()
+            .filter(|g| g.object_name == object.name)
+            .collect();
+        let guid_info = mapping
+            .and_then(|m| {
+                guid_candidates
+                    .iter()
+                    .copied()
+                    .find(|g| g.object_guid.eq_ignore_ascii_case(&m.object_guid))
+            })
+            .or_else(|| guid_candidates.iter().copied().find(|g| !g.attributes.is_empty()))
+            .or_else(|| guid_candidates.first().copied());
 
         // Existing table with full metadata: the original path.
         if let (Some(mapping), Some(schema_table)) = (mapping, schema_table) {
@@ -5462,9 +5582,8 @@ pub(crate) fn replace_file(tmp: &std::path::Path, target: &std::path::Path) -> s
 pub fn configuration_text_from_cd1(source: &std::path::Path) -> Result<String, DbError> {
     let file = Cd1File::open(source).map_err(|e| storage_err("opening source 1CD", e))?;
     let table = find_table(&file, "CONFIG")?;
-    let rows = non_empty_rows(&file, table)?;
-    let mut files = Vec::with_capacity(rows.len());
-    for row in &rows {
+    let mut files = Vec::new();
+    visit_non_empty_rows(&file, table, |row| {
         let name = expect_text(
             &read_field(&file, table, row, "FILENAME")?,
             "CONFIG.FILENAME",
@@ -5476,7 +5595,7 @@ pub fn configuration_text_from_cd1(source: &std::path::Path) -> Result<String, D
             None => Vec::new(),
         };
         if raw.is_empty() {
-            continue;
+            return Ok(());
         }
         let decoded = match crate::storage::deflate::inflate_raw(&raw) {
             Ok(inflated) => inflated,
@@ -5493,7 +5612,8 @@ pub fn configuration_text_from_cd1(source: &std::path::Path) -> Result<String, D
         })?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
         files.push((name, text));
-    }
+        Ok(())
+    })?;
     if files.is_empty() {
         return Err(DbError::Storage(
             "CONFIG table has no metadata files".to_string(),
