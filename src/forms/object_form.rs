@@ -709,6 +709,81 @@ impl ObjectForm {
             .map(|(_, t)| t)
     }
 
+    /// Names of the data composition schema (СКД) templates attached to the
+    /// form's object in the configuration metadata.
+    pub fn data_composition_templates(&self, db: &Db) -> Vec<String> {
+        db.config
+            .data_composition_templates(&self.object)
+            .iter()
+            .map(|template| template.name.clone())
+            .collect()
+    }
+
+    /// Executes the first data composition schema (СКД) template of the form's
+    /// object against `db` and publishes its result as
+    /// [`Self::result_table`] (with [`Self::result_source`] naming the
+    /// template). The first settings variant is used; use
+    /// [`Self::run_data_composition_variant`] to select another template or
+    /// variant. Errors are stored in [`Self::last_error`] and returned.
+    pub fn run_data_composition(&mut self, db: &mut Db) -> Result<(), FormError> {
+        self.run_data_composition_variant(db, None, None)
+    }
+
+    /// Executes a data composition schema (СКД) report of the form's object,
+    /// selecting the template by name (or the first one) and the settings
+    /// variant by index (or the first one).
+    pub fn run_data_composition_variant(
+        &mut self,
+        db: &mut Db,
+        template_name: Option<&str>,
+        variant: Option<usize>,
+    ) -> Result<(), FormError> {
+        let template = match template_name {
+            Some(name) => db
+                .config
+                .data_composition_template_named(&self.object, name),
+            None => db.config.data_composition_template(&self.object),
+        };
+        let Some(template) = template else {
+            let message = format!(
+                "у объекта «{}» нет схемы компоновки данных",
+                self.object
+            );
+            self.last_error = Some(message.clone());
+            return Err(FormError::Module(message));
+        };
+        let report = match crate::query::dcs::DcsReport::from_template(template) {
+            Ok(report) => report,
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                return Err(FormError::Module(message));
+            }
+        };
+        let params = BTreeMap::new();
+        match report.execute(db, &params, variant) {
+            Ok(result) => {
+                let table = ReportTable::from_composition(&result);
+                let cols = table.columns.len();
+                let rows = table.rows.len();
+                self.messages.push(format!(
+                    "СКД «{}» сформирована: строк {}, колонок {}",
+                    report.name, rows, cols
+                ));
+                self.result_table = Some(table);
+                self.result_source = Some(format!("СКД «{}»", report.name));
+                self.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                self.messages.push(message.clone());
+                Err(FormError::Module(message))
+            }
+        }
+    }
+
     /// Handler name of a command if the module can execute it.
     pub fn command_handler_for(&self, name_or_action: &str) -> Option<String> {
         let handler = self.model.command_handler(name_or_action)?;
@@ -2325,5 +2400,120 @@ mod tests {
         assert!(form.cancelled);
         assert!(form.open_error.as_deref().unwrap_or("").contains("отменено"));
         assert!(form.messages.iter().any(|m| m.contains("Проверка")));
+    }
+
+    #[test]
+    fn report_form_runs_data_composition_schema_and_publishes_result_table() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>НаборДанных1</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена ИЗ Номенклатура</query>
+    </dataSet>
+    <settingsVariant><name>Основной</name></settingsVariant>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+  <order>
+    <item xsi:type="OrderItemField"><field>Наименование</field><orderType>Asc</orderType></item>
+  </order>
+</Settings>"#;
+        let mut config = crate::meta::demo::demo_configuration();
+        config.objects.push(MetadataObject {
+            name: "ОтчетСКД".into(),
+            synonym: "Отчёт с СКД".into(),
+            kind: ObjectKind::Report,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        });
+        config.objects.push(MetadataObject {
+            name: "ОтчетБезСКД".into(),
+            synonym: "Отчёт без СКД".into(),
+            kind: ObjectKind::Report,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        });
+        config.object_extras.insert(
+            "ОтчетСКД".into(),
+            crate::meta::ObjectExtras {
+                dcs_templates: vec![crate::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000010".into(),
+                    name: "ОсновнаяСхемаКомпоновкиДанных".into(),
+                    synonym: "Основная схема компоновки данных".into(),
+                    schema_xml: Some(schema_xml.into()),
+                    settings_xml: vec![settings_xml.into()],
+                }],
+                ..Default::default()
+            },
+        );
+        let mut db = db_with(config);
+        let item = db
+            .create_catalog_item("Номенклатура", "", "Яблоки")
+            .unwrap();
+        db.catalog_item_mut("Номенклатура", &item.key)
+            .unwrap()
+            .attrs
+            .insert("Цена".into(), Value::Number(10.0));
+        let _second = db
+            .create_catalog_item("Номенклатура", "", "Апельсины")
+            .unwrap();
+
+        let mut form = ObjectForm::open(&mut db, "ОтчетСКД", None).expect("open report form");
+        assert_eq!(
+            form.data_composition_templates(&db),
+            vec!["ОсновнаяСхемаКомпоновкиДанных".to_string()]
+        );
+        assert!(form.result_table.is_none());
+        form.run_data_composition(&mut db).expect("run DCS report");
+        assert!(form.last_error.is_none(), "{:?}", form.last_error);
+        assert_eq!(
+            form.result_source.as_deref(),
+            Some("СКД «ОсновнаяСхемаКомпоновкиДанных»")
+        );
+        let table = form.result_table.as_ref().expect("DCS result table");
+        assert_eq!(table.columns, vec!["Наименование", "Цена"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Апельсины".to_string(), "0".to_string()],
+                vec!["Яблоки".to_string(), "10".to_string()],
+            ]
+        );
+        assert!(form
+            .messages
+            .iter()
+            .any(|m| m.contains("СКД «ОсновнаяСхемаКомпоновкиДанных» сформирована")));
+
+        // A report without a DCS template reports a clear error.
+        let mut missing = ObjectForm::open(&mut db, "ОтчетБезСКД", None).unwrap();
+        let err = missing
+            .run_data_composition(&mut db)
+            .expect_err("no DCS template");
+        assert!(err.to_string().contains("нет схемы компоновки данных"));
+        assert!(missing
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("нет схемы компоновки данных"));
     }
 }

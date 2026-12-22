@@ -4656,10 +4656,12 @@ fn draw_report_form_window(
     enum Pending {
         Command(String),
         Procedure(String),
+        Dcs(String),
     }
     let mut outcome = ReportFormWindowOutcome::default();
     let mut keep_open = true;
     let mut close_clicked = false;
+    let dcs_templates = form.data_composition_templates(db);
     let title = form.window_title();
     egui::Window::new(format!("Форма — {}", title))
         .id(egui::Id::unique("ent_report_form_window"))
@@ -4707,6 +4709,16 @@ fn draw_report_form_window(
                         pending = Some(Pending::Command(cmd.action.clone()));
                     }
                 }
+                for name in &dcs_templates {
+                    let label = if dcs_templates.len() == 1 {
+                        "Сформировать".to_string()
+                    } else {
+                        format!("Сформировать «{}»", name)
+                    };
+                    if ui.button(label).clicked() {
+                        pending = Some(Pending::Dcs(name.clone()));
+                    }
+                }
                 if ui.button("Закрыть форму").clicked() {
                     close_clicked = true;
                 }
@@ -4749,6 +4761,9 @@ fn draw_report_form_window(
                             }
                             Pending::Procedure(name) => {
                                 let _ = form.run_procedure(db, &name);
+                            }
+                            Pending::Dcs(name) => {
+                                let _ = form.run_data_composition_variant(db, Some(&name), None);
                             }
                         }
                         outcome.persist = true;

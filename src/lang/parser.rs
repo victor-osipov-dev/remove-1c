@@ -929,8 +929,18 @@ impl Parser {
 
 /// Parse a whole module from source text.
 pub fn parse_module(src: &str) -> Result<Module, String> {
-    let processed = super::lexer::preprocess(src, &super::lexer::PreprocContext::default());
-    let tokens = tokenize(&processed).map_err(|(m, l, c)| format!("{}:{}: {}", l, c, m))?;
+    parse_module_with_context(src, &super::lexer::PreprocContext::default())
+}
+
+/// Parse a module with an explicit preprocessor context (server / client
+/// compilation flags). Used by the interpreter to load common modules that
+/// contain both server and client branches.
+pub fn parse_module_with_context(
+    src: &str,
+    ctx: &super::lexer::PreprocContext,
+) -> Result<Module, String> {
+    let processed = super::lexer::preprocess(src, ctx);
+    let tokens = super::lexer::tokenize(&processed).map_err(|(m, l, c)| format!("{}:{}: {}", l, c, m))?;
     let mut p = Parser::new(tokens);
     p.set_directives(directive_map(&processed));
     p.parse_module()

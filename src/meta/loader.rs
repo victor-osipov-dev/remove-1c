@@ -66,9 +66,9 @@ use crate::meta::config_headers::{
     RoleRightsFile, SequenceHeader,
 };
 use crate::meta::{
-    Attribute, AttributeRole, CommonModule, Configuration, FormKind, FormMeta, MetaCommand,
-    MetaTemplate, MetadataObject, MetadataRef, ObjectExtras, ObjectKind, PrintTemplateDef,
-    RoleRights, Subsystem, TabularSection, TypeDef,
+    Attribute, AttributeRole, CommonModule, Configuration, DcsTemplateDef, FormKind, FormMeta,
+    MetaCommand, MetaTemplate, MetadataObject, MetadataRef, ObjectExtras, ObjectKind,
+    PrintTemplateDef, RoleRights, Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
@@ -2036,7 +2036,9 @@ fn metadata_ref_class_code(value: &V8Value) -> Option<i64> {
     let raw = metadata_class_code(value)?;
     if raw == 2 {
         match Class2Header::decode(value) {
-            Some(Class2Header::Template(_)) => Some(METADATA_CLASS_TEMPLATE),
+            Some(Class2Header::Template(_)) | Some(Class2Header::DcsTemplate(_)) => {
+                Some(METADATA_CLASS_TEMPLATE)
+            }
             Some(Class2Header::FunctionalOption(_)) => Some(raw),
             None => Some(METADATA_CLASS_OTHER_2),
         }
@@ -2107,6 +2109,49 @@ fn extract_object_template_guids(value: &V8Value) -> Vec<String> {
     out
 }
 
+/// Attach decoded data composition (СКД) templates to the metadata objects
+/// that reference them. References live in the object's template collection
+/// (`3daea016-…`) and, on some platform versions, in header slots; scanning
+/// the object's GUID tokens and intersecting them with the DCS template GUIDs
+/// covers both without hardcoding header indices.
+fn attach_dcs_templates(
+    extras: &mut HashMap<String, ObjectExtras>,
+    objects: &[ExtrasObject<'_>],
+    guid_to_name: &HashMap<String, String>,
+    templates: &[DcsTemplateDef],
+) {
+    if templates.is_empty() {
+        return;
+    }
+    let by_guid: HashMap<&str, usize> = templates
+        .iter()
+        .enumerate()
+        .map(|(index, template)| (template.guid.as_str(), index))
+        .collect();
+    for obj in objects {
+        let Some(name) = guid_to_name.get(obj.guid) else {
+            continue;
+        };
+        let mut tokens = Vec::new();
+        collect_guid_tokens(obj.value, &mut tokens);
+        let mut attached: Vec<DcsTemplateDef> = Vec::new();
+        for token in tokens {
+            let Some(&index) = by_guid.get(token.as_str()) else {
+                continue;
+            };
+            if !attached
+                .iter()
+                .any(|template| template.guid == templates[index].guid)
+            {
+                attached.push(templates[index].clone());
+            }
+        }
+        if !attached.is_empty() {
+            extras.entry(name.clone()).or_default().dcs_templates = attached;
+        }
+    }
+}
+
 struct ExtrasObject<'a> {
     guid: &'a str,
     kind: ObjectKind,
@@ -2131,7 +2176,7 @@ fn collect_object_extras(
     for cf in files {
         let raw_code = metadata_class_code(&cf.value).unwrap_or(-999);
         match Class2Header::decode(&cf.value) {
-            Some(Class2Header::Template(desc)) => {
+            Some(Class2Header::Template(desc)) | Some(Class2Header::DcsTemplate(desc)) => {
                 let guid = desc.guid.to_ascii_lowercase();
                 template_names
                     .entry(guid.clone())
@@ -4212,6 +4257,14 @@ fn build_configuration_with_resources(
         })
         .collect();
     let mut object_extras = collect_object_extras(files, &extras_objects, &guid_to_name, mappings);
+    if let Some(resources) = resources {
+        attach_dcs_templates(
+            &mut object_extras,
+            &extras_objects,
+            &guid_to_name,
+            &resources.dcs_templates,
+        );
+    }
     for draft in &drafts {
         let key = draft.desc.guid.to_ascii_lowercase();
         if !used.contains(&key) {
@@ -4414,6 +4467,8 @@ struct DecodedConfigResources {
     form_resources: HashMap<String, FormResource>,
     /// Templates (макеты) with decoded MXL payloads.
     templates: Vec<PrintTemplateDef>,
+    /// Data composition schema (СКД) templates with raw XML documents.
+    dcs_templates: Vec<DcsTemplateDef>,
 }
 
 /// Decodes template metadata (CONFIG class 2 `Template`) and the matching
@@ -4468,6 +4523,221 @@ fn decode_templates(
     defs
 }
 
+/// Normalizes one XML document extracted from a DCS template resource: strips
+/// a leading UTF-8 BOM and rejects empty payloads.
+fn dcs_xml_document(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Extracts raw XML documents from an inflated `<template_guid>.0` resource.
+///
+/// Real CONFIG class 2 `[2,6,desc]` resources use a binary container:
+/// `u32 0`, `u32 N`, then `N + 1` little-endian `u64` lengths (the
+/// `<SchemaFile><dataCompositionSchema>` document and `N` `<Settings>` variant
+/// documents, each length counting the leading UTF-8 BOM), followed by a
+/// trailing 260-byte empty `<SchemaFile>` placeholder that is not in the
+/// length table. Payloads in other shapes fall back to BOM-separated XML
+/// documents or a single XML document; malformed payloads yield no documents
+/// and never panic.
+fn extract_dcs_xml_documents(decoded: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if decoded.len() >= 16 {
+        let count_settings = u32::from_le_bytes([decoded[4], decoded[5], decoded[6], decoded[7]]);
+        let count = count_settings as usize;
+        // Real sheets have a handful of variants; the sanity cap keeps a
+        // corrupt header from allocating a huge vector or looping.
+        if count <= 4096 {
+            let lengths_count = count.saturating_add(1);
+            if let Some(prefix_len) = lengths_count.checked_mul(8).and_then(|n| n.checked_add(8)) {
+                if prefix_len <= decoded.len()
+                    && decoded.get(prefix_len..prefix_len + 3) == Some(UTF8_BOM)
+                {
+                    let mut lengths = Vec::with_capacity(lengths_count);
+                    let mut total = 0usize;
+                    let mut valid = true;
+                    for index in 0..lengths_count {
+                        let offset = 8 + index * 8;
+                        let len = u64::from_le_bytes(
+                            decoded[offset..offset + 8]
+                                .try_into()
+                                .expect("8 bytes available"),
+                        );
+                        let Ok(len) = usize::try_from(len) else {
+                            valid = false;
+                            break;
+                        };
+                        if len == 0 || len > decoded.len() {
+                            valid = false;
+                            break;
+                        }
+                        match total.checked_add(len) {
+                            Some(sum) => total = sum,
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        lengths.push(len);
+                    }
+                    if valid && prefix_len.checked_add(total).map_or(false, |end| end <= decoded.len())
+                    {
+                        let mut pos = prefix_len;
+                        for len in lengths {
+                            let end = pos + len;
+                            if let Some(doc) = dcs_xml_document(&decoded[pos..end]) {
+                                out.push(doc);
+                            }
+                            pos = end;
+                        }
+                        // Everything after the length table (the empty
+                        // placeholder document, or an extra document in other
+                        // platform versions) is kept when it is valid XML text.
+                        if let Some(doc) = dcs_xml_document(&decoded[pos..]) {
+                            out.push(doc);
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    // Fallback 1: plain XML text or documents separated by UTF-8 BOMs.
+    if let Ok(text) = std::str::from_utf8(decoded) {
+        let text = text.trim_start_matches('\u{feff}');
+        for part in text.split('\u{feff}') {
+            let part = part.trim();
+            if !part.is_empty() && part.starts_with('<') {
+                out.push(part.to_string());
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // Fallback 2: a binary prefix followed by BOM-separated XML documents.
+    if let Some(start) = decoded.windows(3).position(|window| window == UTF8_BOM) {
+        if let Ok(text) = std::str::from_utf8(&decoded[start..]) {
+            for part in text.split('\u{feff}') {
+                let part = part.trim();
+                if !part.is_empty() && part.starts_with('<') {
+                    out.push(part.to_string());
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    // Fallback 3: the whole inflated payload is a single XML text.
+    if let Ok(text) = std::str::from_utf8(decoded) {
+        let text = text.trim_start_matches('\u{feff}').trim();
+        if text.starts_with('<') {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
+/// Local name of the root element of an XML document, skipping the XML
+/// declaration and leading whitespace/BOM.
+fn xml_root_local_name(doc: &str) -> Option<&str> {
+    let mut rest = doc.trim_start_matches('\u{feff}').trim_start();
+    while rest.starts_with("<?") {
+        let end = rest.find("?>")?;
+        rest = rest[end + 2..].trim_start();
+    }
+    let body = rest.strip_prefix('<')?;
+    if body.starts_with('!') || body.starts_with('/') {
+        return None;
+    }
+    let end = body
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .unwrap_or(body.len());
+    let name = &body[..end];
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.rsplit(':').next().unwrap_or(name))
+}
+
+/// Decodes data composition schema (СКД) metadata (CONFIG class 2
+/// `[2, 6, desc]`) and the matching `<template_guid>.0` resources into
+/// [`DcsTemplateDef`]s with raw schema and settings XML documents.
+fn decode_dcs_templates(
+    files: &[ConfigFile],
+    config_entries: &[crate::storage::dt::DtEntry],
+) -> Vec<DcsTemplateDef> {
+    let mut defs: Vec<DcsTemplateDef> = Vec::new();
+    let mut by_guid: HashMap<String, usize> = HashMap::new();
+    for cf in files {
+        let Some(Class2Header::DcsTemplate(desc)) = Class2Header::decode(&cf.value) else {
+            continue;
+        };
+        let guid = desc.guid.to_ascii_lowercase();
+        if by_guid.contains_key(&guid) {
+            continue;
+        }
+        by_guid.insert(guid.clone(), defs.len());
+        defs.push(DcsTemplateDef {
+            guid,
+            name: desc.name,
+            synonym: desc.synonym,
+            schema_xml: None,
+            settings_xml: Vec::new(),
+        });
+    }
+    if defs.is_empty() {
+        return defs;
+    }
+    for entry in config_entries {
+        if !entry.name.ends_with(".0") {
+            continue;
+        }
+        let base = config_file_base_lower(&entry.name);
+        let Some(&index) = by_guid.get(&base) else {
+            continue;
+        };
+        let decoded = decode_config_resource(&entry.data);
+        let docs = extract_dcs_xml_documents(&decoded);
+        let mut schema: Option<String> = None;
+        let mut settings: Vec<String> = Vec::new();
+        for doc in docs {
+            let root = xml_root_local_name(&doc).map(|name| name.to_ascii_lowercase());
+            match root.as_deref() {
+                Some("settings") => settings.push(doc),
+                Some("schemafile") | Some("datacompositionschema") => {
+                    // Only accept complete, non-empty schemas; the trailing
+                    // self-closing `<dataCompositionSchema/>` placeholder and
+                    // secondary area-template schema documents are skipped.
+                    if doc.contains("<dataCompositionSchema")
+                        && doc.contains("</dataCompositionSchema>")
+                    {
+                        let has_dataset = doc.contains("<dataSet");
+                        let replace = match &schema {
+                            None => true,
+                            Some(current) => has_dataset && !current.contains("<dataSet"),
+                        };
+                        if replace {
+                            schema = Some(doc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        defs[index].schema_xml = schema;
+        defs[index].settings_xml = settings;
+    }
+    defs
+}
+
 /// Decode CONFIG resources: `.0` form layouts/modules and BSL object modules
 /// (plain text or binary module container), then numeric-suffix module
 /// resources (`.1` record set / help, `.2`/`.3` manager and object modules,
@@ -4510,6 +4780,7 @@ fn decode_config_resources(
         suffix_modules,
         form_resources,
         templates: Vec::new(),
+        dcs_templates: Vec::new(),
     }
 }
 
@@ -4530,6 +4801,7 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
     let mut resources =
         decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
     resources.templates = decode_templates(&files, &config_entries);
+    resources.dcs_templates = decode_dcs_templates(&files, &config_entries);
     let params = load_params(file)?;
     let mappings = extract_name_mappings(&params);
     let schema = load_dbschema(file)
@@ -4581,6 +4853,7 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
     let mut resources = decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
     resources.templates = decode_templates(&files, &config_entries);
+    resources.dcs_templates = decode_dcs_templates(&files, &config_entries);
     let mut config = build_configuration_with_resources(
         &files,
         &mappings,
@@ -4850,21 +5123,29 @@ fn build_configuration_from_cf_entries(
     ));
     let started = std::time::Instant::now();
     let templates = decode_templates(&files, &config_entries);
+    let dcs_templates = decode_dcs_templates(&files, &config_entries);
     let decoded_templates = templates
         .iter()
         .filter(|t| t.template.is_some())
         .count();
+    let dcs_with_schema = dcs_templates
+        .iter()
+        .filter(|t| t.schema_xml.is_some())
+        .count();
     crate::core::dt_load::timing_log(&format!(
-        "timing cf.templates: {:.2}s ({} decoded of {})",
+        "timing cf.templates: {:.2}s ({} decoded of {}, {} DCS templates, {} with schema)",
         started.elapsed().as_secs_f64(),
         decoded_templates,
-        templates.len()
+        templates.len(),
+        dcs_templates.len(),
+        dcs_with_schema
     ));
     let resources = DecodedConfigResources {
         object_modules,
         suffix_modules,
         form_resources,
         templates,
+        dcs_templates,
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -5292,6 +5573,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         suffix_modules,
         form_resources,
         templates: decode_templates(&files, &config_entries),
+        dcs_templates: decode_dcs_templates(&files, &config_entries),
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -8318,6 +8600,89 @@ mod tests {
         let templates = decode_templates(&files, &entries);
         assert_eq!(templates.len(), 1);
         assert!(templates[0].template.is_none());
+    }
+
+    #[test]
+    fn decodes_dcs_template_resources_prefix_documents_and_owner_link() {
+        let template_guid = "eeeeeeee-0000-0000-0000-000000000002";
+        let owner_guid = "aaaaaaaa-0000-0000-0000-00000000000e";
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+      <name>НаборДанных1</name>
+      <query>ВЫБРАТЬ 1 КАК Поле</query>
+    </dataSet>
+    <settingsVariant><name>Основной</name><presentation>Основной</presentation></settingsVariant>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">
+  <selection><item xsi:type="SelectedItemField" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><field>Поле</field></item></selection>
+</Settings>"#;
+        let empty_placeholder = r#"<SchemaFile xmlns=""><dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"/></SchemaFile>"#;
+
+        // Real resource container: [u32 0][u32 N][N+1 u64 lengths][BOM docs]
+        // plus the trailing empty placeholder document without a length.
+        let mut container = Vec::new();
+        container.extend_from_slice(&0u32.to_le_bytes());
+        container.extend_from_slice(&1u32.to_le_bytes());
+        for doc in [schema_xml, settings_xml] {
+            container.extend_from_slice(&((3 + doc.len()) as u64).to_le_bytes());
+        }
+        for doc in [schema_xml, settings_xml, empty_placeholder] {
+            container.extend_from_slice(UTF8_BOM);
+            container.extend_from_slice(doc.as_bytes());
+        }
+        let files = vec![ConfigFile {
+            filename: template_guid.into(),
+            value: parse_v8_json(&format!(
+                r#"{{1,{{2,6,{}}},0}}"#,
+                desc_v8(
+                    template_guid,
+                    "ОсновнаяСхемаКомпоновкиДанных",
+                    "Основная схема компоновки данных"
+                )
+            ))
+            .unwrap(),
+            has_config_name: false,
+        }];
+        let entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{}.0", template_guid),
+            data: crate::storage::deflate::encode(&container),
+        }];
+        let templates = decode_dcs_templates(&files, &entries);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].guid, template_guid);
+        assert_eq!(templates[0].name, "ОсновнаяСхемаКомпоновкиДанных");
+        assert_eq!(templates[0].schema_xml.as_deref(), Some(schema_xml));
+        assert_eq!(templates[0].settings_xml, vec![settings_xml.to_string()]);
+
+        // Ownership: the object's template collection references the DCS
+        // template GUID; attach_dcs_templates links it to the object extras.
+        let object = parse_v8_json(&format!(
+            r#"{{1,{{16,{}}},0,{{3daea016-69b7-4ed4-9453-127911372fe6,1,{template_guid}}}}}"#,
+            desc_v8(owner_guid, "ОтчетСКД", "Отчёт СКД")
+        ))
+        .unwrap();
+        let objects = [ExtrasObject {
+            guid: owner_guid,
+            kind: ObjectKind::DataProcessor,
+            value: &object,
+        }];
+        let guid_to_name =
+            HashMap::from([(owner_guid.to_string(), "ОтчетСКД".to_string())]);
+        let mut extras: HashMap<String, ObjectExtras> = HashMap::new();
+        attach_dcs_templates(&mut extras, &objects, &guid_to_name, &templates);
+        let owner = extras.get("ОтчетСКД").expect("owner extras");
+        assert_eq!(owner.dcs_templates, templates);
+
+        // Fallback payloads: BOM-separated XML documents and a single XML.
+        let raw = [schema_xml, settings_xml].join("\u{feff}");
+        assert_eq!(extract_dcs_xml_documents(raw.as_bytes()).len(), 2);
+        let single = extract_dcs_xml_documents(schema_xml.as_bytes());
+        assert_eq!(single, vec![schema_xml.to_string()]);
+        assert!(extract_dcs_xml_documents(&[0u8, 1, 2, 3]).is_empty());
     }
 
     #[test]
