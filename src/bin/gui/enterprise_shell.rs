@@ -164,6 +164,94 @@ pub(super) fn ent_first_no_arg_procedure(source: &str) -> Option<String> {
         .map(|f| f.name)
 }
 
+/// Opens the managed form runtime of a report/data-processor page
+/// (`form_name = None` selects the first configured form or the generated
+/// default form when the object has no forms).
+pub(super) fn open_ent_report_form(
+    db: &mut Db,
+    page: &EntObjectPage,
+    form_name: Option<&str>,
+) -> Result<remove_1c::forms::ObjectForm, String> {
+    remove_1c::forms::ObjectForm::open(db, &page.name, form_name).map_err(|e| e.to_string())
+}
+
+#[allow(dead_code)]
+impl App {
+    /// Runs a command of the open report/data-processor form (the same call
+    /// the form window command buttons make). Returns `true` on success.
+    pub(super) fn ent_report_form_command(&mut self, action: &str) -> bool {
+        let Some(mut shell) = self.enterprise_shell.take() else {
+            return false;
+        };
+        let mut ok = false;
+        let mut closed = false;
+        if let Some(form) = shell.report_form.as_mut() {
+            ok = form.apply_command(action, &mut self.session.db).is_ok();
+            closed = form.closed;
+        }
+        if closed {
+            shell.report_form = None;
+            if let Some(pg) = shell.page.as_mut() {
+                pg.selected_form = None;
+            }
+        }
+        if ok {
+            self.persist_data_snapshot();
+        }
+        self.enterprise_shell = Some(shell);
+        ok
+    }
+
+    /// Runs a module procedure of the open report/data-processor form.
+    pub(super) fn ent_report_form_run_procedure(&mut self, name: &str) -> bool {
+        let Some(mut shell) = self.enterprise_shell.take() else {
+            return false;
+        };
+        let mut ok = false;
+        if let Some(form) = shell.report_form.as_mut() {
+            ok = form.run_procedure(&mut self.session.db, name).is_ok();
+        }
+        if ok {
+            self.persist_data_snapshot();
+        }
+        self.enterprise_shell = Some(shell);
+        ok
+    }
+
+    /// Opens the existing report preview/export window with the result table
+    /// of the open report/data-processor form.
+    pub(super) fn ent_report_form_preview(&mut self) -> bool {
+        let Some(shell) = self.enterprise_shell.as_ref() else {
+            return false;
+        };
+        let Some(form) = shell.report_form.as_ref() else {
+            return false;
+        };
+        let Some(table) = form.result_table.clone() else {
+            return false;
+        };
+        let page_title = shell
+            .page
+            .as_ref()
+            .map(|p| p.title.clone())
+            .unwrap_or_default();
+        let title = format!("{} — {}", page_title, form.window_title());
+        let dir = self.report_export_dir();
+        report_ui::open_with_dir(title, table, dir);
+        true
+    }
+
+    /// Closes the open report/data-processor form window.
+    pub(super) fn ent_close_report_form(&mut self) {
+        if let Some(shell) = self.enterprise_shell.as_mut() {
+            shell.report_form = None;
+            if let Some(pg) = shell.page.as_mut() {
+                pg.selected_form = None;
+            }
+        }
+    }
+}
+
 fn layout_element_kind_label(
     element: &remove_1c::meta::form_layout::FormLayoutElement,
 ) -> &'static str {
@@ -349,6 +437,9 @@ pub(super) struct EntShell {
     pub history: Vec<EntPlace>,
     /// Open title-bar popover (favorites/history/menu/about).
     pub top_panel: EntTopPanel,
+    /// Open managed form (runtime) of the report/data processor shown by the
+    /// current object page, if any.
+    pub report_form: Option<remove_1c::forms::ObjectForm>,
 }
 
 /// Ctrl+Shift+F (the 1C global-search shortcut). Non-Latin keyboard layouts
@@ -2619,6 +2710,7 @@ impl App {
             favorites: Vec::new(),
             history: Vec::new(),
             top_panel: EntTopPanel::None,
+            report_form: None,
         };
         // Automation hooks (screenshots / live checks): preselect a user and
         // optionally open a section on start; unset in normal use.
@@ -3078,6 +3170,7 @@ impl App {
                 && !modal_login
                 && !shell.search_open
                 && shell.top_panel == EntTopPanel::None
+                && shell.report_form.is_none()
                 && pointer.map(|pt| rr.contains(pt)).unwrap_or(false)
             {
                 panel_click = Some(i);
@@ -3262,6 +3355,7 @@ impl App {
                 let back_hover = !modal_login
                     && !shell.search_open
                     && shell.top_panel == EntTopPanel::None
+                    && shell.report_form.is_none()
                     && pointer.map(|pt| back_rect.contains(pt)).unwrap_or(false);
                 text(
                     p,
@@ -3419,16 +3513,52 @@ impl App {
                 text(&cp, body.left(), y, "Формы", 14.0, GROUP_COLOR);
                 y += 24.0;
                 let mut form_buttons: Vec<(egui::Rect, String)> = Vec::new();
+                let mut form_rows: Vec<(egui::Rect, Option<String>)> = Vec::new();
+                let mut default_form_button: Option<egui::Rect> = None;
+                let is_form_open =
+                    shell.report_form.as_ref().map(|f| f.object == page.name).unwrap_or(false);
                 if page_forms.is_empty() {
+                    let default_open = is_form_open
+                        && shell
+                            .report_form
+                            .as_ref()
+                            .map(|f| f.default_form)
+                            .unwrap_or(false);
                     text(
                         &cp,
                         body.left(),
-                        y,
-                        "Формы в метаданных объекта не заданы.",
+                        y + 4.0,
+                        &fit_text(
+                            &cp,
+                            "Формы не заданы — доступна форма по умолчанию с реквизитами объекта.",
+                            egui::FontId::proportional(12.5),
+                            (body.width() - 130.0).max(100.0),
+                        ),
                         12.5,
                         MUTED_TEXT,
                     );
-                    y += 28.0;
+                    let btn_rect = egui::Rect::from_min_size(
+                        egui::pos2(body.right() - 118.0, y),
+                        egui::vec2(118.0, 24.0),
+                    );
+                    let hovered = pointer.map(|pt| btn_rect.contains(pt)).unwrap_or(false);
+                    btn(
+                        &cp,
+                        btn_rect,
+                        if default_open { "Скрыть форму" } else { "Открыть форму" },
+                        egui::Color32::WHITE,
+                        BTN_BORDER,
+                        hovered,
+                    );
+                    default_form_button = Some(btn_rect);
+                    form_rows.push((
+                        egui::Rect::from_min_size(
+                            egui::pos2(body.left(), y),
+                            egui::vec2((body.width() - 126.0).max(100.0), 26.0),
+                        ),
+                        None,
+                    ));
+                    y += 32.0;
                 } else {
                     for info in &page_forms {
                         let desc = format!(
@@ -3457,7 +3587,14 @@ impl App {
                             12.5,
                             HEAD_COLOR,
                         );
-                        let is_open = page.selected_form.as_deref() == Some(info.name.as_str());
+                        let is_open = shell
+                            .report_form
+                            .as_ref()
+                            .map(|f| {
+                                f.object == page.name
+                                    && f.form_name.as_deref() == Some(info.name.as_str())
+                            })
+                            .unwrap_or(false);
                         let btn_rect = egui::Rect::from_min_size(
                             egui::pos2(body.right() - 118.0, y),
                             egui::vec2(118.0, 24.0),
@@ -3472,6 +3609,13 @@ impl App {
                             hovered,
                         );
                         form_buttons.push((btn_rect, info.name.clone()));
+                        form_rows.push((
+                            egui::Rect::from_min_size(
+                                egui::pos2(body.left(), y),
+                                egui::vec2((body.width() - 126.0).max(100.0), 26.0),
+                            ),
+                            Some(info.name.clone()),
+                        ));
                         y += 30.0;
                     }
                 }
@@ -3742,7 +3886,7 @@ impl App {
                         egui::Color32::from_rgb(0xB0, 0xB0, 0xB0),
                     );
                 }
-                if content_clicked {
+                if content_clicked && shell.report_form.is_none() {
                     if let Some(pos) = pointer {
                         let mut clicked_run: Option<(&str, String)> = None;
                         if let Some(r) = run_object {
@@ -3790,16 +3934,112 @@ impl App {
                                 if let Some(pg) = shell.page.as_mut() {
                                     pg.selected_form = None;
                                 }
+                                shell.report_form = None;
+                                shell.scroll = 0.0;
+                            }
+                        } else if let Some(r) = default_form_button {
+                            if r.contains(pos) {
+                                let default_open = shell
+                                    .report_form
+                                    .as_ref()
+                                    .map(|f| f.object == page.name && f.default_form)
+                                    .unwrap_or(false);
+                                if default_open {
+                                    shell.report_form = None;
+                                    if let Some(pg) = shell.page.as_mut() {
+                                        pg.selected_form = None;
+                                    }
+                                } else {
+                                    match open_ent_report_form(
+                                        &mut self.session.db,
+                                        &page,
+                                        None,
+                                    ) {
+                                        Ok(form) => {
+                                            shell.report_form = Some(form);
+                                            if let Some(pg) = shell.page.as_mut() {
+                                                pg.selected_form = None;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            self.toast_lines = Some((
+                                                "Ошибка открытия формы".to_string(),
+                                                e,
+                                                now,
+                                            ));
+                                        }
+                                    }
+                                }
                                 shell.scroll = 0.0;
                             }
                         } else {
+                            let mut handled = false;
                             for (rect, name) in &form_buttons {
                                 if rect.contains(pos) {
-                                    if let Some(pg) = shell.page.as_mut() {
-                                        pg.selected_form = Some(name.clone());
+                                    let is_open = shell
+                                        .report_form
+                                        .as_ref()
+                                        .map(|f| {
+                                            f.object == page.name
+                                                && f.form_name.as_deref()
+                                                    == Some(name.as_str())
+                                        })
+                                        .unwrap_or(false);
+                                    if is_open {
+                                        shell.report_form = None;
+                                        if let Some(pg) = shell.page.as_mut() {
+                                            pg.selected_form = None;
+                                        }
+                                    } else {
+                                        match open_ent_report_form(
+                                            &mut self.session.db,
+                                            &page,
+                                            Some(name),
+                                        ) {
+                                            Ok(form) => {
+                                                shell.report_form = Some(form);
+                                                if let Some(pg) = shell.page.as_mut() {
+                                                    pg.selected_form = Some(name.clone());
+                                                }
+                                            }
+                                            Err(e) => {
+                                                self.toast_lines = Some((
+                                                    "Ошибка открытия формы".to_string(),
+                                                    e,
+                                                    now,
+                                                ));
+                                            }
+                                        }
                                     }
                                     shell.scroll = 0.0;
+                                    handled = true;
                                     break;
+                                }
+                            }
+                            if !handled && dbl_clicked {
+                                for (rect, name) in &form_rows {
+                                    if rect.contains(pos) {
+                                        match open_ent_report_form(
+                                            &mut self.session.db,
+                                            &page,
+                                            name.as_deref(),
+                                        ) {
+                                            Ok(form) => {
+                                                if let Some(pg) = shell.page.as_mut() {
+                                                    pg.selected_form = name.clone();
+                                                }
+                                                shell.report_form = Some(form);
+                                            }
+                                            Err(e) => {
+                                                self.toast_lines = Some((
+                                                    "Ошибка открытия формы".to_string(),
+                                                    e,
+                                                    now,
+                                                ));
+                                            }
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -3868,6 +4108,40 @@ impl App {
                     }
                 }
             }
+        }
+
+        // ---- open report/data-processor form window ------------------------
+        if has_screen {
+            // Another screen (catalog/document list or item) is in front.
+            shell.report_form = None;
+        } else if let Some(page) = shell.page.clone() {
+            if shell
+                .report_form
+                .as_ref()
+                .map(|f| f.object != page.name)
+                .unwrap_or(false)
+            {
+                shell.report_form = None;
+            }
+            if let Some(form) = shell.report_form.as_mut() {
+                let dir = self.report_export_dir();
+                let outcome =
+                    draw_report_form_window(ctx, &page, form, &mut self.session.db);
+                if let Some((title, table)) = outcome.preview {
+                    report_ui::open_with_dir(title, table, dir);
+                }
+                if outcome.persist {
+                    self.persist_data_snapshot();
+                }
+                if outcome.close {
+                    shell.report_form = None;
+                    if let Some(pg) = shell.page.as_mut() {
+                        pg.selected_form = None;
+                    }
+                }
+            }
+        } else {
+            shell.report_form = None;
         }
 
         // ---- favorite star for the current page / open list -----------------
@@ -4280,4 +4554,392 @@ impl App {
             self.ent_open_item(&item);
         }
     }
+}
+
+/// Deferred side effects of one report/data-processor form frame.
+#[derive(Default)]
+struct ReportFormWindowOutcome {
+    close: bool,
+    persist: bool,
+    preview: Option<(String, remove_1c::report::ReportTable)>,
+}
+
+/// Number of columns of a [`ReportTable`](remove_1c::report::ReportTable):
+/// named columns when present, otherwise the widest row.
+fn report_table_cols(table: &remove_1c::report::ReportTable) -> usize {
+    if !table.columns.is_empty() {
+        table.columns.len()
+    } else {
+        table.rows.iter().map(|r| r.len()).max().unwrap_or(0)
+    }
+}
+
+/// Renders a limited grid of a report table inside the form window.
+fn render_report_table(
+    ui: &mut egui::Ui,
+    table: &remove_1c::report::ReportTable,
+    id: &str,
+    max_rows: usize,
+) {
+    if table.rows.is_empty() && table.columns.is_empty() {
+        ui.label(egui::RichText::new("Таблица пуста").weak());
+        return;
+    }
+    let cols = report_table_cols(table);
+    egui::Grid::new(format!("ent_report_form_tbl_{}", id))
+        .striped(true)
+        .min_col_width(40.0)
+        .show(ui, |ui| {
+            if !table.columns.is_empty() {
+                for col in &table.columns {
+                    ui.strong(col);
+                }
+                ui.end_row();
+            }
+            for row in table.rows.iter().take(max_rows) {
+                let n = cols.max(row.len());
+                for i in 0..n {
+                    ui.label(row.get(i).map(String::as_str).unwrap_or(""));
+                }
+                ui.end_row();
+            }
+        });
+    if table.rows.len() > max_rows {
+        ui.label(
+            egui::RichText::new(format!(
+                "… ещё {} строк",
+                table.rows.len() - max_rows
+            ))
+            .weak(),
+        );
+    }
+}
+
+/// Displayed value of an element bound to a form data path
+/// (`Реквизит`, `Таблица.Колонка`, `Объект.Атрибут`).
+fn report_form_element_value(
+    form: &remove_1c::forms::ObjectForm,
+    data_path: &str,
+) -> String {
+    let path = data_path.trim();
+    if path.is_empty() {
+        return "—".to_string();
+    }
+    if let Some(t) = form.table(path) {
+        return format!("таблица: {} строк", t.row_count());
+    }
+    if let Some(v) = form.get(path) {
+        return remove_1c::forms::object_form::value_display(v);
+    }
+    if let Some(last) = path.rsplit('.').next() {
+        if let Some(t) = form.table(last) {
+            return format!("таблица: {} строк", t.row_count());
+        }
+        if let Some(v) = form.get(last) {
+            return remove_1c::forms::object_form::value_display(v);
+        }
+    }
+    "—".to_string()
+}
+
+/// Draws the managed form window of a report/data processor: title, command
+/// bar of executable form commands, buttons for every module procedure,
+/// messages/errors, result table with a button to open the existing report
+/// preview/export window, form attributes and normalized layout elements.
+fn draw_report_form_window(
+    ctx: &egui::Context,
+    page: &EntObjectPage,
+    form: &mut remove_1c::forms::ObjectForm,
+    db: &mut Db,
+) -> ReportFormWindowOutcome {
+    const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xB0, 0x20, 0x20);
+    enum Pending {
+        Command(String),
+        Procedure(String),
+    }
+    let mut outcome = ReportFormWindowOutcome::default();
+    let mut keep_open = true;
+    let mut close_clicked = false;
+    let title = form.window_title();
+    egui::Window::new(format!("Форма — {}", title))
+        .id(egui::Id::unique("ent_report_form_window"))
+        .collapsible(true)
+        .resizable(true)
+        .default_size([820.0, 600.0])
+        .min_size([460.0, 300.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .open(&mut keep_open)
+        .show(ctx, |ui| {
+            let mut pending: Option<Pending> = None;
+            ui.heading(&title);
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Объект: {} «{}» ({})",
+                    page.kind.label(),
+                    page.name,
+                    page.title
+                ));
+                if form.default_form {
+                    ui.label(egui::RichText::new("форма по умолчанию").weak());
+                } else if let Some(name) = &form.form_name {
+                    ui.label(egui::RichText::new(format!("форма: {}", name)).weak());
+                }
+            });
+            if let Some(err) = &form.open_error {
+                ui.colored_label(ERROR_COLOR, format!("Ошибка открытия: {}", err));
+            }
+            if let Some(err) = &form.model.module_error {
+                ui.colored_label(ERROR_COLOR, format!("Модуль формы: {}", err));
+            }
+            ui.separator();
+            let commands = form.executable_commands();
+            ui.horizontal_wrapped(|ui| {
+                if commands.is_empty() {
+                    ui.label(egui::RichText::new("Команд формы нет").weak());
+                }
+                for cmd in &commands {
+                    let label = if cmd.title.trim().is_empty() {
+                        cmd.name.clone()
+                    } else {
+                        cmd.title.clone()
+                    };
+                    if ui.button(label).clicked() {
+                        pending = Some(Pending::Command(cmd.action.clone()));
+                    }
+                }
+                if ui.button("Закрыть форму").clicked() {
+                    close_clicked = true;
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("ent_report_form_body")
+                .max_height(500.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !form.procedures.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Процедуры модуля ({})",
+                                form.procedures.len()
+                            ))
+                            .strong(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for p in form.procedures.iter().take(100) {
+                                if ui.button(format!("▷ {}", p.name)).clicked() {
+                                    pending = Some(Pending::Procedure(p.name.clone()));
+                                }
+                            }
+                        });
+                        if form.procedures.len() > 100 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "… ещё {} процедур",
+                                    form.procedures.len() - 100
+                                ))
+                                .weak(),
+                            );
+                        }
+                        ui.separator();
+                    }
+                    if let Some(req) = pending.take() {
+                        match req {
+                            Pending::Command(action) => {
+                                let _ = form.apply_command(&action, db);
+                            }
+                            Pending::Procedure(name) => {
+                                let _ = form.run_procedure(db, &name);
+                            }
+                        }
+                        outcome.persist = true;
+                    }
+                    if form.closed {
+                        close_clicked = true;
+                    }
+                    if let Some(err) = &form.last_error {
+                        ui.colored_label(ERROR_COLOR, format!("Ошибка: {}", err));
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("Сообщения ({}):", form.messages.len()))
+                            .strong(),
+                    );
+                    if form.messages.is_empty() {
+                        ui.label(egui::RichText::new("Сообщений нет").weak());
+                    } else {
+                        let skip = form.messages.len().saturating_sub(40);
+                        if skip > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("… ещё {} сообщений", skip)).weak(),
+                            );
+                        }
+                        for message in form.messages.iter().skip(skip) {
+                            ui.label(message);
+                        }
+                    }
+                    if let Some(table) = form.result_table.clone() {
+                        ui.separator();
+                        let cols = report_table_cols(&table);
+                        let source = form.result_source.clone().unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Результат{}: строк {}, колонок {}",
+                                    if source.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" ({})", source)
+                                    },
+                                    table.row_count(),
+                                    cols
+                                ))
+                                .strong(),
+                            );
+                            if ui.button("Открыть предпросмотр отчёта").clicked() {
+                                let preview_title = format!("{} — {}", page.title, title);
+                                outcome.preview = Some((preview_title, table.clone()));
+                            }
+                        });
+                        render_report_table(ui, &table, "result", 12);
+                    }
+                    ui.separator();
+                    let attr_names = form.attribute_names();
+                    ui.label(
+                        egui::RichText::new(format!("Реквизиты формы ({})", attr_names.len()))
+                            .strong(),
+                    );
+                    if attr_names.is_empty() {
+                        ui.label(egui::RichText::new("Реквизиты не заданы").weak());
+                    } else {
+                        let shown = attr_names.len().min(80);
+                        egui::Grid::new("ent_report_form_attributes")
+                            .striped(true)
+                            .min_col_width(80.0)
+                            .show(ui, |ui| {
+                                ui.strong("Реквизит");
+                                ui.strong("Значение");
+                                ui.end_row();
+                                for name in attr_names.iter().take(shown) {
+                                    ui.label(name);
+                                    if let Some(t) = form.table(name) {
+                                        ui.label(format!(
+                                            "Таблица: {} строк × {} колонок",
+                                            t.row_count(),
+                                            report_table_cols(t)
+                                        ));
+                                    } else {
+                                        let text = form
+                                            .get(name)
+                                            .map(remove_1c::forms::object_form::value_display)
+                                            .unwrap_or_else(|| "Неопределено".to_string());
+                                        ui.label(text);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        if attr_names.len() > shown {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "… ещё {} реквизитов",
+                                    attr_names.len() - shown
+                                ))
+                                .weak(),
+                            );
+                        }
+                    }
+                    ui.separator();
+                    let elements = form.model.visible_elements();
+                    let total_elements = elements.len();
+                    ui.label(
+                        egui::RichText::new(format!("Элементы формы ({})", total_elements))
+                            .strong(),
+                    );
+                    if total_elements == 0 {
+                        ui.label(egui::RichText::new("Элементы формы не заданы").weak());
+                    }
+                    let mut table_seq = 0usize;
+                    for element in elements.into_iter().take(80) {
+                        match element.kind {
+                            ElementKind::Label => {
+                                if !element.title.trim().is_empty() {
+                                    ui.label(&element.title);
+                                }
+                            }
+                            ElementKind::Button => {}
+                            ElementKind::Table => {
+                                table_seq += 1;
+                                let caption = if element.title.trim().is_empty() {
+                                    &element.name
+                                } else {
+                                    &element.title
+                                };
+                                ui.label(egui::RichText::new(caption).strong());
+                                let table = form
+                                    .table(&element.data_path)
+                                    .or_else(|| form.table(&element.name))
+                                    .cloned();
+                                if let Some(table) = table {
+                                    render_report_table(
+                                        ui,
+                                        &table,
+                                        &format!("elem_{}", table_seq),
+                                        5,
+                                    );
+                                } else {
+                                    let cols: Vec<String> = element
+                                        .children
+                                        .iter()
+                                        .map(|c| {
+                                            if c.title.trim().is_empty() {
+                                                c.name.clone()
+                                            } else {
+                                                c.title.clone()
+                                            }
+                                        })
+                                        .collect();
+                                    if !cols.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Колонки: {}",
+                                                cols.join(", ")
+                                            ))
+                                            .weak(),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new("Нет данных таблицы").weak(),
+                                    );
+                                }
+                            }
+                            _ => {
+                                let caption = if element.title.trim().is_empty() {
+                                    element.name.clone()
+                                } else {
+                                    element.title.clone()
+                                };
+                                let value =
+                                    report_form_element_value(form, &element.data_path);
+                                let marker = if element.kind == ElementKind::CheckBox {
+                                    "☑"
+                                } else {
+                                    "•"
+                                };
+                                ui.label(format!("{} {}: {}", marker, caption, value));
+                            }
+                        }
+                    }
+                    if total_elements > 80 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "… ещё {} элементов",
+                                total_elements - 80
+                            ))
+                            .weak(),
+                        );
+                    }
+                });
+        });
+    if !keep_open || close_clicked {
+        outcome.close = true;
+    }
+    outcome
 }

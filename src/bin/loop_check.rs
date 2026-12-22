@@ -975,6 +975,7 @@ mod tests {
                 registrar: registrar.clone(),
                 dims: BTreeMap::from([("Номенклатура".into(), dimension)]),
                 resources: BTreeMap::from([("Количество".into(), quantity)]),
+                record_kind: 0.0,
             });
         db
     }

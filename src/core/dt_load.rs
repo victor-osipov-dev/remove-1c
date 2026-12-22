@@ -1493,6 +1493,16 @@ pub fn build_dt_db(
                             registrar,
                             dims,
                             resources,
+                            record_kind: plan
+                                .fields
+                                .iter()
+                                .position(|f| {
+                                    f.eq_ignore_ascii_case("RecordKind")
+                                        || f.eq_ignore_ascii_case("_RecordKind")
+                                })
+                                .and_then(|p| at(row, p))
+                                .map(|v| dt_number(v))
+                                .unwrap_or(0.0),
                         });
                 }
             }

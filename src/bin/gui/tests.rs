@@ -1694,6 +1694,7 @@ fn enterprise_shell_login_section_and_item_navigation() {
         favorites: Vec::new(),
         history: Vec::new(),
         top_panel: EntTopPanel::None,
+        report_form: None,
     });
     legacy.reset_enterprise_shell();
     assert!(legacy.enterprise_shell.is_none());
@@ -1772,6 +1773,7 @@ fn search_test_shell(cfg: &Configuration) -> EntShell {
         favorites: Vec::new(),
         history: Vec::new(),
         top_panel: EntTopPanel::None,
+        report_form: None,
     }
 }
 
@@ -4706,6 +4708,7 @@ fn report_processor_page_exposes_forms_module_and_runnable_procedure() {
         favorites: Vec::new(),
         history: Vec::new(),
         top_panel: EntTopPanel::None,
+        report_form: None,
     });
     let ctx = egui::Context::default();
     let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
@@ -4721,6 +4724,329 @@ fn report_processor_page_exposes_forms_module_and_runnable_procedure() {
         },
     );
     assert!(app.enterprise_shell.as_ref().unwrap().page.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Report / data-processor managed forms (runtime + enterprise form window)
+// ---------------------------------------------------------------------------
+
+fn rf_test_app() -> App {
+    use remove_1c::meta::form_layout::{
+        FormLayout, FormLayoutAttribute, FormLayoutElement, FormLayoutElementKind,
+    };
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::new();
+    let module = r#"
+    Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+        Заголовок = "Отчёт сформирован";
+        Сообщить("Форма создана");
+    КонецПроцедуры
+
+    Процедура КомандаСформировать(Команда)
+        Таблица = Новый ТаблицаЗначений;
+        Таблица.Колонки.Добавить("Товар");
+        Таблица.Колонки.Добавить("Сумма");
+        Стр = Таблица.Добавить();
+        Стр.Товар = "Яблоки";
+        Стр.Сумма = 120;
+        ЗначениеВРеквизитФормы(Таблица, "Результат");
+        Сообщить("Строк: " + Таблица.Количество());
+    КонецПроцедуры
+
+    Процедура КомандаСбой(Команда)
+        ВызватьИсключение "сбой отчёта";
+    КонецПроцедуры
+
+    Процедура ОбновитьДанные()
+        Сообщить("Процедура выполнена");
+    КонецПроцедуры
+    "#;
+    let layout = FormLayout {
+        title: Some("Отчёт по продажам".into()),
+        attributes: vec![
+            FormLayoutAttribute {
+                id: 0,
+                name: "Заголовок".into(),
+                title: Some("Заголовок".into()),
+                ty_hint: Some("String".into()),
+                main: false,
+                columns: Vec::new(),
+            },
+            FormLayoutAttribute {
+                id: 0,
+                name: "Результат".into(),
+                title: Some("Результат".into()),
+                ty_hint: Some("ValueTable".into()),
+                main: false,
+                columns: Vec::new(),
+            },
+        ],
+        elements: vec![
+            FormLayoutElement {
+                tag: 35,
+                name: "Заголовок".into(),
+                kind: FormLayoutElementKind::Field,
+                title: Some("Заголовок".into()),
+                data_path: Some("Заголовок".into()),
+                ..Default::default()
+            },
+            layout_button_item("КомандаСформировать", None),
+            layout_button_item("КомандаСбой", None),
+        ],
+        module: String::new(),
+        ..Default::default()
+    };
+    let mut obj = test_meta_object("ОтчетПродаж", "Отчёт по продажам", ObjectKind::Report);
+    obj.forms.push(remove_1c::meta::FormMeta {
+        name: "ФормаОтчета".into(),
+        kind: FormKind::Item,
+        module: module.to_string(),
+        layout: Some(layout),
+    });
+    app.session.db.config.objects.push(obj);
+    app
+}
+
+fn rf_shell_with_page(app: &mut App, page: EntObjectPage) {
+    app.enterprise_shell = Some(EntShell {
+        sections: Vec::new(),
+        users: vec!["Администратор".into()],
+        user: Some("Администратор".into()),
+        login_sel: 0,
+        login_error: None,
+        active: 1,
+        scroll: 0.0,
+        page: Some(page),
+        search_open: false,
+        search_query: String::new(),
+        search_sel: 0,
+        search_focus: false,
+        favorites: Vec::new(),
+        history: Vec::new(),
+        top_panel: EntTopPanel::None,
+        report_form: None,
+    });
+}
+
+fn rf_page() -> EntObjectPage {
+    EntObjectPage {
+        name: "ОтчетПродаж".into(),
+        title: "Отчёт по продажам".into(),
+        kind: EntItemKind::Report,
+        section_title: "Отчёты".into(),
+        selected_form: None,
+    }
+}
+
+/// First «Открыть форму» button of a report/data-processor page (no modules
+/// above the forms list): x = body right - 118 .. body right, y computed from
+/// body top + info card/module/forms headers.
+fn rf_open_form_button_center() -> egui::Pos2 {
+    egui::pos2(1113.0, 374.0)
+}
+
+#[test]
+fn report_page_open_form_button_opens_runtime_form_and_runs_commands() {
+    let mut app = rf_test_app();
+    rf_shell_with_page(&mut app, rf_page());
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+    let pos = rf_open_form_button_center();
+    // Clicking «Открыть форму» on the page constructs the form runtime and
+    // runs ПриСозданииНаСервере.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_enterprise_shell(&p, rect, ctx, Some(pos), true, false, 1.0);
+        },
+    );
+    {
+        let shell = app.enterprise_shell.as_ref().unwrap();
+        assert_eq!(
+            shell.page.as_ref().and_then(|p| p.selected_form.as_deref()),
+            Some("ФормаОтчета")
+        );
+        let form = shell.report_form.as_ref().expect("runtime form open");
+        assert_eq!(form.object, "ОтчетПродаж");
+        assert_eq!(form.form_name.as_deref(), Some("ФормаОтчета"));
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        assert_eq!(
+            form.get("Заголовок"),
+            Some(&Value::String("Отчёт сформирован".into()))
+        );
+        assert!(form.messages.iter().any(|m| m.contains("Форма создана")));
+        assert_eq!(
+            form.executable_commands()
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Сформировать", "Сбой"]
+        );
+    }
+
+    // The command button action produces a value-table result and message.
+    assert!(app.ent_report_form_command("сформировать"));
+    {
+        let form = app
+            .enterprise_shell
+            .as_ref()
+            .unwrap()
+            .report_form
+            .as_ref()
+            .unwrap();
+        assert!(form.last_error.is_none(), "{:?}", form.last_error);
+        let table = form.result_table.as_ref().expect("table result");
+        assert_eq!(table.columns, vec!["Товар", "Сумма"]);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0][0], "Яблоки");
+        assert!(form.messages.iter().any(|m| m.contains("Строк: 1")));
+        assert!(form.table("Результат").is_some());
+    }
+
+    // A failing command keeps its error on the form (shown in the window).
+    assert!(!app.ent_report_form_command("сбой"));
+    {
+        let form = app
+            .enterprise_shell
+            .as_ref()
+            .unwrap()
+            .report_form
+            .as_ref()
+            .unwrap();
+        let err = form.last_error.clone().expect("command error");
+        assert!(err.contains("сбой отчёта"), "{}", err);
+        assert!(form.messages.iter().any(|m| m.contains("сбой отчёта")));
+    }
+
+    // A module procedure button runs the procedure directly.
+    assert!(app.ent_report_form_run_procedure("ОбновитьДанные"));
+    {
+        let form = app
+            .enterprise_shell
+            .as_ref()
+            .unwrap()
+            .report_form
+            .as_ref()
+            .unwrap();
+        assert!(form
+            .messages
+            .iter()
+            .any(|m| m.contains("Процедура выполнена")));
+    }
+
+    // Run the report command again and open the existing preview/export
+    // window with its result table.
+    assert!(app.ent_report_form_command("КомандаСформировать"));
+    assert!(app.ent_report_form_preview());
+    let (title, table) = report_ui::current().expect("report preview open");
+    assert!(title.contains("Отчёт по продажам"), "{}", title);
+    assert_eq!(table.rows[0][0], "Яблоки");
+    report_ui::close();
+
+    // Painting the form window (with commands, procedures, messages, result,
+    // attributes and elements) must not panic and keeps the form open.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_enterprise_shell(&p, rect, ctx, None, false, false, 2.0);
+        },
+    );
+    assert!(app
+        .enterprise_shell
+        .as_ref()
+        .unwrap()
+        .report_form
+        .is_some());
+
+    // Closing the form clears both the window and the selected-form preview.
+    app.ent_close_report_form();
+    let shell = app.enterprise_shell.as_ref().unwrap();
+    assert!(shell.report_form.is_none());
+    assert!(shell.page.as_ref().and_then(|p| p.selected_form.as_ref()).is_none());
+}
+
+#[test]
+fn report_page_default_form_opens_with_object_attributes_and_module() {
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::new();
+    let mut obj = test_meta_object("МойОтчет", "Мой отчёт", ObjectKind::Report);
+    obj.attributes.push(remove_1c::meta::Attribute {
+        name: "Организация".into(),
+        synonym: "Организация".into(),
+        ty: TypeDef::String { length: 100 },
+        required: false,
+        role: remove_1c::meta::AttributeRole::Attribute,
+    });
+    obj.module = r#"
+    Процедура ВыполнитьОтчет()
+        Сообщить("Отчёт выполнен");
+    КонецПроцедуры
+    "#
+    .into();
+    app.session.db.config.objects.push(obj);
+    rf_shell_with_page(
+        &mut app,
+        EntObjectPage {
+            name: "МойОтчет".into(),
+            title: "Мой отчёт".into(),
+            kind: EntItemKind::Report,
+            section_title: "Отчёты".into(),
+            selected_form: None,
+        },
+    );
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+    let pos = rf_open_form_button_center();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_enterprise_shell(&p, rect, ctx, Some(pos), true, false, 1.0);
+        },
+    );
+    {
+        let shell = app.enterprise_shell.as_ref().unwrap();
+        let form = shell.report_form.as_ref().expect("default form open");
+        assert!(form.default_form);
+        assert!(form.form_name.is_none());
+        assert!(form.model.attribute("Организация").is_some());
+        assert!(form.model.find_element_named("Организация").is_some());
+        assert_eq!(
+            form.get("Организация"),
+            Some(&Value::String(String::new()))
+        );
+        assert!(form
+            .executable_commands()
+            .iter()
+            .any(|c| c.name == "ВыполнитьОтчет"));
+    }
+    assert!(app.ent_report_form_command("выполнитьотчет"));
+    let form = app
+        .enterprise_shell
+        .as_ref()
+        .unwrap()
+        .report_form
+        .as_ref()
+        .unwrap();
+    assert!(form.messages.iter().any(|m| m.contains("Отчёт выполнен")));
+    // No table result -> preview button/action is unavailable.
+    assert!(!app.ent_report_form_preview());
 }
 
 // ---------------------------------------------------------------------------

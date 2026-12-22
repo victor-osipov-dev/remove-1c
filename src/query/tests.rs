@@ -3418,8 +3418,45 @@ fn accounting_db() -> Db {
     m.fields.insert("Сумма".into(), "Fld3".into());
     m.fields.insert("ВалютнаяСумма".into(), "Fld4Dt".into());
     cfg.object_tables.push(m);
+    let mut chart = object_mapping("Acc43", ObjectKind::ChartOfAccounts, "Acc43");
+    chart.id_field = Some("ID".into());
+    chart.code_field = Some("Code".into());
+    chart.description_field = Some("Description".into());
+    cfg.object_tables.push(chart);
     let mut db = Db::new(cfg);
     let mut store = RawTableStore::new();
+    store.insert(raw_tbl_typed(
+        "Acc43",
+        "Acc43",
+        "",
+        &[("ID", "R"), ("Code", "S"), ("Description", "S"), ("Kind", "N")],
+        vec![
+            vec![
+                raw_ref("Acc43", [0x41; 16]),
+                RawValue::String("41".into()),
+                RawValue::String("Активный".into()),
+                RawValue::Number(0.0),
+            ],
+            vec![
+                raw_ref("Acc43", [0x60; 16]),
+                RawValue::String("60".into()),
+                RawValue::String("Активно-пассивный".into()),
+                RawValue::Number(2.0),
+            ],
+            vec![
+                raw_ref("Acc43", [0x90; 16]),
+                RawValue::String("90".into()),
+                RawValue::String("Активно-пассивный 2".into()),
+                RawValue::Number(2.0),
+            ],
+            vec![
+                raw_ref("Acc43", [0x51; 16]),
+                RawValue::String("51".into()),
+                RawValue::String("Пассивный".into()),
+                RawValue::Number(1.0),
+            ],
+        ],
+    ));
     let fields = [
         ("Period", "T"),
         ("Recorder", "R->Document56"),
@@ -5180,4 +5217,184 @@ fn accounting_virtual_table_rolls_up_unselected_subconto() {
     )
     .unwrap();
     assert_eq!(detail.rows.len(), 4);
+}
+
+#[test]
+fn accumulation_register_expense_movements_affect_virtual_tables() {
+    use crate::core::Movement;
+    let mut db = demo_db();
+    let nom1 = Value::Ref(Ref::new("Номенклатура", "000000001"));
+    let mut doc = db.new_document("Заказы").unwrap();
+    doc.date = "05.01.2027 12:00:00".into();
+    let number = db.save_document("Заказы", doc).unwrap();
+    // record_kind = 1 is `_RecordKind` "расход": subtracts from balances and
+    // reported as the expense component of turnover.
+    db.registers
+        .get_mut("ОстаткиТоваров")
+        .unwrap()
+        .push(Movement {
+            registrar: Ref::new("Заказы", &number),
+            dims: BTreeMap::from([("Номенклатура".into(), nom1.clone())]),
+            resources: BTreeMap::from([("Количество".into(), 5.0)]),
+            record_kind: 1.0,
+        });
+
+    let bal = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Остатки УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        bal.rows,
+        vec![vec![nom1.clone(), Value::Number(-3.0)]]
+    );
+
+    let turn = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество КАК Нетто, КоличествоОборот КАК Оборот, \
+         КоличествоПриход КАК Приход, КоличествоРасход КАК Расход \
+         ИЗ ОстаткиТоваров.Обороты УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        turn.rows,
+        vec![vec![
+            nom1.clone(),
+            Value::Number(-3.0),
+            Value::Number(-3.0),
+            Value::Number(2.0),
+            Value::Number(5.0),
+        ]]
+    );
+
+    let both = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, КоличествоНачальныйОстаток, КоличествоКонечныйОстаток, \
+         КоличествоПриход, КоличествоРасход, КоличествоОборот \
+         ИЗ ОстаткиТоваров.ОстаткиИОбороты('20270101', '20270131') \
+         УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        both.rows,
+        vec![vec![
+            nom1,
+            Value::Number(2.0),
+            Value::Number(-3.0),
+            Value::Number(0.0),
+            Value::Number(5.0),
+            Value::Number(-5.0),
+        ]]
+    );
+}
+
+#[test]
+fn typed_reference_attributes_distinguish_null_and_empty_reference() {
+    let mut db = demo_db();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
+        item.attrs.insert("Вид".into(), Value::Null);
+    }
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
+        item.attrs
+            .insert("Вид".into(), Value::Ref(Ref::new("Виды", "")));
+    }
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Код, Вид, Вид ЕСТЬ NULL КАК Н, Вид = Неопределено КАК У, \
+         ЕСТЬNULL(Вид, \"нет\") КАК Е \
+         ИЗ Номенклатура УПОРЯДОЧИТЬ ПО Код",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::String("000000001".into()),
+                Value::Null,
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::String("нет".into()),
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::Ref(Ref::new("Виды", "")),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Ref(Ref::new("Виды", "")),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn accounting_balance_respects_chart_account_kind() {
+    let mut db = accounting_db();
+    let acc41 = Value::Ref(Ref::new("Acc43", &"41".repeat(16)));
+    let acc51 = Value::Ref(Ref::new("Acc43", &"51".repeat(16)));
+    // Add a credit to active account 41 making its net balance negative, and
+    // query passive account 51 whose balance is negative too (credit only).
+    let row = vec![
+        RawValue::Date("20.02.2026 00:00:00".into()),
+        raw_ref("Document56", [0x01; 16]),
+        RawValue::Bool(true),
+        RawValue::Null,
+        raw_ref("Acc43", [0x41; 16]),
+        raw_ref("Reference1", [0x11; 16]),
+        raw_ref("Reference2", [0x22; 16]),
+        raw_ref("Reference2", [0x22; 16]),
+        RawValue::Number(300.0),
+        RawValue::Number(300.0),
+        RawValue::Number(300.0),
+        RawValue::Null,
+        RawValue::Null,
+        RawValue::Null,
+        RawValue::Null,
+    ];
+    db.raw_tables_mut()
+        .table_mut("AccRg30289")
+        .unwrap()
+        .rows
+        .push(row);
+
+    let bal = execute(
+        &db,
+        "ВЫБРАТЬ Т.Счет, Т.СуммаОстаток, Т.СуммаОстатокДт, Т.СуммаОстатокКт \
+         ИЗ РегистрБухгалтерии.БухУчет.Остатки() КАК Т \
+         ГДЕ Т.Счет = &Сч",
+        &params(&[("Сч", acc41.clone())]),
+    )
+    .unwrap();
+    // Active account: negative balance stays in the debit column.
+    assert_eq!(
+        bal.rows,
+        vec![vec![
+            acc41,
+            Value::Number(-150.0),
+            Value::Number(-150.0),
+            Value::Number(0.0),
+        ]]
+    );
+
+    let passive = execute(
+        &db,
+        "ВЫБРАТЬ Т.Счет, Т.СуммаОстаток, Т.СуммаОстатокДт, Т.СуммаОстатокКт \
+         ИЗ РегистрБухгалтерии.БухУчет.Остатки() КАК Т \
+         ГДЕ Т.Счет = &Сч",
+        &params(&[("Сч", acc51.clone())]),
+    )
+    .unwrap();
+    // Passive account: the signed balance stays in the credit column.
+    assert_eq!(
+        passive.rows,
+        vec![vec![
+            acc51,
+            Value::Number(-30.0),
+            Value::Number(0.0),
+            Value::Number(-30.0),
+        ]]
+    );
 }

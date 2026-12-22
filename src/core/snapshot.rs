@@ -544,6 +544,9 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
                 fields.push(key.clone());
                 fields.push(format!("{:016x}", value.to_bits()));
             }
+            // Trailing field (optional in older snapshots): 0 = приход,
+            // 1 = расход.
+            fields.push(movement.record_kind.to_string());
             w.rec("movement", &fields);
         }
     }
@@ -716,6 +719,10 @@ impl Fields {
         let value = parser.parse_value(0)?;
         parser.finish()?;
         Ok(value)
+    }
+
+    fn has_more(&self) -> bool {
+        self.pos < self.values.len()
     }
 
     fn finish(&self) -> Result<(), String> {
@@ -949,6 +956,27 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
                     ));
                 }
             }
+            // Older snapshots have no trailing record-kind field (приход).
+            let record_kind = if f.has_more() {
+                let raw_kind = f.next("movement record kind")?;
+                let kind = raw_kind.parse::<f64>().map_err(|_| {
+                    format!(
+                        "line {}: bad movement record kind '{}'",
+                        f.line,
+                        escape_str(&raw_kind)
+                    )
+                })?;
+                if !kind.is_finite() {
+                    return Err(format!(
+                        "line {}: non-finite movement record kind '{}'",
+                        f.line,
+                        escape_str(&raw_kind)
+                    ));
+                }
+                kind
+            } else {
+                0.0
+            };
             parsed
                 .registers
                 .entry(register)
@@ -960,6 +988,7 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
                     },
                     dims,
                     resources,
+                    record_kind,
                 });
         }
         "information_register" => {
@@ -1424,6 +1453,13 @@ mod tests {
         doc.tabular_rows_mut("Товары").push(row);
         let number = db.save_document("Заказы", doc).unwrap();
         db.post_document("Заказы", &number).unwrap();
+        if let Some(movement) = db
+            .registers
+            .get_mut("ОстаткиТоваров")
+            .and_then(|v| v.first_mut())
+        {
+            movement.record_kind = 1.0;
+        }
 
         let mut doc2 = db.new_document("Заказы").unwrap();
         doc2.date = "16.12.2026 00:00:00".into();
@@ -1580,6 +1616,7 @@ mod tests {
         assert_eq!(movements[0].registrar, Ref::new("Заказы", "00000001"));
         assert_eq!(movements[0].dims["Номенклатура"], Value::Ref(reference));
         assert_eq!(movements[0].resources["Количество"], 2.0);
+        assert_eq!(movements[0].record_kind, 1.0);
         assert!(restored.registers.contains_key("ПустойРегистр"));
         assert!(restored.registers["ПустойРегистр"].is_empty());
 

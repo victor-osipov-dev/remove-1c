@@ -926,12 +926,16 @@ fn build_tabular_source(
 enum VirtualTableKind {
     Balance,
     Turnover,
+    BalanceAndTurnover,
 }
 
 fn virtual_table_kind(name: &str) -> Option<VirtualTableKind> {
     match name.to_lowercase().as_str() {
         "остатки" | "balances" => Some(VirtualTableKind::Balance),
         "обороты" | "turnovers" => Some(VirtualTableKind::Turnover),
+        "остаткииобороты" | "balancesandturnovers" | "balanceandturnovers" => {
+            Some(VirtualTableKind::BalanceAndTurnover)
+        }
         _ => None,
     }
 }
@@ -945,6 +949,7 @@ fn virtual_namespaces(
     let (ru, en) = match kind {
         VirtualTableKind::Balance => ("остатки", "balances"),
         VirtualTableKind::Turnover => ("обороты", "turnovers"),
+        VirtualTableKind::BalanceAndTurnover => ("остаткииобороты", "balancesandturnovers"),
     };
     let mut names = vec![
         lower_reg.clone(),
@@ -1043,6 +1048,34 @@ fn build_virtual_source(
                 args.get(3).and_then(|a| a.as_ref()),
             )
         }
+        VirtualTableKind::BalanceAndTurnover => {
+            if args.len() > 5 {
+                return Err(QueryError::Unsupported(
+                    "virtual balances-and-turnovers table accepts at most five arguments (start, end, periodicity, addition method, condition)"
+                        .into(),
+                ));
+            }
+            if let Some(Some(expr)) = args.get(2) {
+                // Validate the argument, then report the modeled restriction.
+                let _ = periodicity_from_expr(expr, env)?;
+                return Err(QueryError::Unsupported(
+                    "accumulation register balances-and-turnovers: periodicity is not supported (modeled limitation)"
+                        .into(),
+                ));
+            }
+            let condition = if args.len() >= 5 {
+                args.get(4).and_then(|a| a.as_ref())
+            } else {
+                args.get(3).and_then(|a| a.as_ref())
+            };
+            (
+                None,
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+                None,
+                condition,
+            )
+        }
     };
 
     let (dim_names, resource_names) = register_layout(register);
@@ -1059,7 +1092,26 @@ fn build_virtual_source(
         push_unique(&mut base_names, d);
     }
     for r in &resource_names {
-        push_unique(&mut base_names, r);
+        match kind {
+            VirtualTableKind::Balance => {
+                push_unique(&mut base_names, r);
+            }
+            VirtualTableKind::Turnover => {
+                // The legacy resource column carries the net turnover
+                // (`<res>Оборот` is exposed as an alias); 1C also returns the
+                // receipt/expense components as separate columns.
+                push_unique(&mut base_names, r);
+                push_unique(&mut base_names, &format!("{}Приход", r));
+                push_unique(&mut base_names, &format!("{}Расход", r));
+            }
+            VirtualTableKind::BalanceAndTurnover => {
+                push_unique(&mut base_names, &format!("{}НачальныйОстаток", r));
+                push_unique(&mut base_names, &format!("{}КонечныйОстаток", r));
+                push_unique(&mut base_names, &format!("{}Приход", r));
+                push_unique(&mut base_names, &format!("{}Расход", r));
+                push_unique(&mut base_names, &format!("{}Оборот", r));
+            }
+        }
     }
     let ns_names = virtual_namespaces(&register.name, alias, kind);
     let mut schema = SourceSchema::default();
@@ -1082,7 +1134,17 @@ fn build_virtual_source(
         period: Option<Value>,
         registrar: Option<Value>,
         dims: Vec<Value>,
+        /// Net signed sum: приход (`record_kind = 0`) adds, расход
+        /// (`record_kind = 1`) subtracts.
         sums: Vec<f64>,
+        /// Receipt component (positive resource value, no sign).
+        incomes: Vec<f64>,
+        /// Expense component (positive resource value, no sign).
+        expenses: Vec<f64>,
+        /// Balance before the start of the balances-and-turnovers range.
+        start: Vec<f64>,
+        /// Balance at the end of the range.
+        end: Vec<f64>,
     }
     let mut groups: Vec<VirtualGroup> = Vec::new();
     for movement in db.register_movements(&register.name) {
@@ -1107,6 +1169,18 @@ fn build_virtual_source(
                             continue;
                         }
                     }
+                    if let Some(end) = end_key {
+                        if doc_key > end {
+                            continue;
+                        }
+                    }
+                }
+            }
+            VirtualTableKind::BalanceAndTurnover => {
+                if start_key.is_some() || end_key.is_some() {
+                    let Some(doc_key) = movement_period_key(db, movement) else {
+                        continue;
+                    };
                     if let Some(end) = end_key {
                         if doc_key > end {
                             continue;
@@ -1147,14 +1221,29 @@ fn build_virtual_source(
         }) {
             Some(i) => i,
             None => {
+                let len = resource_names.len();
                 groups.push(VirtualGroup {
                     period: period_value,
                     registrar: registrar_value,
                     dims: dim_values,
-                    sums: vec![0.0; resource_names.len()],
+                    sums: vec![0.0; len],
+                    incomes: vec![0.0; len],
+                    expenses: vec![0.0; len],
+                    start: vec![0.0; len],
+                    end: vec![0.0; len],
                 });
                 groups.len() - 1
             }
+        };
+        let sign = movement.sign();
+        let is_expense = movement.is_expense();
+        let before_start = if matches!(kind, VirtualTableKind::BalanceAndTurnover) {
+            match (start_key, movement_period_key(db, movement)) {
+                (Some(start), Some(doc_key)) => doc_key < start,
+                _ => false,
+            }
+        } else {
+            false
         };
         for (i, rname) in resource_names.iter().enumerate() {
             if let Some((_, value)) = movement
@@ -1162,7 +1251,34 @@ fn build_virtual_source(
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(rname))
             {
-                groups[group_idx].sums[i] += *value;
+                let value = *value;
+                let signed = value * sign;
+                match kind {
+                    VirtualTableKind::Balance => {
+                        groups[group_idx].sums[i] += signed;
+                    }
+                    VirtualTableKind::Turnover => {
+                        groups[group_idx].sums[i] += signed;
+                        if is_expense {
+                            groups[group_idx].expenses[i] += value;
+                        } else {
+                            groups[group_idx].incomes[i] += value;
+                        }
+                    }
+                    VirtualTableKind::BalanceAndTurnover => {
+                        if before_start {
+                            groups[group_idx].start[i] += signed;
+                        } else {
+                            groups[group_idx].sums[i] += signed;
+                            if is_expense {
+                                groups[group_idx].expenses[i] += value;
+                            } else {
+                                groups[group_idx].incomes[i] += value;
+                            }
+                        }
+                        groups[group_idx].end[i] += signed;
+                    }
+                }
             }
         }
     }
@@ -1180,11 +1296,78 @@ fn build_virtual_source(
         for (name, value) in dim_names.iter().zip(group.dims.into_iter()) {
             push_field(&mut fields, name, value);
         }
-        for (name, sum) in resource_names.iter().zip(group.sums.into_iter()) {
-            push_field(&mut fields, name, Value::Number(sum));
+        match kind {
+            VirtualTableKind::Balance => {
+                for (name, sum) in resource_names.iter().zip(group.sums.into_iter()) {
+                    push_field(&mut fields, name, Value::Number(sum));
+                }
+            }
+            VirtualTableKind::Turnover => {
+                for (i, name) in resource_names.iter().enumerate() {
+                    push_field(&mut fields, name, Value::Number(group.sums[i]));
+                    push_field(
+                        &mut fields,
+                        &format!("{}Приход", name),
+                        Value::Number(group.incomes[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Расход", name),
+                        Value::Number(group.expenses[i]),
+                    );
+                }
+            }
+            VirtualTableKind::BalanceAndTurnover => {
+                for (i, name) in resource_names.iter().enumerate() {
+                    push_field(
+                        &mut fields,
+                        &format!("{}НачальныйОстаток", name),
+                        Value::Number(group.start[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}КонечныйОстаток", name),
+                        Value::Number(group.end[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Приход", name),
+                        Value::Number(group.incomes[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Расход", name),
+                        Value::Number(group.expenses[i]),
+                    );
+                    push_field(
+                        &mut fields,
+                        &format!("{}Оборот", name),
+                        Value::Number(group.sums[i]),
+                    );
+                }
+            }
         }
         build_normal_row(&mut source, fields, &ns_names);
     }
+    // Real 1C field-name aliases for the modeled legacy resource columns
+    // (`Количество` in balance/turnover tables).
+    let mut real_aliases: Vec<(String, String)> = Vec::new();
+    for r in &resource_names {
+        match kind {
+            VirtualTableKind::Balance => {
+                real_aliases.push((format!("{}Остаток", r), r.clone()));
+            }
+            VirtualTableKind::Turnover => {
+                real_aliases.push((format!("{}Оборот", r), r.clone()));
+            }
+            VirtualTableKind::BalanceAndTurnover => {}
+        }
+    }
+    let alias_refs: Vec<(&str, &str)> = real_aliases
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    apply_field_aliases(&mut source, &alias_refs);
     apply_virtual_condition(source, condition, env)
 }
 
@@ -1960,10 +2143,21 @@ fn build_mapped_source(
                     .get(&fname.to_lowercase())
                     .cloned()
                     .unwrap_or_else(|| fname.clone());
-                let mut value = row
-                    .get(i)
-                    .map(|v| raw_value_to_value_named(db, v))
-                    .unwrap_or(Value::Null);
+                let mut value = if mapping.kind == ObjectKind::AccountingRegister {
+                    if let Some(kind_field) = subconto_kind_field_for(table, fname) {
+                        let value_raw = row.get(i).cloned().unwrap_or(RawValue::Null);
+                        let kind_raw = row_raw_value(table, row_index, &kind_field);
+                        subconto_value_from_raw(db, &value_raw, kind_raw.as_ref())
+                    } else {
+                        row.get(i)
+                            .map(|v| raw_value_to_value_named(db, v))
+                            .unwrap_or(Value::Null)
+                    }
+                } else {
+                    row.get(i)
+                        .map(|v| raw_value_to_value_named(db, v))
+                        .unwrap_or(Value::Null)
+                };
                 if canonical.eq_ignore_ascii_case("Регистратор")
                     || canonical.eq_ignore_ascii_case("Recorder")
                     || canonical.eq_ignore_ascii_case("Registrar")
@@ -2254,20 +2448,313 @@ fn apply_virtual_condition(
     Ok(source)
 }
 
+fn subconto_kind_field_for(table: &RawTable, field: &str) -> Option<String> {
+    let lower = field.to_ascii_lowercase();
+    let (prefix, suffix) = if let Some(rest) = lower.strip_prefix("valuedt") {
+        ("KindDt", rest)
+    } else if let Some(rest) = lower.strip_prefix("valuect") {
+        ("KindCt", rest)
+    } else {
+        return None;
+    };
+    if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    find_raw_field(table, &format!("{}{}", prefix, suffix))
+}
+
 struct AccountingResource {
     name: String,
     dt_field: String,
     ct_field: String,
 }
 
+#[derive(Clone, Debug)]
+struct SubcontoField {
+    value: Option<String>,
+    kind: Option<String>,
+}
+
 struct AccountingLayout {
     account_dt: String,
     account_ct: String,
-    sub_dt: Vec<Option<String>>,
-    sub_ct: Vec<Option<String>>,
+    sub_dt: Vec<SubcontoField>,
+    sub_ct: Vec<SubcontoField>,
     resources: Vec<AccountingResource>,
     period_field: Option<String>,
     active_field: Option<String>,
+}
+
+/// Non-empty UUID bytes of a raw cell (`Ref`, 16-byte `Bytes`/`Guid` or the
+/// matching item of a composite `List`).
+fn raw_cell_uuid_bytes(v: &RawValue) -> Option<Vec<u8>> {
+    match v {
+        RawValue::Ref(r) if !r.id.is_empty() && r.id.iter().any(|&b| b != 0) => {
+            Some(r.id.clone())
+        }
+        RawValue::Bytes(b) if b.len() == 16 && b.iter().any(|&x| x != 0) => Some(b.to_vec()),
+        RawValue::Guid(g) if g.len() == 16 && g.iter().any(|&x| x != 0) => Some(g.to_vec()),
+        RawValue::List(items) => items.iter().find_map(raw_cell_uuid_bytes),
+        _ => None,
+    }
+}
+
+fn raw_key_text(v: &RawValue) -> Option<String> {
+    match v {
+        RawValue::String(s) => Some(s.to_string()),
+        RawValue::Number(n) => {
+            if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e15 {
+                Some(format!("{}", *n as i64))
+            } else {
+                Some(format!("{}", n))
+            }
+        }
+        RawValue::Date(s) => Some(s.to_string()),
+        RawValue::Bool(b) => Some(if *b { "Истина" } else { "Ложь" }.to_string()),
+        _ => None,
+    }
+}
+
+fn mapping_by_raw_table<'a>(
+    db: &'a Db,
+    raw_table: &str,
+) -> Option<&'a ObjectTableMapping> {
+    let want = raw_table.trim_start_matches('_').to_ascii_lowercase();
+    db.config.object_tables.iter().find(|m| {
+        m.table.trim_start_matches('_').to_ascii_lowercase() == want
+    })
+}
+
+fn find_raw_row_by_id(table: &RawTable, id_field: &str, id: &[u8]) -> Option<usize> {
+    let want = hex_bytes(id).to_lowercase();
+    (0..table.rows.len()).find(|&ri| {
+        row_raw_value(table, ri, id_field)
+            .and_then(|v| raw_ref_hex_key(&v))
+            .map(|key| key.eq_ignore_ascii_case(&want))
+            .unwrap_or(false)
+    })
+}
+
+/// Maps a raw object-table id to the typed reference of `mapping.object`
+/// (catalogs/documents key by code/number, other objects by raw id hex).
+fn resolve_id_in_mapping(
+    db: &Db,
+    mapping: &ObjectTableMapping,
+    id: &[u8],
+) -> Option<Value> {
+    let table = lookup_raw_table(db, &mapping.table)?;
+    let id_field = mapping.id_field.as_deref().unwrap_or("ID");
+    let row_idx = find_raw_row_by_id(table, id_field, id)?;
+    let key = match mapping.kind {
+        ObjectKind::Catalog => mapping
+            .code_field
+            .as_deref()
+            .and_then(|f| row_raw_value(table, row_idx, f))
+            .and_then(|v| raw_key_text(&v))?,
+        ObjectKind::Document => mapping
+            .number_field
+            .as_deref()
+            .and_then(|f| row_raw_value(table, row_idx, f))
+            .and_then(|v| raw_key_text(&v))?,
+        _ => hex_bytes(id),
+    };
+    Some(Value::Ref(Ref::new(&mapping.object, &key)))
+}
+
+/// Description (or code) of the chart-of-characteristic-types row referenced
+/// by a subconto `Kind` cell (e.g. `Chrc61` row "Клиенты" / "Туры").
+fn raw_kind_description(db: &Db, kind_raw: &RawValue) -> Option<String> {
+    let RawValue::Ref(kind_ref) = kind_raw else {
+        return None;
+    };
+    if kind_ref.id.is_empty() || kind_ref.id.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mapping = mapping_by_raw_table(db, &kind_ref.table)?;
+    let table = lookup_raw_table(db, &mapping.table)?;
+    let id_field = mapping.id_field.as_deref().unwrap_or("ID");
+    let row_idx = find_raw_row_by_id(table, id_field, &kind_ref.id)?;
+    let desc = mapping
+        .description_field
+        .as_deref()
+        .and_then(|f| row_raw_value(table, row_idx, f))
+        .and_then(|v| raw_key_text(&v));
+    if desc.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+        return desc;
+    }
+    mapping
+        .code_field
+        .as_deref()
+        .and_then(|f| row_raw_value(table, row_idx, f))
+        .and_then(|v| raw_key_text(&v))
+}
+
+/// Decodes a composite accounting-register subconto cell pair
+/// (`ValueDt1`/`KindDt1`, `ValueCt1`/`KindCt1`, ...): empty cells become SQL
+/// `NULL`, otherwise the raw binary id is resolved to the reference in the
+/// target object table selected by the `Kind` cell.
+fn subconto_value_from_raw(
+    db: &Db,
+    value_raw: &RawValue,
+    kind_raw: Option<&RawValue>,
+) -> Value {
+    match value_raw {
+        RawValue::Null => return Value::Null,
+        RawValue::Ref(r) if r.id.is_empty() || r.id.iter().all(|&b| b == 0) => {
+            return Value::Null
+        }
+        RawValue::Bytes(b) if b.is_empty() || b.iter().all(|&x| x == 0) => return Value::Null,
+        RawValue::Guid(g) if g.is_empty() || g.iter().all(|&x| x == 0) => return Value::Null,
+        RawValue::List(items) => {
+            if let Some(item) = items
+                .iter()
+                .find(|i| !matches!(i, RawValue::Null) && raw_cell_uuid_bytes(i).is_some())
+            {
+                return subconto_value_from_raw(db, item, kind_raw);
+            }
+            return Value::Null;
+        }
+        _ => {}
+    }
+    let Some(id) = raw_cell_uuid_bytes(value_raw) else {
+        return normalize_nullish(raw_value_to_value_named(db, value_raw));
+    };
+    let kind_name = kind_raw.and_then(|k| raw_kind_description(db, k));
+    if let Some(name) = &kind_name {
+        if let Some(mapping) = db
+            .config
+            .object_tables
+            .iter()
+            .find(|m| m.object.eq_ignore_ascii_case(name))
+        {
+            if let Some(v) = resolve_id_in_mapping(db, mapping, &id) {
+                return v;
+            }
+        }
+    }
+    // Fallback: object ids are unique in an infobase; locate the owning
+    // mapped object table.
+    for mapping in &db.config.object_tables {
+        if mapping.id_field.is_none() {
+            continue;
+        }
+        if matches!(
+            mapping.kind,
+            ObjectKind::AccumulationRegister
+                | ObjectKind::InformationRegister
+                | ObjectKind::AccountingRegister
+                | ObjectKind::CalculationRegister
+        ) {
+            continue;
+        }
+        if let Some(v) = resolve_id_in_mapping(db, mapping, &id) {
+            return v;
+        }
+    }
+    if let Some(name) = kind_name {
+        return Value::Ref(Ref::new(&name, &hex_bytes(&id)));
+    }
+    normalize_nullish(raw_value_to_value_named(db, value_raw))
+}
+
+fn accounting_subconto_value(
+    db: &Db,
+    table: &RawTable,
+    row_index: usize,
+    field: &SubcontoField,
+) -> Value {
+    let Some(value_field) = field.value.as_deref() else {
+        return Value::Null;
+    };
+    let Some(value_raw) = row_raw_value(table, row_index, value_field) else {
+        return Value::Null;
+    };
+    let kind_raw = field
+        .kind
+        .as_deref()
+        .and_then(|f| row_raw_value(table, row_index, f));
+    subconto_value_from_raw(db, &value_raw, kind_raw.as_ref())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountBalanceKind {
+    /// `Kind = 0`: active account, balance is shown in the debit column even
+    /// when negative (`КонечныйОстатокДт = -N`, `Кт = 0`).
+    Active,
+    /// `Kind = 1`: passive account, balance is shown in the credit column.
+    Passive,
+    /// `Kind = 2` (or unknown): active-passive account, balance is split by
+    /// sign between debit and credit.
+    ActivePassive,
+}
+
+fn account_balance_kind(db: &Db, account: &Value) -> AccountBalanceKind {
+    let Value::Ref(r) = account else {
+        return AccountBalanceKind::ActivePassive;
+    };
+    let Some(mapping) = db
+        .config
+        .object_tables
+        .iter()
+        .find(|m| {
+            m.kind == ObjectKind::ChartOfAccounts
+                && (m.object.eq_ignore_ascii_case(&r.object)
+                    || m.table
+                        .trim_start_matches('_')
+                        .eq_ignore_ascii_case(r.object.trim_start_matches('_')))
+        })
+        .or_else(|| {
+            db.config
+                .object_tables
+                .iter()
+                .find(|m| m.kind == ObjectKind::ChartOfAccounts)
+        })
+    else {
+        return AccountBalanceKind::ActivePassive;
+    };
+    let Some(table) = lookup_raw_table(db, &mapping.table) else {
+        return AccountBalanceKind::ActivePassive;
+    };
+    let id_field = mapping.id_field.as_deref().unwrap_or("ID");
+    let key = r.key.to_lowercase();
+    let row_idx = (0..table.rows.len()).find(|&ri| {
+        row_raw_value(table, ri, id_field)
+            .and_then(|v| raw_ref_hex_key(&v))
+            .map(|h| h.eq_ignore_ascii_case(&key))
+            .unwrap_or(false)
+    });
+    let Some(row_idx) = row_idx else {
+        return AccountBalanceKind::ActivePassive;
+    };
+    let Some(kind_field) =
+        find_raw_field(table, "Kind").or_else(|| find_raw_field(table, "ВидБаланса"))
+    else {
+        return AccountBalanceKind::ActivePassive;
+    };
+    let kind = row_raw_value(table, row_idx, &kind_field)
+        .map(|v| raw_number(&v))
+        .unwrap_or(2.0);
+    match kind.round() as i64 {
+        0 => AccountBalanceKind::Active,
+        1 => AccountBalanceKind::Passive,
+        _ => AccountBalanceKind::ActivePassive,
+    }
+}
+
+/// Splits a signed account balance into the debit/credit presentation
+/// columns according to the chart-of-accounts balance kind.
+fn split_account_balance(net: f64, kind: AccountBalanceKind) -> (f64, f64) {
+    match kind {
+        AccountBalanceKind::Active => (net, 0.0),
+        AccountBalanceKind::Passive => (0.0, net),
+        AccountBalanceKind::ActivePassive => {
+            if net >= 0.0 {
+                (net, 0.0)
+            } else {
+                (0.0, -net)
+            }
+        }
+    }
 }
 
 fn accounting_layout(table: &RawTable, mapping: &ObjectTableMapping) -> Option<AccountingLayout> {
@@ -2278,7 +2765,7 @@ fn accounting_layout(table: &RawTable, mapping: &ObjectTableMapping) -> Option<A
         .iter()
         .find_map(|n| find_raw_field(table, n))?;
     let mut sub_count = 0usize;
-    for i in 1..=5 {
+    for i in 1..=6 {
         let dt = find_raw_field(table, &format!("ValueDt{}", i));
         let ct = find_raw_field(table, &format!("ValueCt{}", i));
         if dt.is_some() || ct.is_some() {
@@ -2288,8 +2775,14 @@ fn accounting_layout(table: &RawTable, mapping: &ObjectTableMapping) -> Option<A
     let mut sub_dt = Vec::with_capacity(sub_count);
     let mut sub_ct = Vec::with_capacity(sub_count);
     for i in 1..=sub_count {
-        sub_dt.push(find_raw_field(table, &format!("ValueDt{}", i)));
-        sub_ct.push(find_raw_field(table, &format!("ValueCt{}", i)));
+        sub_dt.push(SubcontoField {
+            value: find_raw_field(table, &format!("ValueDt{}", i)),
+            kind: find_raw_field(table, &format!("KindDt{}", i)),
+        });
+        sub_ct.push(SubcontoField {
+            value: find_raw_field(table, &format!("ValueCt{}", i)),
+            kind: find_raw_field(table, &format!("KindCt{}", i)),
+        });
     }
     let mut resources = Vec::new();
     for (attr, field) in &mapping.fields {
@@ -2371,10 +2864,7 @@ fn accounting_movements(db: &Db, table: &RawTable, layout: &AccountingLayout) ->
             let sub: Vec<Value> = layout
                 .sub_dt
                 .iter()
-                .map(|f| match f {
-                    Some(field) => row_value_normalized(db, table, row_index, field),
-                    None => Value::Null,
-                })
+                .map(|f| accounting_subconto_value(db, table, row_index, f))
                 .collect();
             let amounts = layout
                 .resources
@@ -2398,10 +2888,7 @@ fn accounting_movements(db: &Db, table: &RawTable, layout: &AccountingLayout) ->
             let sub: Vec<Value> = layout
                 .sub_ct
                 .iter()
-                .map(|f| match f {
-                    Some(field) => row_value_normalized(db, table, row_index, field),
-                    None => Value::Null,
-                })
+                .map(|f| accounting_subconto_value(db, table, row_index, f))
                 .collect();
             let amounts = layout
                 .resources
@@ -2528,18 +3015,12 @@ fn build_accounting_pair_source(
             let sub_dt: Vec<Value> = layout
                 .sub_dt
                 .iter()
-                .map(|f| match f {
-                    Some(field) => row_value_normalized(env.db, table, row_index, field),
-                    None => Value::Null,
-                })
+                .map(|f| accounting_subconto_value(env.db, table, row_index, f))
                 .collect();
             let sub_ct: Vec<Value> = layout
                 .sub_ct
                 .iter()
-                .map(|f| match f {
-                    Some(field) => row_value_normalized(env.db, table, row_index, field),
-                    None => Value::Null,
-                })
+                .map(|f| accounting_subconto_value(env.db, table, row_index, f))
                 .collect();
             let dt_amounts: Vec<f64> = layout
                 .resources
@@ -3001,6 +3482,7 @@ fn build_accounting_virtual_source(
     };
     for group in groups {
         let mut fields: Vec<(String, Value)> = Vec::new();
+        let balance_kind = account_balance_kind(db, &group.account);
         push_field(&mut fields, "Счет", group.account);
         for (i, value) in group.sub.into_iter().enumerate() {
             push_field(&mut fields, &format!("Субконто{}", i + 1), value);
@@ -3009,8 +3491,7 @@ fn build_accounting_virtual_source(
             AccountingVirtualKind::Balances => {
                 for (i, r) in layout.resources.iter().enumerate() {
                     let net = group.end[i];
-                    let dt = if net > 0.0 { net } else { 0.0 };
-                    let ct = if net < 0.0 { -net } else { 0.0 };
+                    let (dt, ct) = split_account_balance(net, balance_kind);
                     push_field(
                         &mut fields,
                         &format!("{}Остаток", r.name),
@@ -3056,10 +3537,8 @@ fn build_accounting_virtual_source(
                     let ct = group.ct[i];
                     let start = group.start[i];
                     let end = group.end[i];
-                    let start_dt = if start > 0.0 { start } else { 0.0 };
-                    let start_ct = if start < 0.0 { -start } else { 0.0 };
-                    let end_dt = if end > 0.0 { end } else { 0.0 };
-                    let end_ct = if end < 0.0 { -end } else { 0.0 };
+                    let (start_dt, start_ct) = split_account_balance(start, balance_kind);
+                    let (end_dt, end_ct) = split_account_balance(end, balance_kind);
                     let net_turnover = dt - ct;
                     push_field(
                         &mut fields,
@@ -4575,7 +5054,23 @@ fn ref_attribute(db: &Db, reference: &Ref, attr: &str) -> Option<Value> {
         .config
         .objects
         .iter()
-        .find(|o| o.name.eq_ignore_ascii_case(&reference.object));
+        .find(|o| o.name.eq_ignore_ascii_case(&reference.object))
+        .or_else(|| {
+            db.config
+                .object_tables
+                .iter()
+                .find(|m| {
+                    m.table
+                        .trim_start_matches('_')
+                        .eq_ignore_ascii_case(reference.object.trim_start_matches('_'))
+                })
+                .and_then(|m| {
+                    db.config
+                        .objects
+                        .iter()
+                        .find(|o| o.name.eq_ignore_ascii_case(&m.object))
+                })
+        });
     if let Some(obj) = obj {
         match obj.kind {
             ObjectKind::Catalog => {
@@ -5030,7 +5525,17 @@ fn presentation_of_value(db: &Db, v: &Value) -> String {
             if r.key.is_empty() {
                 return String::new();
             }
-            let Some(obj) = find_object(db, &r.object) else {
+            let Some(obj) = find_object(db, &r.object).or_else(|| {
+                db.config
+                    .object_tables
+                    .iter()
+                    .find(|m| {
+                        m.table
+                            .trim_start_matches('_')
+                            .eq_ignore_ascii_case(r.object.trim_start_matches('_'))
+                    })
+                    .and_then(|m| find_object(db, &m.object))
+            }) else {
                 return r.key.clone();
             };
             match obj.kind {
@@ -5050,7 +5555,22 @@ fn presentation_of_value(db: &Db, v: &Value) -> String {
                             it.description.clone()
                         }
                     })
-                    .unwrap_or_else(|| r.key.clone()),
+                    .unwrap_or_else(|| {
+                        // Mapped raw reference keyed by physical id hex.
+                        if let Some(v) = raw_object_attribute(db, obj, r, "description") {
+                            let s = v.to_1c_string();
+                            if !s.is_empty() {
+                                return s;
+                            }
+                        }
+                        if let Some(v) = raw_object_attribute(db, obj, r, "code") {
+                            let s = v.to_1c_string();
+                            if !s.is_empty() {
+                                return s;
+                            }
+                        }
+                        r.key.clone()
+                    }),
                 ObjectKind::Document => db
                     .documents
                     .iter()
@@ -5071,7 +5591,26 @@ fn presentation_of_value(db: &Db, v: &Value) -> String {
                             format!("{} {} от {}", title, d.number, d.date)
                         }
                     })
-                    .unwrap_or_else(|| r.key.clone()),
+                    .unwrap_or_else(|| {
+                        if let Some(v) = raw_object_attribute(db, obj, r, "number") {
+                            let number = v.to_1c_string();
+                            if !number.is_empty() {
+                                let title = if obj.synonym.trim().is_empty() {
+                                    obj.name.clone()
+                                } else {
+                                    obj.synonym.clone()
+                                };
+                                let date = raw_object_attribute(db, obj, r, "date")
+                                    .map(|d| d.to_1c_string())
+                                    .unwrap_or_default();
+                                if date.trim().is_empty() {
+                                    return format!("{} {}", title, number);
+                                }
+                                return format!("{} {} от {}", title, number, date);
+                            }
+                        }
+                        r.key.clone()
+                    }),
                 ObjectKind::Enumeration => r.key.clone(),
                 _ => {
                     // Raw-backed objects (charts of accounts/characteristic

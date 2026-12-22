@@ -29,6 +29,8 @@ mod tests_bp_compat;
 mod tests_platform_api;
 #[cfg(test)]
 mod tests_managers_api;
+#[cfg(test)]
+mod tests_w23a;
 
 pub use interp::{
     DocumentEvent, DocumentEventOutcome, FormEvent, FormEventInput, FormEventOutcome, Interp,

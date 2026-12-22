@@ -132,7 +132,9 @@ fn resolve_catalog_ref(
     object: &str,
 ) -> Value {
     if is_zero_ref(idrref) {
-        return Value::Undefined;
+        // An all-zero reference id is the empty reference of the target type
+        // (1C query: `= Значение(...ПустаяСсылка)` is true, `ЕСТЬ NULL` false).
+        return Value::Ref(Ref::new(object, ""));
     }
     match catalog_ids.get(idrref) {
         Some(code) => Value::Ref(Ref::new(object, code)),
@@ -169,7 +171,10 @@ fn read_typed_value(
         TypeDef::Ref { object } => {
             let bytes = match raw {
                 Cd1Value::Binary(b) => b,
-                Cd1Value::Null => return Ok(Value::Undefined),
+                // A raw NULL cell (as opposed to an empty reference) is SQL
+                // NULL in the 1C query language: `ЕСТЬ NULL` is true and any
+                // comparison yields NULL.
+                Cd1Value::Null => return Ok(Value::Null),
                 other => {
                     return Err(DbError::Storage(format!(
                         "{}: expected reference binary, got {:?}",
@@ -177,9 +182,13 @@ fn read_typed_value(
                     )))
                 }
             };
+            if is_zero_ref(&bytes) {
+                return Ok(Value::Ref(Ref::new(object, "")));
+            }
             Ok(resolve_ref_value(&bytes, object, ref_maps))
         }
         TypeDef::Any => Ok(match raw {
+            Cd1Value::Null => Value::Null,
             Cd1Value::Text(s) => Value::String(s),
             Cd1Value::Number(n) => Value::Number(n),
             Cd1Value::Bool(b) => Value::Bool(b),
@@ -2119,8 +2128,8 @@ pub fn save_database_copy_with_schema(
 // * a movement has no period of its own, so the accumulation-register period
 //   is the registrar document date;
 // * `_LineNo` is assigned in movement order per registrar, `_Active` is
-//   written as true and `_RecordKind` is 0 when a totals table exists,
-//   otherwise 1;
+//   written as true and `_RecordKind` is the movement's `record_kind`
+//   (0 = приход, 1 = расход; posted documents write приход by default);
 // * `_DimHash`, `_Splitter`, a composite registrar type column, the
 //   information-register `_Recorder`/`_LineNo` columns and the slice tables
 //   (`_InfoRgSL`/`_InfoRgSF`) are not maintained; totals/turnover tables are
@@ -2779,9 +2788,15 @@ fn save_accumulation_register(
                 .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
         }
         if let Some(column) = &map.record_kind_column {
-            let kind = if map.totals.is_some() { 0.0 } else { 1.0 };
+            // 1CD `_RecordKind`: 0 = приход, 1 = расход (verified against
+            // real 1C-tur virtual balance/turnover tables).
             writer
-                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Number(kind))
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    column,
+                    &Cd1Value::Number(movement.record_kind),
+                )
                 .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
         }
         for column in &map.columns {
@@ -2878,7 +2893,8 @@ fn save_register_totals(
                         .or_insert_with(|| value.clone());
                 }
             } else if let Some(n) = movement.resources.get(&column.attribute_name) {
-                *group.sums.entry(column.attribute_name.clone()).or_insert(0.0) += *n;
+                *group.sums.entry(column.attribute_name.clone()).or_insert(0.0) +=
+                    *n * movement.sign();
             }
         }
         group.period = max_datetime(group.period, period);
@@ -3039,10 +3055,18 @@ fn load_registers(
                             resources.insert(column.attribute_name.clone(), n);
                         }
                     }
+                    let record_kind = match &map.record_kind_column {
+                        Some(column) => match read_field(file, table, row, column)? {
+                            Cd1Value::Number(n) => n,
+                            _ => 0.0,
+                        },
+                        None => 0.0,
+                    };
                     movements.push(Movement {
                         registrar,
                         dims,
                         resources,
+                        record_kind,
                     });
                 }
                 db.registers.insert(map.object_name.clone(), movements);
@@ -3352,7 +3376,7 @@ mod tests {
         assert!(is_zero_ref(&zero));
         assert_eq!(
             resolve_catalog_ref(&zero, &map, "Номенклатура"),
-            Value::Undefined
+            Value::Ref(Ref::new("Номенклатура", ""))
         );
         let unknown = [7u8; 16];
         assert!(!is_zero_ref(&unknown));
@@ -4135,6 +4159,66 @@ mod tests {
     }
 
     #[test]
+    fn register_record_kind_round_trips_and_signed_totals() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-kind");
+        let target = target_dir.0.join("target.1CD");
+        let (mut db, item, number, doc_id, item_id) = posted_db();
+        db.registers
+            .get_mut("ОстаткиТоваров")
+            .unwrap()
+            .push(Movement {
+                registrar: Ref::new("Заказы", &number),
+                dims: BTreeMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
+                resources: BTreeMap::from([("Количество".into(), 1.0)]),
+                record_kind: 1.0,
+            });
+        let mapping = register_mapping();
+        let ref_ids = ref_ids_for(&item, &number, &doc_id, &item_id);
+        save_registers_to(&db, &file, &target, &mapping, &ref_ids);
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").unwrap();
+        let rows = non_empty_rows_of(&saved, "_AccumRg1");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            saved.value(table, &rows[0], "_RECORDKIND").unwrap(),
+            Cd1Value::Number(0.0)
+        );
+        assert_eq!(
+            saved.value(table, &rows[1], "_RECORDKIND").unwrap(),
+            Cd1Value::Number(1.0)
+        );
+        // Totals are signed: 2 (приход) - 1 (расход) = 1.
+        let totals = saved.table("_AccumRgT1").unwrap();
+        let total_rows = non_empty_rows_of(&saved, "_AccumRgT1");
+        assert_eq!(total_rows.len(), 1);
+        assert_eq!(
+            saved.value(totals, &total_rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(1.0)
+        );
+
+        let mut reloaded = Db::new(crate::meta::demo::demo_configuration());
+        let ref_by_id = HashMap::from([
+            (doc_id, Ref::new("Заказы", &number)),
+            (item_id.clone(), item.clone()),
+        ]);
+        load_registers(
+            &saved,
+            &mut reloaded,
+            &[mapping],
+            &ref_by_id,
+            &ref_maps_for(&item, &item_id),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let movements = reloaded.register_movements("ОстаткиТоваров");
+        assert_eq!(movements.len(), 2);
+        assert_eq!(movements[0].record_kind, 0.0);
+        assert_eq!(movements[1].record_kind, 1.0);
+    }
+
+    #[test]
     fn register_totals_sum_movements_of_the_same_dimension() {
         let (_dir, _source_path, file) = open_test_file(accumulation_tables());
         let target_dir = TempDir::new("register-sum");
@@ -4151,6 +4235,7 @@ mod tests {
                 registrar: Ref::new("Заказы", &second),
                 dims: BTreeMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
                 resources: BTreeMap::from([("Количество".into(), 3.0)]),
+                record_kind: 0.0,
             });
         let mapping = register_mapping();
         let mut ref_ids = ref_ids_for(&item, &number, &doc_id, &item_id);
@@ -4340,6 +4425,7 @@ mod tests {
                 registrar: Ref::new("Заказы", "000000001"),
                 dims: BTreeMap::from([("Номенклатура".into(), Value::Undefined)]),
                 resources: BTreeMap::from([("Количество".into(), 1.0)]),
+                record_kind: 0.0,
             });
         save_to_cd1(&db, &file, &target).unwrap();
         assert!(Cd1File::open(&target).is_ok());

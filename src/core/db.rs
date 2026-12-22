@@ -124,6 +124,28 @@ pub struct Movement {
     pub dims: BTreeMap<String, Value>,
     /// Register resources (numeric attributes by metadata).
     pub resources: BTreeMap<String, f64>,
+    /// Physical `_RecordKind` of the accumulation-register record:
+    /// `0` = приход (receipt, adds to balances/turnover),
+    /// `1` = расход (expense, subtracts from balances/turnover).
+    /// Programmatically posted movements default to `0` (receipt).
+    pub record_kind: f64,
+}
+
+impl Movement {
+    /// `true` for a `_RecordKind = 1` (расход) record.
+    pub fn is_expense(&self) -> bool {
+        self.record_kind != 0.0
+    }
+
+    /// Sign applied by virtual balance/turnover tables: `+1` for приход,
+    /// `-1` for расход.
+    pub fn sign(&self) -> f64 {
+        if self.is_expense() {
+            -1.0
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Record of an information register. Periodic registers store `period`
@@ -1321,6 +1343,7 @@ impl Db {
                     registrar: registrar.clone(),
                     dims,
                     resources,
+                    record_kind: 0.0,
                 });
             }
         }

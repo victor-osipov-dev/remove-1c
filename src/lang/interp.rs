@@ -303,6 +303,10 @@ const MARKER_KEY_TYPES: &str = "\u{1}1c_types";
 const PATH_KEY: &str = "\u{1}1c_path";
 const ID_KEY: &str = "\u{1}1c_id";
 const INDEX_KEY: &str = "\u{1}1c_index";
+const ROW_KEY: &str = "\u{1}1c_row";
+const ELEM_KEY: &str = "\u{1}1c_elem";
+const PARENT_KEY: &str = "\u{1}1c_parent";
+const DISPLAY_KEY: &str = "\u{1}1c_display";
 const OBJ_KIND_KEY: &str = "\u{1}1c_object_collection";
 const XDTO_VALUE_KEY: &str = "\u{1}1c_xdto_value";
 
@@ -491,7 +495,91 @@ fn streaming_id(v: &Value) -> Option<usize> {
 }
 
 fn value_text_plain(v: &Value) -> String {
-    formatted_text_of(v).unwrap_or_else(|| v.to_1c_string())
+    if let Some(text) = formatted_text_of(v) {
+        return text;
+    }
+    if let Some(text) = marker_display_text(v) {
+        return text;
+    }
+    v.to_1c_string()
+}
+
+/// Text presentation for modeled platform objects that are not plain values:
+/// UUIDs print their canonical string form, list elements print their
+/// presentation (falling back to the value text).
+fn marker_display_text(v: &Value) -> Option<String> {
+    let Value::Structure(s) = v else {
+        return None;
+    };
+    let kind = s.get(MARKER_KEY).and_then(|k| k.as_str())?;
+    if names_eq(kind, "УникальныйИдентификатор") {
+        return Some(
+            s.get("Строка")
+                .or_else(|| s.get("UUID"))
+                .map(|v| v.to_1c_string())
+                .unwrap_or_default(),
+        );
+    }
+    if names_eq(kind, "ЭлементСпискаЗначений") {
+        if let Some(text) = s.get(DISPLAY_KEY) {
+            return Some(text.to_1c_string());
+        }
+    }
+    None
+}
+
+fn uuid_text(v: &Value) -> Option<String> {
+    if let Value::Structure(s) = v {
+        if s.get(MARKER_KEY)
+            .and_then(|k| k.as_str())
+            .map(|k| names_eq(k, "УникальныйИдентификатор"))
+            .unwrap_or(false)
+        {
+            return Some(
+                s.get("Строка")
+                    .or_else(|| s.get("UUID"))
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    None
+}
+
+/// Canonical lowercase hyphenated UUID from a string (accepts braces, spaces
+/// and missing hyphens); `None` for anything that is not 32 hex digits.
+fn normalize_uuid_text(raw: &str) -> Option<String> {
+    let mut hex = String::new();
+    for ch in raw.chars() {
+        if ch == '-' || ch == '{' || ch == '}' || ch.is_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        hex.push(ch.to_ascii_lowercase());
+    }
+    if hex.len() != 32 {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+fn make_uuid_marker(uuid: &str) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(
+        MARKER_KEY.to_string(),
+        Value::String("УникальныйИдентификатор".into()),
+    );
+    s.insert("Строка".to_string(), Value::String(uuid.to_string()));
+    Value::Structure(s)
 }
 
 fn attr_value_text(v: &Value) -> String {
@@ -562,6 +650,20 @@ fn canonical_type_name(raw: &str) -> String {
         "строкатаблицызначений" => "СтрокаТаблицыЗначений".into(),
         "колонкитаблицызначений" => "КолонкиТаблицыЗначений".into(),
         "списокзначений" | "valuelist" => "СписокЗначений".into(),
+        "элементсписказначений" | "valuelistelement" => "ЭлементСпискаЗначений".into(),
+        "деревозначений" | "valuetree" => "ДеревоЗначений".into(),
+        "строкадеревазначений" | "valuetreerow" => "СтрокаДереваЗначений".into(),
+        "строкидеревазначений" | "valuetreerows" => "СтрокиДереваЗначений".into(),
+        "колонкидеревазначений" | "valuetreecolumns" => "КолонкиДереваЗначений".into(),
+        "фиксированнаяструктура" | "fixedstructure" => "ФиксированнаяСтруктура".into(),
+        "фиксированныймассив" | "fixedarray" => "ФиксированныйМассив".into(),
+        "фиксированноесоответствие" | "fixedmap" => "ФиксированноеСоответствие".into(),
+        "менеджервременныхтаблиц" | "temptablesmanager" => {
+            "МенеджерВременныхТаблиц".into()
+        }
+        "чтениетекста" | "textreader" => "ЧтениеТекста".into(),
+        "записьтекста" | "textwriter" => "ЗаписьТекста".into(),
+        "потоквпамяти" | "memorystream" => "ПотокВПамяти".into(),
         "запрос" | "query" => "Запрос".into(),
         "результатзапроса" | "queryresult" => "РезультатЗапроса".into(),
         "выборкаизрезультатазапроса" => "ВыборкаИзРезультатаЗапроса".into(),
@@ -616,6 +718,72 @@ fn new_uuid_like(counter: u64) -> String {
 struct QueryObject {
     text: String,
     params: BTreeMap<String, Value>,
+    /// Optional `МенеджерВременныхТаблиц` handle id.
+    temp_manager: Option<usize>,
+}
+
+/// Modeled `МенеджерВременныхТаблиц`: replayable history of the statements
+/// that create/destroy temporary tables in this manager.
+#[derive(Debug, Clone, Default)]
+struct TempTableManagerState {
+    history: Vec<String>,
+}
+
+/// Element of a modeled `СписокЗначений` with a stable id.
+#[derive(Debug, Clone)]
+struct ValueListElement {
+    id: usize,
+    value: Value,
+    presentation: Option<String>,
+    marked: bool,
+    picture: Value,
+    identifier: String,
+}
+
+/// Modeled `СписокЗначений` state.
+#[derive(Debug, Clone, Default)]
+struct ValueListState {
+    items: Vec<ValueListElement>,
+    next_id: usize,
+}
+
+/// Row of a modeled `ДеревоЗначений`. Rows form a tree via indices into the
+/// owning tree's `rows` vector; deletion marks the whole subtree dead.
+#[derive(Debug, Clone)]
+struct TreeRowState {
+    parent: Option<usize>,
+    children: Vec<usize>,
+    values: BTreeMap<String, Value>,
+    alive: bool,
+}
+
+/// Modeled `ДеревоЗначений`: columns of the whole tree, rows and top-level
+/// row indices.
+#[derive(Debug, Clone, Default)]
+struct ValueTreeState {
+    columns: Vec<String>,
+    rows: Vec<TreeRowState>,
+    top: Vec<usize>,
+}
+
+/// Modeled `ЧтениеТекста`: source text, current character position and open
+/// flag.
+#[derive(Debug, Clone, Default)]
+struct TextReaderState {
+    text: String,
+    pos: usize,
+    open: bool,
+}
+
+/// Modeled `ЗаписьТекста`: buffered output, optional target file, line
+/// separator and open flag.
+#[derive(Debug, Clone, Default)]
+struct TextWriterState {
+    buffer: String,
+    file_path: Option<String>,
+    append: bool,
+    line_sep: String,
+    open: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -840,6 +1008,16 @@ pub struct Interp {
     xml_writers: Vec<XmlWriterState>,
     /// States of modeled `ГенераторСлучайныхЧисел` objects (xorshift64).
     rng_states: Vec<u64>,
+    /// Modeled `СписокЗначений` objects.
+    value_lists: Vec<ValueListState>,
+    /// Modeled `ДеревоЗначений` objects.
+    value_trees: Vec<ValueTreeState>,
+    /// Modeled `МенеджерВременныхТаблиц` objects.
+    temp_table_managers: Vec<TempTableManagerState>,
+    /// Modeled `ЧтениеТекста` objects.
+    text_readers: Vec<TextReaderState>,
+    /// Modeled `ЗаписьТекста` objects.
+    text_writers: Vec<TextWriterState>,
 }
 
 impl Default for Interp {
@@ -891,6 +1069,11 @@ impl Interp {
             xml_readers: Vec::new(),
             xml_writers: Vec::new(),
             rng_states: Vec::new(),
+            value_lists: Vec::new(),
+            value_trees: Vec::new(),
+            temp_table_managers: Vec::new(),
+            text_readers: Vec::new(),
+            text_writers: Vec::new(),
         }
     }
 
@@ -1585,11 +1768,31 @@ impl Interp {
                                 | "метаданныеопределяемыетипы"
                                 | "метаданныеобщиемодули"
                                 | "списокзначений"
+                                | "строкидеревазначений"
+                                | "колонкидеревазначений"
                         );
-                        if iter_items {
-                            match s.get(ITEMS_KEY) {
-                                Some(Value::Array(items)) => items.clone(),
-                                _ => Vec::new(),
+                        if collection_kind == "фиксированнаяструктура" {
+                            let mut out = Vec::new();
+                            for (k, v) in &s {
+                                if !k.starts_with('\u{1}') {
+                                    out.push(v.clone());
+                                }
+                            }
+                            out
+                        } else if iter_items {
+                            if collection_kind == "строкадеревазначений" {
+                                Vec::new()
+                            } else if collection_kind == "списокзначений" {
+                                self.marker_collection_items(&s)
+                            } else if collection_kind == "строкидеревазначений" {
+                                self.marker_collection_items(&s)
+                            } else if collection_kind == "колонкидеревазначений" {
+                                self.marker_collection_items(&s)
+                            } else {
+                                match s.get(ITEMS_KEY) {
+                                    Some(Value::Array(items)) => items.clone(),
+                                    _ => Vec::new(),
+                                }
                             }
                         } else {
                             s.into_values().collect()
@@ -1755,6 +1958,19 @@ impl Interp {
                         self.get_var(var)
                     {
                         return self.assign_index(&handle, idx, value);
+                    }
+                    if let Some(handle) = self.get_var(var) {
+                        if let Some(kind) = marker_kind(&handle) {
+                            if matches!(
+                                norm(kind).as_str(),
+                                "строкадеревазначений"
+                                    | "элементсписказначений"
+                                    | "фиксированнаяструктура"
+                                    | "уникальныйидентификатор"
+                            ) {
+                                return self.assign_index(&handle, idx, value);
+                            }
+                        }
                     }
                     if !self.frames.iter().any(|f| f.contains_key(&norm(var))) {
                         match norm(var).as_str() {
@@ -2084,6 +2300,17 @@ impl Interp {
                                 LangError::Runtime("объект Запрос не найден".into())
                             })?;
                             Ok(Value::String(q.text.clone()))
+                        } else if matches!(
+                            prop.as_str(),
+                            "менеджервременныхтаблиц" | "temptablesmanager" | "tempfilemanager"
+                        ) {
+                            let q = self.queries.get(id).ok_or_else(|| {
+                                LangError::Runtime("объект Запрос не найден".into())
+                            })?;
+                            match q.temp_manager {
+                                Some(mid) => Ok(self.temp_manager_marker(mid)),
+                                None => Ok(Value::Undefined),
+                            }
                         } else {
                             Err(LangError::Runtime(format!(
                                 "у объекта Запрос нет свойства {}",
@@ -2182,7 +2409,15 @@ impl Interp {
                             .and_then(|v| v.as_str())
                             .map(|x| norm(x))
                             .unwrap_or_default();
-                        if matches!(kind.as_str(), "параметрысеанса" | "sessionparameters") {
+                        if kind == "элементсписказначений" {
+                            let marker = Value::Structure(s);
+                            return self.list_element_property(&marker, &k);
+                        }
+                        if kind == "строкадеревазначений" {
+                            let marker = Value::Structure(s);
+                            return self.tree_row_get_by_marker(&marker, &k);
+                        }
+                        if kind == "параметрысеанса" || kind == "sessionparameters" {
                             Ok(self
                                 .session_params
                                 .get(&norm(&k))
@@ -2236,6 +2471,8 @@ impl Interp {
                                 | "метаданныеопределяемыетипы"
                                 | "метаданныеобщиемодули"
                                 | "списокзначений"
+                                | "строкидеревазначений"
+                                | "колонкидеревазначений"
                         ) {
                             let items = self.marker_collection_items(&s);
                             let idx = n as isize;
@@ -3006,6 +3243,18 @@ impl Interp {
                         let path = Self::file_path_text(&value).unwrap_or_default();
                         return Ok(Value::Bool(!path.trim().is_empty()));
                     }
+                    if names_eq(kind, "ФиксированнаяСтруктура") {
+                        if let Value::Structure(s) = &value {
+                            return Ok(Value::Bool(
+                                s.keys().any(|k| !k.starts_with('\u{1}')),
+                            ));
+                        }
+                    }
+                    if names_eq(kind, "УникальныйИдентификатор") {
+                        return Ok(Value::Bool(
+                            !uuid_text(&value).unwrap_or_default().is_empty(),
+                        ));
+                    }
                 }
                 Ok(Value::Bool(value.is_filled()))
             }
@@ -3220,19 +3469,13 @@ impl Interp {
                         Some(Value::Structure(s))
                             if names_eq(marker_kind(&Value::Structure(s.clone())).unwrap_or(""), "СписокЗначений") =>
                         {
-                            if let Some(Value::Array(items)) = s.get(ITEMS_KEY) {
-                                items
-                                    .iter()
-                                    .map(|item| match item {
-                                        Value::Structure(fields) => fields
-                                            .get("Значение")
-                                            .cloned()
-                                            .unwrap_or_else(|| item.clone()),
-                                        other => other.clone(),
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
+                            let id = s
+                                .get(ID_KEY)
+                                .and_then(|v| v.as_number())
+                                .map(|n| n as usize);
+                            match id.and_then(|id| self.value_lists.get(id)) {
+                                Some(list) => list.items.iter().map(|el| el.value.clone()).collect(),
+                                None => Vec::new(),
                             }
                         }
                         Some(Value::Undefined) | Some(Value::Null) | None => Vec::new(),
@@ -4638,9 +4881,78 @@ impl Interp {
     /// All named properties of a value used as a source for
     /// `ЗаполнитьЗначенияСвойств` (structures, rows and object attributes).
     fn value_properties(&self, value: &Value) -> Result<Vec<(String, Value)>, LangError> {
+        if let Some(kind) = marker_kind(value) {
+            match norm(kind).as_str() {
+                "элементсписказначений" => {
+                    let props = [
+                        "Значение",
+                        "Представление",
+                        "ПометкаУдаления",
+                        "Картинка",
+                        "Идентификатор",
+                    ];
+                    let mut out = Vec::new();
+                    for p in props {
+                        if let Ok(v) = self.list_element_property(value, p) {
+                            out.push((p.to_string(), v));
+                        }
+                    }
+                    return Ok(out);
+                }
+                "строкадеревазначений" => {
+                    let tree_id = streaming_id(value).ok_or_else(|| {
+                        LangError::Runtime("строка дерева значений не найдена".into())
+                    })?;
+                    let row_id = match value {
+                        Value::Structure(s) => s
+                            .get(ROW_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        LangError::Runtime("строка дерева значений не найдена".into())
+                    })?;
+                    let tree = self
+                        .value_trees
+                        .get(tree_id)
+                        .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))?;
+                    let row = tree
+                        .rows
+                        .get(row_id)
+                        .filter(|r| r.alive)
+                        .ok_or_else(|| {
+                            LangError::Runtime("строка дерева значений не найдена".into())
+                        })?;
+                    return Ok(tree
+                        .columns
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.clone(),
+                                row.values.get(c).cloned().unwrap_or(Value::Undefined),
+                            )
+                        })
+                        .collect());
+                }
+                "фиксированнаяструктура" | "fixedstructure" => {
+                    if let Value::Structure(s) = value {
+                        return Ok(s
+                            .iter()
+                            .filter(|(k, _)| !k.starts_with('\u{1}'))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect());
+                    }
+                }
+                _ => {}
+            }
+        }
         match value {
             Value::Structure(s) => {
-                Ok(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                Ok(s.iter()
+                    .filter(|(k, _)| !k.starts_with('\u{1}'))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect())
             }
             Value::Map(m) => {
                 let mut out = Vec::new();
@@ -4754,6 +5066,55 @@ impl Interp {
         receiver: &Value,
         props: &[(String, Value)],
     ) -> Result<(), LangError> {
+        if let Some(kind) = marker_kind(receiver) {
+            match norm(kind).as_str() {
+                "элементсписказначений" => {
+                    for (name, value) in props {
+                        let p = norm(name);
+                        if matches!(
+                            p.as_str(),
+                            "значение"
+                                | "value"
+                                | "представление"
+                                | "presentation"
+                                | "пометкаудаления"
+                                | "marked"
+                                | "пометка"
+                                | "картинка"
+                                | "picture"
+                                | "идентификатор"
+                                | "identifier"
+                        ) {
+                            self.list_element_set(receiver, name, value.clone())?;
+                        }
+                    }
+                    return Ok(());
+                }
+                "строкадеревазначений" => {
+                    for (name, value) in props {
+                        let exists = {
+                            let tree_id = streaming_id(receiver).ok_or_else(|| {
+                                LangError::Runtime("строка дерева значений не найдена".into())
+                            })?;
+                            let tree = self.value_trees.get(tree_id).ok_or_else(|| {
+                                LangError::Runtime("дерево значений не найдено".into())
+                            })?;
+                            tree.columns.iter().any(|c| names_eq(c, name))
+                        };
+                        if exists {
+                            self.tree_row_set_by_marker(receiver, name, value.clone())?;
+                        }
+                    }
+                    return Ok(());
+                }
+                "фиксированнаяструктура" | "fixedstructure" => {
+                    return Err(LangError::Runtime(
+                        "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
+                    ))
+                }
+                _ => {}
+            }
+        }
         match receiver {
             Value::CatalogObject(id) => {
                 for (name, value) in props {
@@ -4958,7 +5319,28 @@ impl Interp {
             props.retain(|(name, _)| !exc.iter().any(|n| names_eq(n, name)));
         }
         if let Expr::Var(var) = &args[0] {
-            match self.get_var(var) {
+            let current = self.get_var(var);
+            if let Some(Value::Structure(s)) = current.as_ref() {
+                let kind = s
+                    .get(MARKER_KEY)
+                    .and_then(|x| x.as_str())
+                    .map(|x| norm(x))
+                    .unwrap_or_default();
+                if kind == "фиксированнаяструктура" || kind == "fixedstructure" {
+                    return Err(LangError::Runtime(
+                        "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
+                    ));
+                }
+                if matches!(
+                    kind.as_str(),
+                    "элементсписказначений" | "строкадеревазначений"
+                ) {
+                    let receiver = Value::Structure(s.clone());
+                    self.fill_properties_value(&receiver, &props)?;
+                    return Ok(Value::Undefined);
+                }
+            }
+            match current {
                 Some(Value::Structure(_)) => {
                     if let Some(Value::Structure(s)) = self.var_mut(var) {
                         for (name, value) in props {
@@ -5340,6 +5722,60 @@ impl Interp {
     /// Items of a metadata collection marker (either stored in its `ITEMS_KEY`
     /// or derived from `Configuration.objects` for object collections).
     fn marker_collection_items(&self, s: &BTreeMap<String, Value>) -> Vec<Value> {
+        let marker_kind_text = s
+            .get(MARKER_KEY)
+            .and_then(|v| v.as_str())
+            .map(|k| norm(k))
+            .unwrap_or_default();
+        if marker_kind_text == "списокзначений" {
+            if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
+                if let Some(list) = self.value_lists.get(id) {
+                    return list
+                        .items
+                        .iter()
+                        .map(|el| self.list_element_handle(id, el))
+                        .collect();
+                }
+            }
+            return Vec::new();
+        }
+        if marker_kind_text == "строкидеревазначений" {
+            let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize)
+            else {
+                return Vec::new();
+            };
+            let Some(tree) = self.value_trees.get(id) else {
+                return Vec::new();
+            };
+            let parent = s
+                .get(PARENT_KEY)
+                .and_then(|v| v.as_number())
+                .map(|n| n as usize);
+            let siblings: Vec<usize> = match parent {
+                Some(p) => tree
+                    .rows
+                    .get(p)
+                    .map(|r| r.children.clone())
+                    .unwrap_or_default(),
+                None => tree.top.clone(),
+            };
+            return siblings
+                .into_iter()
+                .filter(|rid| tree.rows.get(*rid).map(|r| r.alive).unwrap_or(false))
+                .map(|rid| self.tree_row_marker(id, rid))
+                .collect();
+        }
+        if marker_kind_text == "колонкидеревазначений" {
+            let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize)
+            else {
+                return Vec::new();
+            };
+            return self
+                .value_trees
+                .get(id)
+                .map(|t| t.columns.iter().map(|c| Value::String(c.clone())).collect())
+                .unwrap_or_default();
+        }
         if let Some(Value::Array(items)) = s.get(ITEMS_KEY) {
             return items.clone();
         }
@@ -5374,13 +5810,17 @@ impl Interp {
 
     fn xml_type_of_value(&self, v: &Value) -> Value {
         let ns = "http://www.w3.org/2001/XMLSchema";
-        let name = match v {
-            Value::Undefined | Value::Null => "xs:string",
-            Value::Bool(_) => "xs:boolean",
-            Value::Number(_) => "xs:decimal",
-            Value::String(_) => "xs:string",
-            Value::Date(_) => "xs:dateTime",
-            _ => "xs:anyType",
+        let name = if uuid_text(v).is_some() {
+            "xs:string"
+        } else {
+            match v {
+                Value::Undefined | Value::Null => "xs:string",
+                Value::Bool(_) => "xs:boolean",
+                Value::Number(_) => "xs:decimal",
+                Value::String(_) => "xs:string",
+                Value::Date(_) => "xs:dateTime",
+                _ => "xs:anyType",
+            }
         };
         Self::make_xml_type_marker(name, ns)
     }
@@ -6389,6 +6829,121 @@ impl Interp {
                     .unwrap_or(Value::Undefined)),
                 _ => Ok(Value::Undefined),
             },
+            "уникальныйидентификатор" => match norm(name).as_str() {
+                "строка" | "string" => Ok(Value::String(
+                    s.get("Строка")
+                        .map(|v| v.to_1c_string())
+                        .unwrap_or_default(),
+                )),
+                _ => Err(LangError::Runtime(format!(
+                    "у УникальногоИдентификатора нет свойства {}",
+                    name
+                ))),
+            },
+            "элементсписказначений" => {
+                let marker = Value::Structure(s.clone());
+                self.list_element_property(&marker, name)
+            }
+            "деревозначений" => match norm(name).as_str() {
+                "колонки" | "columns" => {
+                    let id = streaming_id(&Value::Structure(s.clone())).ok_or_else(|| {
+                        LangError::Runtime("дерево значений не найдено".into())
+                    })?;
+                    if id >= self.value_trees.len() {
+                        return Err(LangError::Runtime("дерево значений не найдено".into()));
+                    }
+                    Ok(self.tree_columns_marker(id))
+                }
+                "строки" | "rows" => {
+                    let id = streaming_id(&Value::Structure(s.clone())).ok_or_else(|| {
+                        LangError::Runtime("дерево значений не найдено".into())
+                    })?;
+                    if id >= self.value_trees.len() {
+                        return Err(LangError::Runtime("дерево значений не найдено".into()));
+                    }
+                    Ok(self.tree_rows_marker(id, None))
+                }
+                _ => Err(LangError::Runtime(format!(
+                    "у дерева значений нет свойства {}",
+                    name
+                ))),
+            },
+            "строкадеревазначений" => {
+                let marker = Value::Structure(s.clone());
+                let prop = norm(name);
+                let tree_id = streaming_id(&marker)
+                    .ok_or_else(|| LangError::Runtime("строка дерева значений не найдена".into()))?;
+                let row_id = s
+                    .get(ROW_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize)
+                    .ok_or_else(|| LangError::Runtime("строка дерева значений не найдена".into()))?;
+                let (parent, alive) = {
+                    let tree = self
+                        .value_trees
+                        .get(tree_id)
+                        .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))?;
+                    let row = tree
+                        .rows
+                        .get(row_id)
+                        .ok_or_else(|| LangError::Runtime("строка дерева значений не найдена".into()))?;
+                    (row.parent, row.alive)
+                };
+                if !alive {
+                    return Err(LangError::Runtime("строка дерева значений не найдена".into()));
+                }
+                match prop.as_str() {
+                    "родитель" | "parent" => Ok(match parent {
+                        Some(pid) => self.tree_row_marker(tree_id, pid),
+                        None => Value::Undefined,
+                    }),
+                    "строки" | "rows" => Ok(self.tree_rows_marker(tree_id, Some(row_id))),
+                    "уровень" | "level" => Ok(Value::Number(self.tree_row_depth(tree_id, row_id) as f64)),
+                    "владелец" | "owner" => Ok(self.tree_marker(tree_id)),
+                    "индекс" | "index" => Ok(Value::Number(
+                        self.tree_row_index(tree_id, row_id) as f64,
+                    )),
+                    _ => self.tree_row_get_by_marker(&marker, name),
+                }
+            }
+            "фиксированнаяструктура" | "fixedstructure" => {
+                if let Some(v) = s
+                    .iter()
+                    .find(|(k, _)| !k.starts_with('\u{1}') && names_eq(k, name))
+                    .map(|(_, v)| v.clone())
+                {
+                    Ok(v)
+                } else {
+                    Err(LangError::Runtime(format!("поле не найдено: {}", name)))
+                }
+            }
+            "чтениетекста" | "textreader" => match norm(name).as_str() {
+                "открыт" | "isopen" => {
+                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
+                    Ok(Value::Bool(
+                        self.text_readers.get(id).map(|r| r.open).unwrap_or(false),
+                    ))
+                }
+                _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+            },
+            "записьтекста" | "textwriter" => match norm(name).as_str() {
+                "открыт" | "isopen" => {
+                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
+                    Ok(Value::Bool(
+                        self.text_writers.get(id).map(|w| w.open).unwrap_or(false),
+                    ))
+                }
+                "текст" | "text" => {
+                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
+                    Ok(Value::String(
+                        self.text_writers
+                            .get(id)
+                            .map(|w| w.buffer.clone())
+                            .unwrap_or_default(),
+                    ))
+                }
+                _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+            },
             _ => Ok(Value::Undefined),
         }
     }
@@ -6616,10 +7171,9 @@ impl Interp {
         match type_key {
             "описаниетипов" | "typedescription" => Ok(self.description_of_types(&vals)),
             "списокзначений" | "valuelist" => {
-                let mut s = BTreeMap::new();
-                s.insert(MARKER_KEY.to_string(), Value::String("СписокЗначений".into()));
-                s.insert(ITEMS_KEY.to_string(), Value::Array(Vec::new()));
-                Ok(Value::Structure(s))
+                let id = self.value_lists.len();
+                self.value_lists.push(ValueListState::default());
+                Ok(self.value_list_marker(id))
             }
             "описаниеоповещения" | "notificationdescription" => {
                 let mut s = BTreeMap::new();
@@ -6633,8 +7187,52 @@ impl Interp {
                 Ok(Value::Structure(s))
             }
             "уникальныйидентификатор" | "uuid" => {
-                self.temp_counter += 1;
-                Ok(Value::String(new_uuid_like(self.temp_counter)))
+                let uuid = match vals.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => {
+                        self.temp_counter += 1;
+                        new_uuid_like(self.temp_counter)
+                    }
+                    Some(Value::Structure(_)) if uuid_text(&vals[0]).is_some() => {
+                        uuid_text(&vals[0]).unwrap_or_default()
+                    }
+                    Some(Value::String(text)) => normalize_uuid_text(text).ok_or_else(|| {
+                        LangError::Runtime(format!(
+                            "УникальныйИдентификатор: неверный формат '{}'",
+                            text
+                        ))
+                    })?,
+                    Some(Value::Array(items)) => {
+                        if items.len() != 16 {
+                            return Err(LangError::Runtime(format!(
+                                "УникальныйИдентификатор: ожидалось 16 байт, получено {}",
+                                items.len()
+                            )));
+                        }
+                        let mut hex = String::with_capacity(32);
+                        for item in items {
+                            let n = item.as_number().ok_or_else(|| {
+                                LangError::Runtime(
+                                    "УникальныйИдентификатор: байт должен быть числом".into(),
+                                )
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > 255.0 {
+                                return Err(LangError::Runtime(format!(
+                                    "УникальныйИдентификатор: недопустимый байт {}",
+                                    n
+                                )));
+                            }
+                            hex.push_str(&format!("{:02x}", n as u8));
+                        }
+                        normalize_uuid_text(&hex).unwrap_or_default()
+                    }
+                    Some(other) => {
+                        return Err(LangError::Runtime(format!(
+                            "УникальныйИдентификатор: неподдерживаемый аргумент {}",
+                            other
+                        )))
+                    }
+                };
+                Ok(make_uuid_marker(&uuid))
             }
             "записьjson" | "jsonwriter" => {
                 let id = self.json_writers.len();
@@ -6736,7 +7334,56 @@ impl Interp {
                 Ok(Value::Structure(s))
             }
             "фиксированныймассив" | "fixedarray" => Ok(Value::Array(vals)),
-            "фиксированнаяструктура" | "fixedstructure" | "структура" | "structure" => {
+            "фиксированнаяструктура" | "fixedstructure" => {
+                let mut fields: BTreeMap<String, Value> = BTreeMap::new();
+                match vals.first() {
+                    None => {}
+                    Some(Value::Structure(src)) => {
+                        for (k, v) in src {
+                            if !k.starts_with('\u{1}') {
+                                fields.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    Some(Value::Map(m)) => {
+                        for (k, v) in m {
+                            match k {
+                                Value::String(key) => {
+                                    fields.insert(key.clone(), v.clone());
+                                }
+                                other => {
+                                    return Err(LangError::Runtime(format!(
+                                        "ФиксированнаяСтруктура: ключ соответствия должен быть строкой, получено {}",
+                                        other
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                    Some(Value::String(keys)) => {
+                        let names: Vec<&str> = keys
+                            .split(|c: char| c == ',' || c.is_whitespace())
+                            .filter(|k| !k.is_empty())
+                            .collect();
+                        for (i, key) in names.iter().enumerate() {
+                            let value = vals.get(i + 1).cloned().unwrap_or(Value::Undefined);
+                            fields.insert((*key).to_string(), value);
+                        }
+                    }
+                    Some(other) => {
+                        return Err(LangError::Runtime(format!(
+                            "ФиксированнаяСтруктура: неподдерживаемый источник типа {}",
+                            other
+                        )))
+                    }
+                }
+                fields.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ФиксированнаяСтруктура".into()),
+                );
+                Ok(Value::Structure(fields))
+            }
+            "структура" | "structure" => {
                 let mut s = BTreeMap::new();
                 if let Some(first) = vals.first() {
                     let keys = first.to_1c_string();
@@ -6795,11 +7442,83 @@ impl Interp {
                 Ok(Value::Structure(s))
             }
             "табличныйдокумент" | "spreadsheetdocument" => Ok(Self::make_spreadsheet_marker()),
+            "деревозначений" | "valuetree" => {
+                let id = self.value_trees.len();
+                self.value_trees.push(ValueTreeState::default());
+                Ok(self.tree_marker(id))
+            }
+            "менеджервременныхтаблиц" | "temptablesmanager" => {
+                let id = self.temp_table_managers.len();
+                self.temp_table_managers
+                    .push(TempTableManagerState::default());
+                Ok(self.temp_manager_marker(id))
+            }
+            "чтениетекста" | "textreader" => {
+                let id = self.text_readers.len();
+                self.text_readers.push(TextReaderState::default());
+                if let Some(first) = vals.first() {
+                    let has_source = !matches!(first, Value::Undefined | Value::Null)
+                        && !(matches!(first, Value::String(s) if s.trim().is_empty()));
+                    if has_source {
+                        let text = self.text_reader_source_text(first)?;
+                        if let Some(state) = self.text_readers.get_mut(id) {
+                            state.text = text;
+                            state.pos = 0;
+                            state.open = true;
+                        }
+                    }
+                }
+                Ok(self.text_reader_marker(id))
+            }
+            "записьтекста" | "textwriter" => {
+                let id = self.text_writers.len();
+                let mut state = TextWriterState {
+                    line_sep: default_line_separator(),
+                    ..Default::default()
+                };
+                if let Some(sep) = vals.get(2) {
+                    if !matches!(sep, Value::Undefined | Value::Null) {
+                        let text = sep.to_1c_string();
+                        if !text.is_empty() {
+                            state.line_sep = text;
+                        }
+                    }
+                }
+                let append = vals.get(3).map(|v| v.truthy()).unwrap_or(false);
+                if let Some(first) = vals.first() {
+                    let path = Self::file_path_text(first).unwrap_or_default();
+                    if !path.trim().is_empty() {
+                        state.file_path = Some(path.clone());
+                        state.append = append;
+                        state.open = true;
+                        if !append {
+                            std::fs::write(&path, "").map_err(|e| {
+                                LangError::Runtime(format!(
+                                    "ЗаписьТекста.Открыть {}: {}",
+                                    path, e
+                                ))
+                            })?;
+                        } else {
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                                .map_err(|e| {
+                                    LangError::Runtime(format!(
+                                        "ЗаписьТекста.Открыть {}: {}",
+                                        path, e
+                                    ))
+                                })?;
+                        }
+                    }
+                }
+                self.text_writers.push(state);
+                Ok(self.text_writer_marker(id))
+            }
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
             "полекомпоновкиданных" | "datacompositionfield"
-            | "менеджервременныхтаблиц"
             | "tempfilemanager" | "параметрвыбора" | "choiceparameter"
             | "квалификаторыстроки" | "stringqualifiers" | "квалификаторычисла"
             | "numberqualifiers" | "квалификаторыдаты" | "datequalifiers" | "текстовыйдокумент"
@@ -6809,10 +7528,10 @@ impl Interp {
             | "картинка" | "picture" | "диалогвыборафайла" | "filedialog"
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
             | "datahashing" | "параметркомпоновкиданных" | "схемазапроса" | "queryschema"
-            | "чтениетекста" | "textreader" | "записьтекста" | "textwriter" | "сочетаниеклавиш"
+            | "сочетаниеклавиш"
             | "keycombination" | "моментвремени" | "pointintime" | "расписаниерегламентногозадания"
             | "процессоркомпоновкиданных" | "записьdom" | "domwriter"
-            | "построительdom" | "dombuilder" | "выражениесхемызапроса" | "деревозначений"
+            | "построительdom" | "dombuilder" | "выражениесхемызапроса"
             | "значениетодерева" | "диапазон" | "range" | "настройкикомпоновкиданных"
             | "потоквпамяти" | "memorystream" | "рамка" | "frame" | "чтениеданных"
             | "dataareader" | "wsопределения" | "wsdefinition" | "отборкомпоновкиданных"
@@ -8363,6 +9082,41 @@ impl Interp {
                     })?;
                     q.text = text;
                     Ok(())
+                } else if matches!(
+                    prop.as_str(),
+                    "менеджервременныхтаблиц" | "temptablesmanager" | "tempfilemanager"
+                ) {
+                    let manager = match &value {
+                        Value::Undefined | Value::Null => None,
+                        Value::Structure(_) => {
+                            let kind = marker_kind(&value).unwrap_or("");
+                            if !names_eq(kind, "МенеджерВременныхТаблиц") {
+                                return Err(LangError::Runtime(
+                                    "Запрос.МенеджерВременныхТаблиц: ожидался менеджер временных таблиц"
+                                        .into(),
+                                ));
+                            }
+                            let mid = streaming_id(&value)
+                                .filter(|id| *id < self.temp_table_managers.len())
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "менеджер временных таблиц не найден".into(),
+                                    )
+                                })?;
+                            Some(mid)
+                        }
+                        other => {
+                            return Err(LangError::Runtime(format!(
+                                "Запрос.МенеджерВременныхТаблиц: ожидался менеджер временных таблиц (получено {})",
+                                other
+                            )))
+                        }
+                    };
+                    let q = self.queries.get_mut(*id).ok_or_else(|| {
+                        LangError::Runtime("объект Запрос не найден".into())
+                    })?;
+                    q.temp_manager = manager;
+                    Ok(())
                 } else {
                     Err(LangError::Runtime(format!(
                         "у объекта Запрос нет свойства {}",
@@ -8394,6 +9148,20 @@ impl Interp {
                             name
                         )))
                     }
+                    "элементсписказначений" => {
+                        let target = Value::Structure(s.clone());
+                        self.list_element_set(&target, name, value)
+                    }
+                    "строкадеревазначений" => {
+                        let target = Value::Structure(s.clone());
+                        self.tree_row_set_by_marker(&target, name, value)
+                    }
+                    "фиксированнаяструктура" | "fixedstructure" => Err(LangError::Runtime(
+                        "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
+                    )),
+                    "уникальныйидентификатор" => Err(LangError::Runtime(
+                        "УникальныйИдентификатор: изменение свойств невозможно".into(),
+                    )),
                     _ => Err(LangError::Runtime(
                         "присваивание полю структуры возможно только через переменную".into(),
                     )),
@@ -8418,10 +9186,46 @@ impl Interp {
                 self.session_params.insert(norm(&key), value);
                 return Ok(());
             }
+            match kind.as_str() {
+                "элементсписказначений" => {
+                    let key = index.to_1c_string();
+                    return self.list_element_set(target, &key, value);
+                }
+                "строкадеревазначений" => {
+                    let key = index.to_1c_string();
+                    return self.tree_row_set_by_marker(target, &key, value);
+                }
+                "фиксированнаяструктура" | "fixedstructure" => {
+                    return Err(LangError::Runtime(
+                        "ФиксированнаяСтруктура: изменение элементов невозможно".into(),
+                    ))
+                }
+                "уникальныйидентификатор" => {
+                    return Err(LangError::Runtime(
+                        "УникальныйИдентификатор: изменение невозможно".into(),
+                    ))
+                }
+                _ => {}
+            }
         }
         match (target, index) {
             (Value::TabularRow(id), Value::String(k)) => self.set_row_property(*id, &k, value),
             (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_set(*id, &k, value),
+            (Value::Structure(s), Value::String(_)) => {
+                let kind = s
+                    .get(MARKER_KEY)
+                    .and_then(|v| v.as_str())
+                    .map(|x| norm(x))
+                    .unwrap_or_default();
+                if kind == "фиксированнаяструктура" || kind == "fixedstructure" {
+                    return Err(LangError::Runtime(
+                        "ФиксированнаяСтруктура: изменение элементов невозможно".into(),
+                    ));
+                }
+                Err(LangError::Runtime(
+                    "присваивание вложенному индексу не поддерживается".into(),
+                ))
+            }
             _ => Err(LangError::Runtime(
                 "присваивание вложенному индексу не поддерживается".into(),
             )),
@@ -8677,60 +9481,9 @@ impl Interp {
                     .map(|k| names_eq(k, "СписокЗначений"))
                     .unwrap_or(false);
                 if is_value_list {
-                    match m.as_str() {
-                        "добавить" | "add" => {
-                            let val = args.first().cloned().unwrap_or(Value::Undefined);
-                            let item = if args.len() <= 1 || matches!(args.get(1), None | Some(Value::Undefined)) {
-                                val
-                            } else {
-                                let mut fields = BTreeMap::new();
-                                fields.insert("Значение".into(), val);
-                                fields.insert(
-                                    "Представление".into(),
-                                    args.get(1).cloned().unwrap_or(Value::Undefined),
-                                );
-                                if let Some(flag) = args.get(2) {
-                                    fields.insert("ПометкаУдаления".into(), flag.clone());
-                                }
-                                Value::Structure(fields)
-                            };
-                            match s.entry(ITEMS_KEY.to_string()).or_insert_with(|| Value::Array(Vec::new())) {
-                                Value::Array(items) => items.push(item),
-                                other => *other = Value::Array(vec![item]),
-                            }
-                            return Ok(Some(Value::Undefined));
-                        }
-                        "очистить" | "clear" => {
-                            s.insert(ITEMS_KEY.to_string(), Value::Array(Vec::new()));
-                            return Ok(Some(Value::Undefined));
-                        }
-                        "удалить" | "delete" => {
-                            let idx = args.first().and_then(|v| v.as_number()).unwrap_or(-1.0) as isize;
-                            if let Some(Value::Array(items)) = s.get_mut(ITEMS_KEY) {
-                                if idx < 0 || idx as usize >= items.len() {
-                                    return Err(LangError::Runtime(
-                                        "индекс удаления вне диапазона списка значений".into(),
-                                    ));
-                                }
-                                items.remove(idx as usize);
-                            }
-                            return Ok(Some(Value::Undefined));
-                        }
-                        "вставить" | "insert" => {
-                            let idx = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as isize;
-                            let val = args.get(1).cloned().unwrap_or(Value::Undefined);
-                            if let Some(Value::Array(items)) = s.get_mut(ITEMS_KEY) {
-                                if idx < 0 || idx as usize > items.len() {
-                                    return Err(LangError::Runtime(
-                                        "индекс вставки вне диапазона списка значений".into(),
-                                    ));
-                                }
-                                items.insert(idx as usize, val);
-                            }
-                            return Ok(Some(Value::Undefined));
-                        }
-                        _ => return Ok(None),
-                    }
+                    // `СписокЗначений` keeps its state in `value_lists`;
+                    // method dispatch happens in `call_method`.
+                    return Ok(None);
                 }
                 if s.contains_key(MARKER_KEY) {
                     let kind = s
@@ -8938,6 +9691,1602 @@ impl Interp {
         }
     }
 
+    // ---- СписокЗначений ----------------------------------------------------
+
+    fn value_list_marker(&self, id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("СписокЗначений".into()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn list_id_of(&self, v: &Value) -> Result<usize, LangError> {
+        let Value::Structure(s) = v else {
+            return Err(LangError::Runtime("объект СписокЗначений не найден".into()));
+        };
+        let kind = s.get(MARKER_KEY).and_then(|x| x.as_str()).unwrap_or("");
+        if !names_eq(kind, "СписокЗначений") {
+            return Err(LangError::Runtime("объект СписокЗначений не найден".into()));
+        }
+        let id = s
+            .get(ID_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .filter(|id| *id < self.value_lists.len())
+            .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+        Ok(id)
+    }
+
+    fn list_element_handle(&self, list_id: usize, el: &ValueListElement) -> Value {
+        let display = el
+            .presentation
+            .clone()
+            .unwrap_or_else(|| value_text_plain(&el.value));
+        self.list_element_handle_parts(list_id, el.id, &display)
+    }
+
+    fn list_element_handle_parts(&self, list_id: usize, elem_id: usize, display: &str) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ЭлементСпискаЗначений".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(list_id as f64));
+        s.insert(ELEM_KEY.to_string(), Value::Number(elem_id as f64));
+        s.insert(DISPLAY_KEY.to_string(), Value::String(display.to_string()));
+        Value::Structure(s)
+    }
+
+    fn list_element_ids(&self, marker: &Value) -> Result<(usize, usize), LangError> {
+        let Value::Structure(s) = marker else {
+            return Err(LangError::Runtime(
+                "элемент списка значений не найден".into(),
+            ));
+        };
+        let kind = s.get(MARKER_KEY).and_then(|x| x.as_str()).unwrap_or("");
+        if !names_eq(kind, "ЭлементСпискаЗначений") {
+            return Err(LangError::Runtime(
+                "элемент списка значений не найден".into(),
+            ));
+        }
+        let list_id = s
+            .get(ID_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .ok_or_else(|| LangError::Runtime("элемент списка значений не найден".into()))?;
+        let elem_id = s
+            .get(ELEM_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .ok_or_else(|| LangError::Runtime("элемент списка значений не найден".into()))?;
+        Ok((list_id, elem_id))
+    }
+
+    fn list_element_index(&self, list_id: usize, elem_id: usize) -> Result<usize, LangError> {
+        let list = self
+            .value_lists
+            .get(list_id)
+            .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+        list.items
+            .iter()
+            .position(|el| el.id == elem_id)
+            .ok_or_else(|| LangError::Runtime("элемент списка значений не найден".into()))
+    }
+
+    fn list_element_property(&self, marker: &Value, name: &str) -> Result<Value, LangError> {
+        let (list_id, elem_id) = self.list_element_ids(marker)?;
+        let list = self
+            .value_lists
+            .get(list_id)
+            .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+        let el = list
+            .items
+            .iter()
+            .find(|el| el.id == elem_id)
+            .ok_or_else(|| LangError::Runtime("элемент списка значений не найден".into()))?;
+        match norm(name).as_str() {
+            "значение" | "value" => Ok(el.value.clone()),
+            "представление" | "presentation" => Ok(Value::String(
+                el.presentation
+                    .clone()
+                    .unwrap_or_else(|| value_text_plain(&el.value)),
+            )),
+            "пометкаудаления" | "marked" | "пометка" | "mark" => Ok(Value::Bool(el.marked)),
+            "картинка" | "picture" => Ok(el.picture.clone()),
+            "идентификатор" | "identifier" | "id" => Ok(Value::String(el.identifier.clone())),
+            _ => Err(LangError::Runtime(format!(
+                "у элемента списка значений нет свойства {}",
+                name
+            ))),
+        }
+    }
+
+    fn list_element_set(
+        &mut self,
+        marker: &Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), LangError> {
+        let (list_id, elem_id) = self.list_element_ids(marker)?;
+        let list = self
+            .value_lists
+            .get_mut(list_id)
+            .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+        let el = list
+            .items
+            .iter_mut()
+            .find(|el| el.id == elem_id)
+            .ok_or_else(|| LangError::Runtime("элемент списка значений не найден".into()))?;
+        match norm(name).as_str() {
+            "значение" | "value" => el.value = value,
+            "представление" | "presentation" => {
+                if matches!(value, Value::Undefined | Value::Null) {
+                    el.presentation = None;
+                } else {
+                    el.presentation = Some(value.to_1c_string());
+                }
+            }
+            "пометкаудаления" | "marked" | "пометка" | "mark" => {
+                el.marked = value.truthy()
+            }
+            "картинка" | "picture" => el.picture = value,
+            "идентификатор" | "identifier" | "id" => {
+                el.identifier = value.to_1c_string()
+            }
+            _ => {
+                return Err(LangError::Runtime(format!(
+                    "у элемента списка значений нет свойства {}",
+                    name
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    fn list_push_element(
+        &mut self,
+        list_id: usize,
+        index: Option<usize>,
+        value: Value,
+        presentation: Option<String>,
+        marked: bool,
+        picture: Value,
+    ) -> Result<Value, LangError> {
+        self.temp_counter += 1;
+        let identifier = new_uuid_like(self.temp_counter);
+        let display = presentation
+            .clone()
+            .unwrap_or_else(|| value_text_plain(&value));
+        let elem_id = {
+            let list = self
+                .value_lists
+                .get_mut(list_id)
+                .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+            let id = list.next_id;
+            list.next_id += 1;
+            let el = ValueListElement {
+                id,
+                value,
+                presentation,
+                marked,
+                picture,
+                identifier,
+            };
+            match index {
+                Some(idx) => list.items.insert(idx, el),
+                None => list.items.push(el),
+            }
+            id
+        };
+        Ok(self.list_element_handle_parts(list_id, elem_id, &display))
+    }
+
+    fn list_push_from_args(
+        &mut self,
+        list_id: usize,
+        index: Option<usize>,
+        value: Value,
+        args: &[Value],
+        offset: usize,
+    ) -> Result<Value, LangError> {
+        let presentation = match args.get(offset) {
+            None | Some(Value::Undefined) | Some(Value::Null) => None,
+            Some(v) => Some(v.to_1c_string()),
+        };
+        let marked = args.get(offset + 1).map(|v| v.truthy()).unwrap_or(false);
+        let picture = args.get(offset + 2).cloned().unwrap_or(Value::Undefined);
+        self.list_push_element(list_id, index, value, presentation, marked, picture)
+    }
+
+    fn list_value_matches(v: &Value, needle: &Value) -> bool {
+        *v == *needle || value_text_plain(v) == value_text_plain(needle)
+    }
+
+    fn list_element_index_for_value(&self, list_id: usize, needle: &Value) -> Option<usize> {
+        let list = self.value_lists.get(list_id)?;
+        list.items
+            .iter()
+            .position(|el| Self::list_value_matches(&el.value, needle))
+    }
+
+    fn call_list_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let list_id = self.list_id_of(target)?;
+        match m {
+            "количество" | "count" => {
+                let len = self
+                    .value_lists
+                    .get(list_id)
+                    .map(|l| l.items.len())
+                    .unwrap_or(0);
+                Ok(Value::Number(len as f64))
+            }
+            "получить" | "get" => {
+                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                if idx < 0 {
+                    return Ok(Value::Undefined);
+                }
+                let list = self
+                    .value_lists
+                    .get(list_id)
+                    .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+                match list.items.get(idx as usize) {
+                    Some(el) => Ok(self.list_element_handle(list_id, el)),
+                    None => Ok(Value::Undefined),
+                }
+            }
+            "добавить" | "add" => {
+                let value = arg(0);
+                self.list_push_from_args(list_id, None, value, args, 1)
+            }
+            "вставить" | "insert" => {
+                let idx = arg(0).as_number().ok_or_else(|| {
+                    LangError::Runtime("СписокЗначений.Вставить: индекс должен быть числом".into())
+                })? as isize;
+                let len = self
+                    .value_lists
+                    .get(list_id)
+                    .map(|l| l.items.len())
+                    .unwrap_or(0) as isize;
+                if idx < 0 || idx > len {
+                    return Err(LangError::Runtime(format!(
+                        "СписокЗначений.Вставить: индекс {} вне диапазона (размер {})",
+                        idx, len
+                    )));
+                }
+                let value = arg(1);
+                self.list_push_from_args(list_id, Some(idx as usize), value, args, 2)
+            }
+            "удалить" | "delete" => {
+                let victim = arg(0);
+                let pos = if let Some(n) = victim.as_number() {
+                    let idx = n as isize;
+                    let len = self
+                        .value_lists
+                        .get(list_id)
+                        .map(|l| l.items.len())
+                        .unwrap_or(0) as isize;
+                    if idx < 0 || idx >= len {
+                        return Err(LangError::Runtime(format!(
+                            "СписокЗначений.Удалить: индекс {} вне диапазона (размер {})",
+                            idx, len
+                        )));
+                    }
+                    idx as usize
+                } else if marker_kind(&victim)
+                    .map(|k| names_eq(k, "ЭлементСпискаЗначений"))
+                    .unwrap_or(false)
+                {
+                    let (lid, eid) = self.list_element_ids(&victim)?;
+                    if lid != list_id {
+                        return Err(LangError::Runtime(
+                            "СписокЗначений.Удалить: элемент принадлежит другому списку".into(),
+                        ));
+                    }
+                    self.list_element_index(lid, eid)?
+                } else {
+                    return Err(LangError::Runtime(
+                        "СписокЗначений.Удалить: ожидался индекс или элемент списка".into(),
+                    ));
+                };
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    list.items.remove(pos);
+                }
+                Ok(Value::Undefined)
+            }
+            "очистить" | "clear" => {
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    list.items.clear();
+                }
+                Ok(Value::Undefined)
+            }
+            "индекс" | "index" => {
+                let needle = arg(0);
+                let pos = self
+                    .list_element_index_for_value(list_id, &needle)
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0);
+                Ok(Value::Number(pos))
+            }
+            "найтипозначению" | "findbyvalue" => {
+                let needle = arg(0);
+                match self.list_element_index_for_value(list_id, &needle) {
+                    Some(pos) => {
+                        let list = self.value_lists.get(list_id).unwrap();
+                        let el = &list.items[pos];
+                        Ok(self.list_element_handle(list_id, el))
+                    }
+                    None => Ok(Value::Undefined),
+                }
+            }
+            "найтипоидентификатору" | "findbyid" => {
+                let wanted = arg(0).to_1c_string();
+                let found = self
+                    .value_lists
+                    .get(list_id)
+                    .and_then(|l| l.items.iter().find(|el| el.identifier == wanted))
+                    .cloned();
+                match found {
+                    Some(el) => Ok(self.list_element_handle(list_id, &el)),
+                    None => Ok(Value::Undefined),
+                }
+            }
+            "пустой" | "isempty" | "пустая" => {
+                let empty = self
+                    .value_lists
+                    .get(list_id)
+                    .map(|l| l.items.is_empty())
+                    .unwrap_or(true);
+                Ok(Value::Bool(empty))
+            }
+            "выбрать" | "select" => {
+                let items = self.marker_collection_items(
+                    match target {
+                        Value::Structure(s) => s,
+                        _ => return Ok(Value::Array(Vec::new())),
+                    },
+                );
+                Ok(Value::Array(items))
+            }
+            "скопировать" | "copy" => {
+                let state = self
+                    .value_lists
+                    .get(list_id)
+                    .cloned()
+                    .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+                let new_id = self.value_lists.len();
+                self.value_lists.push(state);
+                Ok(self.value_list_marker(new_id))
+            }
+            "выгрузить" | "unload" => {
+                let list = self
+                    .value_lists
+                    .get(list_id)
+                    .ok_or_else(|| LangError::Runtime("объект СписокЗначений не найден".into()))?;
+                Ok(Value::Array(
+                    list.items.iter().map(|el| el.value.clone()).collect(),
+                ))
+            }
+            "загрузить" | "load" => {
+                let items = match arg(0) {
+                    Value::Array(items) => items,
+                    other => {
+                        return Err(LangError::Runtime(format!(
+                            "СписокЗначений.Загрузить: ожидался массив, получено {}",
+                            other
+                        )))
+                    }
+                };
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    list.items.clear();
+                }
+                for item in items {
+                    let is_element = marker_kind(&item)
+                        .map(|k| names_eq(k, "ЭлементСпискаЗначений"))
+                        .unwrap_or(false);
+                    if is_element {
+                        let (src_list, src_elem) = self.list_element_ids(&item)?;
+                        let src = self
+                            .value_lists
+                            .get(src_list)
+                            .and_then(|l| l.items.iter().find(|el| el.id == src_elem))
+                            .cloned();
+                        if let Some(src) = src {
+                            let presentation = src.presentation.clone();
+                            let marked = src.marked;
+                            let picture = src.picture.clone();
+                            let value = src.value.clone();
+                            self.list_push_element(
+                                list_id,
+                                None,
+                                value,
+                                presentation,
+                                marked,
+                                picture,
+                            )?;
+                        }
+                    } else {
+                        self.list_push_element(
+                            list_id,
+                            None,
+                            item,
+                            None,
+                            false,
+                            Value::Undefined,
+                        )?;
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "сортироватьпозначению" | "sortbyvalue" => {
+                let desc = args.first().map(sort_direction_desc).unwrap_or(false);
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    list.items.sort_by(|a, b| {
+                        let ord = compare_vt_values(&a.value, &b.value);
+                        if desc {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    });
+                }
+                Ok(Value::Undefined)
+            }
+            "сортироватьпопредставлению" | "sortbypresentation" => {
+                let desc = args.first().map(sort_direction_desc).unwrap_or(false);
+                let key = |el: &ValueListElement| {
+                    el.presentation
+                        .clone()
+                        .unwrap_or_else(|| value_text_plain(&el.value))
+                };
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    list.items.sort_by(|a, b| {
+                        let ord = key(a).cmp(&key(b));
+                        if desc {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    });
+                }
+                Ok(Value::Undefined)
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод СписокЗначений.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    // ---- ДеревоЗначений ----------------------------------------------------
+
+    fn tree_marker(&self, id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("ДеревоЗначений".into()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn tree_row_marker(&self, tree_id: usize, row_id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("СтрокаДереваЗначений".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(tree_id as f64));
+        s.insert(ROW_KEY.to_string(), Value::Number(row_id as f64));
+        Value::Structure(s)
+    }
+
+    fn tree_rows_marker(&self, tree_id: usize, parent: Option<usize>) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("СтрокиДереваЗначений".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(tree_id as f64));
+        if let Some(p) = parent {
+            s.insert(PARENT_KEY.to_string(), Value::Number(p as f64));
+        }
+        Value::Structure(s)
+    }
+
+    fn tree_columns_marker(&self, tree_id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("КолонкиДереваЗначений".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(tree_id as f64));
+        Value::Structure(s)
+    }
+
+    fn tree_id_of(&self, v: &Value) -> Result<usize, LangError> {
+        let Value::Structure(s) = v else {
+            return Err(LangError::Runtime("дерево значений не найдено".into()));
+        };
+        let kind = s.get(MARKER_KEY).and_then(|x| x.as_str()).unwrap_or("");
+        if !names_eq(kind, "ДеревоЗначений") {
+            return Err(LangError::Runtime("дерево значений не найдено".into()));
+        }
+        let id = s
+            .get(ID_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .filter(|id| *id < self.value_trees.len())
+            .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))?;
+        Ok(id)
+    }
+
+    fn tree_state(&self, tree_id: usize) -> Result<&ValueTreeState, LangError> {
+        self.value_trees
+            .get(tree_id)
+            .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))
+    }
+
+    fn tree_state_mut(&mut self, tree_id: usize) -> Result<&mut ValueTreeState, LangError> {
+        self.value_trees
+            .get_mut(tree_id)
+            .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))
+    }
+
+    fn tree_column(&self, tree_id: usize, name: &str) -> Result<String, LangError> {
+        let tree = self.tree_state(tree_id)?;
+        tree.columns
+            .iter()
+            .find(|c| names_eq(c, name))
+            .cloned()
+            .ok_or_else(|| {
+                LangError::Runtime(format!("колонка {} не найдена в дереве значений", name))
+            })
+    }
+
+    fn tree_siblings(&self, tree_id: usize, parent: Option<usize>) -> Vec<usize> {
+        let Some(tree) = self.value_trees.get(tree_id) else {
+            return Vec::new();
+        };
+        let raw = match parent {
+            Some(p) => tree
+                .rows
+                .get(p)
+                .map(|r| r.children.clone())
+                .unwrap_or_default(),
+            None => tree.top.clone(),
+        };
+        raw.into_iter()
+            .filter(|rid| tree.rows.get(*rid).map(|r| r.alive).unwrap_or(false))
+            .collect()
+    }
+
+    fn tree_row_ids(&self, marker: &Value) -> Result<(usize, Vec<usize>), LangError> {
+        let Some(Value::Structure(s)) = Some(marker) else {
+            return Err(LangError::Runtime(
+                "коллекция строк дерева значений не найдена".into(),
+            ));
+        };
+        let kind = s.get(MARKER_KEY).and_then(|x| x.as_str()).unwrap_or("");
+        if !names_eq(kind, "СтрокиДереваЗначений") {
+            return Err(LangError::Runtime(
+                "коллекция строк дерева значений не найдена".into(),
+            ));
+        }
+        let tree_id = s
+            .get(ID_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .filter(|id| *id < self.value_trees.len())
+            .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))?;
+        let parent = s
+            .get(PARENT_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize);
+        let ids = self.tree_siblings(tree_id, parent);
+        Ok((tree_id, ids))
+    }
+
+    fn tree_row_ids_by_marker(&self, marker: &Value) -> Result<(usize, usize), LangError> {
+        let Value::Structure(s) = marker else {
+            return Err(LangError::Runtime("строка дерева значений не найдена".into()));
+        };
+        let kind = s.get(MARKER_KEY).and_then(|x| x.as_str()).unwrap_or("");
+        if !names_eq(kind, "СтрокаДереваЗначений") {
+            return Err(LangError::Runtime("строка дерева значений не найдена".into()));
+        }
+        let tree_id = s
+            .get(ID_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .filter(|id| *id < self.value_trees.len())
+            .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))?;
+        let row_id = s
+            .get(ROW_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .ok_or_else(|| LangError::Runtime("строка дерева значений не найдена".into()))?;
+        let alive = self
+            .value_trees
+            .get(tree_id)
+            .and_then(|t| t.rows.get(row_id))
+            .map(|r| r.alive)
+            .unwrap_or(false);
+        if !alive {
+            return Err(LangError::Runtime("строка дерева значений не найдена".into()));
+        }
+        Ok((tree_id, row_id))
+    }
+
+    fn tree_row_depth(&self, tree_id: usize, row_id: usize) -> usize {
+        let mut depth = 1usize;
+        let Some(tree) = self.value_trees.get(tree_id) else {
+            return depth;
+        };
+        let mut current = tree.rows.get(row_id).and_then(|r| r.parent);
+        while let Some(pid) = current {
+            depth += 1;
+            current = tree.rows.get(pid).and_then(|r| r.parent);
+            if depth > 10_000 {
+                break;
+            }
+        }
+        depth
+    }
+
+    fn tree_row_index(&self, tree_id: usize, row_id: usize) -> usize {
+        let Some(tree) = self.value_trees.get(tree_id) else {
+            return 0;
+        };
+        let Some(row) = tree.rows.get(row_id) else {
+            return 0;
+        };
+        let siblings = match row.parent {
+            Some(p) => tree
+                .rows
+                .get(p)
+                .map(|r| r.children.clone())
+                .unwrap_or_default(),
+            None => tree.top.clone(),
+        };
+        siblings.iter().position(|id| *id == row_id).unwrap_or(0)
+    }
+
+    fn tree_row_get_by_marker(&self, marker: &Value, name: &str) -> Result<Value, LangError> {
+        let (tree_id, row_id) = self.tree_row_ids_by_marker(marker)?;
+        let column = self.tree_column(tree_id, name)?;
+        let tree = self.tree_state(tree_id)?;
+        let row = tree
+            .rows
+            .get(row_id)
+            .filter(|r| r.alive)
+            .ok_or_else(|| LangError::Runtime("строка дерева значений не найдена".into()))?;
+        Ok(row.values.get(&column).cloned().unwrap_or(Value::Undefined))
+    }
+
+    fn tree_row_set_by_marker(
+        &mut self,
+        marker: &Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), LangError> {
+        let (tree_id, row_id) = self.tree_row_ids_by_marker(marker)?;
+        let column = self.tree_column(tree_id, name)?;
+        let tree = self.tree_state_mut(tree_id)?;
+        let row = tree
+            .rows
+            .get_mut(row_id)
+            .filter(|r| r.alive)
+            .ok_or_else(|| LangError::Runtime("строка дерева значений не найдена".into()))?;
+        row.values.insert(column, value);
+        Ok(())
+    }
+
+    fn tree_mark_dead(&mut self, tree_id: usize, row_id: usize) {
+        let mut stack = vec![row_id];
+        let mut guard = 0usize;
+        while let Some(id) = stack.pop() {
+            guard += 1;
+            if guard > 1_000_000 {
+                break;
+            }
+            if let Some(tree) = self.value_trees.get_mut(tree_id) {
+                if let Some(row) = tree.rows.get_mut(id) {
+                    row.alive = false;
+                    let children = std::mem::take(&mut row.children);
+                    stack.extend(children);
+                }
+            }
+        }
+    }
+
+    fn tree_add_row(
+        &mut self,
+        tree_id: usize,
+        parent: Option<usize>,
+        index: Option<usize>,
+    ) -> Result<Value, LangError> {
+        if let Some(pid) = parent {
+            let alive = self
+                .tree_state(tree_id)?
+                .rows
+                .get(pid)
+                .map(|r| r.alive)
+                .unwrap_or(false);
+            if !alive {
+                return Err(LangError::Runtime(
+                    "родительская строка дерева значений не найдена".into(),
+                ));
+            }
+        }
+        let row_id = {
+            let tree = self.tree_state_mut(tree_id)?;
+            let mut values = BTreeMap::new();
+            for c in &tree.columns {
+                values.insert(c.clone(), Value::Undefined);
+            }
+            let row_id = tree.rows.len();
+            tree.rows.push(TreeRowState {
+                parent,
+                children: Vec::new(),
+                values,
+                alive: true,
+            });
+            match parent {
+                Some(pid) => {
+                    let children = &mut tree.rows[pid].children;
+                    let pos = index.unwrap_or(children.len());
+                    if pos > children.len() {
+                        return Err(LangError::Runtime(format!(
+                            "индекс вставки {} вне границ строк дерева значений (размер {})",
+                            pos,
+                            children.len()
+                        )));
+                    }
+                    children.insert(pos, row_id);
+                }
+                None => {
+                    let pos = index.unwrap_or(tree.top.len());
+                    if pos > tree.top.len() {
+                        return Err(LangError::Runtime(format!(
+                            "индекс вставки {} вне границ строк дерева значений (размер {})",
+                            pos,
+                            tree.top.len()
+                        )));
+                    }
+                    tree.top.insert(pos, row_id);
+                }
+            }
+            row_id
+        };
+        Ok(self.tree_row_marker(tree_id, row_id))
+    }
+
+    fn tree_delete_row(
+        &mut self,
+        tree_id: usize,
+        parent: Option<usize>,
+        target: &Value,
+    ) -> Result<(), LangError> {
+        let siblings = self.tree_siblings(tree_id, parent);
+        let row_id = if let Some(n) = target.as_number() {
+            let idx = n as isize;
+            if idx < 0 || idx as usize >= siblings.len() {
+                return Err(LangError::Runtime(format!(
+                    "индекс {} вне границ строк дерева значений (размер {})",
+                    idx,
+                    siblings.len()
+                )));
+            }
+            siblings[idx as usize]
+        } else if marker_kind(target)
+            .map(|k| names_eq(k, "СтрокаДереваЗначений"))
+            .unwrap_or(false)
+        {
+            let (tid, rid) = self.tree_row_ids_by_marker(target)?;
+            if tid != tree_id {
+                return Err(LangError::Runtime(
+                    "строка дерева значений принадлежит другому дереву".into(),
+                ));
+            }
+            if !siblings.contains(&rid) {
+                return Err(LangError::Runtime(
+                    "строка дерева значений не принадлежит коллекции".into(),
+                ));
+            }
+            rid
+        } else {
+            return Err(LangError::Runtime(
+                "СтрокиДереваЗначений.Удалить: ожидался индекс или строка дерева".into(),
+            ));
+        };
+        {
+            let tree = self.tree_state_mut(tree_id)?;
+            match parent {
+                Some(pid) => {
+                    if let Some(prow) = tree.rows.get_mut(pid) {
+                        prow.children.retain(|id| *id != row_id);
+                    }
+                }
+                None => tree.top.retain(|id| *id != row_id),
+            }
+        }
+        self.tree_mark_dead(tree_id, row_id);
+        Ok(())
+    }
+
+    fn tree_clear_rows(
+        &mut self,
+        tree_id: usize,
+        parent: Option<usize>,
+    ) -> Result<(), LangError> {
+        let ids = self.tree_siblings(tree_id, parent);
+        {
+            let tree = self.tree_state_mut(tree_id)?;
+            match parent {
+                Some(pid) => {
+                    if let Some(prow) = tree.rows.get_mut(pid) {
+                        prow.children.clear();
+                    }
+                }
+                None => tree.top.clear(),
+            }
+        }
+        for id in ids {
+            self.tree_mark_dead(tree_id, id);
+        }
+        Ok(())
+    }
+
+    fn tree_filter_conditions(
+        &self,
+        tree_id: usize,
+        filter: &Value,
+    ) -> Result<Vec<(String, Value)>, LangError> {
+        let raw: Vec<(String, Value)> = match filter {
+            Value::Structure(s) => s
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            Value::Map(m) => {
+                let mut out = Vec::new();
+                for (k, v) in m {
+                    let key = match k {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => crate::core::value::format_number(*n),
+                        other => {
+                            return Err(LangError::Runtime(format!(
+                                "НайтиСтроки: имя колонки должно быть строкой, получено {}",
+                                other
+                            )))
+                        }
+                    };
+                    out.push((key, v.clone()));
+                }
+                out
+            }
+            Value::Undefined | Value::Null => Vec::new(),
+            other => {
+                return Err(LangError::Runtime(format!(
+                    "НайтиСтроки: отбор должен быть структурой, получено {}",
+                    other
+                )))
+            }
+        };
+        let mut canonical = Vec::new();
+        for (name, value) in raw {
+            let col = self.tree_column(tree_id, &name)?;
+            canonical.push((col, value));
+        }
+        Ok(canonical)
+    }
+
+    fn tree_find_rows(
+        &self,
+        tree_id: usize,
+        parent: Option<usize>,
+        filter: &Value,
+    ) -> Result<Vec<Value>, LangError> {
+        let conditions = self.tree_filter_conditions(tree_id, filter)?;
+        let tree = self.tree_state(tree_id)?;
+        let mut out = Vec::new();
+        let roots = match parent {
+            Some(pid) => tree
+                .rows
+                .get(pid)
+                .map(|r| r.children.clone())
+                .unwrap_or_default(),
+            None => tree.top.clone(),
+        };
+        let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+        while let Some(rid) = stack.pop() {
+            let Some(row) = tree.rows.get(rid) else {
+                continue;
+            };
+            if !row.alive {
+                continue;
+            }
+            let matches = conditions
+                .iter()
+                .all(|(col, value)| row.values.get(col) == Some(value));
+            if matches {
+                out.push(self.tree_row_marker(tree_id, rid));
+            }
+            for child in row.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+        Ok(out)
+    }
+
+    fn call_tree_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let tree_id = self.tree_id_of(target)?;
+        match m {
+            "найтистроки" | "findrows" => {
+                let filter = args.first().cloned().unwrap_or(Value::Undefined);
+                let rows = self.tree_find_rows(tree_id, None, &filter)?;
+                Ok(Value::Array(rows))
+            }
+            "скопировать" | "copy" => {
+                let state = self.tree_state(tree_id)?.clone();
+                let new_id = self.value_trees.len();
+                self.value_trees.push(state);
+                Ok(self.tree_marker(new_id))
+            }
+            "выгрузитьколонку" | "unloadcolumn" => {
+                let col_name = args
+                    .first()
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                    .to_1c_string();
+                let col = self.tree_column(tree_id, &col_name)?;
+                let tree = self.tree_state(tree_id)?;
+                let mut out = Vec::new();
+                let mut stack: Vec<usize> = tree.top.iter().rev().cloned().collect();
+                while let Some(rid) = stack.pop() {
+                    let Some(row) = tree.rows.get(rid) else {
+                        continue;
+                    };
+                    if !row.alive {
+                        continue;
+                    }
+                    out.push(row.values.get(&col).cloned().unwrap_or(Value::Undefined));
+                    for child in row.children.iter().rev() {
+                        stack.push(*child);
+                    }
+                }
+                Ok(Value::Array(out))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод ДеревоЗначений.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_tree_rows_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let (tree_id, ids) = self.tree_row_ids(target)?;
+        let parent = match target {
+            Value::Structure(s) => s
+                .get(PARENT_KEY)
+                .and_then(|v| v.as_number())
+                .map(|n| n as usize),
+            _ => None,
+        };
+        match m {
+            "добавить" | "add" => self.tree_add_row(tree_id, parent, None),
+            "вставить" | "insert" => {
+                let idx = arg(0).as_number().ok_or_else(|| {
+                    LangError::Runtime(
+                        "СтрокиДереваЗначений.Вставить: индекс должен быть числом".into(),
+                    )
+                })? as isize;
+                if idx < 0 || idx as usize > ids.len() {
+                    return Err(LangError::Runtime(format!(
+                        "индекс вставки {} вне границ строк дерева значений (размер {})",
+                        idx,
+                        ids.len()
+                    )));
+                }
+                self.tree_add_row(tree_id, parent, Some(idx as usize))
+            }
+            "удалить" | "delete" => {
+                let victim = arg(0);
+                self.tree_delete_row(tree_id, parent, &victim)?;
+                Ok(Value::Undefined)
+            }
+            "очистить" | "clear" => {
+                self.tree_clear_rows(tree_id, parent)?;
+                Ok(Value::Undefined)
+            }
+            "количество" | "count" => Ok(Value::Number(ids.len() as f64)),
+            "получить" | "get" => {
+                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                if idx < 0 || idx as usize >= ids.len() {
+                    return Err(LangError::Runtime(format!(
+                        "индекс {} вне границ строк дерева значений (размер {})",
+                        idx,
+                        ids.len()
+                    )));
+                }
+                Ok(self.tree_row_marker(tree_id, ids[idx as usize]))
+            }
+            "найтистроки" | "findrows" => {
+                let filter = arg(0);
+                let rows = self.tree_find_rows(tree_id, parent, &filter)?;
+                Ok(Value::Array(rows))
+            }
+            "индекс" | "index" => {
+                let victim = arg(0);
+                if marker_kind(&victim)
+                    .map(|k| names_eq(k, "СтрокаДереваЗначений"))
+                    .unwrap_or(false)
+                {
+                    let (tid, rid) = self.tree_row_ids_by_marker(&victim)?;
+                    if tid == tree_id {
+                        if let Some(pos) = ids.iter().position(|id| *id == rid) {
+                            return Ok(Value::Number(pos as f64));
+                        }
+                    }
+                }
+                Ok(Value::Number(-1.0))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод СтрокиДереваЗначений.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_tree_row_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let (tree_id, row_id) = self.tree_row_ids_by_marker(target)?;
+        let _ = args;
+        match m {
+            "владелец" | "owner" => Ok(self.tree_marker(tree_id)),
+            "индекс" | "index" => {
+                Ok(Value::Number(self.tree_row_index(tree_id, row_id) as f64))
+            }
+            "уровень" | "level" => {
+                Ok(Value::Number(self.tree_row_depth(tree_id, row_id) as f64))
+            }
+            "родитель" | "parent" => {
+                let parent = self
+                    .tree_state(tree_id)?
+                    .rows
+                    .get(row_id)
+                    .and_then(|r| r.parent);
+                Ok(match parent {
+                    Some(pid) => self.tree_row_marker(tree_id, pid),
+                    None => Value::Undefined,
+                })
+            }
+            "строки" | "rows" => Ok(self.tree_rows_marker(tree_id, Some(row_id))),
+            "скопировать" | "copy" => {
+                let tree = self.tree_state(tree_id)?;
+                let row = tree
+                    .rows
+                    .get(row_id)
+                    .filter(|r| r.alive)
+                    .ok_or_else(|| {
+                        LangError::Runtime("строка дерева значений не найдена".into())
+                    })?;
+                let mut out = BTreeMap::new();
+                for c in &tree.columns {
+                    out.insert(
+                        c.clone(),
+                        row.values.get(c).cloned().unwrap_or(Value::Undefined),
+                    );
+                }
+                Ok(Value::Structure(out))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод СтрокиДереваЗначений.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_tree_columns_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let Value::Structure(s) = target else {
+            return Err(LangError::Runtime(
+                "колонки дерева значений не найдены".into(),
+            ));
+        };
+        let kind = s.get(MARKER_KEY).and_then(|x| x.as_str()).unwrap_or("");
+        if !names_eq(kind, "КолонкиДереваЗначений") {
+            return Err(LangError::Runtime(
+                "колонки дерева значений не найдены".into(),
+            ));
+        }
+        let tree_id = s
+            .get(ID_KEY)
+            .and_then(|x| x.as_number())
+            .map(|n| n as usize)
+            .filter(|id| *id < self.value_trees.len())
+            .ok_or_else(|| LangError::Runtime("дерево значений не найдено".into()))?;
+        match m {
+            "добавить" | "add" => {
+                let name = arg(0).to_1c_string();
+                if name.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "КолонкиДереваЗначений.Добавить: не указано имя колонки".into(),
+                    ));
+                }
+                let tree = self.tree_state_mut(tree_id)?;
+                if tree.columns.iter().any(|c| names_eq(c, &name)) {
+                    return Err(LangError::Runtime(format!(
+                        "колонка {} уже существует в дереве значений",
+                        name
+                    )));
+                }
+                tree.columns.push(name.clone());
+                for row in &mut tree.rows {
+                    row.values.insert(name.clone(), Value::Undefined);
+                }
+                Ok(Value::Undefined)
+            }
+            "количество" | "count" => Ok(Value::Number(
+                self.tree_state(tree_id)?.columns.len() as f64,
+            )),
+            "найти" | "find" => {
+                let name = arg(0).to_1c_string();
+                let tree = self.tree_state(tree_id)?;
+                Ok(tree
+                    .columns
+                    .iter()
+                    .find(|c| names_eq(c, &name))
+                    .map(|c| Value::String(c.clone()))
+                    .unwrap_or(Value::Undefined))
+            }
+            "удалить" | "delete" => {
+                let tree = self.tree_state_mut(tree_id)?;
+                let victim = arg(0);
+                let column = if let Some(n) = victim.as_number() {
+                    tree.columns
+                        .get(n as usize)
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(
+                                "КолонкиДереваЗначений.Удалить: индекс вне границ".into(),
+                            )
+                        })?
+                } else {
+                    let name = victim.to_1c_string();
+                    tree.columns
+                        .iter()
+                        .find(|c| names_eq(c, &name))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в дереве значений",
+                                name
+                            ))
+                        })?
+                };
+                tree.columns.retain(|c| *c != column);
+                for row in &mut tree.rows {
+                    row.values.remove(&column);
+                }
+                Ok(Value::Undefined)
+            }
+            "получить" | "get" => {
+                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                let tree = self.tree_state(tree_id)?;
+                if idx >= 0 && (idx as usize) < tree.columns.len() {
+                    Ok(Value::String(tree.columns[idx as usize].clone()))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "индекс" | "index" => {
+                let name = arg(0).to_1c_string();
+                let tree = self.tree_state(tree_id)?;
+                let pos = tree
+                    .columns
+                    .iter()
+                    .position(|c| names_eq(c, &name))
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0);
+                Ok(Value::Number(pos))
+            }
+            "очистить" | "clear" => {
+                let tree = self.tree_state_mut(tree_id)?;
+                tree.columns.clear();
+                for row in &mut tree.rows {
+                    row.values.clear();
+                }
+                Ok(Value::Undefined)
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод КолонкиДереваЗначений.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    // ---- МенеджерВременныхТаблиц ------------------------------------------
+
+    fn temp_manager_marker(&self, id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("МенеджерВременныхТаблиц".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn exec_query_object(&mut self, id: usize, package: bool) -> Result<Value, LangError> {
+        let (text, params, manager) = {
+            let q = self
+                .queries
+                .get(id)
+                .ok_or_else(|| LangError::Runtime("объект Запрос не найден".into()))?;
+            (q.text.clone(), q.params.clone(), q.temp_manager)
+        };
+        let exec_params = effective_query_params(&text, &params);
+        let combined = match manager {
+            Some(mid) => {
+                let state = self.temp_table_managers.get(mid).ok_or_else(|| {
+                    LangError::Runtime("менеджер временных таблиц не найден".into())
+                })?;
+                if state.history.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{};\n{}", state.history.join(";\n"), text)
+                }
+            }
+            None => text.clone(),
+        };
+        let result = {
+            let db = self.db.as_ref().ok_or_else(|| {
+                LangError::Runtime("выполнение запроса без контекста базы данных".into())
+            })?;
+            crate::query::execute(db, &combined, &exec_params)
+                .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?
+        };
+        if let Some(mid) = manager {
+            let new_stmts: Vec<String> = split_query_statements(&text)
+                .into_iter()
+                .filter(|st| query_temp_effect(st).is_some())
+                .collect();
+            if let Some(state) = self.temp_table_managers.get_mut(mid) {
+                state.history.extend(new_stmts);
+            }
+        }
+        let result_id = self.query_results.len();
+        self.query_results.push(result);
+        if package {
+            Ok(Value::Array(vec![Value::QueryResult(result_id)]))
+        } else {
+            Ok(Value::QueryResult(result_id))
+        }
+    }
+
+    // ---- ЧтениеТекста / ЗаписьТекста ---------------------------------------
+
+    fn text_reader_marker(&self, id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("ЧтениеТекста".into()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn text_writer_marker(&self, id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("ЗаписьТекста".into()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn text_reader_source_text(&self, v: &Value) -> Result<String, LangError> {
+        if let Some(kind) = marker_kind(v) {
+            match norm(kind).as_str() {
+                "файл" | "file" => {
+                    let path = Self::file_path_text(v).unwrap_or_default();
+                    return std::fs::read_to_string(&path).map_err(|e| {
+                        LangError::Runtime(format!("ЧтениеТекста.Открыть {}: {}", path, e))
+                    });
+                }
+                "двоичныеданные" | "потоквпамяти" | "хранилищезначения" => {
+                    return binary_data_text(v).ok_or_else(|| {
+                        LangError::Runtime(
+                            "ЧтениеТекста: неподдерживаемый источник данных".into(),
+                        )
+                    });
+                }
+                _ => {
+                    if let Some(text) = binary_data_text(v) {
+                        return Ok(text);
+                    }
+                    return Err(LangError::Runtime(format!(
+                        "ЧтениеТекста: неподдерживаемый источник типа {}",
+                        canonical_type_name(kind)
+                    )));
+                }
+            }
+        }
+        let path = v.to_1c_string();
+        std::fs::read_to_string(&path)
+            .map_err(|e| LangError::Runtime(format!("ЧтениеТекста.Открыть {}: {}", path, e)))
+    }
+
+    fn call_text_reader_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let id = streaming_id(target)
+            .filter(|id| *id < self.text_readers.len())
+            .ok_or_else(|| LangError::Runtime("объект ЧтениеТекста не найден".into()))?;
+        match m {
+            "открыть" | "open" => {
+                let source = arg(0);
+                let text = self.text_reader_source_text(&source)?;
+                let state = self
+                    .text_readers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЧтениеТекста не найден".into()))?;
+                state.text = text;
+                state.pos = 0;
+                state.open = true;
+                Ok(Value::Undefined)
+            }
+            "установитьстроку" | "setstring" => {
+                let text = arg(0).to_1c_string();
+                let state = self
+                    .text_readers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЧтениеТекста не найден".into()))?;
+                state.text = text;
+                state.pos = 0;
+                state.open = true;
+                Ok(Value::Undefined)
+            }
+            "прочитать" | "read" => {
+                let state = self
+                    .text_readers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЧтениеТекста не найден".into()))?;
+                if !state.open {
+                    return Err(LangError::Runtime("ЧтениеТекста не открыт".into()));
+                }
+                let chars: Vec<char> = state.text.chars().collect();
+                if state.pos >= chars.len() {
+                    return Ok(Value::Undefined);
+                }
+                let limit = match args.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => None,
+                    Some(v) => {
+                        let n = v.as_number().ok_or_else(|| {
+                            LangError::Runtime(
+                                "ЧтениеТекста.Прочитать: размер должен быть числом".into(),
+                            )
+                        })?;
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "ЧтениеТекста.Прочитать: недопустимый размер".into(),
+                            ));
+                        }
+                        Some(n as usize)
+                    }
+                };
+                let end = match limit {
+                    Some(n) => (state.pos + n).min(chars.len()),
+                    None => chars.len(),
+                };
+                let out: String = chars[state.pos..end].iter().collect();
+                state.pos = end;
+                Ok(Value::String(out))
+            }
+            "прочитатьстроку" | "readline" => {
+                let state = self
+                    .text_readers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЧтениеТекста не найден".into()))?;
+                if !state.open {
+                    return Err(LangError::Runtime("ЧтениеТекста не открыт".into()));
+                }
+                let chars: Vec<char> = state.text.chars().collect();
+                if state.pos >= chars.len() {
+                    return Ok(Value::Undefined);
+                }
+                let start = state.pos;
+                let mut nl = chars.len();
+                for (i, ch) in chars.iter().enumerate().skip(start) {
+                    if *ch == '\n' {
+                        nl = i;
+                        break;
+                    }
+                }
+                let mut line: String = chars[start..nl].iter().collect();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                state.pos = if nl < chars.len() { nl + 1 } else { nl };
+                Ok(Value::String(line))
+            }
+            "закрыть" | "close" => {
+                if let Some(state) = self.text_readers.get_mut(id) {
+                    state.open = false;
+                }
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЧтениеТекста.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_text_writer_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        use std::io::Write as _;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let id = streaming_id(target)
+            .filter(|id| *id < self.text_writers.len())
+            .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
+        match m {
+            "открыть" | "open" => {
+                let path = Self::file_path_text(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string());
+                if path.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "ЗаписьТекста.Открыть: не указан путь".into(),
+                    ));
+                }
+                let sep_arg = args.get(2);
+                let sep = match sep_arg {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let text = v.to_1c_string();
+                        if text.is_empty() {
+                            default_line_separator()
+                        } else {
+                            text
+                        }
+                    }
+                    _ => default_line_separator(),
+                };
+                let append = args.get(3).map(|v| v.truthy()).unwrap_or(false);
+                if append {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .map_err(|e| {
+                            LangError::Runtime(format!(
+                                "ЗаписьТекста.Открыть {}: {}",
+                                path, e
+                            ))
+                        })?;
+                } else {
+                    std::fs::write(&path, "").map_err(|e| {
+                        LangError::Runtime(format!("ЗаписьТекста.Открыть {}: {}", path, e))
+                    })?;
+                }
+                let state = self
+                    .text_writers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
+                state.buffer.clear();
+                state.file_path = Some(path);
+                state.append = append;
+                state.line_sep = sep;
+                state.open = true;
+                Ok(Value::Undefined)
+            }
+            "установитьстроку" | "setstring" => {
+                let state = self
+                    .text_writers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
+                state.buffer.clear();
+                state.file_path = None;
+                state.append = false;
+                state.open = true;
+                Ok(Value::Undefined)
+            }
+            "записать" | "write" => {
+                let text = value_text_plain(&arg(0));
+                let state = self
+                    .text_writers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
+                if !state.open {
+                    return Err(LangError::Runtime("ЗаписьТекста не открыт".into()));
+                }
+                state.buffer.push_str(&text);
+                Ok(Value::Undefined)
+            }
+            "записатьстроку" | "writeline" => {
+                let text = value_text_plain(&arg(0));
+                let state = self
+                    .text_writers
+                    .get_mut(id)
+                    .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
+                if !state.open {
+                    return Err(LangError::Runtime("ЗаписьТекста не открыт".into()));
+                }
+                let sep = state.line_sep.clone();
+                state.buffer.push_str(&text);
+                state.buffer.push_str(&sep);
+                Ok(Value::Undefined)
+            }
+            "закрыть" | "close" => {
+                let (open, path, append, buffer) = {
+                    let state = self.text_writers.get(id).ok_or_else(|| {
+                        LangError::Runtime("объект ЗаписьТекста не найден".into())
+                    })?;
+                    (
+                        state.open,
+                        state.file_path.clone(),
+                        state.append,
+                        state.buffer.clone(),
+                    )
+                };
+                if open {
+                    if let Some(path) = path {
+                        let write_result = if append {
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                                .and_then(|mut f| f.write_all(buffer.as_bytes()))
+                        } else {
+                            std::fs::write(&path, buffer.as_bytes())
+                        };
+                        write_result.map_err(|e| {
+                            LangError::Runtime(format!(
+                                "ЗаписьТекста.Закрыть {}: {}",
+                                path, e
+                            ))
+                        })?;
+                    }
+                    if let Some(state) = self.text_writers.get_mut(id) {
+                        state.open = false;
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЗаписьТекста.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
     fn call_method(&mut self, target: &Value, name: &str, args: &[Value]) -> Result<Value, LangError> {
         let m = norm(name);
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
@@ -9070,77 +11419,135 @@ impl Interp {
                                 name
                             ))),
                         },
-                        "списокзначений" => {
-                            let items = match s.get(ITEMS_KEY) {
-                                Some(Value::Array(a)) => a.clone(),
-                                _ => Vec::new(),
-                            };
-                            match m.as_str() {
-                                "количество" | "count" => Ok(Value::Number(items.len() as f64)),
-                                "получить" | "get" => {
-                                    let idx = arg(0).as_number().unwrap_or(-1.0);
-                                    let i = idx as isize;
-                                    if i < 0 || i as usize >= items.len() {
-                                        // 1C allows omitted index to get first? Return Undefined.
-                                        return Ok(Value::Undefined);
+                        "списокзначений" | "valuelist" => {
+                            self.call_list_method(target, m.as_str(), args)
+                        }
+                        "элементсписказначений" | "valuelistelement" => match m.as_str() {
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ЭлементСпискаЗначений.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "деревозначений" | "valuetree" => {
+                            self.call_tree_method(target, m.as_str(), args)
+                        }
+                        "строкадеревазначений" | "valuetreerow" => {
+                            self.call_tree_row_method(target, m.as_str(), args)
+                        }
+                        "строкидеревазначений" | "valuetreerows" => {
+                            self.call_tree_rows_method(target, m.as_str(), args)
+                        }
+                        "колонкидеревазначений" | "valuetreecolumns" => {
+                            self.call_tree_columns_method(target, m.as_str(), args)
+                        }
+                        "уникальныйидентификатор" => match m.as_str() {
+                            "сравнить" | "compare" => {
+                                let own = uuid_text(target).unwrap_or_default();
+                                let other = match &arg(0) {
+                                    Value::Structure(_) if uuid_text(&arg(0)).is_some() => {
+                                        uuid_text(&arg(0)).unwrap_or_default()
                                     }
-                                    let item = items[i as usize].clone();
-                                    if let Value::Structure(fields) = &item {
-                                        if fields.contains_key("Значение") {
-                                            return Ok(fields
-                                                .get("Значение")
-                                                .cloned()
-                                                .unwrap_or(Value::Undefined));
-                                        }
-                                    }
-                                    Ok(item)
-                                }
-                                "найтипозначению" | "findbyvalue" => {
-                                    let needle = arg(0);
-                                    for item in &items {
-                                        let value = match item {
-                                            Value::Structure(fields) => fields
-                                                .get("Значение")
-                                                .cloned()
-                                                .unwrap_or_else(|| item.clone()),
-                                            other => other.clone(),
-                                        };
-                                        if value == needle
-                                            || value.to_1c_string() == needle.to_1c_string()
-                                        {
-                                            return Ok(item.clone());
-                                        }
-                                    }
-                                    Ok(Value::Undefined)
-                                }
-                                "индекс" | "index" => {
-                                    let needle = arg(0);
-                                    let pos = items
-                                        .iter()
-                                        .position(|item| {
-                                            let value = match item {
-                                                Value::Structure(fields) => fields
-                                                    .get("Значение")
-                                                    .cloned()
-                                                    .unwrap_or_else(|| item.clone()),
-                                                other => other.clone(),
-                                            };
-                                            value == needle
-                                        })
-                                        .map(|i| i as f64)
-                                        .unwrap_or(-1.0);
-                                    Ok(Value::Number(pos))
-                                }
-                                "пустой" | "isempty" | "пустая" => {
-                                    Ok(Value::Bool(items.is_empty()))
-                                }
-                                "выбрать" | "select" => Ok(Value::Array(items)),
-                                "скопировать" | "copy" => Ok(target.clone()),
-                                _ => Err(LangError::Runtime(format!(
-                                    "метод СписокЗначений.{} не поддерживается",
-                                    name
-                                ))),
+                                    other => normalize_uuid_text(&other.to_1c_string())
+                                        .unwrap_or_else(|| other.to_1c_string().to_lowercase()),
+                                };
+                                let ord = match own.cmp(&other) {
+                                    std::cmp::Ordering::Less => -1.0,
+                                    std::cmp::Ordering::Equal => 0.0,
+                                    std::cmp::Ordering::Greater => 1.0,
+                                };
+                                Ok(Value::Number(ord))
                             }
+                            "получитьбайты" | "getbytes" => {
+                                let own = uuid_text(target).unwrap_or_default();
+                                let hex: String = own.chars().filter(|c| *c != '-').collect();
+                                let mut bytes = Vec::new();
+                                let chars: Vec<char> = hex.chars().collect();
+                                let mut i = 0;
+                                while i + 1 < chars.len() {
+                                    let pair: String = chars[i..i + 2].iter().collect();
+                                    if let Ok(b) = u8::from_str_radix(&pair, 16) {
+                                        bytes.push(Value::Number(b as f64));
+                                    }
+                                    i += 2;
+                                }
+                                Ok(Value::Array(bytes))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            "освободить" | "release" => Ok(Value::Undefined),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод УникальныйИдентификатор.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "фиксированнаяструктура" | "fixedstructure" => match m.as_str() {
+                            "количество" | "count" => Ok(Value::Number(
+                                s.keys().filter(|k| !k.starts_with('\u{1}')).count() as f64,
+                            )),
+                            "свойство" | "property" => {
+                                let key = arg(0).to_1c_string();
+                                Ok(Value::Bool(
+                                    s.keys()
+                                        .any(|k| !k.starts_with('\u{1}') && names_eq(k, &key)),
+                                ))
+                            }
+                            "получить" | "get" => {
+                                let key = arg(0).to_1c_string();
+                                Ok(s
+                                    .iter()
+                                    .find(|(k, _)| {
+                                        !k.starts_with('\u{1}') && names_eq(k, &key)
+                                    })
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or(Value::Undefined))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            "вставить" | "insert" | "удалить" | "delete" | "очистить"
+                            | "clear" | "заполнить" | "fill" => Err(LangError::Runtime(
+                                "ФиксированнаяСтруктура: изменение невозможно".into(),
+                            )),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ФиксированнойСтруктуры.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "менеджервременныхтаблиц" | "temptablesmanager" => match m.as_str() {
+                            "закрыть" | "close" => {
+                                let id = streaming_id(target).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "менеджер временных таблиц не найден".into(),
+                                    )
+                                })?;
+                                if let Some(state) = self.temp_table_managers.get_mut(id) {
+                                    state.history.clear();
+                                }
+                                Ok(Value::Undefined)
+                            }
+                            "скопировать" | "copy" => {
+                                let id = streaming_id(target).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "менеджер временных таблиц не найден".into(),
+                                    )
+                                })?;
+                                let state = self
+                                    .temp_table_managers
+                                    .get(id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let new_id = self.temp_table_managers.len();
+                                self.temp_table_managers.push(state);
+                                Ok(self.temp_manager_marker(new_id))
+                            }
+                            _ => Err(LangError::Runtime(format!(
+                                "метод МенеджерВременныхТаблиц.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "чтениетекста" | "textreader" => {
+                            self.call_text_reader_method(target, m.as_str(), args)
+                        }
+                        "записьтекста" | "textwriter" => {
+                            self.call_text_writer_method(target, m.as_str(), args)
                         }
                         "перечисление" => match m.as_str() {
                             "значения" | "values" => {
@@ -10682,45 +13089,41 @@ impl Interp {
                     }
                     Ok(Value::Undefined)
                 }
-                "выполнить" | "execute" => {
-                    let (text, params) = {
-                        let q = self.queries.get(*id).ok_or_else(|| {
-                            LangError::Runtime("объект Запрос не найден".into())
-                        })?;
-                        (q.text.clone(), q.params.clone())
+                "выполнить" | "execute" => self.exec_query_object(*id, false),
+                "выполнитьпакет" | "executepackage" => self.exec_query_object(*id, true),
+                "установитьменеджервременныхтаблиц" | "settemptablesmanager" => {
+                    let value = arg(0);
+                    let manager = match &value {
+                        Value::Undefined | Value::Null => None,
+                        Value::Structure(_) => {
+                            let kind = marker_kind(&value).unwrap_or("");
+                            if !names_eq(kind, "МенеджерВременныхТаблиц") {
+                                return Err(LangError::Runtime(
+                                    "Запрос.УстановитьМенеджерВременныхТаблиц: ожидался менеджер временных таблиц"
+                                        .into(),
+                                ));
+                            }
+                            let mid = streaming_id(&value)
+                                .filter(|id| *id < self.temp_table_managers.len())
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "менеджер временных таблиц не найден".into(),
+                                    )
+                                })?;
+                            Some(mid)
+                        }
+                        other => {
+                            return Err(LangError::Runtime(format!(
+                                "Запрос.УстановитьМенеджерВременныхТаблиц: ожидался менеджер временных таблиц (получено {})",
+                                other
+                            )))
+                        }
                     };
-                    let db = self.db.as_ref().ok_or_else(|| {
-                        LangError::Runtime(
-                            "выполнение запроса без контекста базы данных".into(),
-                        )
+                    let q = self.queries.get_mut(*id).ok_or_else(|| {
+                        LangError::Runtime("объект Запрос не найден".into())
                     })?;
-                    let exec_params = effective_query_params(&text, &params);
-                    let result = crate::query::execute(db, &text, &exec_params)
-                        .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?;
-                    let result_id = self.query_results.len();
-                    self.query_results.push(result);
-                    Ok(Value::QueryResult(result_id))
-                }
-                "выполнитьпакет" | "executepackage" => {
-                    // Modeled: execute the whole text as one query and return
-                    // an array with a single result.
-                    let (text, params) = {
-                        let q = self.queries.get(*id).ok_or_else(|| {
-                            LangError::Runtime("объект Запрос не найден".into())
-                        })?;
-                        (q.text.clone(), q.params.clone())
-                    };
-                    let db = self.db.as_ref().ok_or_else(|| {
-                        LangError::Runtime(
-                            "выполнение запроса без контекста базы данных".into(),
-                        )
-                    })?;
-                    let exec_params = effective_query_params(&text, &params);
-                    let result = crate::query::execute(db, &text, &exec_params)
-                        .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?;
-                    let result_id = self.query_results.len();
-                    self.query_results.push(result);
-                    Ok(Value::Array(vec![Value::QueryResult(result_id)]))
+                    q.temp_manager = manager;
+                    Ok(Value::Undefined)
                 }
                 _ => Err(LangError::Runtime(format!(
                     "метод объекта Запрос {} не поддерживается",
@@ -11265,6 +13668,29 @@ fn assign_nested_structure_field(
     let Value::Structure(s) = slot else {
         return Ok(false);
     };
+    if let Some(kind) = s.get(MARKER_KEY).and_then(|v| v.as_str()) {
+        let kind = norm(kind);
+        if kind == "фиксированнаяструктура" || kind == "fixedstructure" {
+            return Err(LangError::Runtime(
+                "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
+            ));
+        }
+        if matches!(
+            kind.as_str(),
+            "элементсписказначений"
+                | "строкадеревазначений"
+                | "уникальныйидентификатор"
+                | "списокзначений"
+                | "деревозначений"
+                | "строкидеревазначений"
+                | "колонкидеревазначений"
+                | "менеджервременныхтаблиц"
+                | "чтениетекста"
+                | "записьтекста"
+        ) {
+            return Ok(false);
+        }
+    }
     if path.is_empty() {
         let existing = s.keys().find(|k| names_eq(k, name)).cloned();
         s.insert(existing.unwrap_or_else(|| name.to_string()), value);
@@ -11431,6 +13857,201 @@ fn map_insert(map: &mut Vec<(Value, Value)>, key: Value, value: Value) {
     } else {
         map.push((key, value));
     }
+}
+
+fn default_line_separator() -> String {
+    if cfg!(windows) {
+        "\r\n".to_string()
+    } else {
+        "\n".to_string()
+    }
+}
+
+fn sort_direction_desc(v: &Value) -> bool {
+    let text = value_text_plain(v).to_lowercase();
+    text.contains("убыв") || text.contains("desc") || text.contains("вниз")
+}
+
+/// Splits a 1C query text into `;`-separated statements, ignoring separators
+/// inside string literals, line comments and block comments. Statements keep
+/// their original text (trimmed).
+fn split_query_statements(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if line_comment {
+            current.push(c);
+            if c == '\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            current.push(c);
+            if c == '*' && next == Some('/') {
+                current.push('/');
+                i += 2;
+                block_comment = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(c);
+            if c == q {
+                if next == Some(q) {
+                    current.push(q);
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            current.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && next == Some('/') {
+            line_comment = true;
+            current.push(c);
+            current.push('/');
+            i += 2;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            block_comment = true;
+            current.push(c);
+            current.push('*');
+            i += 2;
+            continue;
+        }
+        if c == ';' {
+            let stmt = current.trim().to_string();
+            if !stmt.is_empty() {
+                out.push(stmt);
+            }
+            current.clear();
+            i += 1;
+            continue;
+        }
+        current.push(c);
+        i += 1;
+    }
+    let stmt = current.trim().to_string();
+    if !stmt.is_empty() {
+        out.push(stmt);
+    }
+    out
+}
+
+/// Lowercase words of a query statement (string literals and comments are
+/// skipped).
+fn query_words(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if line_comment {
+            if c == '\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            if c == '*' && next == Some('/') {
+                block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                if next == Some(q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && next == Some('/') {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            line_comment = true;
+            i += 2;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            block_comment = true;
+            i += 2;
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            current.push(c);
+        } else if !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+        }
+        i += 1;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out.into_iter().map(|w| w.to_lowercase()).collect()
+}
+
+/// `Some((is_create, name))` when the query statement creates or destroys a
+/// temporary table (`ПОМЕСТИТЬ <Имя>` / `УНИЧТОЖИТЬ <Имя>`).
+fn query_temp_effect(statement: &str) -> Option<(bool, String)> {
+    let words = query_words(statement);
+    if words.is_empty() {
+        return None;
+    }
+    if words[0] == "уничтожить" || words[0] == "destroy" {
+        return words.get(1).cloned().map(|n| (false, n));
+    }
+    for i in 0..words.len() {
+        if words[i] == "поместить" || words[i] == "into" {
+            if let Some(name) = words.get(i + 1) {
+                return Some((true, name.clone()));
+            }
+        }
+    }
+    None
 }
 
 fn str_find(hay: &str, needle: &str, backward: bool, start: Option<f64>) -> usize {
@@ -12489,6 +15110,9 @@ fn str_template(template: &str, args: &[Value]) -> String {
 /// booleans as `true`/`false`, empty string for `Неопределено`/`NULL`.
 fn xml_string(value: &Value) -> String {
     if let Some(text) = formatted_text_of(value) {
+        return text;
+    }
+    if let Some(text) = uuid_text(value) {
         return text;
     }
     match value {
@@ -13938,6 +16562,11 @@ fn write_internal_value(
                     .get(MARKER_KEY)
                     .map(|k| k.to_1c_string())
                     .unwrap_or_default();
+                if names_eq(&kind, "УникальныйИдентификатор") {
+                    out.push('g');
+                    internal_write_string(out, &uuid_text(v).unwrap_or_default());
+                    return Ok(());
+                }
                 return Err(LangError::Runtime(format!(
                     "ЗначениеВСтрокуВнутр: сериализация значения типа {} не поддерживается",
                     kind
@@ -14081,6 +16710,12 @@ fn read_internal_value(
             Ok(Value::Number(n))
         }
         's' => Ok(Value::String(internal_read_string(chars, pos)?)),
+        'g' => {
+            let text = internal_read_string(chars, pos)?;
+            Ok(make_uuid_marker(
+                &normalize_uuid_text(&text).unwrap_or(text),
+            ))
+        }
         't' => {
             let text = internal_read_string(chars, pos)?;
             Ok(Value::Date(text))

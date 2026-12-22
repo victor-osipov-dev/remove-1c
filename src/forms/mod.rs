@@ -6,9 +6,11 @@
 //! This replaces the hand-coded screens as the engine matures.
 
 pub mod default_forms;
+pub mod object_form;
 pub mod runtime;
 pub mod managed;
 
+pub use object_form::{FormProcedureInfo, ObjectForm};
 pub use runtime::{
     ChoiceForm, CloseDecision, CompareOp, FormError, ItemForm, ListFilter, ListForm, ListRow,
     ListSettings, ListSettingsStore, ListSort, RegisterListForm,
