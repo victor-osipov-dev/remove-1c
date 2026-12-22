@@ -204,6 +204,87 @@ impl Default for AccountingEntry {
     }
 }
 
+/// Item of a mapped typed object stored in a single physical table with a
+/// code/number key, description, marked flag and attribute columns: charts of
+/// accounts (`ПланыСчетов`), characteristic types (`ПланыВидовХарактеристик`),
+/// calculation types (`ПланыВидовРасчета`), exchange plans (`ПланыОбмена`) and
+/// filter criteria (`КритерииОтбора`). Mirrors [`CatalogItem`] plus optional
+/// tabular sections (the tabular sections of characteristic/calculation types
+/// and exchange plans live in `VT` sub-tables).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObjectItem {
+    pub code: String,
+    pub description: String,
+    pub marked: bool,
+    pub attrs: BTreeMap<String, Value>,
+    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl ObjectItem {
+    pub fn tabular_rows(&self, section: &str) -> &[TabularRow] {
+        self.tabular.get(section).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    pub fn tabular_rows_mut(&mut self, section: &str) -> &mut Vec<TabularRow> {
+        self.tabular.entry(section.to_string()).or_default()
+    }
+}
+
+/// Record of a calculation register (`РегистрРасчета`).
+///
+/// Carries the standard calculation-register fields (`Период`, `Регистратор`,
+/// `НомерСтроки`, `Активность`, `ВидРасчета`/`ПериодДействия`/.../`Сторно`)
+/// next to the metadata dimensions and resources, like [`AccountingEntry`]
+/// does for accounting registers. Dates use the 1C display form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalculationRecord {
+    pub recorder: Option<Ref>,
+    pub line_no: u32,
+    pub period: Option<String>,
+    /// `ВидРасчета` (`CalcKind`): a reference to the calculation-types chart
+    /// or another value; `Null` when empty.
+    pub calc_kind: Value,
+    pub active: bool,
+    pub storno: bool,
+    pub action_period: Option<String>,
+    pub action_period_from: Option<String>,
+    pub action_period_till: Option<String>,
+    pub base_period_from: Option<String>,
+    pub base_period_till: Option<String>,
+    pub dims: BTreeMap<String, Value>,
+    pub resources: BTreeMap<String, Value>,
+}
+
+impl Default for CalculationRecord {
+    fn default() -> Self {
+        CalculationRecord {
+            recorder: None,
+            line_no: 0,
+            period: None,
+            calc_kind: Value::Null,
+            active: true,
+            storno: false,
+            action_period: None,
+            action_period_from: None,
+            action_period_till: None,
+            base_period_from: None,
+            base_period_till: None,
+            dims: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        }
+    }
+}
+
+/// Boundary record of a sequence (`Последовательность`): the period, the
+/// document that moved the boundary, the sequence dimensions and any
+/// resource values.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SequenceBoundary {
+    pub period: Option<String>,
+    pub recorder: Option<Ref>,
+    pub dims: BTreeMap<String, Value>,
+    pub resources: BTreeMap<String, Value>,
+}
+
 /// Data-driven posting rule: a document tabular section writes register
 /// movements. Field names map register attribute -> document tabular attribute.
 ///
@@ -280,6 +361,21 @@ pub struct Db {
     pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
     /// Records of accounting registers (`РегистрыБухгалтерии`).
     pub accounting_registers: BTreeMap<String, Vec<AccountingEntry>>,
+    /// Items of charts of accounts (`ПланыСчетов`), keyed by chart name.
+    pub chart_of_accounts: BTreeMap<String, Vec<ObjectItem>>,
+    /// Items of charts of characteristic types (`ПланыВидовХарактеристик`).
+    pub chart_of_characteristic_types: BTreeMap<String, Vec<ObjectItem>>,
+    /// Items of charts of calculation types (`ПланыВидовРасчета`).
+    pub chart_of_calculation_types: BTreeMap<String, Vec<ObjectItem>>,
+    /// Exchange plan nodes (`ПланыОбмена`).
+    pub exchange_plans: BTreeMap<String, Vec<ObjectItem>>,
+    /// Filter criteria (`КритерииОтбора`); real infobases keep no data table
+    /// for them, so the store is empty unless metadata maps one.
+    pub filter_criteria: BTreeMap<String, Vec<ObjectItem>>,
+    /// Records of calculation registers (`РегистрыРасчета`).
+    pub calculation_registers: BTreeMap<String, Vec<CalculationRecord>>,
+    /// Boundary records of sequences (`Последовательности`).
+    pub sequences: BTreeMap<String, Vec<SequenceBoundary>>,
     /// Values of constants (`Константы`). A non-periodic constant has a single
     /// value; the map is keyed by the constant name.
     pub constants: BTreeMap<String, Value>,
@@ -386,6 +482,13 @@ impl Db {
             registers: BTreeMap::new(),
             information_registers: BTreeMap::new(),
             accounting_registers: BTreeMap::new(),
+            chart_of_accounts: BTreeMap::new(),
+            chart_of_characteristic_types: BTreeMap::new(),
+            chart_of_calculation_types: BTreeMap::new(),
+            exchange_plans: BTreeMap::new(),
+            filter_criteria: BTreeMap::new(),
+            calculation_registers: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             constants: BTreeMap::new(),
             enumerations: BTreeMap::new(),
             posting_rules: Vec::new(),
@@ -422,6 +525,29 @@ impl Db {
                 ObjectKind::AccountingRegister => {
                     db.accounting_registers
                         .insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::ChartOfAccounts => {
+                    db.chart_of_accounts.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::ChartOfCharacteristicTypes => {
+                    db.chart_of_characteristic_types
+                        .insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::ChartOfCalculationTypes => {
+                    db.chart_of_calculation_types
+                        .insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::ExchangePlan => {
+                    db.exchange_plans.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::FilterCriterion => {
+                    db.filter_criteria.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::CalculationRegister => {
+                    db.calculation_registers.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::Sequence => {
+                    db.sequences.insert(o.name.clone(), Vec::new());
                 }
                 ObjectKind::Constant => {
                     db.constants
@@ -1605,6 +1731,128 @@ impl Db {
             "Регистр бухгалтерии",
         );
         Ok(())
+    }
+
+    // ---- Mapped typed objects (charts, exchange plans, filters) ---------
+
+    /// Items of a chart of accounts (empty when none were loaded/written).
+    pub fn chart_of_account_items(&self, name: &str) -> &[ObjectItem] {
+        self.chart_of_accounts
+            .get(name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Items of a chart of characteristic types.
+    pub fn chart_of_characteristic_type_items(&self, name: &str) -> &[ObjectItem] {
+        self.chart_of_characteristic_types
+            .get(name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Items of a chart of calculation types.
+    pub fn chart_of_calculation_type_items(&self, name: &str) -> &[ObjectItem] {
+        self.chart_of_calculation_types
+            .get(name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Nodes of an exchange plan.
+    pub fn exchange_plan_items(&self, name: &str) -> &[ObjectItem] {
+        self.exchange_plans
+            .get(name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Filter criterion items.
+    pub fn filter_criterion_items(&self, name: &str) -> &[ObjectItem] {
+        self.filter_criteria
+            .get(name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Items of a mapped typed object by metadata object name across the
+    /// chart/exchange-plan/filter-criterion stores.
+    pub fn object_items(&self, object: &str) -> &[ObjectItem] {
+        for map in [
+            &self.chart_of_accounts,
+            &self.chart_of_characteristic_types,
+            &self.chart_of_calculation_types,
+            &self.exchange_plans,
+            &self.filter_criteria,
+        ] {
+            if let Some(items) = map.get(object) {
+                return items.as_slice();
+            }
+        }
+        &[]
+    }
+
+    /// The item store of one of the mapped object kinds, if the kind has one.
+    pub(crate) fn mapped_items_map(
+        &self,
+        kind: &ObjectKind,
+    ) -> Option<&BTreeMap<String, Vec<ObjectItem>>> {
+        match kind {
+            ObjectKind::ChartOfAccounts => Some(&self.chart_of_accounts),
+            ObjectKind::ChartOfCharacteristicTypes => Some(&self.chart_of_characteristic_types),
+            ObjectKind::ChartOfCalculationTypes => Some(&self.chart_of_calculation_types),
+            ObjectKind::ExchangePlan => Some(&self.exchange_plans),
+            ObjectKind::FilterCriterion => Some(&self.filter_criteria),
+            _ => None,
+        }
+    }
+
+    /// Mutable item store of one of the mapped object kinds.
+    pub(crate) fn mapped_items_map_mut(
+        &mut self,
+        kind: &ObjectKind,
+    ) -> Option<&mut BTreeMap<String, Vec<ObjectItem>>> {
+        match kind {
+            ObjectKind::ChartOfAccounts => Some(&mut self.chart_of_accounts),
+            ObjectKind::ChartOfCharacteristicTypes => Some(&mut self.chart_of_characteristic_types),
+            ObjectKind::ChartOfCalculationTypes => Some(&mut self.chart_of_calculation_types),
+            ObjectKind::ExchangePlan => Some(&mut self.exchange_plans),
+            ObjectKind::FilterCriterion => Some(&mut self.filter_criteria),
+            _ => None,
+        }
+    }
+
+    /// Mutable item by key inside one mapped-object store (used when attaching
+    /// tabular-section rows from `.dt` dumps).
+    pub(crate) fn mapped_item_mut(
+        &mut self,
+        kind: &ObjectKind,
+        object: &str,
+        key: &str,
+    ) -> Option<&mut ObjectItem> {
+        let store = self.mapped_items_map_mut(kind)?;
+        store
+            .get_mut(object)?
+            .iter_mut()
+            .find(|item| item.code == key)
+    }
+
+    // ---- Calculation registers / sequences --------------------------------
+
+    /// Records of a calculation register (empty when none were loaded/written).
+    pub fn calculation_records(&self, register: &str) -> &[CalculationRecord] {
+        self.calculation_registers
+            .get(register)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Boundary records of a sequence (empty when none were loaded/written).
+    pub fn sequence_boundaries(&self, sequence: &str) -> &[SequenceBoundary] {
+        self.sequences
+            .get(sequence)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Balance of an accumulation register grouped by its dimension values.
