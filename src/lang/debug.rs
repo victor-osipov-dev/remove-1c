@@ -342,9 +342,357 @@ impl Debugger {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Breakpoint set (UI-independent model of the debugger's source breakpoints)
+// ---------------------------------------------------------------------------
+
+/// Source breakpoints keyed by 1-based line number.
+///
+/// Used by the Configurator debugger panel as the editable model behind the
+/// breakpoint text field (`3, 5: А > 1`): toggling a line in the UI updates
+/// this set, and [`BreakpointSet::entries`] is handed to
+/// [`super::debug_session::DebugSession::spawn`].
+///
+/// Modeled semantics: a condition is the trimmed text after the first `:`;
+/// entries are separated by `,`, `;` or a newline; an entry without `:` that
+/// consists only of whitespace-separated positive integers is accepted as a
+/// list of lines (`"3 5"`). Later entries for the same line replace earlier
+/// ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BreakpointSet {
+    lines: BTreeMap<usize, Option<String>>,
+}
+
+impl BreakpointSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the breakpoint at `line` (replacing an existing one).
+    pub fn set(&mut self, line: usize, condition: Option<String>) {
+        if line > 0 {
+            let condition = condition
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty());
+            self.lines.insert(line, condition);
+        }
+    }
+
+    /// Toggles the breakpoint at `line`; returns `true` when it is now set.
+    pub fn toggle(&mut self, line: usize) -> bool {
+        if self.lines.remove(&line).is_some() {
+            false
+        } else {
+            self.set(line, None);
+            true
+        }
+    }
+
+    pub fn remove(&mut self, line: usize) -> bool {
+        self.lines.remove(&line).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    pub fn contains(&self, line: usize) -> bool {
+        self.lines.contains_key(&line)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn condition(&self, line: usize) -> Option<&str> {
+        self.lines.get(&line).and_then(|c| c.as_deref())
+    }
+
+    /// Sorted line numbers of the active breakpoints.
+    pub fn line_numbers(&self) -> Vec<usize> {
+        self.lines.keys().copied().collect()
+    }
+
+    /// Sorted `(line, condition)` entries for [`super::debug_session::DebugSession::spawn`].
+    pub fn entries(&self) -> Vec<(usize, Option<String>)> {
+        self.lines
+            .iter()
+            .map(|(line, condition)| (*line, condition.clone()))
+            .collect()
+    }
+
+    /// Parses the breakpoint text field. See the type docs for the syntax.
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        let mut set = BreakpointSet::new();
+        for chunk in text.split([';', ',', '\n', '\r']) {
+            let entry = chunk.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if let Some((line_part, condition)) = entry.split_once(':') {
+                let line = parse_breakpoint_line(line_part.trim())
+                    .ok_or_else(|| format!("Некорректный номер строки в точке останова: «{}»", entry))?;
+                if line == 0 {
+                    return Err(format!(
+                        "Номер строки точки останова должен быть положительным: «{}»",
+                        entry
+                    ));
+                }
+                set.set(line, Some(condition.to_string()));
+            } else {
+                let tokens: Vec<&str> = entry.split_whitespace().collect();
+                if tokens.is_empty() {
+                    continue;
+                }
+                if tokens.len() == 1 {
+                    let line = tokens[0].parse::<usize>().map_err(|_| {
+                        format!("Некорректный номер строки в точке останова: «{}»", entry)
+                    })?;
+                    if line == 0 {
+                        return Err(format!(
+                            "Номер строки точки останова должен быть положительным: «{}»",
+                            entry
+                        ));
+                    }
+                    set.set(line, None);
+                } else if tokens.iter().all(|t| t.chars().all(|c| c.is_ascii_digit())) {
+                    for token in tokens {
+                        let line = token.parse::<usize>().map_err(|_| {
+                            format!("Некорректный номер строки в точке останова: «{}»", entry)
+                        })?;
+                        if line == 0 {
+                            return Err(format!(
+                                "Номер строки точки останова должен быть положительным: «{}»",
+                                entry
+                            ));
+                        }
+                        set.set(line, None);
+                    }
+                } else {
+                    return Err(format!(
+                        "Некорректная точка останова: «{}» (ожидается строка или строка: условие)",
+                        entry
+                    ));
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Serializes the set back to the breakpoint text field syntax.
+    pub fn to_text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(line, condition)| match condition {
+                Some(condition) => format!("{}: {}", line, condition),
+                None => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn parse_breakpoint_line(text: &str) -> Option<usize> {
+    text.trim().parse::<usize>().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Trace navigation and formatting helpers
+// ---------------------------------------------------------------------------
+
+/// Name of a routine for display; the module body has no routine.
+pub fn trace_routine_label(routine: Option<&str>) -> &str {
+    match routine {
+        Some(name) if !name.trim().is_empty() => name,
+        _ => "<модуль>",
+    }
+}
+
+/// One-line description of a recorded statement.
+pub fn format_trace_entry(entry: &TraceEntry) -> String {
+    format!(
+        "строка {} · {} · глубина {}",
+        entry.line,
+        trace_routine_label(entry.routine.as_deref()),
+        entry.depth
+    )
+}
+
+/// Formatted locals of a trace entry, sorted case-insensitively by name.
+pub fn format_trace_locals(entry: &TraceEntry) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = entry
+        .locals
+        .iter()
+        .map(|(name, value)| (name.clone(), value.to_1c_string()))
+        .collect();
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// Cursor over a recorded [`DebugTrace`] for post-mortem step forward/back.
+///
+/// This is the model behind the debugger panel's trace viewer (built by
+/// running a module with `lang::trace_module`): the cursor never leaves the
+/// trace bounds and reports whether a step actually moved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraceCursor {
+    index: usize,
+}
+
+impl TraceCursor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 0-based index of the current entry.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Current entry, or `None` for an empty trace.
+    pub fn current<'a>(&self, trace: &'a DebugTrace) -> Option<&'a TraceEntry> {
+        trace.entries.get(self.index)
+    }
+
+    /// Moves to the next recorded statement; `false` at the end/empty trace.
+    pub fn step_forward(&mut self, trace: &DebugTrace) -> bool {
+        if self.index + 1 < trace.entries.len() {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves to the previous recorded statement; `false` at the start/empty.
+    pub fn step_backward(&mut self, trace: &DebugTrace) -> bool {
+        if self.index > 0 && self.index < trace.entries.len() {
+            self.index -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Jumps to `index` (clamped to the last entry for a non-empty trace);
+    /// returns `true` when the position changed.
+    pub fn seek(&mut self, trace: &DebugTrace, index: usize) -> bool {
+        let target = if trace.entries.is_empty() {
+            0
+        } else {
+            index.min(trace.entries.len() - 1)
+        };
+        let changed = target != self.index;
+        self.index = target;
+        changed
+    }
+
+    /// Human position label (`"шаг 2 из 5"`); `"трасса пуста"` when empty.
+    pub fn position_text(&self, trace: &DebugTrace) -> String {
+        if trace.entries.is_empty() {
+            "трасса пуста".to_string()
+        } else {
+            format!("шаг {} из {}", self.index + 1, trace.entries.len())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breakpoint_set_to_text_roundtrip_and_toggle() {
+        let mut set = BreakpointSet::new();
+        assert!(set.toggle(3));
+        assert!(set.contains(3));
+        assert!(!set.toggle(3));
+        assert!(!set.contains(3));
+
+        let parsed = BreakpointSet::from_text("5: А > 1, 2; 5: Б = 2\n4 7").unwrap();
+        assert_eq!(parsed.line_numbers(), vec![2, 4, 5, 7]);
+        assert_eq!(parsed.condition(5), Some("Б = 2"));
+        assert_eq!(parsed.condition(2), None);
+        assert_eq!(parsed.to_text(), "2, 4, 5: Б = 2, 7");
+        // Empty text yields an empty set.
+        assert!(BreakpointSet::from_text("  , ;\n").unwrap().is_empty());
+        // Errors are explicit.
+        assert!(BreakpointSet::from_text("abc").is_err());
+        assert!(BreakpointSet::from_text("0").is_err());
+        assert!(BreakpointSet::from_text("3: ").unwrap().contains(3));
+        assert_eq!(
+            BreakpointSet::from_text("3: ").unwrap().condition(3),
+            None
+        );
+        // `set` ignores line 0 and empty conditions normalize to None.
+        set.set(0, None);
+        assert!(set.is_empty());
+        set.set(9, Some("   ".into()));
+        assert_eq!(set.entries(), vec![(9, None)]);
+        set.remove(9);
+        assert!(set.is_empty());
+        set.set(1, None);
+        set.set(2, None);
+        set.clear();
+        assert_eq!(set.len(), 0);
+        assert!(!set.remove(1));
+        assert_eq!(set.line_numbers(), Vec::<usize>::new());
+        assert_eq!(set.condition(1), None);
+    }
+
+    #[test]
+    fn trace_cursor_steps_and_clamps() {
+        let trace = DebugTrace {
+            entries: vec![
+                TraceEntry {
+                    line: 1,
+                    routine: None,
+                    depth: 0,
+                    locals: BTreeMap::new(),
+                },
+                TraceEntry {
+                    line: 5,
+                    routine: Some("Проц".into()),
+                    depth: 1,
+                    locals: BTreeMap::from([("а".to_string(), Value::Number(2.0))]),
+                },
+            ],
+        };
+        let mut cursor = TraceCursor::new();
+        assert_eq!(cursor.index(), 0);
+        assert_eq!(cursor.position_text(&trace), "шаг 1 из 2");
+        assert_eq!(cursor.current(&trace).unwrap().line, 1);
+        assert!(!cursor.step_backward(&trace));
+        assert!(cursor.step_forward(&trace));
+        assert_eq!(cursor.index(), 1);
+        assert_eq!(cursor.position_text(&trace), "шаг 2 из 2");
+        assert!(!cursor.step_forward(&trace));
+        assert_eq!(cursor.current(&trace).unwrap().line, 5);
+        let entry = cursor.current(&trace).unwrap().clone();
+        assert_eq!(format_trace_entry(&entry), "строка 5 · Проц · глубина 1");
+        assert_eq!(
+            format_trace_locals(&entry),
+            vec![("а".to_string(), "2".to_string())]
+        );
+        assert!(cursor.seek(&trace, 0));
+        assert!(!cursor.seek(&trace, 0));
+        assert!(cursor.seek(&trace, 99));
+        assert_eq!(cursor.index(), 1);
+        assert!(cursor.step_backward(&trace));
+
+        let empty = DebugTrace::default();
+        let mut empty_cursor = TraceCursor::new();
+        assert!(empty_cursor.current(&empty).is_none());
+        assert!(!empty_cursor.step_forward(&empty));
+        assert!(!empty_cursor.step_backward(&empty));
+        assert!(!empty_cursor.seek(&empty, 5));
+        assert_eq!(empty_cursor.position_text(&empty), "трасса пуста");
+        assert_eq!(trace_routine_label(None), "<модуль>");
+    }
 
     #[test]
     fn breakpoints_pause_and_resume() {

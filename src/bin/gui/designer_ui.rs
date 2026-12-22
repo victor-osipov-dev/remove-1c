@@ -13,6 +13,15 @@ impl App {
         // Project state: lazily built from the session configuration, then
         // driven by the «Файл» menu (no native file dialog, see path_dialog).
         self.ensure_project();
+
+        // Developer tools (query console F6, module debugger F3): painted as
+        // egui windows; clicks over them must not fall through to the custom
+        // painted shell below.
+        self.handle_designer_devtools(ctx);
+        let clicked = clicked
+            && pointer
+                .map(|pt| !Self::devtools_pointer_captured(ctx, pt))
+                .unwrap_or(true);
         self.handle_project_keys(ctx, now);
         // Interactive panel state kept in egui temp memory (the App struct has
         // no dedicated fields): the pin toggles the «pinned» panel state and
