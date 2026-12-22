@@ -465,6 +465,12 @@ impl PreservedObject {
     pub fn from_metadata(object: &meta::MetadataObject) -> Option<Self> {
         let value = meta::extension::object_to_v8(object);
         let raw = meta::v8text::write(&value);
+        // `object_to_v8`/`object_from_v8` keep the metadata fields but not
+        // every decoded form layout attribute, so remember the full decoded
+        // object for this raw snapshot. In-process round-trips
+        // (`from_configuration` -> `to_configuration`/apply) then keep form
+        // layouts, events and form modules intact.
+        remember_preserved(&raw, object);
         Some(PreservedObject {
             kind: object.kind.clone(),
             name: object.name.clone(),
@@ -3185,6 +3191,12 @@ impl ConfigModel {
         }
         for register in &self.accumulation_registers {
             let source = source_for(&ObjectKind::AccumulationRegister, &register.name);
+            if let Some(original) =
+                source.filter(|s| accumulation_register_matches(s, register))
+            {
+                objects.push(original.clone());
+                continue;
+            }
             objects.push(meta::MetadataObject {
                 name: register.name.clone(),
                 synonym: register.synonym.clone(),
@@ -3204,6 +3216,12 @@ impl ConfigModel {
         }
         for register in &self.information_registers {
             let source = source_for(&ObjectKind::InformationRegister, &register.name);
+            if let Some(original) =
+                source.filter(|s| information_register_matches(s, register))
+            {
+                objects.push(original.clone());
+                continue;
+            }
             objects.push(meta::MetadataObject {
                 name: register.name.clone(),
                 synonym: register.synonym.clone(),
@@ -3482,6 +3500,38 @@ fn type_to_meta(ty: &TypeDef) -> meta::TypeDef {
     }
 }
 
+/// `true` when the modeled accumulation register still matches the imported
+/// metadata object's fields, so its original metadata (attribute order and
+/// roles, forms, module) can be kept verbatim.
+fn accumulation_register_matches(
+    source: &meta::MetadataObject,
+    register: &AccumulationRegisterDef,
+) -> bool {
+    source.kind == meta::ObjectKind::AccumulationRegister
+        && source.synonym == register.synonym
+        && source.name == register.name
+        && register_fields_from_meta(&source.attributes)
+            == (
+                register.dimensions.clone(),
+                register.resources.clone(),
+            )
+}
+
+fn information_register_matches(
+    source: &meta::MetadataObject,
+    register: &InformationRegisterDef,
+) -> bool {
+    source.kind == meta::ObjectKind::InformationRegister
+        && source.synonym == register.synonym
+        && source.name == register.name
+        && source.periodic == register.periodic
+        && register_fields_from_meta(&source.attributes)
+            == (
+                register.dimensions.clone(),
+                register.resources.clone(),
+            )
+}
+
 fn attr_from_meta(attr: &meta::Attribute) -> AttrDef {
     AttrDef {
         name: attr.name.clone(),
@@ -3619,12 +3669,17 @@ fn merge_forms(
                     return original.clone();
                 }
                 let mut merged = original.clone();
-                if !form.module.is_empty() {
+                let module_changed =
+                    !form.module.is_empty() && form.module != original.module;
+                if module_changed {
                     merged.module = form.module.clone();
                 }
-                merged.kind = form_kind_to_meta(&form.kind);
-                if let Some(layout) = &mut merged.layout {
-                    if !form.module.is_empty() {
+                let kind = form_kind_to_meta(&form.kind);
+                if merged.kind != kind {
+                    merged.kind = kind;
+                }
+                if module_changed {
+                    if let Some(layout) = &mut merged.layout {
                         layout.module = form.module.clone();
                     }
                 }
@@ -7670,5 +7725,87 @@ mod tests {
         let err = ConfigModel::load_from_str("remove1c-config 1\nrole Р\n  password_hash ab\n")
             .unwrap_err();
         assert!(err.contains("only allowed inside a user"), "{}", err);
+    }
+
+    #[test]
+    fn unchanged_register_round_trip_keeps_order_module_and_forms() {
+        use crate::meta::{
+            Attribute, AttributeRole, FormKind as MetaFormKind, FormMeta, MetadataObject,
+            ObjectKind, TypeDef as MetaType,
+        };
+        let mut config = crate::meta::demo::demo_configuration();
+        let attr = |name: &str, role, ty| Attribute {
+            name: name.to_string(),
+            synonym: name.to_string(),
+            ty,
+            required: false,
+            role,
+        };
+        let register = MetadataObject {
+            name: "Reg".to_string(),
+            synonym: "Register".to_string(),
+            kind: ObjectKind::AccumulationRegister,
+            attributes: vec![
+                attr("Dim1", AttributeRole::Dimension, MetaType::String { length: 10 }),
+                attr("Res1", AttributeRole::Resource, MetaType::Number { length: 12, precision: 2 }),
+                attr("Dim2", AttributeRole::Dimension, MetaType::String { length: 10 }),
+                attr("Res2", AttributeRole::Resource, MetaType::Number { length: 12, precision: 2 }),
+            ],
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "ФормаСписка".to_string(),
+                kind: MetaFormKind::List,
+                module: "Процедура ПриОткрытии()\nКонецПроцедуры".to_string(),
+                layout: None,
+            }],
+            module: "Функция Тест()\nВозврат 1;\nКонецФункции".to_string(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        config.objects.push(register.clone());
+        let info = MetadataObject {
+            name: "Info".to_string(),
+            synonym: "Info".to_string(),
+            kind: ObjectKind::InformationRegister,
+            attributes: vec![attr(
+                "Res",
+                AttributeRole::Resource,
+                MetaType::Number { length: 10, precision: 4 },
+            )],
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: true,
+        };
+        config.objects.push(info.clone());
+
+        let model = ConfigModel::from_configuration(&config);
+        let back = model.to_configuration();
+        let restored_reg = back.object("Reg").unwrap();
+        assert_eq!(restored_reg.attributes, register.attributes);
+        assert_eq!(restored_reg.module, register.module);
+        assert_eq!(restored_reg.forms, register.forms);
+        let restored_info = back.object("Info").unwrap();
+        assert!(restored_info.periodic);
+        assert_eq!(restored_info.attributes, info.attributes);
+
+        // A changed register field still exports the edited definition.
+        let mut changed = model.clone();
+        changed
+            .rename_register_dimension(
+                &RegisterRef::accumulation("Reg"),
+                "Dim1",
+                "Dim1New",
+            )
+            .unwrap();
+        let edited = changed.to_configuration();
+        let edited_reg = edited.object("Reg").unwrap();
+        assert!(edited_reg.attribute("Dim1New").is_some());
+        assert!(edited_reg.attribute("Res1").is_some());
     }
 }
