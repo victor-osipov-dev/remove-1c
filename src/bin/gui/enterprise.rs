@@ -172,6 +172,14 @@ pub(super) fn filter_panel_rect(base: egui::Pos2, w: f32) -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(x, cmd_y + 34.0), egui::vec2(panel_w, 410.0))
 }
 
+/// Search field rectangle of the read-only register list toolbar.
+pub(super) fn register_list_search_rect(base: egui::Pos2, w: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(base.x + (w - 216.0).max(12.0), base.y + CONTENT_Y + 52.0),
+        egui::vec2(200.0, 26.0),
+    )
+}
+
 fn build_filter_panel_layout(
     base: egui::Pos2,
     w: f32,
@@ -363,6 +371,25 @@ pub(super) fn reset_list_view_store() {
         *cell.borrow_mut() = None;
     });
     clear_list_view_memory();
+}
+
+/// Text displayed for an element/cell after conditional appearance:
+/// `Текст`/`Текст = поле` (via `appearance_display_text`) followed by a
+/// numeric `Формат` pattern (`ЧДЦ=2; ЧРГ=1` or an MXL descriptor/mask).
+pub(super) fn enterprise_appearance_text(
+    format: &AppearanceFormat,
+    values: &BTreeMap<String, Value>,
+    original: &str,
+) -> String {
+    let base = appearance_display_text(format, values, original);
+    if let Some(pattern) = format.format.as_deref() {
+        if let Some(formatted) =
+            remove_1c::forms::runtime::apply_number_format_pattern(pattern, &base)
+        {
+            return formatted;
+        }
+    }
+    base
 }
 
 fn name_eq_ci(a: &str, b: &str) -> bool {
@@ -1013,6 +1040,292 @@ fn right_label_ru(right: Right) -> &'static str {
     }
 }
 
+// ---- Reference choice forms in item forms ---------------------------------
+
+/// Target edited when the user confirms a choice form: an item field or one
+/// tabular-section cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ChoiceTarget {
+    Field(String),
+    Cell {
+        section: String,
+        row: usize,
+        col: String,
+    },
+}
+
+impl ChoiceTarget {
+    #[allow(dead_code)]
+    pub(super) fn describe(&self) -> String {
+        match self {
+            ChoiceTarget::Field(name) => format!("поле «{}»", name),
+            ChoiceTarget::Cell { section, row, col } => {
+                format!("ячейка «{}.{}» (строка {})", section, col, row + 1)
+            }
+        }
+    }
+}
+
+struct ChoiceDialogState {
+    form: ChoiceForm,
+    target: ChoiceTarget,
+    object: String,
+    search: String,
+    error: Option<String>,
+}
+
+/// Snapshot of the open choice dialog (used by tests and inspection).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChoiceDialogInfo {
+    pub target: ChoiceTarget,
+    pub object: String,
+    pub search: String,
+    pub rows: Vec<(String, String)>,
+    pub selected: Option<String>,
+    pub error: Option<String>,
+}
+
+thread_local! {
+    static CHOICE_DIALOG: std::cell::RefCell<Option<ChoiceDialogState>> =
+        const { std::cell::RefCell::new(None) };
+    static LAST_CHOICE_BUTTON_HITS: std::cell::RefCell<Vec<(egui::Rect, ChoiceTarget, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn choice_dialog_is_open() -> bool {
+    CHOICE_DIALOG.with(|cell| cell.borrow().is_some())
+}
+
+pub(super) fn close_choice_dialog() {
+    CHOICE_DIALOG.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+#[allow(dead_code)]
+pub(super) fn choice_dialog_info() -> Option<ChoiceDialogInfo> {
+    CHOICE_DIALOG.with(|cell| {
+        cell.borrow().as_ref().map(|st| ChoiceDialogInfo {
+            target: st.target.clone(),
+            object: st.object.clone(),
+            search: st.search.clone(),
+            rows: st
+                .form
+                .visible_rows()
+                .iter()
+                .map(|r| (r.key.clone(), r.description.clone()))
+                .collect(),
+            selected: st.form.selected_row().map(|r| r.key.clone()),
+            error: st.error.clone(),
+        })
+    })
+}
+
+/// Choice buttons painted by the last generic item form frame:
+/// `(button rect, target, referenced metadata object)`.
+#[allow(dead_code)]
+pub(super) fn last_choice_button_hits() -> Vec<(egui::Rect, ChoiceTarget, String)> {
+    LAST_CHOICE_BUTTON_HITS.with(|cell| cell.borrow().clone())
+}
+
+fn sync_choice_selection(form: &mut ChoiceForm) {
+    let visible = form.filtered_indices();
+    if let Some(sel) = form.list.selected {
+        if visible.contains(&sel) {
+            return;
+        }
+    }
+    match visible.first().copied() {
+        Some(first) => form.list.select(first),
+        None => form.list.selected = None,
+    }
+}
+
+fn ref_target_from_type(config: &Configuration, ty: Option<&TypeDef>) -> Option<String> {
+    let TypeDef::Ref { object } = ty? else {
+        return None;
+    };
+    let target = config.object(object)?;
+    if matches!(target.kind, ObjectKind::Catalog | ObjectKind::Document) {
+        Some(target.name.clone())
+    } else {
+        None
+    }
+}
+
+fn form_field_ref_target(
+    config: &Configuration,
+    model: &FormModel,
+    object: &str,
+    field: &str,
+) -> Option<String> {
+    if let Some(obj) = config.object(object) {
+        if let Some(attr) = obj
+            .attributes
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(field))
+        {
+            if let Some(target) = ref_target_from_type(config, Some(&attr.ty)) {
+                return Some(target);
+            }
+        }
+    }
+    model
+        .attributes
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(field))
+        .and_then(|a| ref_target_from_type(config, a.ty.as_ref()))
+}
+
+fn tabular_field_ref_target(
+    config: &Configuration,
+    object: &str,
+    section: &str,
+    column: &str,
+) -> Option<String> {
+    let obj = config.object(object)?;
+    let ts = obj
+        .tabular_sections
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(section))?;
+    let attr = ts
+        .attributes
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(column))?;
+    ref_target_from_type(config, Some(&attr.ty))
+}
+
+// ---- Legacy (demo) enterprise shell title-bar search ----------------------
+
+#[derive(Default)]
+struct LegacySearchUi {
+    active: bool,
+    query: String,
+    selected: usize,
+}
+
+thread_local! {
+    static LEGACY_SEARCH: std::cell::RefCell<LegacySearchUi> =
+        std::cell::RefCell::new(LegacySearchUi::default());
+    static LEGACY_SEARCH_LAYOUT: std::cell::RefCell<Option<LegacySearchLayout>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Title-bar search box geometry of the legacy enterprise shell.
+pub(super) fn legacy_title_search_rect(base: egui::Pos2, w: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(base.x + w - 237.0 - 298.0, base.y + 4.0),
+        egui::vec2(298.0, 22.0),
+    )
+}
+
+pub(super) fn legacy_search_is_active() -> bool {
+    LEGACY_SEARCH.with(|cell| cell.borrow().active)
+}
+
+pub(super) fn legacy_search_query() -> String {
+    LEGACY_SEARCH.with(|cell| cell.borrow().query.clone())
+}
+
+pub(super) fn reset_legacy_search() {
+    LEGACY_SEARCH.with(|cell| {
+        *cell.borrow_mut() = LegacySearchUi::default();
+    });
+    LEGACY_SEARCH_LAYOUT.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LegacySearchLayout {
+    pub popup: egui::Rect,
+    pub rows: Vec<(egui::Rect, usize)>,
+}
+
+#[allow(dead_code)]
+pub(super) fn legacy_search_layout() -> Option<LegacySearchLayout> {
+    LEGACY_SEARCH_LAYOUT.with(|cell| cell.borrow().clone())
+}
+
+/// Ranked indices into `enterprise_commands` matching `query` (exact, prefix,
+/// then substring over title/name, at most 10 rows).
+pub(super) fn legacy_search_hits(commands: &[EnterpriseCommand], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u8, usize)> = Vec::new();
+    for (idx, cmd) in commands.iter().enumerate() {
+        let title = cmd.title.to_lowercase();
+        let name = cmd.name.to_lowercase();
+        let score = if title == q || name == q {
+            Some(0)
+        } else if title.starts_with(&q) || name.starts_with(&q) {
+            Some(1)
+        } else if title.contains(&q) || name.contains(&q) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(s) = score {
+            scored.push((s, idx));
+        }
+    }
+    scored.sort_by_key(|(score, idx)| (*score, *idx));
+    scored.into_iter().take(10).map(|(_, idx)| idx).collect()
+}
+
+fn legacy_command_kind_label(kind: EnterpriseObjectKind) -> &'static str {
+    match kind {
+        EnterpriseObjectKind::Catalog => "Справочник",
+        EnterpriseObjectKind::Document => "Документ",
+        EnterpriseObjectKind::Register => "Регистр",
+    }
+}
+
+pub(super) fn draw_legacy_title_search(p: &egui::Painter, r: egui::Rect) {
+    let active = legacy_search_is_active();
+    let query = legacy_search_query();
+    if !active && query.is_empty() {
+        searchbox_title(p, r);
+        return;
+    }
+    p.rect_filled(r, 0.0, TITLE_SEARCH_FILL);
+    p.rect_stroke(
+        r,
+        0.0,
+        egui::Stroke::new(1.0, TITLE_SEARCH_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    text(p, r.left() + 6.0, r.top() + 4.0, "⌕", 12.0, egui::Color32::BLACK);
+    if query.is_empty() {
+        text(
+            p,
+            r.left() + 14.0,
+            r.top() + 4.0,
+            "Поиск Ctrl+Shift+F",
+            12.0,
+            TITLE_SEARCH_PH,
+        );
+    } else {
+        let shown = fit_text_ellipsis(p, &format!("{}|", query), (r.width() - 40.0).max(20.0));
+        text(p, r.left() + 24.0, r.top() + 4.0, &shown, 12.0, egui::Color32::BLACK);
+    }
+    text(
+        p,
+        r.right() - 18.0,
+        r.top() + 4.0,
+        "✕",
+        12.0,
+        if query.is_empty() {
+            TITLE_SEARCH_PH
+        } else {
+            egui::Color32::BLACK
+        },
+    );
+}
+
 impl App {
     /// Show an error to the user. Inside a paint frame `now` starts the toast
     /// immediately; outside one (startup, tests) the `save_notice` slot is
@@ -1522,6 +1835,8 @@ impl App {
     /// forms runtime, registers as a read-only register list.
     pub(super) fn open_enterprise_object(&mut self, cmd: &EnterpriseCommand) {
         self.doc_filter_menu = false;
+        reset_legacy_search();
+        close_choice_dialog();
         LIST_VIEW_STORE.with(|cell| {
             cell.borrow_mut().panel.value_focus = false;
         });
@@ -2040,6 +2355,18 @@ impl App {
         if report_ui::handle_escape(ctx) {
             return;
         }
+        // Modal reference choice form: its egui window owns search/Enter; Esc
+        // closes it without changing the item.
+        if choice_dialog_is_open() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_choice_dialog();
+            }
+            return;
+        }
+        // Legacy (demo) shell title-bar search owns keys while active.
+        if self.enterprise_shell.is_none() && self.handle_legacy_search_keys(ctx, now) {
+            return;
+        }
         if self.menu.is_some() {
             // menu is modal: only Esc (close) is handled, all other keys ignored
             let events = ctx.input(|i| i.events.clone());
@@ -2084,12 +2411,67 @@ impl App {
             return;
         }
         if self.register_list.is_some() {
-            // read-only register list: Esc is the Back path, other keys ignored
+            // Read-only register list: search + Ctrl+F/Ctrl+P; Esc returns
+            // (clearing a focused non-empty search first).
             let events = ctx.input(|i| i.events.clone());
+            let mut close = false;
+            let mut changed = false;
             for ev in events {
-                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
-                    self.register_list = None;
+                match ev {
+                    egui::Event::Text(t) => {
+                        if self.doc_search_focus && !t.chars().any(|c| c.is_control()) {
+                            self.doc_search.push_str(&t);
+                            changed = true;
+                        }
+                    }
+                    egui::Event::Paste(t) => {
+                        if self.doc_search_focus {
+                            self.doc_search.push_str(&t);
+                            changed = true;
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => match key {
+                        egui::Key::F if modifiers.command || modifiers.ctrl => {
+                            self.doc_search_focus = true;
+                        }
+                        egui::Key::Backspace if self.doc_search_focus => {
+                            self.doc_search.pop();
+                            changed = true;
+                        }
+                        egui::Key::Escape => {
+                            if self.doc_search_focus && !self.doc_search.is_empty() {
+                                self.doc_search.clear();
+                                changed = true;
+                            } else {
+                                close = true;
+                            }
+                        }
+                        egui::Key::P
+                            if (modifiers.command || modifiers.ctrl)
+                                && !self.doc_search_focus =>
+                        {
+                            if !self.open_report_preview() {
+                                self.notify("Нет данных для вывода списка", now);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
+            }
+            if close {
+                self.register_list = None;
+                self.doc_search_focus = false;
+                return;
+            }
+            if changed {
+                self.list_scroll = 0.0;
+                self.save_current_list_settings();
             }
             return;
         }
@@ -2601,6 +2983,8 @@ impl App {
         self.register_list = None;
         self.enterprise_commands = enterprise_commands(&self.session.db.config);
         self.session.go_home();
+        reset_legacy_search();
+        close_choice_dialog();
         self.reset_enterprise_shell();
     }
 
@@ -2934,7 +3318,7 @@ impl App {
                         continue;
                     }
                     let shown_text = cell_appearance
-                        .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                        .map(|fmt| enterprise_appearance_text(fmt, &row.values, &cell_text))
                         .unwrap_or_else(|| cell_text.clone());
                     let text_color = cell_appearance
                         .and_then(appearance_text_color)
@@ -2990,8 +3374,13 @@ impl App {
             if let Some(pos) = pointer {
                 for (rect, key) in &header_hits {
                     if rect.contains(pos) {
+                        let multi = p.ctx().input(|i| i.modifiers.shift);
                         if let Some(list) = self.session.list.as_mut() {
-                            list.toggle_sort(key);
+                            if multi {
+                                list.toggle_sort_multi(key);
+                            } else {
+                                list.toggle_sort(key);
+                            }
                         }
                         self.save_current_list_settings();
                         self.list_scroll = 0.0;
@@ -4347,7 +4736,7 @@ impl App {
                             continue;
                         }
                         let shown_text = cell_appearance
-                            .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                            .map(|fmt| enterprise_appearance_text(fmt, &row.values, &cell_text))
                             .unwrap_or_else(|| cell_text.clone());
                         let text_color = cell_appearance
                             .and_then(appearance_text_color)
@@ -4404,8 +4793,13 @@ impl App {
             if let Some(pos) = pointer {
                 for (rect, key) in &header_hits {
                     if rect.contains(pos) {
+                        let multi = p.ctx().input(|i| i.modifiers.shift);
                         if let Some(list) = self.session.list.as_mut() {
-                            list.toggle_sort(key);
+                            if multi {
+                                list.toggle_sort_multi(key);
+                            } else {
+                                list.toggle_sort(key);
+                            }
                         }
                         self.save_current_list_settings();
                         self.list_scroll = 0.0;
@@ -4727,6 +5121,9 @@ impl App {
         _now: f64,
     ) {
         self.sync_current_list_settings();
+        if let Some(reg) = self.register_list.as_mut() {
+            reg.list.search = self.doc_search.clone();
+        }
         let Some(reg) = self.register_list.as_ref() else {
             return;
         };
@@ -4736,6 +5133,8 @@ impl App {
         form_header(p, x, top, w, &reg_title);
         let back = egui::Rect::from_min_size(egui::pos2(x + 12.0, top + 52.0), egui::vec2(77.0, 26.0));
         btn(p, back, "Назад", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let search_rect = register_list_search_rect(base, w);
+        let search_clear = search_field(p, search_rect, &self.doc_search, "поиск (Ctrl+F)");
         let list_report_btn = egui::Rect::from_min_size(
             egui::pos2(x + 97.0, top + 52.0),
             egui::vec2(130.0, 26.0),
@@ -4891,7 +5290,7 @@ impl App {
                         }
                     }
                     let shown_text = cell_appearance
-                        .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                        .map(|fmt| enterprise_appearance_text(fmt, &row.values, &cell_text))
                         .unwrap_or_else(|| cell_text.clone());
                     if shown_text.is_empty() {
                         continue;
@@ -4925,18 +5324,54 @@ impl App {
             let thumb = egui::Rect::from_min_size(egui::pos2(sb_x + 2.0, thumb_y), egui::vec2(9.0, thumb_h));
             p.rect_filled(thumb, egui::CornerRadius::same(2), egui::Color32::from_rgb(0xC2, 0xC2, 0xC2));
         }
+        if indices.is_empty() {
+            let has_filters = !reg.list.filters.is_empty();
+            text(
+                p,
+                x + 12.0,
+                rows_top + 8.0,
+                if reg.list.rows.is_empty() {
+                    "Нет записей"
+                } else if self.doc_search.trim().is_empty() && !has_filters {
+                    "Нет записей"
+                } else {
+                    "Ничего не найдено"
+                },
+                13.0,
+                egui::Color32::from_rgb(0x80, 0x80, 0x80),
+            );
+        }
         if clicked {
             if let Some(pos) = pointer {
                 for (rect, key) in &header_hits {
                     if rect.contains(pos) {
+                        let multi = p.ctx().input(|i| i.modifiers.shift);
                         if let Some(reg) = self.register_list.as_mut() {
-                            reg.list.toggle_sort(key);
+                            if multi {
+                                reg.list.toggle_sort_multi(key);
+                            } else {
+                                reg.list.toggle_sort(key);
+                            }
                         }
                         self.save_current_list_settings();
                         self.list_scroll = 0.0;
                         return;
                     }
                 }
+                if let Some(cr) = search_clear {
+                    if cr.contains(pos) {
+                        self.doc_search.clear();
+                        self.doc_search_focus = true;
+                        self.save_current_list_settings();
+                        self.list_scroll = 0.0;
+                        return;
+                    }
+                }
+                if search_rect.contains(pos) {
+                    self.doc_search_focus = true;
+                    return;
+                }
+                self.doc_search_focus = false;
                 if back.contains(pos) {
                     self.register_list = None;
                     return;
@@ -5088,7 +5523,7 @@ impl App {
                         }
                     }
                     let shown_text = cell_appearance
-                        .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                        .map(|fmt| enterprise_appearance_text(fmt, &row.values, &cell_text))
                         .unwrap_or_else(|| cell_text.clone());
                     if shown_text.is_empty() {
                         continue;
@@ -5517,7 +5952,7 @@ impl App {
             let is_doc = item.model.object_kind == ObjectKind::Document;
             let number = item.number.clone();
             let date = item.date.clone();
-            let fields: Vec<(String, String, String)> = item
+            let fields: Vec<(String, String, String, Option<String>)> = item
                 .fields
                 .iter()
                 .filter(|(k, _)| {
@@ -5532,7 +5967,13 @@ impl App {
                         .map(|e| e.title.clone())
                         .filter(|t| !t.trim().is_empty())
                         .unwrap_or_else(|| k.clone());
-                    (k.clone(), title, v.to_1c_string())
+                    let ref_object = form_field_ref_target(
+                        &self.session.db.config,
+                        &item.model,
+                        &item.object,
+                        k,
+                    );
+                    (k.clone(), title, v.to_1c_string(), ref_object)
                 })
                 .collect();
             let mut field_values: BTreeMap<String, String> = item
@@ -5609,6 +6050,12 @@ impl App {
                 appearance_values,
             )
         };
+        let item_object = self
+            .session
+            .item
+            .as_ref()
+            .map(|it| it.object.clone())
+            .unwrap_or_default();
         let x = base.x;
         let top = base.y + CONTENT_Y;
         form_header(p, x, top, w, &title);
@@ -5721,6 +6168,7 @@ impl App {
         }
 
         let mut field_rects: Vec<(egui::Rect, String, String, u8)> = Vec::new();
+        let mut choice_hits: Vec<(egui::Rect, ChoiceTarget, String)> = Vec::new();
         if is_doc {
             text(&cp, x + 12.0, fy + 4.0, "Номер:", 13.0, egui::Color32::BLACK);
             let nf = egui::Rect::from_min_size(egui::pos2(x + 60.0, fy), egui::vec2(101.0, 25.0));
@@ -5739,7 +6187,7 @@ impl App {
             field_rects.push((df, "Дата".into(), date.clone(), 2));
             fy += 33.0;
         }
-        for (name, title, value) in &fields {
+        for (name, title, value, ref_object) in &fields {
             let element_appearance = self
                 .session
                 .item
@@ -5761,7 +6209,7 @@ impl App {
             let field_text = appearance_text_color(&element_appearance).unwrap_or(appearance_text);
             let field_back = appearance_back_color(&element_appearance).unwrap_or(appearance_back);
             let shown_value =
-                appearance_display_text(&element_appearance, &appearance_values, value);
+                enterprise_appearance_text(&element_appearance, &appearance_values, value);
             text(
                 &cp,
                 x + 12.0,
@@ -5786,6 +6234,29 @@ impl App {
             let shown = if focused { self.field_buf.as_str() } else { shown_value.as_str() };
             text(&cp, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, field_text);
             field_rects.push((fr, name.clone(), value.clone(), 3));
+            if let Some(ref_obj) = ref_object {
+                let pick = egui::Rect::from_min_size(
+                    egui::pos2(fr.right() - 26.0, fr.top() + 2.0),
+                    egui::vec2(23.0, 21.0),
+                );
+                btn(
+                    &cp,
+                    pick,
+                    "…",
+                    if focused {
+                        PRIMARY_YELLOW
+                    } else {
+                        egui::Color32::WHITE
+                    },
+                    BTN_BORDER_A0,
+                    false,
+                );
+                choice_hits.push((
+                    pick,
+                    ChoiceTarget::Field(name.clone()),
+                    ref_obj.clone(),
+                ));
+            }
             fy += 30.0;
         }
         // Editable tabular sections of the generic item form.
@@ -5793,6 +6264,17 @@ impl App {
         let mut table_cell_rects: Vec<(egui::Rect, String, usize, String, String)> = Vec::new();
         let mut table_del_rects: Vec<(egui::Rect, String, usize)> = Vec::new();
         for (section, label, rows, cols) in &tables {
+            let col_refs: Vec<Option<String>> = cols
+                .iter()
+                .map(|c| {
+                    tabular_field_ref_target(
+                        &self.session.db.config,
+                        &item_object,
+                        section,
+                        c,
+                    )
+                })
+                .collect();
             fy += 8.0;
             text(&cp, x + 12.0, fy, label, 13.0, egui::Color32::from_gray(90));
             let add_rect = egui::Rect::from_min_size(
@@ -5872,7 +6354,7 @@ impl App {
                     let cell_text_color = appearance_text_color(&cell_appearance)
                         .unwrap_or(egui::Color32::BLACK);
                     let shown_cell =
-                        appearance_display_text(&cell_appearance, &row_values, &v);
+                        enterprise_appearance_text(&cell_appearance, &row_values, &v);
                     let key = format!("table:{}:{}:{}", section, ri, c);
                     let focused = self.field_focus == 3
                         && self.generic_field.as_deref() == Some(key.as_str());
@@ -5889,6 +6371,29 @@ impl App {
                         text(&cp, cell.left() + 8.0, fy + 4.0, &shown_cell, 13.0, cell_text_color);
                     }
                     table_cell_rects.push((cell, section.clone(), ri, c.clone(), v));
+                    if let Some(Some(ref_obj)) = col_refs.get(i) {
+                        let pick = egui::Rect::from_min_size(
+                            egui::pos2(cell.right() - 22.0, fy + 3.0),
+                            egui::vec2(19.0, 18.0),
+                        );
+                        btn(
+                            &cp,
+                            pick,
+                            "…",
+                            egui::Color32::WHITE,
+                            BTN_BORDER_A0,
+                            false,
+                        );
+                        choice_hits.push((
+                            pick,
+                            ChoiceTarget::Cell {
+                                section: section.clone(),
+                                row: ri,
+                                col: c.clone(),
+                            },
+                            ref_obj.clone(),
+                        ));
+                    }
                 }
                 let del = egui::Rect::from_min_size(egui::pos2(x + w - 24.0, fy + 2.0), egui::vec2(20.0, 20.0));
                 btn(&cp, del, "×", egui::Color32::WHITE, BTN_BORDER, false);
@@ -6002,7 +6507,7 @@ impl App {
                     .unwrap_or(appearance_text);
                 let field_back = appearance_back_color(&field_appearance)
                     .unwrap_or(appearance_back);
-                let shown_value = appearance_display_text(
+                let shown_value = enterprise_appearance_text(
                     &field_appearance,
                     &appearance_values,
                     &value,
@@ -6068,7 +6573,37 @@ impl App {
                         13.0,
                         field_text,
                     );
-                    field_rects.push((field.rect, key, value, 3));
+                    field_rects.push((field.rect, key.clone(), value, 3));
+                    if let Some(ref_obj) = self.session.item.as_ref().and_then(|it| {
+                        form_field_ref_target(
+                            &self.session.db.config,
+                            &it.model,
+                            &item_object,
+                            &key,
+                        )
+                    }) {
+                        let pick = egui::Rect::from_min_size(
+                            egui::pos2(field.rect.right() - 26.0, field.rect.top() + 2.0),
+                            egui::vec2(23.0, 21.0),
+                        );
+                        btn(
+                            &cp,
+                            pick,
+                            "…",
+                            if focused {
+                                PRIMARY_YELLOW
+                            } else {
+                                egui::Color32::WHITE
+                            },
+                            BTN_BORDER_A0,
+                            false,
+                        );
+                        choice_hits.push((
+                            pick,
+                            ChoiceTarget::Field(key),
+                            ref_obj,
+                        ));
+                    }
                 }
             }
             for table in &panel.tables {
@@ -6256,7 +6791,7 @@ impl App {
                         }
                         let cell_text_color = appearance_text_color(&cell_appearance)
                             .unwrap_or(egui::Color32::BLACK);
-                        let shown_value = appearance_display_text(
+                        let shown_value = enterprise_appearance_text(
                             &cell_appearance,
                             &row_values,
                             &value,
@@ -6297,6 +6832,34 @@ impl App {
                             col_name.clone(),
                             value,
                         ));
+                        if let Some(ref_obj) = tabular_field_ref_target(
+                            &self.session.db.config,
+                            &item_object,
+                            &section,
+                            col_name,
+                        ) {
+                            let pick = egui::Rect::from_min_size(
+                                egui::pos2(cell.right() - 21.0, ry + 2.0),
+                                egui::vec2(18.0, 18.0),
+                            );
+                            btn(
+                                &cp,
+                                pick,
+                                "…",
+                                egui::Color32::WHITE,
+                                BTN_BORDER_A0,
+                                false,
+                            );
+                            choice_hits.push((
+                                pick,
+                                ChoiceTarget::Cell {
+                                    section: section.clone(),
+                                    row: ri,
+                                    col: col_name.clone(),
+                                },
+                                ref_obj,
+                            ));
+                        }
                     }
                     let del = egui::Rect::from_min_size(
                         egui::pos2(table.rect.right() - 24.0, ry + 1.0),
@@ -6386,6 +6949,9 @@ impl App {
         }
         let mut command_rects = layout_buttons;
         command_rects.extend(group_button_rects);
+        LAST_CHOICE_BUTTON_HITS.with(|cell| {
+            *cell.borrow_mut() = choice_hits.clone();
+        });
 
         if clicked {
             if let Some(pos) = pointer {
@@ -6458,6 +7024,12 @@ impl App {
                 }
                 if !content_rect.contains(pos) {
                     return;
+                }
+                for (rect, target, ref_obj) in &choice_hits {
+                    if rect.contains(pos) {
+                        self.open_choice_dialog(target.clone(), ref_obj, now);
+                        return;
+                    }
                 }
                 for (rect, name, button_title, action) in &command_rects {
                     if rect.contains(pos) {
@@ -6650,6 +7222,11 @@ impl App {
             let search = self.doc_search.clone();
             if let Some(list) = self.session.list.as_mut() {
                 list.search = search;
+            }
+        } else {
+            let search = self.doc_search.clone();
+            if let Some(reg) = self.register_list.as_mut() {
+                reg.list.search = search;
             }
         }
         let settings = match self.current_list_ref() {
@@ -8452,5 +9029,493 @@ impl App {
                 }
             }
         }
+    }
+
+    // ---- Reference choice form dialog --------------------------------------
+
+    /// Open the modal choice form for `target` (a reference field/cell that
+    /// points at `ref_object`). Starts with the first visible row selected so
+    /// Enter/«Выбрать» works immediately (quick selection).
+    pub(super) fn open_choice_dialog(
+        &mut self,
+        target: ChoiceTarget,
+        ref_object: &str,
+        now: f64,
+    ) -> bool {
+        match ChoiceForm::open(&self.session.db, ref_object) {
+            Ok(mut form) => {
+                sync_choice_selection(&mut form);
+                CHOICE_DIALOG.with(|cell| {
+                    *cell.borrow_mut() = Some(ChoiceDialogState {
+                        form,
+                        target,
+                        object: ref_object.to_string(),
+                        search: String::new(),
+                        error: None,
+                    });
+                });
+                true
+            }
+            Err(e) => {
+                self.show_error(
+                    format!("Не удалось открыть форму выбора «{}»: {}", ref_object, e),
+                    now,
+                );
+                false
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn choice_dialog_set_search(&mut self, text: &str) {
+        CHOICE_DIALOG.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.search = text.to_string();
+                st.form.set_search(text);
+                st.error = None;
+                sync_choice_selection(&mut st.form);
+            }
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn choice_dialog_select_key(&mut self, key: &str) -> bool {
+        CHOICE_DIALOG.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            match guard.as_mut() {
+                Some(st) => st.form.list.select_by_key(key),
+                None => false,
+            }
+        })
+    }
+
+    /// Confirm the selected row (the same path as the «Выбрать» button) and
+    /// write the chosen reference into the item field/cell.
+    #[allow(dead_code)]
+    pub(super) fn confirm_choice_dialog(&mut self, now: f64) -> bool {
+        let chosen = CHOICE_DIALOG.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(st) = guard.as_mut() else {
+                return None;
+            };
+            match st.form.choose() {
+                Ok(reference) => Some((st.target.clone(), reference)),
+                Err(e) => {
+                    st.error = Some(format!("Выберите элемент списка: {}", e));
+                    None
+                }
+            }
+        });
+        let Some((target, reference)) = chosen else {
+            return false;
+        };
+        close_choice_dialog();
+        self.apply_choice_reference(&target, reference, now)
+    }
+
+    fn apply_choice_reference(
+        &mut self,
+        target: &ChoiceTarget,
+        reference: remove_1c::core::Ref,
+        now: f64,
+    ) -> bool {
+        let value = Value::Ref(reference);
+        match target {
+            ChoiceTarget::Field(name) => match self.session.item_set_field(name, value) {
+                Ok(()) => {
+                    let candidates = change_event_candidates(&[name.as_str()]);
+                    if let Err(e) = self.session.item_run_change_handlers(&candidates) {
+                        self.show_error(
+                            format!("Ошибка обработчика изменения: {}", e),
+                            now,
+                        );
+                    }
+                    self.sync_dirty();
+                    true
+                }
+                Err(e) => {
+                    self.show_error(
+                        format!("Не удалось заполнить поле «{}»: {}", name, e),
+                        now,
+                    );
+                    false
+                }
+            },
+            ChoiceTarget::Cell { section, row, col } => {
+                match self.session.item_set_cell(section, *row, col, value) {
+                    Ok(()) => {
+                        let candidates = row_change_event_candidates(section, col);
+                        if let Err(e) = self.session.item_run_change_handlers(&candidates) {
+                            self.show_error(
+                                format!("Ошибка обработчика изменения: {}", e),
+                                now,
+                            );
+                        }
+                        self.sync_dirty();
+                        true
+                    }
+                    Err(e) => {
+                        self.show_error(
+                            format!("Не удалось заполнить ячейку: {}", e),
+                            now,
+                        );
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw the modal choice form window. Search filters the list live
+    /// through `ChoiceForm`; hidden rows/cells and conditional formatting are
+    /// respected; click or double-click selects, «Выбрать»/Enter/двойной клик
+    /// applies the reference, Esc/«Отмена» closes without changes.
+    pub(super) fn draw_choice_dialog(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(mut state) = CHOICE_DIALOG.with(|cell| cell.borrow_mut().take()) else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut keep = true;
+        let mut cancel = false;
+        let mut confirm = false;
+        let title = format!("Выбор: {}", state.form.title());
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([640.0, 430.0])
+            .min_size([360.0, 220.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut keep)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Поиск:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.search)
+                            .desired_width(240.0)
+                            .hint_text("имя или код"),
+                    );
+                    if resp.changed() {
+                        state.form.set_search(&state.search);
+                        state.error = None;
+                        sync_choice_selection(&mut state.form);
+                    }
+                    if ui.button("✕").clicked() {
+                        state.search.clear();
+                        state.form.set_search("");
+                        state.error = None;
+                        sync_choice_selection(&mut state.form);
+                    }
+                });
+                let total = state.form.filtered_indices().len();
+                ui.label(format!("Объект: {}   Найдено: {}", state.object, total));
+                ui.separator();
+                let columns = state.form.columns();
+                let indices = state.form.filtered_indices();
+                egui::ScrollArea::both()
+                    .max_height(280.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("choice_dialog_grid")
+                            .striped(true)
+                            .min_col_width(80.0)
+                            .show(ui, |ui| {
+                                for column in &columns {
+                                    ui.strong(column.header());
+                                }
+                                ui.end_row();
+                                if indices.is_empty() {
+                                    ui.label("Ничего не найдено");
+                                    ui.end_row();
+                                }
+                                for &ri in indices.iter() {
+                                    if !state.form.row_visible(ri) {
+                                        continue;
+                                    }
+                                    let is_sel = state.form.list.selected == Some(ri);
+                                    let mut row_clicked = false;
+                                    let mut row_dbl = false;
+                                    for column in &columns {
+                                        if state.form.cell_visible(ri, column) {
+                                            let text =
+                                                state.form.cell_display_text(ri, column);
+                                            let resp = ui.selectable_label(is_sel, text);
+                                            if resp.clicked() {
+                                                row_clicked = true;
+                                            }
+                                            if resp.double_clicked() {
+                                                row_dbl = true;
+                                            }
+                                        } else {
+                                            ui.label("");
+                                        }
+                                    }
+                                    ui.end_row();
+                                    if row_clicked {
+                                        state.form.list.select(ri);
+                                    }
+                                    if row_dbl {
+                                        state.form.list.select(ri);
+                                        confirm = true;
+                                    }
+                                }
+                            });
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can_choose = state.form.selected_row().is_some();
+                    if ui
+                        .add_enabled(can_choose, egui::Button::new("Выбрать"))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                    if enter && can_choose {
+                        confirm = true;
+                    }
+                });
+                if let Some(err) = &state.error {
+                    ui.colored_label(egui::Color32::from_rgb(0xC0, 0x20, 0x20), err);
+                }
+            });
+        if cancel || !keep {
+            return;
+        }
+        if confirm {
+            match state.form.choose() {
+                Ok(reference) => {
+                    let target = state.target.clone();
+                    self.apply_choice_reference(&target, reference, now);
+                    return;
+                }
+                Err(e) => {
+                    state.error = Some(format!("Выберите элемент списка: {}", e));
+                }
+            }
+        }
+        CHOICE_DIALOG.with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+    }
+
+    // ---- Legacy enterprise shell title-bar search --------------------------
+
+    pub(super) fn begin_legacy_search(&mut self) {
+        LEGACY_SEARCH.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.active = true;
+            st.query.clear();
+            st.selected = 0;
+        });
+    }
+
+    /// Handle the legacy title-bar search keys. Returns `true` while the
+    /// search is active (or was just opened with Ctrl+Shift+F) so the caller
+    /// suppresses other enterprise shortcuts.
+    pub(super) fn handle_legacy_search_keys(
+        &mut self,
+        ctx: &egui::Context,
+        _now: f64,
+    ) -> bool {
+        let active = legacy_search_is_active();
+        let events = ctx.input(|i| i.events.clone());
+        if !active {
+            let open = events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::F,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if (modifiers.ctrl || modifiers.command) && modifiers.shift
+                )
+            });
+            if open {
+                self.begin_legacy_search();
+                return true;
+            }
+            return false;
+        }
+        let mut open_index: Option<usize> = None;
+        let mut escaped = false;
+        LEGACY_SEARCH.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let hits = legacy_search_hits(&self.enterprise_commands, &st.query);
+            let n = hits.len();
+            if n == 0 || st.selected >= n {
+                st.selected = 0;
+            }
+            for ev in events {
+                match ev {
+                    egui::Event::Text(t) => {
+                        if !t.chars().any(|c| c.is_control()) {
+                            st.query.push_str(&t);
+                            st.selected = 0;
+                        }
+                    }
+                    egui::Event::Paste(t) => {
+                        st.query.push_str(&t);
+                        st.selected = 0;
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        ..
+                    } => match key {
+                        egui::Key::Backspace => {
+                            st.query.pop();
+                            st.selected = 0;
+                        }
+                        egui::Key::Escape => {
+                            *st = LegacySearchUi::default();
+                            escaped = true;
+                        }
+                        egui::Key::ArrowDown => {
+                            if n > 0 {
+                                st.selected = (st.selected + 1) % n;
+                            }
+                        }
+                        egui::Key::ArrowUp => {
+                            if n > 0 {
+                                st.selected = (st.selected + n - 1) % n;
+                            }
+                        }
+                        egui::Key::Enter => {
+                            if let Some(&idx) = hits.get(st.selected) {
+                                open_index = Some(idx);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                if escaped {
+                    break;
+                }
+            }
+        });
+        if escaped {
+            LEGACY_SEARCH_LAYOUT.with(|cell| *cell.borrow_mut() = None);
+            return true;
+        }
+        if let Some(idx) = open_index {
+            if let Some(cmd) = self.enterprise_commands.get(idx).cloned() {
+                reset_legacy_search();
+                self.open_enterprise_object(&cmd);
+            }
+            return true;
+        }
+        true
+    }
+
+    /// Draw the legacy title-bar search results popup (modal while active) and
+    /// handle clicks: a result opens its list/register, a click outside closes
+    /// and clears the search.
+    pub(super) fn draw_legacy_search_popup(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+        _now: f64,
+    ) -> bool {
+        if !legacy_search_is_active() {
+            LEGACY_SEARCH_LAYOUT.with(|cell| *cell.borrow_mut() = None);
+            return false;
+        }
+        let box_rect = legacy_title_search_rect(base, w);
+        let (query, selected) = LEGACY_SEARCH.with(|cell| {
+            let st = cell.borrow();
+            (st.query.clone(), st.selected)
+        });
+        let hits = legacy_search_hits(&self.enterprise_commands, &query);
+        let row_h = 24.0;
+        let popup_w = 360.0f32.min(w - 8.0).max(220.0);
+        let x = (box_rect.right() - popup_w).max(base.x + 4.0);
+        let top = box_rect.bottom() + 2.0;
+        let rows_h = (hits.len().max(1) as f32) * row_h;
+        let popup = egui::Rect::from_min_size(
+            egui::pos2(x, top),
+            egui::vec2(popup_w, rows_h + 8.0),
+        );
+        p.rect_filled(popup, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            popup,
+            0.0,
+            egui::Stroke::new(1.0, MENU_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let mut rows: Vec<(egui::Rect, usize)> = Vec::new();
+        if hits.is_empty() {
+            text(
+                p,
+                popup.left() + 10.0,
+                popup.top() + 8.0,
+                if query.trim().is_empty() {
+                    "Введите запрос для поиска"
+                } else {
+                    "Ничего не найдено"
+                },
+                12.0,
+                egui::Color32::from_gray(120),
+            );
+        }
+        for (row, &cmd_idx) in hits.iter().enumerate() {
+            let ry = popup.top() + 4.0 + row as f32 * row_h;
+            let rr = egui::Rect::from_min_size(
+                egui::pos2(popup.left() + 2.0, ry),
+                egui::vec2(popup_w - 4.0, row_h),
+            );
+            rows.push((rr, cmd_idx));
+            if row == selected {
+                p.rect_filled(rr, 0.0, SEL_FILL);
+            }
+            if let Some(cmd) = self.enterprise_commands.get(cmd_idx) {
+                let kind = legacy_command_kind_label(cmd.kind);
+                let label = fit_text_ellipsis(p, &cmd.title, (popup_w - 110.0).max(40.0));
+                text(p, rr.left() + 8.0, rr.top() + 4.0, &label, 13.0, egui::Color32::BLACK);
+                text(
+                    p,
+                    rr.right() - 76.0,
+                    rr.top() + 5.0,
+                    kind,
+                    11.0,
+                    egui::Color32::from_gray(120),
+                );
+            }
+        }
+        let layout = LegacySearchLayout {
+            popup,
+            rows: rows.clone(),
+        };
+        LEGACY_SEARCH_LAYOUT.with(|cell| *cell.borrow_mut() = Some(layout));
+        if clicked {
+            if let Some(pt) = pointer {
+                for (rr, cmd_idx) in &rows {
+                    if rr.contains(pt) {
+                        if let Some(cmd) = self.enterprise_commands.get(*cmd_idx).cloned() {
+                            reset_legacy_search();
+                            self.open_enterprise_object(&cmd);
+                        }
+                        return true;
+                    }
+                }
+                if !popup.contains(pt) && !box_rect.contains(pt) {
+                    reset_legacy_search();
+                    return true;
+                }
+                if box_rect.contains(pt) {
+                    return true;
+                }
+            }
+        }
+        true
     }
 }
