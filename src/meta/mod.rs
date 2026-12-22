@@ -226,6 +226,34 @@ pub struct RoleRights {
     pub granted_rights: Vec<String>,
 }
 
+/// A role RLS access-restriction template (`#Имя(...)`) decoded from a role
+/// rights CONFIG resource, keeping the declaring role association.
+///
+/// Distinct roles may declare same-named templates; the declarations are kept
+/// here as stored, while [`crate::meta::rights::rls_templates_from_configuration`]
+/// applies the W26-4 ambiguity rule (same-named templates with different
+/// parameters or bodies are dropped from evaluation, fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigurationRlsTemplate {
+    /// Role metadata GUID (lower-case).
+    pub role_guid: String,
+    /// Role name as used by the rights model.
+    pub role_name: String,
+    /// Full signature as stored, including the parameter list.
+    pub signature: String,
+    /// Template name without the parameter list (`ДляОбъекта`).
+    pub name: String,
+    /// Declared parameter names (`ПолеОбъекта`).
+    pub params: Vec<String>,
+    /// Template source text (preprocessor/query script).
+    pub body: String,
+}
+
+/// Reserved `object_extras` entry holding configuration-level role RLS
+/// templates (`ObjectExtras::rls_templates`). Object names in configurations
+/// are metadata identifiers, so this key cannot collide with an object.
+pub const RLS_TEMPLATES_EXTRAS_KEY: &str = "$rls_templates";
+
 /// Object-specific metadata decoded from CONFIG beyond the core
 /// [`MetadataObject`] snapshot: commands, templates, functional options,
 /// catalog owners/hierarchy/input fields, based-on links, document movements,
@@ -275,6 +303,11 @@ pub struct ObjectExtras {
     /// registers, decoded from the `<guid>.1` CONFIG resource. Empty when
     /// absent or not applicable.
     pub record_set_module: String,
+    /// Role RLS access-restriction templates decoded from role rights
+    /// resources. Only populated on the configuration-level entry
+    /// [`RLS_TEMPLATES_EXTRAS_KEY`] and exposed via
+    /// [`Configuration::rls_templates`]; per-object extras leave it empty.
+    pub rls_templates: Vec<ConfigurationRlsTemplate>,
 }
 
 /// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
@@ -460,6 +493,40 @@ impl Configuration {
         self.common_modules
             .iter()
             .find(|m| m.name.to_lowercase() == want)
+    }
+    /// Role RLS access-restriction templates decoded from role rights
+    /// resources, preserving the declaring role (empty when none were
+    /// decoded). The evaluation-ready list with same-name conflict handling
+    /// is [`Self::effective_rls_templates`].
+    pub fn rls_templates(&self) -> &[ConfigurationRlsTemplate] {
+        self.object_extras
+            .get(RLS_TEMPLATES_EXTRAS_KEY)
+            .map(|extras| extras.rls_templates.as_slice())
+            .unwrap_or(&[])
+    }
+    /// Replaces the configuration-level decoded role RLS templates.
+    pub fn set_rls_templates(&mut self, templates: Vec<ConfigurationRlsTemplate>) {
+        if templates.is_empty() {
+            if let Some(extras) = self.object_extras.get_mut(RLS_TEMPLATES_EXTRAS_KEY) {
+                extras.rls_templates.clear();
+                if extras == &ObjectExtras::default() {
+                    self.object_extras.remove(RLS_TEMPLATES_EXTRAS_KEY);
+                }
+            }
+            return;
+        }
+        let extras = self
+            .object_extras
+            .entry(RLS_TEMPLATES_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.rls_templates = templates;
+    }
+    /// Effective RLS templates for evaluation: converts the decoded role
+    /// declarations to [`crate::meta::rights::RlsTemplate`] and drops
+    /// same-named templates with different parameters/bodies (W26-4 conflict
+    /// rule, fail-closed).
+    pub fn effective_rls_templates(&self) -> Vec<crate::meta::rights::RlsTemplate> {
+        crate::meta::rights::rls_templates_from_configuration(self)
     }
     /// Finds a template (макет) by metadata name (case-insensitive), then by
     /// synonym.
