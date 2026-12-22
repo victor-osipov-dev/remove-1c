@@ -4861,6 +4861,29 @@ fn draw_report_form_window(
                             );
                         }
                     }
+                    if !form.parameters.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Параметры формы ({})",
+                                form.parameters.len()
+                            ))
+                            .strong(),
+                        );
+                        egui::Grid::new("ent_report_form_parameters")
+                            .striped(true)
+                            .min_col_width(80.0)
+                            .show(ui, |ui| {
+                                ui.strong("Параметр");
+                                ui.strong("Значение");
+                                ui.end_row();
+                                for (name, value) in form.parameters.iter() {
+                                    ui.label(name);
+                                    ui.label(remove_1c::forms::object_form::value_display(value));
+                                    ui.end_row();
+                                }
+                            });
+                    }
                     ui.separator();
                     let elements = form.model.visible_elements();
                     let total_elements = elements.len();

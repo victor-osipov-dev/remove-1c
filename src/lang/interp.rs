@@ -189,6 +189,149 @@ pub struct FormEventOutcome {
     pub cancel: bool,
 }
 
+/// One form element supplied to [`FormContext`] (`Элементы.<name>`).
+#[derive(Debug, Clone, Default)]
+pub struct FormElementContext {
+    pub name: String,
+    pub title: String,
+    /// Element type name (`ПолеВвода`, `Таблица`, `Кнопка`, ...), modeled as
+    /// `ЭлементФормы` when empty.
+    pub kind: String,
+    pub data_path: String,
+    pub visible: bool,
+    pub enabled: bool,
+    pub read_only: bool,
+}
+
+impl FormElementContext {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// One form command supplied to [`FormContext`] (`Команды.<name>`).
+#[derive(Debug, Clone, Default)]
+pub struct FormCommandContext {
+    pub name: String,
+    pub title: String,
+    pub action: String,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+impl FormCommandContext {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Context of an open managed form passed to the interpreter by
+/// [`super::run_module_with_db_mut_with_form`] (or [`Interp::apply_form_context`]).
+///
+/// The interpreter exposes the context through the standard managed-form
+/// globals: `ИмяФормы`, `ЭтаФорма` (`Имя`, `Заголовок`, `Объект`, `Параметры`,
+/// `Элементы`, `Команды`, `Реквизиты`), `Элементы`, `Команды`, `Реквизиты`,
+/// `Параметры`, `ЭтотОбъект`/`ОбработкаОбъект`/`ОтчетОбъект`. Form attributes
+/// are also predeclared as module-level variables so both
+/// `ВладелецФормы = ...` and `Реквизиты.ВладелецФормы.Значение = ...` work.
+#[derive(Debug, Clone, Default)]
+pub struct FormContext {
+    /// Form name (`ИмяФормы`), e.g. `ФормаОтчета`.
+    pub name: String,
+    /// Form title (`ЭтаФорма.Заголовок`).
+    pub title: String,
+    /// Form owner object (`ЭтаФорма.Объект` / `ПолучитьОбъект()`).
+    pub object: Value,
+    /// Metadata object name (used by `ПолучитьМакет` and the object module).
+    pub object_name: String,
+    /// Metadata object kind (reports/data processors get the modeled object
+    /// module; catalogs/documents may bind concrete object handles).
+    pub object_kind: Option<ObjectKind>,
+    /// Source of the object module (`Модуль объекта` of a report/data
+    /// processor). Exported routines become callable from the form module and
+    /// as methods of `ЭтотОбъект`/`ОбработкаОбъект`/`ОтчетОбъект`.
+    pub object_module: String,
+    /// Form parameters (`Параметры.<name>`), original-case names.
+    pub parameters: BTreeMap<String, Value>,
+    /// Form attributes (predeclared variables), original-case names.
+    pub attributes: BTreeMap<String, Value>,
+    /// Declared form elements (`Элементы.<name>`).
+    pub elements: Vec<FormElementContext>,
+    /// Declared form commands (`Команды.<name>`).
+    pub commands: Vec<FormCommandContext>,
+    /// Properties/variables of the modeled owner object (`ЭтотОбъект`).
+    pub object_properties: BTreeMap<String, Value>,
+}
+
+impl FormContext {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn with_object(mut self, object: Value) -> Self {
+        self.object = object;
+        self
+    }
+
+    pub fn with_object_name(mut self, object_name: impl Into<String>) -> Self {
+        self.object_name = object_name.into();
+        self
+    }
+
+    pub fn with_object_kind(mut self, kind: ObjectKind) -> Self {
+        self.object_kind = Some(kind);
+        self
+    }
+
+    pub fn with_object_module(mut self, source: impl Into<String>) -> Self {
+        self.object_module = source.into();
+        self
+    }
+
+    pub fn set_parameter(&mut self, name: impl Into<String>, value: Value) {
+        self.parameters.insert(name.into(), value);
+    }
+
+    pub fn set_attribute(&mut self, name: impl Into<String>, value: Value) {
+        self.attributes.insert(name.into(), value);
+    }
+
+    pub fn add_element(&mut self, element: FormElementContext) {
+        self.elements.push(element);
+    }
+
+    pub fn add_command(&mut self, command: FormCommandContext) {
+        self.commands.push(command);
+    }
+}
+
+/// Result of running one form module source with a [`FormContext`]: the usual
+/// interpreter result plus the form context after the run (title, parameters,
+/// attributes and object properties written by the module).
+#[derive(Debug, Clone)]
+pub struct FormRunOutcome {
+    pub result: RunResult,
+    pub context: FormContext,
+}
+
 enum Flow {
     None,
     Return(Value),
@@ -198,6 +341,20 @@ enum Flow {
 
 fn norm(name: &str) -> String {
     name.to_lowercase()
+}
+
+fn is_object_binding_name(name: &str) -> bool {
+    matches!(
+        norm(name).as_str(),
+        "объект"
+            | "object"
+            | "обработкаобъект"
+            | "dataprocessorobject"
+            | "отчетобъект"
+            | "reportobject"
+            | "объектформы"
+            | "formobject"
+    )
 }
 
 fn is_known_root_name(key: &str) -> bool {
@@ -1602,8 +1759,23 @@ pub struct Interp {
     form_title: String,
     /// Object bound to `ЭтаФорма.Объект` (form attribute / owner object).
     form_object: Value,
+    /// Metadata object name of the open form (used by `ПолучитьМакет` and the
+    /// object module).
+    form_object_name: String,
+    /// Metadata object kind of the open form.
+    form_object_kind: Option<ObjectKind>,
+    /// Parsed object module (`Модуль объекта`) of a report/data processor.
+    form_object_module: Option<Rc<CommonModuleProgram>>,
+    /// Parse error of the object module, if any.
+    form_object_module_error: Option<String>,
+    /// Cache key of the object module in `common_module_cache`/`_vars`.
+    form_object_module_key: String,
     /// Form parameters (`Параметры` / `ЭтаФорма.Параметры`), lowercase names.
     form_parameters: BTreeMap<String, Value>,
+    /// Original spelling of form parameter names (lowercase -> original).
+    form_parameter_cases: BTreeMap<String, String>,
+    /// Original spelling of form attribute names (lowercase -> original).
+    form_attribute_cases: BTreeMap<String, String>,
     /// Arbitrary form properties assigned through `ЭтаФорма.<prop>`.
     form_props: BTreeMap<String, Value>,
     /// Modeled form elements keyed by lowercase name.
@@ -1723,7 +1895,14 @@ impl Interp {
             form_name: String::new(),
             form_title: String::new(),
             form_object: Value::Undefined,
+            form_object_name: String::new(),
+            form_object_kind: None,
+            form_object_module: None,
+            form_object_module_error: None,
+            form_object_module_key: String::new(),
             form_parameters: BTreeMap::new(),
+            form_parameter_cases: BTreeMap::new(),
+            form_attribute_cases: BTreeMap::new(),
             form_props: BTreeMap::new(),
             form_elements: BTreeMap::new(),
             form_commands: BTreeMap::new(),
@@ -1808,12 +1987,355 @@ impl Interp {
 
     /// Sets one form parameter (`Параметры.<name>`).
     pub fn set_form_parameter(&mut self, name: &str, value: Value) {
-        self.form_parameters.insert(norm(name), value);
+        let key = norm(name);
+        self.form_parameter_cases
+            .entry(key.clone())
+            .or_insert_with(|| name.to_string());
+        self.form_parameters.insert(key, value);
     }
 
     /// Returns one form parameter, if set.
     pub fn form_parameter(&self, name: &str) -> Option<Value> {
         self.form_parameters.get(&norm(name)).cloned()
+    }
+
+    /// Name of the metadata object whose form is being executed.
+    pub fn form_object_name(&self) -> &str {
+        &self.form_object_name
+    }
+
+    /// Applies a [`FormContext`] to the interpreter: exposes the managed form
+    /// globals/collections, predeclares form attributes/parameters and loads
+    /// the report/data-processor object module.
+    pub fn apply_form_context(&mut self, context: &FormContext) {
+        if !context.name.is_empty() {
+            self.form_name = context.name.clone();
+        }
+        self.form_title = context.title.clone();
+        self.form_object = context.object.clone();
+        self.form_object_name = context.object_name.clone();
+        self.form_object_kind = context.object_kind.clone();
+
+        self.form_parameters.clear();
+        self.form_parameter_cases.clear();
+        for (name, value) in &context.parameters {
+            self.set_form_parameter(name, value.clone());
+        }
+
+        // Elements.
+        self.form_elements.clear();
+        for element in &context.elements {
+            if element.name.trim().is_empty() {
+                continue;
+            }
+            let key = norm(&element.name);
+            let mut props = BTreeMap::new();
+            if !element.title.is_empty() {
+                props.insert("заголовок".to_string(), Value::String(element.title.clone()));
+            }
+            if !element.kind.is_empty() {
+                props.insert(
+                    "типэлемента".to_string(),
+                    Value::String(element.kind.clone()),
+                );
+            }
+            if !element.data_path.is_empty() {
+                props.insert(
+                    "путькданным".to_string(),
+                    Value::String(element.data_path.clone()),
+                );
+            }
+            props.insert("видимость".to_string(), Value::Bool(element.visible));
+            props.insert("доступность".to_string(), Value::Bool(element.enabled));
+            props.insert(
+                "толькопросмотр".to_string(),
+                Value::Bool(element.read_only),
+            );
+            self.form_elements.insert(
+                key,
+                FormItemState {
+                    name: element.name.clone(),
+                    kind: "ЭлементФормы".into(),
+                    props,
+                    actions: BTreeMap::new(),
+                },
+            );
+        }
+        self.form_elements_declared = !context.elements.is_empty();
+
+        // Commands.
+        self.form_commands.clear();
+        for command in &context.commands {
+            if command.name.trim().is_empty() {
+                continue;
+            }
+            let key = norm(&command.name);
+            let mut props = BTreeMap::new();
+            if !command.title.is_empty() {
+                props.insert("заголовок".to_string(), Value::String(command.title.clone()));
+            }
+            if !command.action.is_empty() {
+                props.insert("действие".to_string(), Value::String(command.action.clone()));
+            }
+            props.insert("видимость".to_string(), Value::Bool(command.visible));
+            props.insert("доступность".to_string(), Value::Bool(command.enabled));
+            self.form_commands.insert(
+                key,
+                FormItemState {
+                    name: command.name.clone(),
+                    kind: "КомандаФормы".into(),
+                    props,
+                    actions: BTreeMap::new(),
+                },
+            );
+        }
+        self.form_commands_declared = !context.commands.is_empty();
+
+        // Attributes: register the collection and predeclare each attribute as
+        // a module-level variable (frame 0), preserving an existing value if
+        // the host set one before applying the context.
+        if !context.attributes.is_empty() {
+            for (name, value) in &context.attributes {
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let key = norm(name);
+                self.form_attribute_cases
+                    .insert(key.clone(), name.clone());
+                self.form_attributes
+                    .entry(key.clone())
+                    .or_insert_with(|| FormItemState {
+                        name: name.clone(),
+                        kind: "РеквизитФормы".into(),
+                        props: BTreeMap::new(),
+                        actions: BTreeMap::new(),
+                    });
+                if let Some(state) = self.form_attributes.get_mut(&key) {
+                    state.name = name.clone();
+                    state
+                        .props
+                        .insert("значение".to_string(), value.clone());
+                }
+                self.frames[0].insert(key, value.clone());
+            }
+            self.form_attributes_declared = true;
+        }
+
+        // Object properties.
+        self.form_object_props.clear();
+        for (name, value) in &context.object_properties {
+            self.form_object_props.insert(norm(name), value.clone());
+        }
+
+        // Object module (reports/data processors).
+        self.form_object_module = None;
+        self.form_object_module_error = None;
+        self.form_object_module_key = if context.object_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\u{1}object:{}", norm(&context.object_name))
+        };
+        if !context.object_module.trim().is_empty() {
+            match parse_common_module_merged(&context.object_module) {
+                Ok(parsed) => {
+                    let funcs = parsed
+                        .functions
+                        .into_iter()
+                        .map(|f| (norm(&f.name), f))
+                        .collect();
+                    let vars: Vec<String> = parsed.vars.into_iter().map(|v| norm(&v)).collect();
+                    let key = self.form_object_module_key.clone();
+                    let vars_map = self.common_module_vars.entry(key).or_default();
+                    for var in &vars {
+                        vars_map.entry(var.clone()).or_insert(Value::Undefined);
+                        self.form_object_props
+                            .entry(var.clone())
+                            .or_insert(Value::Undefined);
+                    }
+                    self.form_object_module = Some(Rc::new(CommonModuleProgram {
+                        funcs,
+                        vars,
+                        error: None,
+                    }));
+                }
+                Err(error) => {
+                    let msg = format!(
+                        "ошибка разбора модуля объекта {}: {}",
+                        context.object_name, error
+                    );
+                    self.form_object_module_error = Some(msg);
+                }
+            }
+        }
+
+        // Attributes bound to the modeled owner object (`Объект`,
+        // `ОбработкаОбъект`, `ОтчетОбъект`, ...) default to the object marker
+        // when the host did not supply a concrete object value.
+        let marker = self.form_object_marker();
+        let marker_keys: Vec<String> = self
+            .form_attributes
+            .keys()
+            .filter(|key| is_object_binding_name(key))
+            .cloned()
+            .collect();
+        for key in marker_keys {
+            let current = self.frames[0].get(&key).cloned();
+            if matches!(current, None | Some(Value::Undefined) | Some(Value::Null)) {
+                self.frames[0].insert(key.clone(), marker.clone());
+                if let Some(state) = self.form_attributes.get_mut(&key) {
+                    state
+                        .props
+                        .insert("значение".to_string(), marker.clone());
+                }
+            }
+        }
+    }
+
+    fn object_module_program(&self) -> Option<Rc<CommonModuleProgram>> {
+        self.form_object_module.clone()
+    }
+
+    fn object_module_routine(
+        &self,
+        method: &str,
+    ) -> Result<Option<(Rc<CommonModuleProgram>, FunctionDef)>, LangError> {
+        let Some(program) = self.object_module_program() else {
+            return Ok(None);
+        };
+        if let Some(error) = &self.form_object_module_error {
+            return Err(LangError::Runtime(error.clone()));
+        }
+        let key = norm(method);
+        Ok(program
+            .funcs
+            .get(&key)
+            .cloned()
+            .map(|f| (program.clone(), f)))
+    }
+
+    fn invoke_object_module_routine(
+        &mut self,
+        _method: &str,
+        f: FunctionDef,
+        program: Rc<CommonModuleProgram>,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let key = if self.form_object_module_key.is_empty() {
+            format!("\u{1}object:{}", norm(&self.form_object_name))
+        } else {
+            self.form_object_module_key.clone()
+        };
+        self.common_module_vars.entry(key.clone()).or_default();
+        self.invoke_common_routine(&self.form_object_name.clone(), key, program, &f, args)
+    }
+
+    /// Captures the current managed form state as a [`FormContext`].
+    pub fn form_context_snapshot(&self) -> FormContext {
+        let mut object_properties = self.form_object_props.clone();
+        self.merge_object_module_props(&mut object_properties);
+        let mut context = FormContext {
+            name: self.form_name.clone(),
+            title: self.form_title.clone(),
+            object: self.form_object.clone(),
+            object_name: self.form_object_name.clone(),
+            object_kind: self.form_object_kind.clone(),
+            object_module: String::new(),
+            parameters: BTreeMap::new(),
+            attributes: BTreeMap::new(),
+            elements: Vec::new(),
+            commands: Vec::new(),
+            object_properties,
+        };
+        for (key, value) in &self.form_parameters {
+            let name = self
+                .form_parameter_cases
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| key.clone());
+            context.parameters.insert(name, value.clone());
+        }
+        let mut attribute_keys: Vec<String> = self.form_attributes.keys().cloned().collect();
+        for key in self.frames[0].keys() {
+            if self.form_attribute_cases.contains_key(key) && !attribute_keys.contains(key) {
+                attribute_keys.push(key.clone());
+            }
+        }
+        for key in attribute_keys {
+            let name = self
+                .form_attributes
+                .get(&key)
+                .map(|st| st.name.clone())
+                .or_else(|| self.form_attribute_cases.get(&key).cloned())
+                .unwrap_or_else(|| key.clone());
+            let value = self
+                .frames
+                .first()
+                .and_then(|f| f.get(&key).cloned())
+                .or_else(|| {
+                    self.form_attributes
+                        .get(&key)
+                        .and_then(|st| st.props.get("значение").cloned())
+                })
+                .unwrap_or(Value::Undefined);
+            context.attributes.insert(name, value);
+        }
+        for state in self.form_elements.values() {
+            let prop_str = |key: &str| {
+                state
+                    .props
+                    .get(key)
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default()
+            };
+            let prop_bool = |key: &str, default: bool| {
+                state
+                    .props
+                    .get(key)
+                    .map(|v| v.truthy())
+                    .unwrap_or(default)
+            };
+            context.elements.push(FormElementContext {
+                name: state.name.clone(),
+                title: prop_str("заголовок"),
+                kind: prop_str("типэлемента"),
+                data_path: prop_str("путькданным"),
+                visible: prop_bool("видимость", true),
+                enabled: prop_bool("доступность", true),
+                read_only: prop_bool("толькопросмотр", false),
+            });
+        }
+        for state in self.form_commands.values() {
+            let prop_str = |key: &str| {
+                state
+                    .props
+                    .get(key)
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default()
+            };
+            let prop_bool = |key: &str, default: bool| {
+                state
+                    .props
+                    .get(key)
+                    .map(|v| v.truthy())
+                    .unwrap_or(default)
+            };
+            context.commands.push(FormCommandContext {
+                name: state.name.clone(),
+                title: prop_str("заголовок"),
+                action: prop_str("действие"),
+                visible: prop_bool("видимость", true),
+                enabled: prop_bool("доступность", true),
+            });
+        }
+        context
+    }
+
+    /// Consumes the interpreter, returning both the run result and the final
+    /// managed form context.
+    pub fn into_form_outcome(self) -> FormRunOutcome {
+        let context = self.form_context_snapshot();
+        let result = self.into_result();
+        FormRunOutcome { result, context }
     }
 
     /// Declares the names of the form elements (`Элементы.<name>`). After
@@ -1899,11 +2421,64 @@ impl Interp {
             }
             "параметры" | "parameters" => Some(self.form_parameters_marker()),
             "заголовок" | "title" => Some(Value::String(self.form_title.clone())),
-            "объект" | "object" => Some(self.form_object.clone()),
+            "объект" | "object" => Some(self.form_object_marker()),
             "имя" | "имяформы" | "name" | "formname" => {
                 Some(Value::String(self.form_name.clone()))
             }
-            _ => self.form_props.get(&key).cloned(),
+            _ => self
+                .form_attribute_current_value(&key)
+                .or_else(|| self.form_props.get(&key).cloned()),
+        }
+    }
+
+    fn form_attribute_current_value(&self, key: &str) -> Option<Value> {
+        let key = norm(key);
+        if !self.form_attributes.contains_key(&key)
+            && !self.form_attribute_cases.contains_key(&key)
+        {
+            return None;
+        }
+        self.frames
+            .first()
+            .and_then(|f| f.get(&key).cloned())
+            .or_else(|| {
+                self.form_attributes
+                    .get(&key)
+                    .and_then(|st| st.props.get("значение").cloned())
+            })
+            .or(Some(Value::Undefined))
+    }
+
+    fn set_form_attribute(&mut self, name: &str, value: Value) {
+        let key = norm(name);
+        self.form_attribute_cases
+            .entry(key.clone())
+            .or_insert_with(|| name.to_string());
+        let state = self
+            .form_attributes
+            .entry(key.clone())
+            .or_insert_with(|| FormItemState {
+                name: name.to_string(),
+                kind: "РеквизитФормы".into(),
+                props: BTreeMap::new(),
+                actions: BTreeMap::new(),
+            });
+        state.props.insert("значение".to_string(), value.clone());
+        if self.frames.is_empty() {
+            self.frames.push(HashMap::new());
+        }
+        self.frames[0].insert(key, value);
+    }
+
+    fn assign_object_property(&mut self, name: &str, value: Value) {
+        let key = norm(name);
+        self.form_object_props.insert(key.clone(), value.clone());
+        if !self.form_object_module_key.is_empty() {
+            let vars = self
+                .common_module_vars
+                .entry(self.form_object_module_key.clone())
+                .or_default();
+            vars.insert(key, value);
         }
     }
 
@@ -1923,9 +2498,43 @@ impl Interp {
         &self.idle_handlers
     }
 
+    fn is_object_marker_kind(kind: &str) -> bool {
+        let k = norm(kind);
+        k == "объектформы"
+            || k == "formobject"
+            || k.starts_with("обработкаобъект")
+            || k.starts_with("отчетобъект")
+    }
+
+    fn merge_object_module_props(&self, out: &mut BTreeMap<String, Value>) {
+        if !self.form_object_module_key.is_empty() {
+            if let Some(vars) = self.common_module_vars.get(&self.form_object_module_key) {
+                for (key, value) in vars {
+                    if !out.contains_key(key) || !matches!(value, Value::Undefined) {
+                        out.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Modeled form owner object (`ЭтотОбъект`, `ОбработкаОбъект`,
-    /// `ОтчетОбъект`) when the host did not bind a concrete object.
+    /// `ОтчетОбъект`). When the host bound a concrete object handle it is
+    /// returned as is; a modeled object marker is refreshed with the current
+    /// properties and object-module variables.
     fn form_object_marker(&self) -> Value {
+        if let Value::Structure(s) = &self.form_object {
+            let kind = s.get(MARKER_KEY).and_then(|v| v.as_str()).unwrap_or("");
+            if Self::is_object_marker_kind(kind) {
+                let mut out = s.clone();
+                for (key, value) in &self.form_object_props {
+                    out.insert(key.clone(), value.clone());
+                }
+                self.merge_object_module_props(&mut out);
+                return Value::Structure(out);
+            }
+            return self.form_object.clone();
+        }
         if !matches!(self.form_object, Value::Undefined | Value::Null) {
             return self.form_object.clone();
         }
@@ -1934,10 +2543,18 @@ impl Interp {
             MARKER_KEY.to_string(),
             Value::String("ОбъектФормы".into()),
         );
-        s.insert(NAME_KEY.to_string(), Value::String(String::new()));
+        s.insert(
+            NAME_KEY.to_string(),
+            Value::String(self.form_object_name.clone()),
+        );
+        s.insert(
+            "Имя".to_string(),
+            Value::String(self.form_object_name.clone()),
+        );
         for (key, value) in &self.form_object_props {
             s.insert(key.clone(), value.clone());
         }
+        self.merge_object_module_props(&mut s);
         Value::Structure(s)
     }
 
@@ -1949,7 +2566,7 @@ impl Interp {
         s.insert("Имя".to_string(), Value::String(self.form_name.clone()));
         s.insert("ИмяФормы".to_string(), Value::String(self.form_name.clone()));
         s.insert("Заголовок".to_string(), Value::String(self.form_title.clone()));
-        s.insert("Объект".to_string(), self.form_object.clone());
+        s.insert("Объект".to_string(), self.form_object_marker());
         s.insert("Открыта".to_string(), Value::Bool(true));
         s.insert(
             "УникальныйИдентификатор".to_string(),
@@ -1973,6 +2590,11 @@ impl Interp {
         );
         s.insert("Параметры".to_string(), self.form_parameters_marker());
         s.insert("Панель".to_string(), named_marker("ПанельФормы", ""));
+        for (key, state) in &self.form_attributes {
+            if let Some(value) = self.form_attribute_current_value(key) {
+                s.insert(state.name.clone(), value);
+            }
+        }
         for (key, value) in &self.form_props {
             s.insert(key.clone(), value.clone());
         }
@@ -2592,7 +3214,7 @@ impl Interp {
             self.funcs.insert(norm(&f.name), f.clone());
         }
         for v in &module.vars {
-            self.frames[0].insert(norm(v), Value::Undefined);
+            self.frames[0].entry(norm(v)).or_insert(Value::Undefined);
         }
         if let Some(debugger) = self.debugger.as_mut() {
             if debugger.depth() == 0 {
@@ -3395,6 +4017,11 @@ impl Interp {
                                 self.session_params.insert(norm(&key), value);
                                 return Ok(());
                             }
+                            "параметры" | "parameters" => {
+                                let key = idx.to_1c_string();
+                                self.set_form_parameter(&key, value);
+                                return Ok(());
+                            }
                             _ => {}
                         }
                     }
@@ -3630,10 +4257,8 @@ impl Interp {
                     "библиотекакартинок" | "picturelibrary" => {
                         Ok(marker_object("БиблиотекаКартинок"))
                     }
-                    "обработкаобъект" | "dataprocessorobject" => {
-                        Ok(named_marker("ОбработкаОбъект.", ""))
-                    }
-                    "отчетобъект" | "reportobject" => Ok(named_marker("ОтчетОбъект.", "")),
+                    "обработкаобъект" | "dataprocessorobject"
+                    | "отчетобъект" | "reportobject" => Ok(self.form_object_marker()),
                     "регламентныезадания" | "scheduledjobs" => {
                         Ok(marker_object("РегламентныеЗадания"))
                     }
@@ -4779,6 +5404,19 @@ impl Interp {
         if let Some(f) = self.local_function_def(&key) {
             return self.invoke_function(name, &f, args);
         }
+        // Exported routines of the report/data-processor object module are
+        // callable from the form module (and from `ЭтотОбъект.<Method>()`).
+        if self.common_stack.is_empty() {
+            if let Some((program, f)) = self.object_module_routine(&key)? {
+                if !f.exported {
+                    return Err(LangError::Runtime(format!(
+                        "процедура/функция {} не экспортирована из модуля объекта {}",
+                        name, self.form_object_name
+                    )));
+                }
+                return self.invoke_object_module_routine(name, f, program, args);
+            }
+        }
         // Builtins
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
         match key.as_str() {
@@ -5688,7 +6326,12 @@ impl Interp {
             }
             "получитьмакет" | "getlayout" => {
                 let name = arg(0).to_1c_string();
-                Ok(self.make_layout_marker(None, &name))
+                let object = if self.form_object_name.is_empty() {
+                    None
+                } else {
+                    Some(self.form_object_name.clone())
+                };
+                Ok(self.make_layout_marker(object.as_deref(), &name))
             }
             "монопольныйрежим" | "exclusivemode" => Ok(Value::Bool(false)),
             "строкасоединенияинформационнойбазы" | "ibconnectionstring" => {
@@ -9090,11 +9733,26 @@ impl Interp {
                     )))
                 }
             }
-            "объектформы" | "formobject" => Ok(self
-                .form_object_props
-                .get(&norm(name))
-                .cloned()
-                .unwrap_or(Value::Undefined)),
+            "объектформы" | "formobject" => {
+                let key = norm(name);
+                if let Some(value) = self.form_object_props.get(&key).cloned() {
+                    return Ok(value);
+                }
+                if !self.form_object_module_key.is_empty() {
+                    if let Some(value) = self
+                        .common_module_vars
+                        .get(&self.form_object_module_key)
+                        .and_then(|vars| vars.get(&key))
+                        .cloned()
+                    {
+                        return Ok(value);
+                    }
+                }
+                match key.as_str() {
+                    "метаданные" | "metadata" => Ok(marker_object("Метаданные")),
+                    _ => Ok(Value::Undefined),
+                }
+            },
             "регламентноезадание" | "scheduledjob" => match norm(name).as_str() {
                 "имя" | "name" | "наименование" | "представление" => {
                     Ok(Value::String(String::new()))
@@ -9105,7 +9763,21 @@ impl Interp {
                 _ => Ok(Value::Undefined),
             },
             k if k.starts_with("обработкаобъект") || k.starts_with("отчетобъект") => {
-                match norm(name).as_str() {
+                let key = norm(name);
+                if let Some(value) = self.form_object_props.get(&key).cloned() {
+                    return Ok(value);
+                }
+                if !self.form_object_module_key.is_empty() {
+                    if let Some(value) = self
+                        .common_module_vars
+                        .get(&self.form_object_module_key)
+                        .and_then(|vars| vars.get(&key))
+                        .cloned()
+                    {
+                        return Ok(value);
+                    }
+                }
+                match key.as_str() {
                     "версияплатформы" | "platformversion" => Ok(Value::Number(803020.0)),
                     "идверсииплатформы" | "platformversionid" => {
                         Ok(Value::String("83".into()))
@@ -11752,13 +12424,13 @@ impl Interp {
                             }
                             "параметры" | "parameters" => {
                                 self.form_parameters.clear();
+                                self.form_parameter_cases.clear();
                                 if let Value::Structure(vs) = &value {
                                     let vkind = marker_kind(&value).unwrap_or("");
                                     if !names_eq(vkind, "ПараметрыФормы") {
                                         for (k, v) in vs {
                                             if !k.starts_with('\u{1}') {
-                                                self.form_parameters
-                                                    .insert(norm(k), v.clone());
+                                                self.set_form_parameter(k, v.clone());
                                             }
                                         }
                                     }
@@ -11773,7 +12445,19 @@ impl Interp {
                                 // instead of failing a whole form event.
                             }
                             _ => {
-                                self.form_props.insert(prop, value);
+                                if self.form_attributes.contains_key(&prop)
+                                    || self.form_attribute_cases.contains_key(&prop)
+                                {
+                                    let name = self
+                                        .form_attributes
+                                        .get(&prop)
+                                        .map(|st| st.name.clone())
+                                        .or_else(|| self.form_attribute_cases.get(&prop).cloned())
+                                        .unwrap_or_else(|| name.to_string());
+                                    self.set_form_attribute(&name, value);
+                                } else {
+                                    self.form_props.insert(prop, value);
+                                }
                             }
                         }
                         Ok(())
@@ -11794,7 +12478,11 @@ impl Interp {
                         self.form_item_set(canonical, &item, name, value)
                     }
                     "параметрыформы" | "formparameters" => {
-                        self.form_parameters.insert(norm(name), value);
+                        let key = norm(name);
+                        self.form_parameter_cases
+                            .entry(key.clone())
+                            .or_insert_with(|| name.to_string());
+                        self.form_parameters.insert(key, value);
                         Ok(())
                     }
                     "страницаформы" | "formpage" => {
@@ -11828,11 +12516,11 @@ impl Interp {
                         self.dom_set_property(s, name, value)
                     }
                     "объектформы" | "formobject" => {
-                        self.form_object_props.insert(norm(name), value);
+                        self.assign_object_property(name, value);
                         Ok(())
                     }
                     k if k.starts_with("обработкаобъект") || k.starts_with("отчетобъект") => {
-                        self.form_object_props.insert(norm(name), value);
+                        self.assign_object_property(name, value);
                         Ok(())
                     }
                     _ => Err(LangError::Runtime(
@@ -11877,6 +12565,11 @@ impl Interp {
                     return Err(LangError::Runtime(
                         "УникальныйИдентификатор: изменение невозможно".into(),
                     ))
+                }
+                "параметрыформы" | "formparameters" => {
+                    let key = index.to_1c_string();
+                    self.set_form_parameter(&key, value);
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -18318,13 +19011,43 @@ impl Interp {
                                 || k.starts_with("отчетобъект")
                             {
                                 return match m.as_str() {
-                                    "получитьмакет" | "getlayout" => Ok(self
-                                        .make_layout_marker(None, &arg(0).to_1c_string())),
+                                    "получитьмакет" | "getlayout" => {
+                                        let object = if self.form_object_name.is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.form_object_name.clone())
+                                        };
+                                        Ok(self.make_layout_marker(
+                                            object.as_deref(),
+                                            &arg(0).to_1c_string(),
+                                        ))
+                                    }
+                                    "получитьобъект" | "getobject" => {
+                                        Ok(self.form_object_marker())
+                                    }
                                     "метаданные" | "metadata" => {
                                         Ok(marker_object("Метаданные"))
                                     }
                                     "скопировать" | "copy" => Ok(target.clone()),
-                                    _ => Ok(Value::Undefined),
+                                    _ => {
+                                        if let Some((program, f)) =
+                                            self.object_module_routine(&m)?
+                                        {
+                                            if !f.exported {
+                                                return Err(LangError::Runtime(format!(
+                                                    "процедура/функция {} не экспортирована из модуля объекта {}",
+                                                    name, self.form_object_name
+                                                )));
+                                            }
+                                            return self.invoke_object_module_routine(
+                                                &m, f, program, args,
+                                            );
+                                        }
+                                        if let Some(error) = &self.form_object_module_error {
+                                            return Err(LangError::Runtime(error.clone()));
+                                        }
+                                        Ok(Value::Undefined)
+                                    }
                                 };
                             }
                             match m.as_str() {

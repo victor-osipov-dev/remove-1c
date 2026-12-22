@@ -7381,3 +7381,63 @@ fn report_form_dcs_schema_button_result_and_preview() {
     app.ent_close_report_form();
     assert!(app.enterprise_shell.as_ref().unwrap().report_form.is_none());
 }
+
+#[test]
+fn report_form_window_shows_form_parameters_and_keeps_context_values() {
+    use remove_1c::meta::form_layout::FormLayoutParameter;
+    let mut app = rf_test_app();
+    // Add a declared form parameter and open the form with a value.
+    if let Some(form_meta) = app
+        .session
+        .db
+        .config
+        .objects
+        .iter_mut()
+        .find(|o| o.name == "ОтчетПродаж")
+        .and_then(|o| o.forms.first_mut())
+    {
+        if let Some(layout) = form_meta.layout.as_mut() {
+            layout.parameters.push(FormLayoutParameter {
+                name: "Период".into(),
+                title: Some("Период".into()),
+                ty_hint: Some("String".into()),
+            });
+        }
+    }
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("Период".to_string(), Value::String("2026".into()));
+    let form = remove_1c::forms::ObjectForm::open_with_parameters(
+        &mut app.session.db,
+        "ОтчетПродаж",
+        Some("ФормаОтчета"),
+        params,
+    )
+    .expect("open report form with parameters");
+    assert_eq!(
+        form.parameter("Период"),
+        Some(&Value::String("2026".into()))
+    );
+    assert_eq!(form.parameters.len(), 1);
+    rf_shell_with_page(&mut app, rf_page());
+    app.enterprise_shell.as_mut().unwrap().report_form = Some(form);
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_enterprise_shell(&p, rect, ctx, None, false, false, 1.0);
+        },
+    );
+    let shell = app.enterprise_shell.as_ref().unwrap();
+    let form = shell.report_form.as_ref().expect("form stays open");
+    assert_eq!(
+        form.parameter("Период"),
+        Some(&Value::String("2026".into()))
+    );
+    assert!(form.open_error.is_none(), "{:?}", form.open_error);
+}

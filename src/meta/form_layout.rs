@@ -471,11 +471,42 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
         layout.attributes = parse_attributes(attrs);
         layout.conditional_appearance = parse_conditional_appearance(attrs);
     }
+    // Real layouts wrap attribute/parameter/command tables differently across
+    // platform generations (and some legacy forms keep records nested); scan
+    // the whole layout for the record shapes and merge what the fixed slots
+    // did not yield.
+    let mut nested_attrs = Vec::new();
+    collect_attribute_records(value, &mut nested_attrs);
+    for attr in nested_attrs {
+        if !layout
+            .attributes
+            .iter()
+            .any(|a| a.id == attr.id && a.name == attr.name)
+        {
+            layout.attributes.push(attr);
+        }
+    }
     if let Some(params) = top.get(4) {
         layout.parameters = parse_parameters(params);
     }
+    if layout.parameters.is_empty() {
+        let mut found = Vec::new();
+        collect_parameters(value, &mut found);
+        layout.parameters = found;
+    }
     if let Some(cmds) = top.get(5) {
         layout.commands = parse_commands(cmds);
+    }
+    let mut nested_commands = Vec::new();
+    collect_commands(value, &mut nested_commands);
+    for command in nested_commands {
+        if !layout
+            .commands
+            .iter()
+            .any(|c| c.id == command.id && c.name == command.name)
+        {
+            layout.commands.push(command);
+        }
     }
     let ctx = AttrContext::from_attributes(&layout.attributes);
     let cmds = CommandContext::from_commands(&layout.commands);
@@ -682,20 +713,35 @@ fn extract_layout_title(top: &[V8Value]) -> Option<String> {
 }
 
 fn parse_attributes(value: &V8Value) -> Vec<FormLayoutAttribute> {
-    let Some(items) = value.as_list() else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for item in items.iter().skip(2) {
-        if let Some(list) = item.as_list() {
-            if list.first().and_then(|v| v.as_f64()) == Some(9.0) {
-                if let Some(attr) = parse_attribute_record(list) {
-                    out.push(attr);
-                }
+    collect_attribute_records(value, &mut out);
+    out
+}
+
+/// Recursively collects `{9,{id},0,"Name",...}` form attribute records. The
+/// record name is a string at index 3 (command records keep the name at index
+/// 2 and are rejected by `parse_attribute_record`).
+fn collect_attribute_records(value: &V8Value, out: &mut Vec<FormLayoutAttribute>) {
+    let V8Value::List(items) = value else {
+        return;
+    };
+    if items.first().and_then(|v| v.as_f64()) == Some(9.0)
+        && items.get(1).and_then(|v| v.as_list()).is_some()
+        && items.get(3).and_then(as_text).is_some()
+    {
+        if let Some(attr) = parse_attribute_record(items) {
+            if !out
+                .iter()
+                .any(|existing| existing.id == attr.id && existing.name == attr.name)
+            {
+                out.push(attr);
             }
+            return;
         }
     }
-    out
+    for item in items {
+        collect_attribute_records(item, out);
+    }
 }
 
 fn parse_attribute_record(items: &[V8Value]) -> Option<FormLayoutAttribute> {
@@ -736,24 +782,52 @@ fn parse_attribute_record(items: &[V8Value]) -> Option<FormLayoutAttribute> {
     })
 }
 
-fn parse_parameters(value: &V8Value) -> Vec<FormLayoutParameter> {
-    let Some(items) = value.as_list() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items.iter().skip(2) {
-        if let Some(list) = item.as_list() {
-            if let Some(name) = list.get(1).and_then(as_text) {
-                if !name.is_empty() {
-                    out.push(FormLayoutParameter {
-                        name: name.to_string(),
-                        title: list.get(3).and_then(parse_synonym),
-                        ty_hint: list.get(2).and_then(describe_type_pattern),
-                    });
-                }
-            }
-        }
+fn parse_parameter_record(items: &[V8Value]) -> Option<FormLayoutParameter> {
+    if items.first().and_then(|v| v.as_f64()) != Some(0.0) {
+        return None;
     }
+    if let Some(name) = items.get(1).and_then(as_text).filter(|s| !s.is_empty()) {
+        let hint = items.get(2).and_then(describe_type_pattern)?;
+        return Some(FormLayoutParameter {
+            name: name.to_string(),
+            title: items.get(3).and_then(parse_synonym),
+            ty_hint: Some(hint),
+        });
+    }
+    // Alternate shape with an id list before the name: `{0,{id},"Name",...}`.
+    if items.get(1).and_then(|v| v.as_list()).is_some() {
+        let name = items.get(2).and_then(as_text).filter(|s| !s.is_empty())?;
+        let hint = items
+            .get(4)
+            .and_then(describe_type_pattern)
+            .or_else(|| items.get(3).and_then(describe_type_pattern));
+        return Some(FormLayoutParameter {
+            name: name.to_string(),
+            title: items.get(3).and_then(parse_synonym),
+            ty_hint: hint,
+        });
+    }
+    None
+}
+
+fn collect_parameters(value: &V8Value, out: &mut Vec<FormLayoutParameter>) {
+    let V8Value::List(items) = value else {
+        return;
+    };
+    if let Some(param) = parse_parameter_record(items) {
+        if !out.iter().any(|existing| existing.name == param.name) {
+            out.push(param);
+        }
+        return;
+    }
+    for item in items {
+        collect_parameters(item, out);
+    }
+}
+
+fn parse_parameters(value: &V8Value) -> Vec<FormLayoutParameter> {
+    let mut out = Vec::new();
+    collect_parameters(value, &mut out);
     out
 }
 
@@ -1302,47 +1376,66 @@ fn parse_conditional_appearance(attrs: &V8Value) -> Vec<FormLayoutAppearanceRule
     out
 }
 
-fn parse_commands(value: &V8Value) -> Vec<FormLayoutCommand> {
-    let Some(items) = value.as_list() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items.iter().skip(2) {
-        let Some(list) = item.as_list() else {
-            continue;
-        };
-        if !matches!(
-            list.first().and_then(|v| v.as_f64()),
-            Some(8.0) | Some(9.0)
-        ) {
-            continue;
-        }
-        let Some(name) = list.get(2).and_then(as_text).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let id = parse_id(list.get(1));
-        let title = list
-            .get(3)
-            .and_then(parse_synonym)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| name.to_string());
-        let tooltip = list.get(4).and_then(parse_synonym);
-        let action = list
-            .get(8)
-            .and_then(as_text)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| Some(name.to_string()));
-        out.push(FormLayoutCommand {
-            id,
-            name: name.to_string(),
-            title,
-            tooltip,
-            action,
-            visible: None,
-            enabled: None,
-        });
+fn parse_command_record(list: &[V8Value]) -> Option<FormLayoutCommand> {
+    if !matches!(
+        list.first().and_then(|v| v.as_f64()),
+        Some(8.0) | Some(9.0)
+    ) {
+        return None;
     }
+    let name = list.get(2).and_then(as_text).filter(|s| !s.is_empty())?;
+    let id = parse_id(list.get(1));
+    let title = list
+        .get(3)
+        .and_then(parse_synonym)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| name.to_string());
+    let tooltip = list.get(4).and_then(parse_synonym);
+    let action = list
+        .get(8)
+        .and_then(as_text)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            list.iter()
+                .skip(5)
+                .filter_map(as_text)
+                .find(|s| looks_like_identifier(s))
+                .map(str::to_string)
+        })
+        .or_else(|| Some(name.to_string()));
+    Some(FormLayoutCommand {
+        id,
+        name: name.to_string(),
+        title,
+        tooltip,
+        action,
+        visible: None,
+        enabled: None,
+    })
+}
+
+fn collect_commands(value: &V8Value, out: &mut Vec<FormLayoutCommand>) {
+    let V8Value::List(items) = value else {
+        return;
+    };
+    if let Some(command) = parse_command_record(items) {
+        if !out
+            .iter()
+            .any(|existing| existing.id == command.id && existing.name == command.name)
+        {
+            out.push(command);
+        }
+        return;
+    }
+    for item in items {
+        collect_commands(item, out);
+    }
+}
+
+fn parse_commands(value: &V8Value) -> Vec<FormLayoutCommand> {
+    let mut out = Vec::new();
+    collect_commands(value, &mut out);
     out
 }
 
@@ -2175,5 +2268,52 @@ mod tests {
         );
         let layout = parse_form_layout_text(&broken_xml).expect("layout");
         assert!(layout.conditional_appearance.is_empty());
+    }
+
+    #[test]
+    fn decodes_nested_attributes_parameters_and_commands() {
+        let text = r##"{4,
+            {49,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,{1,0},0},
+            "",
+            {4,2,
+                {4,1,
+                    {9,{1},0,"ВладелецФормы",{1,1,{"ru","Владелец формы"}},{"Pattern",{"S"}},
+                        {0,0},{0,0},{0,0},{0,0},0,0,0,0,{0,0},{0,0}},
+                    {9,{2},0,"КлючУникальности",{1,1,{"ru","Ключ уникальности"}},{"Pattern",{"S"}},
+                        {0,0},{0,0},{0,0},{0,0},0,0,0,0,{0,0},{0,0}}
+                },
+                {9,{3},0,"Отбор",{1,1,{"ru","Отбор"}},{"Pattern",{"S"}},
+                    {0,0},{0,0},{0,0},{0,0},0,0,0,0,{0,0},{0,0}}
+            },
+            {0,2,
+                {0,{10},"Период",{"Pattern",{"S"}},{1,1,{"ru","Период"}}},
+                {0,11,{0,"Настройки",{"Pattern",{"S"}},{1,1,{"ru","Настройки"}}}}
+            },
+            {0,2,
+                {4,1,
+                    {9,{6,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Сформировать",{1,1,{"ru","Сформировать"}},
+                        {1,0},{0,0},{0,0,0},0,{4,0,{0},"",-1,-1,1,0,""},"Печать",2,0,0,{0,0},1}
+                }
+            },
+            0,0}"##;
+        let layout = parse_form_layout_text(text).expect("layout");
+        let names: Vec<&str> = layout.attributes.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["ВладелецФормы", "КлючУникальности", "Отбор"]);
+        let owner = &layout.attributes[0];
+        assert_eq!(owner.title.as_deref(), Some("Владелец формы"));
+        assert_eq!(owner.ty_hint.as_deref(), Some("String"));
+        assert_eq!(layout.parameters.len(), 2);
+        let param_names: Vec<&str> = layout
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(param_names, vec!["Период", "Настройки"]);
+        assert_eq!(layout.parameters[0].ty_hint.as_deref(), Some("String"));
+        assert_eq!(layout.parameters[1].title.as_deref(), Some("Настройки"));
+        assert_eq!(layout.commands.len(), 1);
+        assert_eq!(layout.commands[0].name, "Сформировать");
+        assert_eq!(layout.commands[0].title, "Сформировать");
+        assert_eq!(layout.commands[0].action.as_deref(), Some("Печать"));
     }
 }
