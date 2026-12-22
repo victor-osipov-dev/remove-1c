@@ -17,8 +17,9 @@
 //!   (h[29]);
 //! * [`SequenceHeader`] — class 14 (old) and class 6 (new 8.3) sequence
 //!   shapes, descriptor and content (h[6] / h[8]);
-//! * [`Class2Header`] — CONFIG class 2 template `[2,0,desc]` and functional
-//!   option `[2,desc,...]` shapes;
+//! * [`Class2Header`] — CONFIG class 2 template `[2,0,desc]`, data
+//!   composition schema template `[2,6,desc]` and functional option
+//!   `[2,desc,...]` shapes;
 //! * [`RoleRightsFile`] — role rights `.0` resource with typed right GUIDs.
 
 use std::collections::HashMap;
@@ -649,11 +650,13 @@ impl<'a> SequenceHeader<'a> {
     }
 }
 
-/// CONFIG class 2 comes in two distinct real shapes sharing the same raw class
-/// code: a template `[2, 0, desc]` and a functional option `[2, desc, ...]`.
+/// CONFIG class 2 comes in three distinct real shapes sharing the same raw
+/// class code: a spreadsheet/print template `[2, 0, desc]`, a data composition
+/// schema template `[2, 6, desc]` and a functional option `[2, desc, ...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class2Header {
     Template(NamedDesc),
+    DcsTemplate(NamedDesc),
     FunctionalOption(NamedDesc),
 }
 
@@ -675,6 +678,9 @@ impl Class2Header {
         if header.get(1)?.as_f64() == Some(0.0) {
             return named_desc(header.get(2)?).map(Class2Header::Template);
         }
+        if header.get(1)?.as_f64() == Some(6.0) {
+            return named_desc(header.get(2)?).map(Class2Header::DcsTemplate);
+        }
         if let Some(desc) = header.get(1)?.as_list() {
             if desc.is_empty() {
                 return None;
@@ -686,12 +692,28 @@ impl Class2Header {
 
     pub fn desc(&self) -> &NamedDesc {
         match self {
-            Class2Header::Template(desc) | Class2Header::FunctionalOption(desc) => desc,
+            Class2Header::Template(desc)
+            | Class2Header::DcsTemplate(desc)
+            | Class2Header::FunctionalOption(desc) => desc,
         }
     }
 
+    /// Any CONFIG class 2 template, including data composition schemas.
     pub fn is_template(&self) -> bool {
+        matches!(
+            self,
+            Class2Header::Template(_) | Class2Header::DcsTemplate(_)
+        )
+    }
+
+    /// Spreadsheet/print template (`header[1] == 0`).
+    pub fn is_mxl_template(&self) -> bool {
         matches!(self, Class2Header::Template(_))
+    }
+
+    /// Data composition schema template (`header[1] == 6`).
+    pub fn is_dcs_template(&self) -> bool {
+        matches!(self, Class2Header::DcsTemplate(_))
     }
 
     pub fn is_functional_option(&self) -> bool {
@@ -1506,6 +1528,35 @@ mod tests {
         assert!(Class2Header::decode(&parse("{1,{2,0}}")).is_none());
         assert!(Class2Header::decode(&parse("{1,{2,{}}}")).is_none());
         assert!(Class2Header::decode(&parse("{1,{2,0,{}}}")).is_none());
+    }
+
+    #[test]
+    fn decodes_class2_dcs_template_header() {
+        let guid = "bbbbbbbb-0000-0000-0000-000000000006";
+        let value = parse(&format!(
+            r#"{{1,{{2,6,{}}},0}}"#,
+            desc_v8(
+                guid,
+                "ОсновнаяСхемаКомпоновкиДанных",
+                "Основная схема компоновки данных"
+            )
+        ));
+        let header = Class2Header::decode(&value).expect("DCS template header");
+        assert!(matches!(header, Class2Header::DcsTemplate(_)));
+        assert!(header.is_template());
+        assert!(header.is_dcs_template());
+        assert!(!header.is_mxl_template());
+        assert!(!header.is_functional_option());
+        assert_eq!(header.desc().guid, guid);
+        assert_eq!(header.desc().name, "ОсновнаяСхемаКомпоновкиДанных");
+        assert_eq!(
+            header.desc().synonym,
+            "Основная схема компоновки данных"
+        );
+
+        // `[2, 6, ...]` without a valid named descriptor is not a template.
+        assert!(Class2Header::decode(&parse("{1,{2,6,0},0}")).is_none());
+        assert!(Class2Header::decode(&parse("{1,{2,6,{}},0}")).is_none());
     }
 
     #[test]

@@ -7224,3 +7224,160 @@ fn w22_choice_form_applies_conditional_appearance_in_painter() {
     reset_list_view_store();
     report_ui::close();
 }
+
+#[test]
+fn report_form_dcs_schema_button_result_and_preview() {
+    let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>НаборДанных1</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена ИЗ Номенклатура</query>
+    </dataSet>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+</Settings>"#;
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::new();
+    let obj = test_meta_object("ОтчетСКД", "Отчёт СКД", ObjectKind::Report);
+    app.session.db.config.objects.push(obj);
+    app.session
+        .db
+        .config
+        .object_extras
+        .insert(
+            "ОтчетСКД".into(),
+            remove_1c::meta::ObjectExtras {
+                dcs_templates: vec![remove_1c::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000020".into(),
+                    name: "ОсновнаяСхемаКомпоновкиДанных".into(),
+                    synonym: "Основная схема компоновки данных".into(),
+                    schema_xml: Some(schema_xml.into()),
+                    settings_xml: vec![settings_xml.into()],
+                }],
+                ..Default::default()
+            },
+        );
+    let item = app
+        .session
+        .db
+        .create_catalog_item("Номенклатура", "", "Товар")
+        .unwrap();
+    app.session
+        .db
+        .catalog_item_mut("Номенклатура", &item.key)
+        .unwrap()
+        .attrs
+        .insert("Цена".into(), Value::Number(42.0));
+    let form = remove_1c::forms::ObjectForm::open(&mut app.session.db, "ОтчетСКД", None)
+        .expect("open DCS report form");
+    assert_eq!(
+        form.data_composition_templates(&app.session.db),
+        vec!["ОсновнаяСхемаКомпоновкиДанных".to_string()]
+    );
+    rf_shell_with_page(
+        &mut app,
+        EntObjectPage {
+            name: "ОтчетСКД".into(),
+            title: "Отчёт СКД".into(),
+            kind: EntItemKind::Report,
+            section_title: "Отчёты".into(),
+            selected_form: None,
+        },
+    );
+    app.enterprise_shell.as_mut().unwrap().report_form = Some(form);
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+    let mut out = ctx.run_pass(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_enterprise_shell(&p, rect, ctx, None, false, false, 1.0);
+        },
+    );
+    out.textures_delta.clear();
+    // egui lays out a newly opened Window on the first frame and paints it on
+    // the following one; run a second pass and inspect its shapes.
+    let mut out2 = ctx.run_pass(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_enterprise_shell(&p, rect, ctx, None, false, false, 1.0);
+        },
+    );
+    out2.textures_delta.clear();
+    fn shape_has_text(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().contains(needle),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| shape_has_text(s, needle)),
+            _ => false,
+        }
+    }
+    let has_dcs_button = out2
+        .shapes
+        .iter()
+        .any(|cs| shape_has_text(&cs.shape, "Сформировать"));
+    if !has_dcs_button {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out2.shapes {
+            collect_texts(&cs.shape, &mut texts);
+        }
+        panic!(
+            "the DCS «Сформировать» button must be painted in the form window; texts={:?}",
+            texts
+        );
+    }
+    // The button invokes ObjectForm::run_data_composition_variant; run the
+    // same action directly and verify the result table and preview.
+    app.enterprise_shell
+        .as_mut()
+        .unwrap()
+        .report_form
+        .as_mut()
+        .unwrap()
+        .run_data_composition(&mut app.session.db)
+        .expect("run DCS report from form");
+    {
+        let shell = app.enterprise_shell.as_ref().unwrap();
+        let form = shell.report_form.as_ref().unwrap();
+        let table = form.result_table.as_ref().expect("DCS result table");
+        assert_eq!(table.columns, vec!["Наименование", "Цена"]);
+        assert_eq!(
+            table.rows,
+            vec![vec!["Товар".to_string(), "42".to_string()]]
+        );
+    }
+    assert!(app.ent_report_form_preview());
+    let (title, table) = report_ui::current().expect("report preview open");
+    assert!(title.contains("Отчёт СКД"), "{}", title);
+    assert_eq!(table.rows[0][0], "Товар");
+    report_ui::close();
+    app.ent_close_report_form();
+    assert!(app.enterprise_shell.as_ref().unwrap().report_form.is_none());
+}

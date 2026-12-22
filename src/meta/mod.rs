@@ -190,6 +190,25 @@ pub struct PrintTemplateDef {
     pub template: Option<mxl::MxlTemplate>,
 }
 
+/// A data composition schema (СКД) template decoded from a CONFIG class 2
+/// record with header shape `[2, 6, desc]` and its `<guid>.0` resource.
+///
+/// The resource stores the `<SchemaFile><dataCompositionSchema>…` document and
+/// one `<Settings>` document per settings variant (in variant order). Both are
+/// preserved as raw XML so the DCS parser in [`crate::query::dcs`] can decode
+/// them on demand without coupling the metadata loader to the query engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DcsTemplateDef {
+    pub guid: String,
+    pub name: String,
+    pub synonym: String,
+    /// Raw `<SchemaFile><dataCompositionSchema>…</dataCompositionSchema></SchemaFile>`
+    /// XML document; `None` when the resource is missing or unreadable.
+    pub schema_xml: Option<String>,
+    /// Raw `<Settings>…</Settings>` XML documents, in settings variant order.
+    pub settings_xml: Vec<String>,
+}
+
 /// A field listed on the object editor's «Поле ввода» page (input-by-string
 /// fields such as standard «Наименование»/«Код» or an attribute).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +234,9 @@ pub struct RoleRights {
 pub struct ObjectExtras {
     pub commands: Vec<MetaCommand>,
     pub templates: Vec<MetaTemplate>,
+    /// Data composition schema (СКД) templates owned by this object, with
+    /// their raw schema/settings XML decoded from the CONFIG resource.
+    pub dcs_templates: Vec<DcsTemplateDef>,
     pub functional_options: Vec<MetadataRef>,
     /// Catalog «Владельцы»: owner catalogs decoded from the object file.
     pub owners: Vec<MetadataRef>,
@@ -487,6 +509,38 @@ impl Configuration {
                 .find(|(k, _)| k.to_lowercase() == want)
                 .map(|(_, v)| v)
         })
+    }
+    /// Data composition schema (СКД) templates owned by an object, in the
+    /// order they are referenced by the object metadata file.
+    pub fn data_composition_templates(&self, object: &str) -> &[DcsTemplateDef] {
+        self.object_extras_for(object)
+            .map(|e| e.dcs_templates.as_slice())
+            .unwrap_or(&[])
+    }
+    /// First data composition schema template owned by an object.
+    pub fn data_composition_template(&self, object: &str) -> Option<&DcsTemplateDef> {
+        self.data_composition_templates(object).first()
+    }
+    /// Data composition schema template of an object by template name or
+    /// synonym (case-insensitive).
+    pub fn data_composition_template_named(
+        &self,
+        object: &str,
+        name: &str,
+    ) -> Option<&DcsTemplateDef> {
+        let want = name.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        self.data_composition_templates(object).iter().find(|t| {
+            t.name.trim().to_lowercase() == want || t.synonym.trim().to_lowercase() == want
+        })
+    }
+    /// Every data composition schema template attached to some object.
+    pub fn all_data_composition_templates(&self) -> impl Iterator<Item = &DcsTemplateDef> {
+        self.object_extras
+            .values()
+            .flat_map(|e| e.dcs_templates.iter())
     }
     /// BSL source of the object's manager module (empty when absent).
     pub fn manager_module(&self, name: &str) -> &str {

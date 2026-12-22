@@ -333,3 +333,25 @@ ExternalDataSource), 2023 формы (1819 с модулем), 986 объект�
   объекты компоновки; `lang::` — 169 passed.
 - **Тесты**: `cargo test --lib` — 1037 passed, 0 failed, 9 ignored;
   `cargo test --bin gui` — 109 passed; `cargo check --bins` — ок.
+
+### Обновление W25 (ветка `victor-w25`: реальные СКД, контекст managed-форм, 1CD запись enum/composite)
+
+- **СКД**: загрузка `DcsTemplateDef` из шаблонов class2 `[2,6,desc]` (24-байтный
+  префикс + BOM-XML), `DcsSchema`/`DcsReport`/`parse_data_composition_schema`,
+  исполнение query-набора со <Settings> (выборка/фильтры/порядок/группировки/
+  итоги/параметры), `Configuration::execute_data_composition`, `ObjectForm` и
+  GUI-кнопка «Сформировать». По базам: Gitter 2 схемы (0 исполнимых —
+  `DataSetObject`), УАТ 264/209, ЗУП 243/117; `1C-tur` 3/3 отчёта исполнены
+  (10, 17, 6 строк). Ограничения: один query-набор, `{ГДЕ}`-расширения,
+  сложные итоги, OR-фильтры, условное оформление/диаграммы не поддержаны.
+- **BSL managed-форм**: контекст формы в `Interp` (`ИмяФормы`, `ЭтаФорма`,
+  `Элементы`, `Команды`, `Реквизиты`, `Параметры`, UI-функции), объединение
+  веток `#Если` общих модулей; Gitter 40 Report/DP-форм: open_failed 0,
+  clean 10→12/40; оставшиеся ошибки — реквизиты/контекст из `ObjectForm` и
+  объектные модули обработок.
+- **1CD запись**: `RefIds` для enum/mapped-объектов, `TypeDef::Any` с ссылками,
+  `_FldN_RRREF` + `TYPE`/`RTREF`; round-trip учебной базы и `1C-tur` совпал.
+- **Ветки/handoff**: новые версии — в ветку `victor-w25` (не `main`),
+  добавлен `HANDOFF.md` и свободные задачи W26+ в `TASKS.md`.
+- **Тесты**: `cargo test --lib` — 1056 passed, 0 failed, 9 ignored;
+  `cargo test --bin gui` — 110 passed; `cargo check --bins` — ок.
