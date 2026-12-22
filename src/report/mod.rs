@@ -16,7 +16,9 @@
 //! [`Report::save_csv`]/[`Report::save_html`] write files.
 
 use crate::core::{Db, Value};
-use crate::query::dcs::{CompositionResult, CompositionSchema};
+use crate::query::dcs::{
+    resolve_appearance, Appearance, AppearanceGrid, CompositionResult, CompositionSchema, Settings,
+};
 use crate::query::QueryError;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -180,6 +182,269 @@ pub fn escape_xml(text: &str) -> String {
             other => out.push(other),
         }
     }
+    out
+}
+
+/// Presentation of `value` honoring the appearance replacement text and the
+/// modeled subset of the 1C format string (`Текст` / `Формат`):
+/// - `Текст` replaces the displayed cell text completely;
+/// - `Формат` supports number formats with `ЧДЦ=<n>`/`ЧД=<n>` decimal digits
+///   (and `ЧРД=<c>` as the decimal separator) and date formats `ДФ=<pattern>`
+///   with `dd`/`MM`/`yyyy`/`yy`/`HH`/`mm`/`ss`;
+/// - any other format string falls back to the default [`presentation`].
+pub fn appearance_value_text(value: &Value, appearance: &Appearance) -> String {
+    if let Some(text) = &appearance.text {
+        return text.clone();
+    }
+    match &appearance.format {
+        Some(format) if !format.trim().is_empty() => format_presentation(value, format),
+        _ => presentation(value),
+    }
+}
+
+/// Applies a modeled subset of a 1C format string to `value`.
+pub fn format_presentation(value: &Value, format: &str) -> String {
+    let segments = split_format_segments(format);
+    match value {
+        Value::Number(number) if number.is_finite() => {
+            let mut digits: Option<usize> = None;
+            let mut decimal_separator: Option<char> = None;
+            for segment in &segments {
+                let Some((key, val)) = segment.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim().to_lowercase();
+                let val = val.trim();
+                match key.as_str() {
+                    "чдц" | "чд" | "чдц=" | "нфдц" => {
+                        if let Ok(parsed) = val.parse::<usize>() {
+                            digits = Some(parsed.min(10));
+                        }
+                    }
+                    "чрд" => {
+                        decimal_separator = val.chars().next();
+                    }
+                    _ => {}
+                }
+            }
+            if digits.is_none() && decimal_separator.is_none() {
+                return presentation(value);
+            }
+            let mut out = match digits {
+                Some(digits) => format!("{:.*}", digits, number),
+                None => presentation(value),
+            };
+            if let Some(separator) = decimal_separator {
+                out = out.replace('.', &separator.to_string());
+            }
+            out
+        }
+        Value::Date(_) => {
+            for segment in &segments {
+                let Some((key, val)) = segment.split_once('=') else {
+                    continue;
+                };
+                if key.trim().to_lowercase() == "дф" {
+                    let pattern = val.trim().trim_matches('"');
+                    if let Some(formatted) =
+                        format_date_with_pattern(&value.to_1c_string(), pattern)
+                    {
+                        return formatted;
+                    }
+                }
+            }
+            presentation(value)
+        }
+        _ => presentation(value),
+    }
+}
+
+/// Splits a 1C format string into `;`-separated segments (respecting quoted
+/// literals).
+fn split_format_segments(format: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in format.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                current.push(ch);
+            }
+            ';' if !quoted => {
+                segments.push(current.trim().to_string());
+                current.clear();
+            }
+            other => current.push(other),
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    }
+    segments
+}
+
+/// Formats a `DD.MM.YYYY[ H:MM:SS]` date with an ASCII 1C date pattern
+/// (`dd`, `MM`, `yyyy`, `yy`, `HH`, `mm`, `ss`). Returns `None` when the date
+/// text cannot be split into date/time parts.
+fn format_date_with_pattern(text: &str, pattern: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let (date_part, time_part) = match trimmed.find(|c: char| c == ' ' || c == 'T') {
+        Some(index) => (&trimmed[..index], &trimmed[index + 1..]),
+        None => (trimmed, ""),
+    };
+    let date_numbers: Vec<&str> = date_part.split('.').collect();
+    if date_numbers.len() != 3 {
+        return None;
+    }
+    let day: u32 = date_numbers[0].parse().ok()?;
+    let month: u32 = date_numbers[1].parse().ok()?;
+    let year: u32 = date_numbers[2].parse().ok()?;
+    let time_numbers: Vec<&str> = time_part.split(':').collect();
+    let hour: u32 = time_numbers.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let minute: u32 = time_numbers.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let second: u32 = time_numbers.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(ch) = rest.chars().next() {
+        let token = if rest.starts_with("yyyy") {
+            Some((format!("{:04}", year), 4))
+        } else if rest.starts_with("yy") {
+            Some((format!("{:02}", year % 100), 2))
+        } else if rest.starts_with("dd") {
+            Some((format!("{:02}", day), 2))
+        } else if rest.starts_with("MM") {
+            Some((format!("{:02}", month), 2))
+        } else if rest.starts_with("HH") {
+            Some((format!("{:02}", hour), 2))
+        } else if rest.starts_with("mm") {
+            Some((format!("{:02}", minute), 2))
+        } else if rest.starts_with("ss") {
+            Some((format!("{:02}", second), 2))
+        } else {
+            None
+        };
+        match token {
+            Some((text, consumed)) => {
+                out.push_str(&text);
+                rest = &rest[consumed..];
+            }
+            None => {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Normalizes a parsed DCS color (`#RRGGBB`, `#RGB`, `#RRGGBBAA` or a plain
+/// CSS color name) for safe inline HTML/CSS use; other values are ignored.
+fn css_color(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(hex) = text.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(format!("#{}", hex.to_ascii_uppercase()));
+        }
+        return None;
+    }
+    if text.len() <= 24 && text.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some(text.to_ascii_lowercase());
+    }
+    None
+}
+
+fn css_horizontal(align: &str) -> Option<&'static str> {
+    match align.trim().to_lowercase().as_str() {
+        "left" | "лево" => Some("left"),
+        "center" | "центр" => Some("center"),
+        "right" | "право" => Some("right"),
+        "justify" | "поширине" => Some("justify"),
+        _ => None,
+    }
+}
+
+fn css_vertical(align: &str) -> Option<&'static str> {
+    match align.trim().to_lowercase().as_str() {
+        "top" | "верх" => Some("top"),
+        "center" | "центр" | "middle" => Some("middle"),
+        "bottom" | "низ" => Some("bottom"),
+        _ => None,
+    }
+}
+
+/// Inline CSS declarations for the formatting part of an [`Appearance`]
+/// (colors, bold, italic, alignment; the replacement text/format are already
+/// applied to cell texts and `hidden` is handled by the renderers).
+pub fn appearance_css(appearance: &Appearance) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(color) = appearance.color.as_deref().and_then(css_color) {
+        parts.push(format!("color:{}", color));
+    }
+    if let Some(background) = appearance.background.as_deref().and_then(css_color) {
+        parts.push(format!("background-color:{}", background));
+    }
+    if appearance.bold == Some(true) {
+        parts.push("font-weight:bold".to_string());
+    }
+    if appearance.italic == Some(true) {
+        parts.push("font-style:italic".to_string());
+    }
+    if let Some(align) = appearance.horizontal_align.as_deref().and_then(css_horizontal) {
+        parts.push(format!("text-align:{}", align));
+    }
+    if let Some(align) = appearance.vertical_align.as_deref().and_then(css_vertical) {
+        parts.push(format!("vertical-align:{}", align));
+    }
+    parts.join(";")
+}
+
+/// Renders an HTML `<table>` fragment: the header row comes from `columns`
+/// (omitted when empty) and body rows from `rows`; every body cell gets
+/// inline CSS from `cells[row][column]` (colors, bold/italic, alignment).
+/// A cell with `hidden = true` is rendered empty.
+pub fn html_table_fragment(
+    columns: &[String],
+    rows: &[Vec<String>],
+    cells: &[Vec<Appearance>],
+) -> String {
+    let mut out = String::new();
+    out.push_str("<table>\n");
+    if !columns.is_empty() {
+        out.push_str("<thead>\n<tr>");
+        for column in columns {
+            out.push_str(&format!("<th>{}</th>", escape_html(column)));
+        }
+        out.push_str("</tr>\n</thead>\n");
+    }
+    out.push_str("<tbody>\n");
+    for (row_index, row) in rows.iter().enumerate() {
+        out.push_str("<tr>");
+        for (cell_index, text) in row.iter().enumerate() {
+            let appearance = cells.get(row_index).and_then(|r| r.get(cell_index));
+            let hidden = appearance.and_then(|a| a.hidden) == Some(true);
+            let style = appearance.map(appearance_css).unwrap_or_default();
+            let body = if hidden {
+                String::new()
+            } else {
+                escape_html(text)
+            };
+            if style.is_empty() {
+                out.push_str(&format!("<td>{}</td>", body));
+            } else {
+                out.push_str(&format!(
+                    "<td style=\"{}\">{}</td>",
+                    escape_html(&style),
+                    body
+                ));
+            }
+        }
+        out.push_str("</tr>\n");
+    }
+    out.push_str("</tbody>\n</table>\n");
     out
 }
 
@@ -484,6 +749,365 @@ impl ReportTable {
     }
 }
 
+/// Distinct cell formatting of a [`StyledReportTable`] used to build
+/// SpreadsheetML styles (one `<Style>` per distinct combination).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DcsCellStyle {
+    color: Option<String>,
+    background: Option<String>,
+    bold: bool,
+    italic: bool,
+    horizontal: Option<&'static str>,
+    vertical: Option<&'static str>,
+}
+
+/// Extracts the SpreadsheetML-relevant formatting of an appearance (`None`
+/// when the cell only carries text/format/hidden, which do not need a style).
+fn dcs_cell_style(appearance: &Appearance) -> Option<DcsCellStyle> {
+    let style = DcsCellStyle {
+        color: appearance.color.as_deref().and_then(css_color),
+        background: appearance.background.as_deref().and_then(css_color),
+        bold: appearance.bold == Some(true),
+        italic: appearance.italic == Some(true),
+        horizontal: appearance
+            .horizontal_align
+            .as_deref()
+            .and_then(css_horizontal),
+        vertical: appearance.vertical_align.as_deref().and_then(css_vertical),
+    };
+    if style.color.is_none()
+        && style.background.is_none()
+        && !style.bold
+        && !style.italic
+        && style.horizontal.is_none()
+        && style.vertical.is_none()
+    {
+        None
+    } else {
+        Some(style)
+    }
+}
+
+fn spreadsheet_horizontal(align: &str) -> &'static str {
+    match align {
+        "left" => "Left",
+        "center" => "Center",
+        "right" => "Right",
+        "justify" => "Justify",
+        _ => "Left",
+    }
+}
+
+fn spreadsheet_vertical(align: &str) -> &'static str {
+    match align {
+        "top" => "Top",
+        "middle" => "Center",
+        "bottom" => "Bottom",
+        _ => "Top",
+    }
+}
+
+/// A [`ReportTable`] together with the DCS appearance resolved for its cells
+/// (`<appearance>` / `<conditionalAppearance>` of the composition settings).
+///
+/// [`StyledReportTable::from_composition`] resolves the per-cell appearance
+/// (unconditional report appearance plus conditional rules), applies the
+/// replacement text (`Текст`) and the modeled format subset (`Формат`) to the
+/// cell texts and keeps the appearance grid for the styled exports:
+/// - [`Self::to_html_with_title`] emits inline CSS for colors, bold/italic
+///   and alignment, omits hidden rows/columns and blanks hidden cells;
+/// - [`Self::to_spreadsheet_xml_with_sheet_name`] emits one SpreadsheetML
+///   style per distinct cell appearance (font color, interior color,
+///   alignment) and omits hidden rows/columns;
+/// - [`Self::to_csv`] exports the visible rows/columns with styled texts.
+///
+/// Modeled: see [`crate::query::dcs::resolve_appearance`] and
+/// [`format_presentation`] for the supported appearance/format subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledReportTable {
+    /// Cell texts (replacement text and format already applied) including
+    /// hidden rows/columns; use [`Self::visible_table`] for the visible view.
+    pub table: ReportTable,
+    /// Appearance resolved for every cell of `table`.
+    pub appearance: AppearanceGrid,
+}
+
+impl StyledReportTable {
+    /// Builds a styled table from a composition result and the settings that
+    /// were applied to it (unconditional + conditional appearance rules).
+    pub fn from_composition(result: &CompositionResult, settings: &Settings) -> Self {
+        let appearance = resolve_appearance(result, settings);
+        let rows = result
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row_index, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(column_index, value)| match appearance.cell(row_index, column_index) {
+                        Some(cell) => appearance_value_text(value, cell),
+                        None => presentation(value),
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            table: ReportTable {
+                columns: result.columns.clone(),
+                rows,
+            },
+            appearance,
+        }
+    }
+
+    /// Plain table of the visible rows and columns: hidden rows/columns are
+    /// removed and hidden cells are blanked (cell texts already carry the
+    /// replacement text and format).
+    pub fn visible_table(&self) -> ReportTable {
+        let visible_columns = self.appearance.visible_columns();
+        let visible_rows = self.appearance.visible_rows();
+        let columns = visible_columns
+            .iter()
+            .map(|&column| self.table.columns.get(column).cloned().unwrap_or_default())
+            .collect();
+        let rows = visible_rows
+            .iter()
+            .map(|&row_index| {
+                let row = self.table.rows.get(row_index).cloned().unwrap_or_default();
+                visible_columns
+                    .iter()
+                    .map(|&column| {
+                        let hidden = self
+                            .appearance
+                            .cell(row_index, column)
+                            .and_then(|cell| cell.hidden)
+                            == Some(true);
+                        if hidden {
+                            String::new()
+                        } else {
+                            row.get(column).cloned().unwrap_or_default()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        ReportTable { columns, rows }
+    }
+
+    /// CSV export of the visible rows/columns (UTF-8 BOM, comma, CRLF).
+    pub fn to_csv(&self) -> String {
+        self.visible_table().to_csv()
+    }
+
+    /// HTML export of the visible rows/columns with inline cell styles.
+    pub fn to_html(&self) -> String {
+        self.to_html_with_title("")
+    }
+
+    /// HTML export with a document title/heading, honoring colors, bold,
+    /// italic, alignment and hidden rows/columns.
+    pub fn to_html_with_title(&self, title: &str) -> String {
+        let visible_columns = self.appearance.visible_columns();
+        let visible_rows = self.appearance.visible_rows();
+        let columns: Vec<String> = visible_columns
+            .iter()
+            .map(|&column| self.table.columns.get(column).cloned().unwrap_or_default())
+            .collect();
+        let rows: Vec<Vec<String>> = visible_rows
+            .iter()
+            .map(|&row_index| {
+                let row = self.table.rows.get(row_index).cloned().unwrap_or_default();
+                visible_columns
+                    .iter()
+                    .map(|&column| row.get(column).cloned().unwrap_or_default())
+                    .collect()
+            })
+            .collect();
+        let cells: Vec<Vec<Appearance>> = visible_rows
+            .iter()
+            .map(|&row_index| {
+                visible_columns
+                    .iter()
+                    .map(|&column| {
+                        self.appearance
+                            .cell(row_index, column)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut out = String::new();
+        out.push_str("<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n<meta charset=\"utf-8\">\n");
+        out.push_str(&format!("<title>{}</title>\n", escape_html(title)));
+        out.push_str(
+            "<style>table{border-collapse:collapse}th,td{border:1px solid #999;padding:4px 8px;text-align:left;vertical-align:top;white-space:pre-wrap}th{background:#f0f0f0}</style>\n",
+        );
+        out.push_str("</head>\n<body>\n");
+        if !title.is_empty() {
+            out.push_str(&format!("<h1>{}</h1>\n", escape_html(title)));
+        }
+        out.push_str(&html_table_fragment(&columns, &rows, &cells));
+        out.push_str("</body>\n</html>\n");
+        out
+    }
+
+    /// SpreadsheetML 2003 XML export (worksheet named `Отчет`).
+    pub fn to_spreadsheet_xml(&self) -> String {
+        self.to_spreadsheet_xml_with_sheet_name("Отчет")
+    }
+
+    /// SpreadsheetML 2003 XML export with a custom worksheet name, honoring
+    /// colors (font/interior), bold/italic, alignment and hidden rows/columns.
+    pub fn to_spreadsheet_xml_with_sheet_name(&self, sheet_name: &str) -> String {
+        let sheet = sanitize_sheet_name(sheet_name);
+        let visible_columns = self.appearance.visible_columns();
+        let visible_rows = self.appearance.visible_rows();
+        let mut styles: Vec<DcsCellStyle> = Vec::new();
+        let mut style_ids: BTreeMap<DcsCellStyle, usize> = BTreeMap::new();
+        for &row_index in &visible_rows {
+            for &column in &visible_columns {
+                if let Some(style) = self
+                    .appearance
+                    .cell(row_index, column)
+                    .and_then(dcs_cell_style)
+                {
+                    if !style_ids.contains_key(&style) {
+                        let id = styles.len() + 1;
+                        styles.push(style.clone());
+                        style_ids.insert(style, id);
+                    }
+                }
+            }
+        }
+        let mut widths = vec![0usize; visible_columns.len()];
+        for (position, &column) in visible_columns.iter().enumerate() {
+            if let Some(name) = self.table.columns.get(column) {
+                widths[position] = widths[position].max(name.chars().count());
+            }
+        }
+        for &row_index in &visible_rows {
+            if let Some(row) = self.table.rows.get(row_index) {
+                for (position, &column) in visible_columns.iter().enumerate() {
+                    if let Some(cell) = row.get(column) {
+                        widths[position] = widths[position].max(cell.chars().count());
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        out.push_str("<?mso-application progid=\"Excel.Sheet\"?>\n");
+        out.push_str("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\"\n");
+        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\"\n");
+        out.push_str(" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"\n");
+        out.push_str(" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"\n");
+        out.push_str(" xmlns:html=\"http://www.w3.org/TR/REC-html40\">\n");
+        out.push_str(" <Styles>\n");
+        out.push_str("  <Style ss:ID=\"Default\" ss:Name=\"Normal\"><Alignment ss:Vertical=\"Top\" ss:WrapText=\"1\"/><Font ss:FontName=\"Arial\" ss:Size=\"10\"/></Style>\n");
+        out.push_str("  <Style ss:ID=\"Header\"><Alignment ss:Vertical=\"Center\" ss:WrapText=\"1\"/><Font ss:FontName=\"Arial\" ss:Size=\"10\" ss:Bold=\"1\"/><Interior ss:Color=\"#F0F0F0\" ss:Pattern=\"Solid\"/></Style>\n");
+        for (index, style) in styles.iter().enumerate() {
+            out.push_str(&format!("  <Style ss:ID=\"Dcs{}\">\n", index + 1));
+            let mut alignment = String::new();
+            if let Some(horizontal) = style.horizontal {
+                alignment.push_str(&format!(
+                    " ss:Horizontal=\"{}\"",
+                    spreadsheet_horizontal(horizontal)
+                ));
+            }
+            if let Some(vertical) = style.vertical {
+                alignment.push_str(&format!(
+                    " ss:Vertical=\"{}\"",
+                    spreadsheet_vertical(vertical)
+                ));
+            }
+            if !alignment.is_empty() {
+                out.push_str(&format!(
+                    "   <Alignment{} ss:WrapText=\"1\"/>\n",
+                    alignment
+                ));
+            }
+            let mut font = String::new();
+            if let Some(color) = &style.color {
+                font.push_str(&format!(" ss:Color=\"{}\"", escape_xml(color)));
+            }
+            if style.bold {
+                font.push_str(" ss:Bold=\"1\"");
+            }
+            if style.italic {
+                font.push_str(" ss:Italic=\"1\"");
+            }
+            out.push_str(&format!(
+                "   <Font ss:FontName=\"Arial\" ss:Size=\"10\"{}/>\n",
+                font
+            ));
+            if let Some(background) = &style.background {
+                out.push_str(&format!(
+                    "   <Interior ss:Color=\"{}\" ss:Pattern=\"Solid\"/>\n",
+                    escape_xml(background)
+                ));
+            }
+            out.push_str("  </Style>\n");
+        }
+        out.push_str(" </Styles>\n");
+        out.push_str(&format!(" <Worksheet ss:Name=\"{}\">\n", escape_xml(&sheet)));
+        out.push_str("  <Table>\n");
+        for width in &widths {
+            let points = ((*width as f64) * 6.0 + 18.0).clamp(42.0, 360.0);
+            out.push_str(&format!(
+                "   <Column ss:AutoFitWidth=\"0\" ss:Width=\"{:.0}\"/>\n",
+                points
+            ));
+        }
+        if !self.table.columns.is_empty() && !visible_columns.is_empty() {
+            out.push_str("   <Row ss:StyleID=\"Header\">\n");
+            for &column in &visible_columns {
+                let name = self.table.columns.get(column).cloned().unwrap_or_default();
+                out.push_str(&format!(
+                    "    <Cell><Data ss:Type=\"String\">{}</Data></Cell>\n",
+                    escape_xml(&name)
+                ));
+            }
+            out.push_str("   </Row>\n");
+        }
+        for &row_index in &visible_rows {
+            if visible_columns.is_empty() {
+                out.push_str("   <Row/>\n");
+                continue;
+            }
+            let row = self.table.rows.get(row_index).cloned().unwrap_or_default();
+            out.push_str("   <Row>\n");
+            for &column in &visible_columns {
+                let appearance = self.appearance.cell(row_index, column);
+                let hidden =
+                    appearance.and_then(|cell| cell.hidden) == Some(true);
+                let text = if hidden {
+                    String::new()
+                } else {
+                    row.get(column).cloned().unwrap_or_default()
+                };
+                let style_id = appearance
+                    .and_then(dcs_cell_style)
+                    .and_then(|style| style_ids.get(&style).copied());
+                match style_id {
+                    Some(id) => out.push_str(&format!(
+                        "    <Cell ss:StyleID=\"Dcs{}\"><Data ss:Type=\"String\">{}</Data></Cell>\n",
+                        id,
+                        escape_xml(&text)
+                    )),
+                    None => out.push_str(&format!(
+                        "    <Cell><Data ss:Type=\"String\">{}</Data></Cell>\n",
+                        escape_xml(&text)
+                    )),
+                }
+            }
+            out.push_str("   </Row>\n");
+        }
+        out.push_str("  </Table>\n </Worksheet>\n</Workbook>\n");
+        out
+    }
+}
+
 /// Convenience: exports a composition result to CSV (UTF-8 BOM, comma, CRLF).
 pub fn export_result_csv(result: &CompositionResult) -> String {
     ReportTable::from_composition(result).to_csv()
@@ -610,6 +1234,46 @@ impl Report {
     ) -> Result<ReportTable, ReportError> {
         let result = self.execute(db, params)?;
         Ok(ReportTable::from_composition(&result))
+    }
+
+    /// Executes the schema and returns the result as a [`StyledReportTable`]
+    /// carrying the resolved composition appearance (unconditional report
+    /// appearance + conditional rules) for styled exports.
+    pub fn styled_table(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<StyledReportTable, ReportError> {
+        let result = self.execute(db, params)?;
+        Ok(StyledReportTable::from_composition(
+            &result,
+            &self.schema.settings,
+        ))
+    }
+
+    /// Executes the schema and exports the result to an HTML document that
+    /// honors the composition appearance (colors, bold/italic, alignment,
+    /// replacement text, format, hidden rows/columns).
+    pub fn export_html_styled(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<String, ReportError> {
+        Ok(self
+            .styled_table(db, params)?
+            .to_html_with_title(&self.name))
+    }
+
+    /// Executes the schema and exports the result to SpreadsheetML 2003 XML
+    /// honoring the composition appearance.
+    pub fn export_spreadsheet_xml_styled(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<String, ReportError> {
+        Ok(self
+            .styled_table(db, params)?
+            .to_spreadsheet_xml_with_sheet_name(&self.name))
     }
 
     /// Executes the schema and exports the result to CSV (UTF-8 BOM, comma).
@@ -1371,5 +2035,233 @@ mod tests {
             table.to_spreadsheet_xml_with_sheet_name("Данные")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn styled_report_table_honors_dcs_appearance_in_html_spreadsheet_and_csv() {
+        use crate::query::dcs::{Comparison, FilterItem, FilterTree};
+        let result = CompositionResult {
+            columns: vec!["Товар".into(), "Цена".into(), "Скрытая".into()],
+            rows: vec![
+                vec![
+                    Value::String("Альфа".into()),
+                    Value::Number(150.0),
+                    Value::String("x".into()),
+                ],
+                vec![
+                    Value::String("Бета".into()),
+                    Value::Number(60.0),
+                    Value::String("y".into()),
+                ],
+            ],
+        };
+        let settings = Settings {
+            report_appearance: Appearance {
+                italic: Some(true),
+                ..Default::default()
+            },
+            appearance: vec![
+                crate::query::dcs::AppearanceRule {
+                    fields: vec!["Цена".into()],
+                    filter: Some(FilterTree::Leaf(FilterItem::new(
+                        "Цена",
+                        Comparison::Ge,
+                        Value::Number(100.0),
+                    ))),
+                    appearance: Appearance {
+                        color: Some("#FF0000".into()),
+                        background: Some("#FFFF00".into()),
+                        bold: Some(true),
+                        horizontal_align: Some("Right".into()),
+                        vertical_align: Some("Center".into()),
+                        format: Some("ЧДЦ=2".into()),
+                        ..Default::default()
+                    },
+                },
+                crate::query::dcs::AppearanceRule {
+                    fields: vec!["Скрытая".into()],
+                    filter: None,
+                    appearance: Appearance {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                },
+                crate::query::dcs::AppearanceRule {
+                    fields: vec!["Товар".into()],
+                    filter: Some(FilterTree::Leaf(FilterItem::new(
+                        "Товар",
+                        Comparison::Eq,
+                        Value::String("Бета".into()),
+                    ))),
+                    appearance: Appearance {
+                        text: Some("скрыто".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let styled = StyledReportTable::from_composition(&result, &settings);
+        assert_eq!(styled.table.columns, vec!["Товар", "Цена", "Скрытая"]);
+        assert_eq!(styled.table.rows[0], vec!["Альфа", "150.00", "x"]);
+        assert_eq!(styled.table.rows[1], vec!["скрыто", "60", "y"]);
+        assert!(styled.appearance.is_column_hidden(2));
+
+        // HTML: colors/alignment/bold on the matching cell, italic base,
+        // hidden column removed, replacement text and format applied.
+        let html = styled.to_html_with_title("Отчёт");
+        assert!(html.contains("color:#FF0000"), "{}", html);
+        assert!(html.contains("background-color:#FFFF00"));
+        assert!(html.contains("font-weight:bold"));
+        assert!(html.contains("font-style:italic"));
+        assert!(html.contains("text-align:right"));
+        assert!(html.contains("vertical-align:middle"));
+        assert!(html.contains(">150.00</td>"));
+        assert!(html.contains(">скрыто</td>"));
+        assert!(html.contains("<th>Товар</th><th>Цена</th></tr>"));
+        assert!(!html.contains("<th>Скрытая</th>"));
+        assert!(!html.contains(">x</td>"));
+        // Only the first data row carries the red bold style.
+        assert_eq!(html.matches("color:#FF0000").count(), 1);
+
+        // SpreadsheetML: one Dcs style with color/interior/bold/alignment,
+        // hidden column absent, formatted texts.
+        let xml = styled.to_spreadsheet_xml_with_sheet_name("Отчёт");
+        assert!(xml.contains("ss:Color=\"#FF0000\""), "{}", xml);
+        assert!(xml.contains("ss:Color=\"#FFFF00\""));
+        assert!(xml.contains("ss:Bold=\"1\""));
+        assert!(xml.contains("ss:Horizontal=\"Right\""));
+        assert!(xml.contains("ss:Vertical=\"Center\""));
+        assert!(xml.contains("ss:Italic=\"1\""));
+        assert!(xml.contains(">150.00</Data>"));
+        assert!(xml.contains(">скрыто</Data>"));
+        assert!(!xml.contains("Скрытая"));
+        assert!(!xml.contains(">x</Data>"));
+
+        // CSV: visible columns only, styled texts.
+        let csv = styled.to_csv();
+        assert_eq!(
+            csv,
+            "\u{feff}Товар,Цена\r\nАльфа,150.00\r\nскрыто,60\r\n"
+        );
+        let visible = styled.visible_table();
+        assert_eq!(visible.columns, vec!["Товар", "Цена"]);
+        assert_eq!(
+            visible.rows,
+            vec![vec!["Альфа", "150.00"], vec!["скрыто", "60"]]
+        );
+    }
+
+    #[test]
+    fn styled_report_table_hides_rows_and_blanks_single_cells() {
+        use crate::query::dcs::{AppearanceRule, Comparison, FilterItem, FilterTree};
+        let result = CompositionResult {
+            columns: vec!["А".into(), "Б".into(), "В".into()],
+            rows: vec![
+                vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)],
+                vec![Value::Number(4.0), Value::Number(5.0), Value::Number(6.0)],
+                vec![Value::Number(7.0), Value::Number(8.0), Value::Number(9.0)],
+            ],
+        };
+        let settings = Settings {
+            appearance: vec![
+                // Every column of the row with А = 4 is hidden -> row hidden.
+                AppearanceRule {
+                    fields: Vec::new(),
+                    filter: Some(FilterTree::Leaf(FilterItem::new(
+                        "А",
+                        Comparison::Eq,
+                        Value::Number(4.0),
+                    ))),
+                    appearance: Appearance {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                },
+                // Only cell (0, "Б") hidden: the column stays, that cell is
+                // blanked in the first row.
+                AppearanceRule {
+                    fields: vec!["Б".into()],
+                    filter: Some(FilterTree::Leaf(FilterItem::new(
+                        "А",
+                        Comparison::Eq,
+                        Value::Number(1.0),
+                    ))),
+                    appearance: Appearance {
+                        hidden: Some(true),
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let styled = StyledReportTable::from_composition(&result, &settings);
+        assert_eq!(styled.appearance.hidden_rows, vec![false, true, false]);
+        assert_eq!(
+            styled.appearance.hidden_columns,
+            vec![false, false, false]
+        );
+        let html = styled.to_html();
+        assert!(html.contains("<td>1</td><td></td><td>3</td>"), "{}", html);
+        assert!(html.contains("<td>7</td><td>8</td><td>9</td>"));
+        assert!(!html.contains(">4</td>"));
+        assert_eq!(styled.to_csv(), "\u{feff}А,Б,В\r\n1,,3\r\n7,8,9\r\n");
+    }
+
+    #[test]
+    fn appearance_format_presentation_subset() {
+        assert_eq!(format_presentation(&Value::Number(12.5), "ЧДЦ=2"), "12.50");
+        assert_eq!(format_presentation(&Value::Number(7.0), "ЧДЦ=0"), "7");
+        assert_eq!(
+            format_presentation(&Value::Number(12.5), "ЧДЦ=2; ЧРД=,"),
+            "12,50"
+        );
+        assert_eq!(format_presentation(&Value::Number(12.5), "ДФ=dd.MM.yyyy"), "12.5");
+        assert_eq!(
+            format_presentation(
+                &Value::Date("21.12.2026 09:05:07".into()),
+                "ДФ=dd.MM.yyyy HH:mm"
+            ),
+            "21.12.2026 09:05"
+        );
+        assert_eq!(
+            format_presentation(&Value::Date("21.12.2026".into()), "ДФ=yyyy-MM-dd"),
+            "2026-12-21"
+        );
+        assert_eq!(format_presentation(&Value::Number(3.0), "БС=3"), "3");
+        let appearance = Appearance {
+            text: Some("заменено".into()),
+            format: Some("ЧДЦ=1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            appearance_value_text(&Value::Number(2.34), &appearance),
+            "заменено"
+        );
+        let formatted = Appearance {
+            format: Some("ЧДЦ=1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            appearance_value_text(&Value::Number(2.34), &formatted),
+            "2.3"
+        );
+        assert_eq!(appearance_value_text(&Value::Bool(true), &formatted), "Да");
+        assert!(appearance_css(&Appearance {
+            color: Some("expression(evil)".into()),
+            bold: Some(true),
+            horizontal_align: Some("Center".into()),
+            ..Default::default()
+        })
+        .contains("font-weight:bold"));
+        // Unsupported color syntax is dropped from the inline CSS.
+        assert_eq!(
+            appearance_css(&Appearance {
+                color: Some("expression(evil)".into()),
+                horizontal_align: Some("Center".into()),
+                ..Default::default()
+            }),
+            "text-align:center"
+        );
     }
 }
