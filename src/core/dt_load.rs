@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 use super::db::{
-    AccountingEntry, CatalogItem, Db, DocumentObject, InformationRecord, Movement, TabularRow,
+    AccountingEntry, CalculationRecord, CatalogItem, Db, DocumentObject, InformationRecord,
+    Movement, ObjectItem, SequenceBoundary, TabularRow,
 };
 use super::raw_store::{field_row_width, RawTableCollector};
 use super::value::{Ref, Value};
@@ -171,6 +172,42 @@ fn decode_standard_scalar(
         DtValue::Guid(guid) => Some(resolve_row_reference(guid, ref_by_id, fallback_object)),
         _ => None,
     }
+}
+
+fn decode_standard_date(
+    row: &[Option<DtValue>],
+    plan: &DtObjectTable,
+    aliases: &[&str],
+) -> Option<String> {
+    let (position, width) = standard_field_named(plan, row.len(), aliases)?;
+    row_cells(row, position, width)
+        .into_iter()
+        .find_map(|cell| match cell {
+            DtValue::Num(ticks) => Some(ticks_to_date(*ticks)),
+            DtValue::Str(text) if !text.is_empty() => Some(text.clone()),
+            DtValue::Bin(bytes) if !bytes.is_empty() => {
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            }
+            _ => None,
+        })
+}
+
+fn decode_standard_bool(
+    row: &[Option<DtValue>],
+    plan: &DtObjectTable,
+    aliases: &[&str],
+) -> bool {
+    standard_field_named(plan, row.len(), aliases)
+        .and_then(|(position, width)| {
+            row_cells(row, position, width)
+                .into_iter()
+                .find_map(|cell| match cell {
+                    DtValue::Num(number) => Some(*number != 0),
+                    DtValue::Str(text) => Some(text == "1" || text.eq_ignore_ascii_case("true")),
+                    _ => None,
+                })
+        })
+        .unwrap_or(false)
 }
 
 fn decode_standard_list(
@@ -511,6 +548,9 @@ pub fn derive_dt_tables(
             ObjectKind::ChartOfAccounts => "ChartOfAccounts",
             ObjectKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
             ObjectKind::ChartOfCalculationTypes => "ChartOfCalculationTypes",
+            ObjectKind::CalculationRegister => "CalculationRegister",
+            ObjectKind::ExchangePlan => "ExchangePlan",
+            ObjectKind::Sequence => "Sequence",
             _ => continue,
         };
         let mapping = mapping_index
@@ -583,10 +623,12 @@ pub fn derive_dt_tables(
             ObjectKind::InformationRegister
             | ObjectKind::AccumulationRegister
             | ObjectKind::AccountingRegister
+            | ObjectKind::CalculationRegister
             | ObjectKind::Constant
             | ObjectKind::DocumentJournal
             | ObjectKind::BusinessProcess
-            | ObjectKind::Task => field("ID").unwrap_or_default(),
+            | ObjectKind::Task
+            | ObjectKind::Sequence => field("ID").unwrap_or_default(),
             _ => match field("ID") {
                 Some(f) => f,
                 None => continue,
@@ -629,7 +671,15 @@ pub fn derive_dt_tables(
             }
         }
         let mut tabular = Vec::new();
-        if matches!(object.kind, ObjectKind::Document | ObjectKind::Catalog) {
+        if matches!(
+            object.kind,
+            ObjectKind::Document
+                | ObjectKind::Catalog
+                | ObjectKind::ChartOfAccounts
+                | ObjectKind::ChartOfCharacteristicTypes
+                | ObjectKind::ChartOfCalculationTypes
+                | ObjectKind::ExchangePlan
+        ) {
             let ts_guids = config_guid
                 .map(|g| g.tabular_sections.as_slice())
                 .unwrap_or(&[]);
@@ -698,7 +748,12 @@ pub fn derive_dt_tables(
                 });
             }
         }
-        let period_field = if object.kind == ObjectKind::InformationRegister && object.periodic {
+        let period_field = if (object.kind == ObjectKind::InformationRegister && object.periodic)
+            || matches!(
+                object.kind,
+                ObjectKind::CalculationRegister | ObjectKind::Sequence
+            )
+        {
             attributes
                 .iter()
                 .find(|(name, _)| {
@@ -1225,7 +1280,9 @@ pub fn build_dt_db(
             ObjectKind::Catalog
             | ObjectKind::ChartOfAccounts
             | ObjectKind::ChartOfCharacteristicTypes
-            | ObjectKind::ChartOfCalculationTypes => plan.code_field.as_ref(),
+            | ObjectKind::ChartOfCalculationTypes
+            | ObjectKind::ExchangePlan
+            | ObjectKind::FilterCriterion => plan.code_field.as_ref(),
             ObjectKind::Document => plan.number_field.as_ref(),
             _ => None,
         };
@@ -1829,6 +1886,278 @@ pub fn build_dt_db(
                         .push(record);
                 }
             }
+            ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes
+            | ObjectKind::ExchangePlan
+            | ObjectKind::FilterCriterion => {
+                for row in rows {
+                    let id = plan
+                        .field_position(&plan.id_field, row.len())
+                        .and_then(|p| at(row, p))
+                        .and_then(binary_key);
+                    let key_pos = plan
+                        .code_field
+                        .as_ref()
+                        .or(plan.number_field.as_ref())
+                        .and_then(|f| plan.field_position(f, row.len()));
+                    let raw_code = key_pos
+                        .and_then(|p| at(row, p))
+                        .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
+                        .unwrap_or_default();
+                    let code = if raw_code.is_empty() {
+                        match &id {
+                            Some(id) => format!("#{}", hex(id)),
+                            None => continue,
+                        }
+                    } else {
+                        raw_code
+                    };
+                    let description = plan
+                        .description_field
+                        .as_ref()
+                        .and_then(|f| plan.field_position(f, row.len()))
+                        .and_then(|p| at(row, p))
+                        .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
+                        .unwrap_or_default();
+                    let marked = plan
+                        .marked_field
+                        .as_ref()
+                        .and_then(|f| plan.field_position(f, row.len()))
+                        .and_then(|p| at(row, p))
+                        .map(|v| dt_number(v) != 0.0)
+                        .unwrap_or(false);
+                    let mut attrs = BTreeMap::new();
+                    for (attr_name, field) in &plan.attributes {
+                        let value = plan
+                            .field_position(&field.name, row.len())
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        attrs.insert(attr_name.clone(), value);
+                    }
+                    let item = ObjectItem {
+                        code,
+                        description,
+                        marked,
+                        attrs,
+                        tabular: BTreeMap::new(),
+                    };
+                    if let Some(store) = db.mapped_items_map_mut(&plan.kind) {
+                        store
+                            .entry(plan.object.clone())
+                            .or_default()
+                            .push(item);
+                    }
+                }
+            }
+            ObjectKind::CalculationRegister => {
+                let meta = config.object(&plan.object);
+                let calc_fallback = config
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == ObjectKind::ChartOfCalculationTypes)
+                    .map(|o| o.name.as_str());
+                let mut auto_line = 0u32;
+                for row in rows {
+                    let active = match standard_field_named(plan, row.len(), ACTIVE_FIELD_NAMES) {
+                        Some((position, width)) => row_cells(row, position, width)
+                            .into_iter()
+                            .map(|v| match v {
+                                DtValue::Num(n) => Some(*n != 0),
+                                DtValue::Str(s) => {
+                                    Some(s == "1" || s.eq_ignore_ascii_case("true"))
+                                }
+                                _ => None,
+                            })
+                            .next()
+                            .flatten()
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    let period = plan
+                        .period_field
+                        .as_ref()
+                        .and_then(|f| {
+                            plan.field_position(f, row.len())
+                                .and_then(|p| at(row, p))
+                                .map(|v| match v {
+                                    DtValue::Num(ticks) => Some(ticks_to_date(*ticks)),
+                                    DtValue::Str(s) if !s.is_empty() => Some(s.clone()),
+                                    _ => None,
+                                })
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            let names: Vec<&str> =
+                                ["period", "период"].iter().copied().collect();
+                            decode_standard_date(row, plan, &names)
+                        });
+                    let recorder = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width)
+                                .into_iter()
+                                .find_map(|value| binary_key(value))
+                        })
+                        .map(|id| {
+                            ref_by_id
+                                .get(&id)
+                                .cloned()
+                                .unwrap_or_else(|| Ref::new(&plan.object, &hex(&id)))
+                        });
+                    let parsed_line =
+                        standard_field_matching(plan, row.len(), |name| {
+                            name == "lineno"
+                                || name == "номерстроки"
+                                || (name.starts_with("lineno")
+                                    && name[6..].chars().all(|c| c.is_ascii_digit()))
+                        })
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width).into_iter().find_map(|value| {
+                                match value {
+                                    DtValue::Num(number) if *number > 0 => {
+                                        Some(*number as u32)
+                                    }
+                                    DtValue::Str(text) => text.trim().parse::<u32>().ok(),
+                                    _ => None,
+                                }
+                            })
+                        });
+                    let line_no = parsed_line.unwrap_or_else(|| {
+                        auto_line += 1;
+                        auto_line
+                    });
+                    if line_no > auto_line {
+                        auto_line = line_no;
+                    }
+                    let storno = decode_standard_bool(
+                        row,
+                        plan,
+                        &["storno", "сторно"],
+                    );
+                    let calc_kind = decode_standard_scalar(
+                        row,
+                        plan,
+                        &["calckind", "видрасчета"],
+                        &ref_by_id,
+                        calc_fallback,
+                    )
+                    .unwrap_or(Value::Null);
+                    let action_period = decode_standard_date(
+                        row,
+                        plan,
+                        &["actionperiod", "периоддействия"],
+                    );
+                    let action_period_from = decode_standard_date(
+                        row,
+                        plan,
+                        &["apdatefrom", "периоддействияначало"],
+                    );
+                    let action_period_till = decode_standard_date(
+                        row,
+                        plan,
+                        &["apdatetill", "периоддействияконец"],
+                    );
+                    let base_period_from = decode_standard_date(
+                        row,
+                        plan,
+                        &["bpdatefrom", "базовыйпериодначало"],
+                    );
+                    let base_period_till = decode_standard_date(
+                        row,
+                        plan,
+                        &["bpdatetill", "базовыйпериодконец"],
+                    );
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for (attr_name, field) in &plan.attributes {
+                        let value = plan
+                            .field_position(&field.name, row.len())
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        if attribute_is_resource(meta, attr_name) {
+                            resources.insert(attr_name.clone(), value);
+                        } else {
+                            dims.insert(attr_name.clone(), value);
+                        }
+                    }
+                    db.calculation_registers
+                        .entry(plan.object.clone())
+                        .or_default()
+                        .push(CalculationRecord {
+                            recorder,
+                            line_no,
+                            period,
+                            calc_kind,
+                            active,
+                            storno,
+                            action_period,
+                            action_period_from,
+                            action_period_till,
+                            base_period_from,
+                            base_period_till,
+                            dims,
+                            resources,
+                        });
+                }
+            }
+            ObjectKind::Sequence => {
+                let meta = config.object(&plan.object);
+                for row in rows {
+                    let period = plan
+                        .period_field
+                        .as_ref()
+                        .and_then(|f| {
+                            plan.field_position(f, row.len())
+                                .and_then(|p| at(row, p))
+                                .map(|v| match v {
+                                    DtValue::Num(ticks) => Some(ticks_to_date(*ticks)),
+                                    DtValue::Str(s) if !s.is_empty() => Some(s.clone()),
+                                    _ => None,
+                                })
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            decode_standard_date(row, plan, &["period", "период"])
+                        });
+                    let recorder = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
+                        .and_then(|(position, width)| {
+                            row_cells(row, position, width)
+                                .into_iter()
+                                .find_map(|value| binary_key(value))
+                        })
+                        .map(|id| {
+                            ref_by_id
+                                .get(&id)
+                                .cloned()
+                                .unwrap_or_else(|| Ref::new(&plan.object, &hex(&id)))
+                        });
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for (attr_name, field) in &plan.attributes {
+                        let value = plan
+                            .field_position(&field.name, row.len())
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        if attribute_is_resource(meta, attr_name) {
+                            resources.insert(attr_name.clone(), value);
+                        } else {
+                            dims.insert(attr_name.clone(), value);
+                        }
+                    }
+                    db.sequences
+                        .entry(plan.object.clone())
+                        .or_default()
+                        .push(SequenceBoundary {
+                            period,
+                            recorder,
+                            dims,
+                            resources,
+                        });
+                }
+            }
             _ => {}
         }
         let elapsed = plan_started.elapsed().as_secs_f64();
@@ -1944,6 +2273,27 @@ pub fn build_dt_db(
                         if timing {
                             timing_log(&format!(
                                 "timing ts owner catalog item {} {} not found for {}",
+                                plan.object, parent.key, ts.table
+                            ));
+                        }
+                    }
+                }
+                ObjectKind::ChartOfAccounts
+                | ObjectKind::ChartOfCharacteristicTypes
+                | ObjectKind::ChartOfCalculationTypes
+                | ObjectKind::ExchangePlan
+                | ObjectKind::FilterCriterion => {
+                    if let Some(item) = db.mapped_item_mut(&plan.kind, &plan.object, &parent.key) {
+                        item.tabular
+                            .entry(ts.section.clone())
+                            .or_default()
+                            .push(tabular_row);
+                        ts_rows_attached += 1;
+                    } else {
+                        ts_missing_owner += 1;
+                        if timing {
+                            timing_log(&format!(
+                                "timing ts owner mapped item {} {} not found for {}",
                                 plan.object, parent.key, ts.table
                             ));
                         }
@@ -3992,5 +4342,374 @@ mod tests {
             vt.field_value(0, "Fld102").map(|v| v.to_text()),
             Some("ячейка".into())
         );
+    }
+
+    #[test]
+    fn builds_remaining_kinds_and_typed_objects_from_dt_rows() {
+        use crate::meta::loader::SchemaType;
+        let attr = |name: &str, ty: TypeDef| Attribute {
+            name: name.into(),
+            synonym: name.into(),
+            ty,
+            required: false,
+            role: AttributeRole::Attribute,
+        };
+        let obj = |name: &str, kind: ObjectKind, attributes: Vec<Attribute>| MetadataObject {
+            name: name.into(),
+            synonym: name.into(),
+            kind,
+            attributes,
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let config = Configuration {
+            name: "dt-remaining".into(),
+            synonym: "dt-remaining".into(),
+            version: "1".into(),
+            objects: vec![
+                obj(
+                    "ChartA",
+                    ObjectKind::ChartOfAccounts,
+                    vec![attr("Flag", TypeDef::Boolean)],
+                ),
+                obj(
+                    "CharA",
+                    ObjectKind::ChartOfCharacteristicTypes,
+                    vec![attr("Flag", TypeDef::Boolean)],
+                ),
+                obj(
+                    "CalcChart",
+                    ObjectKind::ChartOfCalculationTypes,
+                    vec![attr("Num", TypeDef::Number { length: 8, precision: 0 })],
+                ),
+                obj(
+                    "PlanA",
+                    ObjectKind::ExchangePlan,
+                    vec![attr("Flag", TypeDef::Boolean)],
+                ),
+                obj(
+                    "FilterA",
+                    ObjectKind::FilterCriterion,
+                    vec![attr("Flag", TypeDef::Boolean)],
+                ),
+                obj(
+                    "Doc",
+                    ObjectKind::Document,
+                    Vec::new(),
+                ),
+                obj(
+                    "SeqA",
+                    ObjectKind::Sequence,
+                    vec![
+                        attr("Org", TypeDef::String { length: 20 }),
+                        attr("Val", TypeDef::Number { length: 10, precision: 2 }),
+                    ],
+                ),
+                obj(
+                    "CalcReg",
+                    ObjectKind::CalculationRegister,
+                    vec![
+                        attr("Org", TypeDef::String { length: 20 }),
+                        attr("Amount", TypeDef::Number { length: 10, precision: 2 }),
+                    ],
+                ),
+            ],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+
+        let typed = |name: &str, code: &str| {
+            let mut field = schema_field(name);
+            field.types[0] = SchemaType {
+                code: code.into(),
+                size_raw: 0,
+                length: 0,
+                precision: 0,
+                ref_table: String::new(),
+                ref_kind: 0,
+            };
+            field
+        };
+        let base_plan = |object: &str, kind: ObjectKind, table: &str, attrs: Vec<(&str, SchemaField)>| {
+            DtObjectTable {
+                object: object.into(),
+                kind,
+                table: table.into(),
+                fields: ["ID", "Code", "Description", "Marked"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: Some("Code".into()),
+                description_field: Some("Description".into()),
+                marked_field: Some("Marked".into()),
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: None,
+                attributes: attrs
+                    .into_iter()
+                    .map(|(a, f)| (a.to_string(), f))
+                    .collect(),
+                tabular: Vec::new(),
+            }
+        };
+        let mut chart = base_plan(
+            "ChartA",
+            ObjectKind::ChartOfAccounts,
+            "Acc1",
+            vec![("Flag", typed("Fld1", "L"))],
+        );
+        chart.fields.push("Fld1".into());
+        let mut char = base_plan(
+            "CharA",
+            ObjectKind::ChartOfCharacteristicTypes,
+            "Chrc2",
+            vec![("Flag", typed("Fld2", "L"))],
+        );
+        char.fields.push("Fld2".into());
+        char.tabular.push(crate::core::dt_load::DtTabularTable {
+            section: "Lines".into(),
+            table: "Chrc2_VT3".into(),
+            fields: ["ID", "LineNo3", "Fld4"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            field_widths: vec![1, 1, 1],
+            line_no_field: "LineNo3".into(),
+            parent_field: Some("ID".into()),
+            attributes: vec![("Note".into(), typed("Fld4", "S"))],
+        });
+        let mut calc_chart = base_plan(
+            "CalcChart",
+            ObjectKind::ChartOfCalculationTypes,
+            "CKinds3",
+            vec![("Num", typed("Fld3", "N"))],
+        );
+        calc_chart.fields.push("Fld3".into());
+        let mut plan = base_plan(
+            "PlanA",
+            ObjectKind::ExchangePlan,
+            "Node4",
+            vec![("Flag", typed("Fld4", "L"))],
+        );
+        plan.fields.push("Fld4".into());
+        let mut filter = base_plan(
+            "FilterA",
+            ObjectKind::FilterCriterion,
+            "FC6",
+            vec![("Flag", typed("Fld5", "L"))],
+        );
+        filter.fields.push("Fld5".into());
+        let doc = DtObjectTable {
+            object: "Doc".into(),
+            kind: ObjectKind::Document,
+            table: "Document7".into(),
+            fields: ["ID", "Number", "Date_Time", "Posted", "Marked"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            field_widths: Vec::new(),
+            id_field: "ID".into(),
+            code_field: None,
+            description_field: None,
+            marked_field: Some("Marked".into()),
+            number_field: Some("Number".into()),
+            date_field: Some("Date_Time".into()),
+            posted_field: Some("Posted".into()),
+            period_field: None,
+            attributes: Vec::new(),
+            tabular: Vec::new(),
+        };
+        let seq = DtObjectTable {
+            object: "SeqA".into(),
+            kind: ObjectKind::Sequence,
+            table: "Seq8".into(),
+            fields: ["Period", "Recorder", "Fld8", "Fld9"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            field_widths: Vec::new(),
+            id_field: String::new(),
+            code_field: None,
+            description_field: None,
+            marked_field: None,
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: Some("Period".into()),
+            attributes: vec![
+                ("Org".into(), typed("Fld8", "S")),
+                ("Val".into(), typed("Fld9", "N")),
+            ],
+            tabular: Vec::new(),
+        };
+        let calc_reg = DtObjectTable {
+            object: "CalcReg".into(),
+            kind: ObjectKind::CalculationRegister,
+            table: "CRg9".into(),
+            fields: [
+                "Period",
+                "Recorder",
+                "LineNo",
+                "Active",
+                "CalcKind",
+                "ActionPeriod",
+                "APDateFrom",
+                "APDateTill",
+                "BPDateFrom",
+                "BPDateTill",
+                "Storno",
+                "Fld11",
+                "Fld12",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            field_widths: Vec::new(),
+            id_field: String::new(),
+            code_field: None,
+            description_field: None,
+            marked_field: None,
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: Some("Period".into()),
+            attributes: vec![
+                ("Org".into(), typed("Fld11", "S")),
+                ("Amount".into(), typed("Fld12", "N")),
+            ],
+            tabular: Vec::new(),
+        };
+        let tables = vec![
+            chart, char, calc_chart, plan, filter, doc, seq, calc_reg,
+        ];
+        let ticks = |day: i64| 719_162 + day;
+        let dt_ticks = |day: i64| Some(DtValue::Num((ticks(day)) * 86_400 * 10_000));
+        let rows = vec![
+            vec![vec![
+                Some(DtValue::Guid([0x11; 16])),
+                Some(DtValue::Str("01".into())),
+                Some(DtValue::Str("Main".into())),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(1)),
+            ]],
+            vec![vec![
+                Some(DtValue::Guid([0x22; 16])),
+                Some(DtValue::Str("C1".into())),
+                Some(DtValue::Str("Char".into())),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(0)),
+            ]],
+            vec![vec![
+                Some(DtValue::Guid([0x33; 16])),
+                Some(DtValue::Str("K1".into())),
+                Some(DtValue::Str("Kind".into())),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(7)),
+            ]],
+            vec![vec![
+                Some(DtValue::Guid([0x44; 16])),
+                Some(DtValue::Str(String::new())),
+                Some(DtValue::Str("Node".into())),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(1)),
+            ]],
+            vec![vec![
+                Some(DtValue::Guid([0x55; 16])),
+                Some(DtValue::Str("F1".into())),
+                Some(DtValue::Str("Filter".into())),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(1)),
+            ]],
+            vec![vec![
+                Some(DtValue::Guid([0x99; 16])),
+                Some(DtValue::Str("0001".into())),
+                dt_ticks(0),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(0)),
+            ]],
+            vec![vec![
+                dt_ticks(1),
+                Some(DtValue::Guid([0x99; 16])),
+                Some(DtValue::Str("OrgA".into())),
+                Some(DtValue::Num(12)),
+            ]],
+            vec![vec![
+                dt_ticks(2),
+                Some(DtValue::Guid([0x99; 16])),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Guid([0x77; 16])),
+                dt_ticks(3),
+                dt_ticks(4),
+                dt_ticks(5),
+                dt_ticks(6),
+                dt_ticks(7),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Str("OrgA".into())),
+                Some(DtValue::Num(5)),
+            ]],
+        ];
+        let mut ts_collected = HashMap::new();
+        ts_collected.insert(
+            (1usize, 0usize),
+            vec![vec![
+                Some(DtValue::Guid([0x22; 16])),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Str("alpha".into())),
+            ]],
+        );
+        let db = build_dt_db(&config, &tables, rows, &ts_collected).unwrap();
+        let accounts = db.chart_of_account_items("ChartA");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].code, "01");
+        assert_eq!(accounts[0].attrs.get("Flag"), Some(&Value::Bool(true)));
+        let chars = db.chart_of_characteristic_type_items("CharA");
+        assert_eq!(chars.len(), 1);
+        assert!(chars[0].marked);
+        assert_eq!(
+            chars[0].tabular_rows("Lines")[0].get("Note"),
+            Some(&Value::String("alpha".into()))
+        );
+        let calc = db.chart_of_calculation_type_items("CalcChart");
+        assert_eq!(calc[0].attrs.get("Num"), Some(&Value::Number(7.0)));
+        let nodes = db.exchange_plan_items("PlanA");
+        assert_eq!(nodes[0].code, format!("#{}", hex(&[0x44; 16])));
+        assert_eq!(nodes[0].attrs.get("Flag"), Some(&Value::Bool(true)));
+        assert_eq!(db.filter_criterion_items("FilterA")[0].code, "F1");
+
+        let seq = db.sequence_boundaries("SeqA");
+        assert_eq!(seq.len(), 1);
+        assert_eq!(seq[0].recorder, Some(Ref::new("Doc", "0001")));
+        assert_eq!(seq[0].dims.get("Org"), Some(&Value::String("OrgA".into())));
+        assert_eq!(seq[0].resources.get("Val"), Some(&Value::Number(12.0)));
+
+        let records = db.calculation_records("CalcReg");
+        assert_eq!(records.len(), 1);
+        let rec = &records[0];
+        assert_eq!(rec.recorder, Some(Ref::new("Doc", "0001")));
+        assert_eq!(rec.line_no, 1);
+        assert!(rec.active);
+        assert!(rec.storno);
+        assert_eq!(
+            rec.calc_kind,
+            Value::Ref(Ref::new("CalcChart", &hex(&[0x77; 16])))
+        );
+        assert_eq!(rec.dims.get("Org"), Some(&Value::String("OrgA".into())));
+        assert_eq!(rec.resources.get("Amount"), Some(&Value::Number(5.0)));
+        assert!(rec.action_period.is_some());
+        assert!(rec.base_period_till.is_some());
     }
 }

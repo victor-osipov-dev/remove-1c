@@ -24,8 +24,8 @@
 //! order). Records are emitted in deterministic `BTreeMap` order.
 
 use super::db::{
-    AccountingEntry, CatalogItem, Db, DocumentObject, InformationRecord, Movement, PostingRule,
-    TabularRow,
+    AccountingEntry, CalculationRecord, CatalogItem, Db, DocumentObject, InformationRecord,
+    Movement, ObjectItem, PostingRule, SequenceBoundary, TabularRow,
 };
 use super::eventlog::{EventLevel, EventLog, EventLogEntry};
 use super::value::{Ref, Value};
@@ -631,6 +631,112 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
         }
     }
 
+    // Mapped typed objects (charts, exchange plans, filter criteria).
+    for (tag, item_tag, map) in [
+        (
+            "chart_of_accounts",
+            "chart_of_account_item",
+            &db.chart_of_accounts,
+        ),
+        (
+            "chart_of_characteristic_types",
+            "chart_of_characteristic_type_item",
+            &db.chart_of_characteristic_types,
+        ),
+        (
+            "chart_of_calculation_types",
+            "chart_of_calculation_type_item",
+            &db.chart_of_calculation_types,
+        ),
+        ("exchange_plans", "exchange_plan_item", &db.exchange_plans),
+        (
+            "filter_criteria",
+            "filter_criterion_item",
+            &db.filter_criteria,
+        ),
+    ] {
+        for (name, items) in map {
+            w.rec(tag, &[name.clone()]);
+            for item in items {
+                let mut fields = vec![
+                    name.clone(),
+                    item.code.clone(),
+                    item.description.clone(),
+                    bool_field(item.marked),
+                ];
+                push_value_map(&mut fields, &item.attrs)?;
+                push_tabular(&mut fields, &item.tabular)?;
+                w.rec(item_tag, &fields);
+            }
+        }
+    }
+
+    // Calculation registers.
+    for (name, records) in &db.calculation_registers {
+        w.rec("calculation_register", &[name.clone()]);
+        for record in records {
+            let mut fields = vec![
+                name.clone(),
+                bool_field(record.recorder.is_some()),
+                record
+                    .recorder
+                    .as_ref()
+                    .map(|r| r.object.clone())
+                    .unwrap_or_default(),
+                record
+                    .recorder
+                    .as_ref()
+                    .map(|r| r.key.clone())
+                    .unwrap_or_default(),
+                record.line_no.to_string(),
+                bool_field(record.period.is_some()),
+                record.period.clone().unwrap_or_default(),
+                encode_value(&record.calc_kind)?,
+                bool_field(record.active),
+                bool_field(record.storno),
+            ];
+            for value in [
+                &record.action_period,
+                &record.action_period_from,
+                &record.action_period_till,
+                &record.base_period_from,
+                &record.base_period_till,
+            ] {
+                fields.push(bool_field(value.is_some()));
+                fields.push(value.clone().unwrap_or_default());
+            }
+            push_value_map(&mut fields, &record.dims)?;
+            push_value_map(&mut fields, &record.resources)?;
+            w.rec("calculation_record", &fields);
+        }
+    }
+
+    // Sequences.
+    for (name, boundaries) in &db.sequences {
+        w.rec("sequence", &[name.clone()]);
+        for boundary in boundaries {
+            let mut fields = vec![
+                name.clone(),
+                bool_field(boundary.period.is_some()),
+                boundary.period.clone().unwrap_or_default(),
+                bool_field(boundary.recorder.is_some()),
+                boundary
+                    .recorder
+                    .as_ref()
+                    .map(|r| r.object.clone())
+                    .unwrap_or_default(),
+                boundary
+                    .recorder
+                    .as_ref()
+                    .map(|r| r.key.clone())
+                    .unwrap_or_default(),
+            ];
+            push_value_map(&mut fields, &boundary.dims)?;
+            push_value_map(&mut fields, &boundary.resources)?;
+            w.rec("sequence_boundary", &fields);
+        }
+    }
+
     for rule in &db.posting_rules {
         let mut fields = vec![
             rule.document.clone(),
@@ -795,6 +901,31 @@ fn read_tabular(
     Ok(tabular)
 }
 
+fn read_object_item_item(f: &mut Fields, what: &str) -> Result<(String, ObjectItem), String> {
+    let name = f.next(what)?;
+    let code = f.next("item code")?;
+    let description = f.next("item description")?;
+    let marked = f.next_bool("item marked flag")?;
+    let attrs = read_value_map(f, "item attributes")?;
+    let tabular = read_tabular(f)?;
+    Ok((
+        name,
+        ObjectItem {
+            code,
+            description,
+            marked,
+            attrs,
+            tabular,
+        },
+    ))
+}
+
+fn read_optional_date_field(f: &mut Fields, what: &str) -> Result<Option<String>, String> {
+    let has = f.next_bool(what)?;
+    let text = f.next(what)?;
+    Ok(if has { Some(text) } else { None })
+}
+
 fn parse_bits(s: &str, line: usize, what: &str) -> Result<f64, String> {
     if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
@@ -830,6 +961,13 @@ struct Parsed {
     accounting_registers: BTreeMap<String, Vec<AccountingEntry>>,
     constants: BTreeMap<String, Value>,
     enumerations: BTreeMap<String, Vec<Value>>,
+    chart_of_accounts: BTreeMap<String, Vec<ObjectItem>>,
+    chart_of_characteristic_types: BTreeMap<String, Vec<ObjectItem>>,
+    chart_of_calculation_types: BTreeMap<String, Vec<ObjectItem>>,
+    exchange_plans: BTreeMap<String, Vec<ObjectItem>>,
+    filter_criteria: BTreeMap<String, Vec<ObjectItem>>,
+    calculation_registers: BTreeMap<String, Vec<CalculationRecord>>,
+    sequences: BTreeMap<String, Vec<SequenceBoundary>>,
     posting_rules: Vec<PostingRule>,
     object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     document_modules: BTreeMap<String, String>,
@@ -853,6 +991,13 @@ impl Parsed {
             accounting_registers: BTreeMap::new(),
             constants: BTreeMap::new(),
             enumerations: BTreeMap::new(),
+            chart_of_accounts: BTreeMap::new(),
+            chart_of_characteristic_types: BTreeMap::new(),
+            chart_of_calculation_types: BTreeMap::new(),
+            exchange_plans: BTreeMap::new(),
+            filter_criteria: BTreeMap::new(),
+            calculation_registers: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             posting_rules: Vec::new(),
             object_rows: BTreeMap::new(),
             document_modules: BTreeMap::new(),
@@ -1149,6 +1294,146 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
                 .or_default()
                 .push(value);
         }
+        "chart_of_accounts" => {
+            let name = f.next("chart of accounts name")?;
+            parsed.chart_of_accounts.entry(name).or_default();
+        }
+        "chart_of_account_item" => {
+            let (name, item) = read_object_item_item(f, "chart of accounts name")?;
+            parsed.chart_of_accounts.entry(name).or_default().push(item);
+        }
+        "chart_of_characteristic_types" => {
+            let name = f.next("chart of characteristic types name")?;
+            parsed
+                .chart_of_characteristic_types
+                .entry(name)
+                .or_default();
+        }
+        "chart_of_characteristic_type_item" => {
+            let (name, item) = read_object_item_item(f, "chart of characteristic types name")?;
+            parsed
+                .chart_of_characteristic_types
+                .entry(name)
+                .or_default()
+                .push(item);
+        }
+        "chart_of_calculation_types" => {
+            let name = f.next("chart of calculation types name")?;
+            parsed
+                .chart_of_calculation_types
+                .entry(name)
+                .or_default();
+        }
+        "chart_of_calculation_type_item" => {
+            let (name, item) = read_object_item_item(f, "chart of calculation types name")?;
+            parsed
+                .chart_of_calculation_types
+                .entry(name)
+                .or_default()
+                .push(item);
+        }
+        "exchange_plans" => {
+            let name = f.next("exchange plan name")?;
+            parsed.exchange_plans.entry(name).or_default();
+        }
+        "exchange_plan_item" => {
+            let (name, item) = read_object_item_item(f, "exchange plan name")?;
+            parsed.exchange_plans.entry(name).or_default().push(item);
+        }
+        "filter_criteria" => {
+            let name = f.next("filter criterion name")?;
+            parsed.filter_criteria.entry(name).or_default();
+        }
+        "filter_criterion_item" => {
+            let (name, item) = read_object_item_item(f, "filter criterion name")?;
+            parsed.filter_criteria.entry(name).or_default().push(item);
+        }
+        "calculation_register" => {
+            let name = f.next("calculation register name")?;
+            parsed.calculation_registers.entry(name).or_default();
+        }
+        "calculation_record" => {
+            let register = f.next("calculation register name")?;
+            let has_recorder = f.next_bool("calculation record recorder flag")?;
+            let recorder_object = f.next("calculation record recorder object")?;
+            let recorder_key = f.next("calculation record recorder key")?;
+            let recorder = if has_recorder {
+                Some(Ref {
+                    object: recorder_object,
+                    key: recorder_key,
+                })
+            } else {
+                None
+            };
+            let line_no_usize = f.next_usize("calculation record line number")?;
+            let line_no = u32::try_from(line_no_usize).map_err(|_| {
+                format!(
+                    "line {}: calculation record line number {} is out of range",
+                    f.line, line_no_usize
+                )
+            })?;
+            let period = read_optional_date_field(f, "calculation record period")?;
+            let calc_kind = f.next_value("calculation record calc kind")?;
+            let active = f.next_bool("calculation record active flag")?;
+            let storno = f.next_bool("calculation record storno flag")?;
+            let action_period = read_optional_date_field(f, "calculation record action period")?;
+            let action_period_from =
+                read_optional_date_field(f, "calculation record action period from")?;
+            let action_period_till =
+                read_optional_date_field(f, "calculation record action period till")?;
+            let base_period_from =
+                read_optional_date_field(f, "calculation record base period from")?;
+            let base_period_till =
+                read_optional_date_field(f, "calculation record base period till")?;
+            let dims = read_value_map(f, "calculation record dimensions")?;
+            let resources = read_value_map(f, "calculation record resources")?;
+            parsed
+                .calculation_registers
+                .entry(register)
+                .or_default()
+                .push(CalculationRecord {
+                    recorder,
+                    line_no,
+                    period,
+                    calc_kind,
+                    active,
+                    storno,
+                    action_period,
+                    action_period_from,
+                    action_period_till,
+                    base_period_from,
+                    base_period_till,
+                    dims,
+                    resources,
+                });
+        }
+        "sequence" => {
+            let name = f.next("sequence name")?;
+            parsed.sequences.entry(name).or_default();
+        }
+        "sequence_boundary" => {
+            let sequence = f.next("sequence name")?;
+            let period = read_optional_date_field(f, "sequence boundary period")?;
+            let has_recorder = f.next_bool("sequence boundary recorder flag")?;
+            let recorder_object = f.next("sequence boundary recorder object")?;
+            let recorder_key = f.next("sequence boundary recorder key")?;
+            let recorder = if has_recorder {
+                Some(Ref {
+                    object: recorder_object,
+                    key: recorder_key,
+                })
+            } else {
+                None
+            };
+            let dims = read_value_map(f, "sequence boundary dimensions")?;
+            let resources = read_value_map(f, "sequence boundary resources")?;
+            parsed.sequences.entry(sequence).or_default().push(SequenceBoundary {
+                period,
+                recorder,
+                dims,
+                resources,
+            });
+        }
         "posting_rule" => {
             let document = f.next("posting rule document")?;
             let tabular_section = f.next("posting rule tabular section")?;
@@ -1308,6 +1593,13 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
         accounting_registers,
         constants,
         enumerations,
+        chart_of_accounts,
+        chart_of_characteristic_types,
+        chart_of_calculation_types,
+        exchange_plans,
+        filter_criteria,
+        calculation_registers,
+        sequences,
         posting_rules,
         object_rows,
         document_modules,
@@ -1334,6 +1626,13 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
     db.accounting_registers = accounting_registers;
     db.constants = constants;
     db.enumerations = enumerations;
+    db.chart_of_accounts = chart_of_accounts;
+    db.chart_of_characteristic_types = chart_of_characteristic_types;
+    db.chart_of_calculation_types = chart_of_calculation_types;
+    db.exchange_plans = exchange_plans;
+    db.filter_criteria = filter_criteria;
+    db.calculation_registers = calculation_registers;
+    db.sequences = sequences;
     db.posting_rules = posting_rules;
     db.object_rows = object_rows;
     db.document_modules = document_modules;
@@ -2107,5 +2406,143 @@ mod tests {
         );
         assert_eq!(target.rls_templates(), &[template]);
         assert_eq!(snapshot_data(&target).unwrap(), text);
+    }
+
+    #[test]
+    fn snapshot_round_trips_remaining_object_kinds_and_is_backward_compatible() {
+        let mut source = sample_db();
+        source.chart_of_accounts.insert(
+            "ChartA".into(),
+            vec![ObjectItem {
+                code: "01".into(),
+                description: "Main".into(),
+                marked: false,
+                attrs: BTreeMap::from([("Flag".into(), Value::Bool(true))]),
+                tabular: BTreeMap::new(),
+            }],
+        );
+        source.chart_of_characteristic_types.insert(
+            "CharA".into(),
+            vec![ObjectItem {
+                code: "C1".into(),
+                description: "Char".into(),
+                marked: true,
+                attrs: BTreeMap::new(),
+                tabular: BTreeMap::from([(
+                    "Lines".into(),
+                    vec![BTreeMap::from([("Note".into(), Value::String("x".into()))])],
+                )]),
+            }],
+        );
+        source.chart_of_calculation_types.insert(
+            "CalcChart".into(),
+            vec![ObjectItem {
+                code: "K1".into(),
+                description: "Kind".into(),
+                marked: false,
+                attrs: BTreeMap::new(),
+                tabular: BTreeMap::new(),
+            }],
+        );
+        source.exchange_plans.insert(
+            "PlanA".into(),
+            vec![ObjectItem {
+                code: "N1".into(),
+                description: "Node".into(),
+                marked: false,
+                attrs: BTreeMap::from([("Link".into(), Value::String("l".into()))]),
+                tabular: BTreeMap::new(),
+            }],
+        );
+        source.filter_criteria.insert(
+            "FilterA".into(),
+            vec![ObjectItem {
+                code: "F1".into(),
+                description: "Filter".into(),
+                marked: true,
+                attrs: BTreeMap::new(),
+                tabular: BTreeMap::new(),
+            }],
+        );
+        source.calculation_registers.insert(
+            "CalcReg".into(),
+            vec![CalculationRecord {
+                recorder: Some(Ref::new("Doc", "1")),
+                line_no: 1,
+                period: Some("10.01.2026 12:00:00".into()),
+                calc_kind: Value::Ref(Ref::new("CalcChart", "K1")),
+                active: true,
+                storno: false,
+                action_period: Some("01.01.2026 0:00:00".into()),
+                action_period_from: Some("10.01.2026 0:00:00".into()),
+                action_period_till: Some("31.01.2026 0:00:00".into()),
+                base_period_from: None,
+                base_period_till: None,
+                dims: BTreeMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
+                resources: BTreeMap::from([("Amount".into(), Value::Number(10.5))]),
+            }],
+        );
+        source.sequences.insert(
+            "SeqA".into(),
+            vec![SequenceBoundary {
+                period: Some("01.02.2026 9:00:00".into()),
+                recorder: None,
+                dims: BTreeMap::from([("Org".into(), Value::String("OrgA".into()))]),
+                resources: BTreeMap::from([("Val".into(), Value::Number(2.5))]),
+            }],
+        );
+        let text = snapshot_data(&source).unwrap();
+        for tag in [
+            "chart_of_accounts",
+            "chart_of_account_item",
+            "chart_of_characteristic_types",
+            "chart_of_characteristic_type_item",
+            "chart_of_calculation_types",
+            "chart_of_calculation_type_item",
+            "exchange_plans",
+            "exchange_plan_item",
+            "filter_criteria",
+            "filter_criterion_item",
+            "calculation_register",
+            "calculation_record",
+            "sequence",
+            "sequence_boundary",
+        ] {
+            assert!(text.contains(tag), "snapshot missing tag {}", tag);
+        }
+        let mut target = Db::new(demo_configuration());
+        apply_snapshot(&mut target, &text).unwrap();
+        assert_eq!(target.chart_of_accounts, source.chart_of_accounts);
+        assert_eq!(
+            target.chart_of_characteristic_types,
+            source.chart_of_characteristic_types
+        );
+        assert_eq!(
+            target.chart_of_calculation_types,
+            source.chart_of_calculation_types
+        );
+        assert_eq!(target.exchange_plans, source.exchange_plans);
+        assert_eq!(target.filter_criteria, source.filter_criteria);
+        assert_eq!(
+            target.calculation_registers,
+            source.calculation_registers
+        );
+        assert_eq!(target.sequences, source.sequences);
+        assert_eq!(snapshot_data(&target).unwrap(), text);
+
+        // Old snapshots have none of the new records: they still load and
+        // reset the new typed stores to empty.
+        let plain = snapshot_data(&sample_db()).unwrap();
+        assert!(!plain.contains("chart_of_account_item"));
+        assert!(!plain.contains("calculation_record"));
+        assert!(!plain.contains("sequence_boundary"));
+        apply_snapshot(&mut target, &plain).unwrap();
+        assert!(target.chart_of_accounts.is_empty());
+        assert!(target.chart_of_characteristic_types.is_empty());
+        assert!(target.chart_of_calculation_types.is_empty());
+        assert!(target.exchange_plans.is_empty());
+        assert!(target.filter_criteria.is_empty());
+        assert!(target.calculation_registers.is_empty());
+        assert!(target.sequences.is_empty());
     }
 }

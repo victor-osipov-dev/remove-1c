@@ -6,7 +6,10 @@
 //! to locate catalog/document tables, built-in columns and tabular sections
 //! (`VT<id>` subtables, `Fld<id>` columns matched by attribute GUID).
 
-use super::db::{CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, TabularRow};
+use super::db::{
+    CalculationRecord, CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement,
+    ObjectItem, SequenceBoundary, TabularRow,
+};
 use super::value::{Ref, Value};
 use crate::meta::config_edit::ConfigBundle;
 use crate::meta::loader::{
@@ -422,6 +425,1024 @@ fn enumeration_values(
     )
 }
 
+/// Object kinds kept in the generic mapped-item stores (`ObjectItem`).
+fn is_mapped_item_kind(kind: &ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes
+            | ObjectKind::ExchangePlan
+            | ObjectKind::FilterCriterion
+    )
+}
+
+/// Text of a scalar code/description field (numbers are formatted like 1C).
+fn item_text(v: &Cd1Value) -> String {
+    match v {
+        Cd1Value::Text(s) => s.clone(),
+        Cd1Value::Null => String::new(),
+        Cd1Value::Number(n) => {
+            if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{}", n)
+            }
+        }
+        Cd1Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn item_bool(v: &Cd1Value) -> bool {
+    match v {
+        Cd1Value::Bool(b) => *b,
+        Cd1Value::Number(n) => *n != 0.0,
+        Cd1Value::Text(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn item_date(v: &Cd1Value) -> Option<String> {
+    match v {
+        Cd1Value::DateTime(d) => Some(d.to_string()),
+        Cd1Value::Text(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Prefix of a composite `_FldN_TYPE`/`_S`/`_N`/`_T`/`_L`/`_RTREF`/`_RRREF`
+/// column group when `column` is its `_RRREF` member.
+fn composite_prefix(table: &Cd1Table, column: &str) -> Option<String> {
+    let upper = column.to_ascii_uppercase();
+    let prefix = upper.strip_suffix("_RRREF")?;
+    table.field(&format!("{}_TYPE", prefix))?;
+    Some(prefix.to_string())
+}
+
+/// Decodes a composite `Any` field from its typed sibling columns.
+/// `None` means the value is not representable (caller keeps raw bytes).
+fn read_composite_any(
+    file: &Cd1File,
+    table: &Cd1Table,
+    row: &Cd1Row,
+    prefix: &str,
+    ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+    any_refs: &HashMap<Vec<u8>, Value>,
+    table_objects: &HashMap<u32, String>,
+) -> Result<Option<Value>, DbError> {
+    let sibling = |suffix: &str| -> Option<String> {
+        table
+            .field(&format!("{}{}", prefix, suffix))
+            .map(|f| f.name.clone())
+    };
+    let read = |suffix: &str| -> Result<Option<Cd1Value>, DbError> {
+        match sibling(suffix) {
+            Some(col) => read_field(file, table, row, &col).map(Some),
+            None => Ok(None),
+        }
+    };
+    let type_raw = read("_TYPE")?.unwrap_or(Cd1Value::Null);
+    let type_nonzero = match &type_raw {
+        Cd1Value::Binary(bytes) => bytes.iter().any(|&b| b != 0),
+        Cd1Value::Number(n) => *n != 0.0,
+        Cd1Value::Text(s) => !s.is_empty(),
+        _ => false,
+    };
+    if !type_nonzero {
+        return Ok(Some(Value::Null));
+    }
+    if let Some(v) = read("_S")? {
+        if let Cd1Value::Text(text) = v {
+            if !text.is_empty() {
+                return Ok(Some(Value::String(text)));
+            }
+        }
+    }
+    if let Some(v) = read("_T")? {
+        if let Some(date) = item_date(&v) {
+            return Ok(Some(Value::Date(date)));
+        }
+    }
+    if let Some(Cd1Value::Binary(bytes)) = read("_RRREF")? {
+        if !bytes.is_empty() && !is_zero_ref(&bytes) {
+            if let Some(value) = any_refs.get(&bytes) {
+                return Ok(Some(value.clone()));
+            }
+            return Ok(Some(Value::Undefined));
+        }
+    }
+    if let Some(rt) = read("_RTREF")? {
+        if let Cd1Value::Binary(bytes) = rt {
+            if bytes.len() == 4 && bytes.iter().any(|&b| b != 0) {
+                let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if let Some(object) = table_objects.get(&id) {
+                    return Ok(Some(Value::Ref(Ref::new(object, ""))));
+                }
+            }
+        }
+    }
+    if let Some(Cd1Value::Bool(b)) = read("_L")? {
+        if b {
+            return Ok(Some(Value::Bool(true)));
+        }
+    }
+    if let Some(Cd1Value::Number(n)) = read("_N")? {
+        if n != 0.0 {
+            return Ok(Some(Value::Number(n)));
+        }
+    }
+    // A non-zero type with every sibling empty: distinguish a stored
+    // Boolean false from an unknown/unsupported composite payload only when
+    // a `_L` column actually exists.
+    if sibling("_L").is_some() && sibling("_S").is_none() && sibling("_N").is_none() {
+        return Ok(Some(Value::Bool(false)));
+    }
+    let _ = ref_maps;
+    Ok(Some(Value::Undefined))
+}
+
+/// Reads a mapped-object attribute value. `Any` values stored in a composite
+/// column group are decoded from its siblings; blobs and payloads without a
+/// representable typed value return `None` so saving keeps the raw column.
+fn read_mapped_value(
+    file: &Cd1File,
+    table: &Cd1Table,
+    row: &Cd1Row,
+    column: &str,
+    ty: &TypeDef,
+    ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+    any_refs: &HashMap<Vec<u8>, Value>,
+    table_objects: &HashMap<u32, String>,
+) -> Result<Option<Value>, DbError> {
+    if matches!(ty, TypeDef::Any) {
+        if let Some(prefix) = composite_prefix(table, column) {
+            let value = read_composite_any(
+                file,
+                table,
+                row,
+                &prefix,
+                ref_maps,
+                any_refs,
+                table_objects,
+            )?;
+            return Ok(value.filter(|v| !matches!(v, Value::Undefined)));
+        }
+        let raw = read_field(file, table, row, column)?;
+        if matches!(raw, Cd1Value::Blob(_) | Cd1Value::Version(_)) {
+            return Ok(None);
+        }
+        let value = read_typed_value(
+            file,
+            table,
+            row,
+            column,
+            ty,
+            ref_maps,
+            any_refs,
+            table_objects,
+        )?;
+        if matches!(value, Value::Undefined) {
+            return Ok(None);
+        }
+        return Ok(Some(value));
+    }
+    read_typed_value(
+        file,
+        table,
+        row,
+        column,
+        ty,
+        ref_maps,
+        any_refs,
+        table_objects,
+    )
+    .map(Some)
+}
+
+/// Writes an attribute value of a mapped object/sequence/calculation record.
+/// Composite `Any` columns are written through their typed sibling columns.
+fn set_mapped_value(
+    writer: &Cd1Writer,
+    table: &Cd1Table,
+    row: &mut Cd1Row,
+    column: &str,
+    value: &Value,
+    ty: &TypeDef,
+    refs: &RefIds,
+) -> Result<(), DbError> {
+    if matches!(ty, TypeDef::Any) {
+        if let Some(prefix) = composite_prefix(table, column) {
+            let field = |suffix: &str| {
+                table
+                    .field(&format!("{}{}", prefix, suffix))
+                    .map(|f| f.name.clone())
+            };
+            for suffix in ["_TYPE", "_L", "_N", "_T", "_S", "_RTREF", "_RRREF"] {
+                if let Some(col) = field(suffix) {
+                    set_field_cd1(writer, table, row, &col, &Cd1Value::Null)?;
+                }
+            }
+            match value {
+                Value::Null | Value::Undefined => {
+                    return Ok(());
+                }
+                Value::Ref(r) => {
+                    if let Some(col) = field("_RRREF") {
+                        set_typed(writer, table, row, &col, value, &TypeDef::Any, refs)?;
+                        let _ = r;
+                        return Ok(());
+                    }
+                }
+                Value::String(s) => {
+                    if let Some(col) = field("_S") {
+                        set_field_cd1(writer, table, row, &col, &Cd1Value::Text(s.clone()))?;
+                    } else {
+                        return set_typed(writer, table, row, column, value, ty, refs);
+                    }
+                }
+                Value::Number(n) => {
+                    if let Some(col) = field("_N") {
+                        set_field_cd1(writer, table, row, &col, &Cd1Value::Number(*n))?;
+                    } else if let Some(col) = field("_S") {
+                        set_field_cd1(writer, table, row, &col, &Cd1Value::Text(n.to_string()))?;
+                    } else {
+                        return set_typed(writer, table, row, column, value, ty, refs);
+                    }
+                }
+                Value::Bool(b) => {
+                    if let Some(col) = field("_L") {
+                        set_field_cd1(writer, table, row, &col, &Cd1Value::Bool(*b))?;
+                    } else {
+                        return set_typed(writer, table, row, column, value, ty, refs);
+                    }
+                }
+                Value::Date(s) => {
+                    if let Some(col) = field("_T") {
+                        let cd1 = match parse_date_text(s)? {
+                            Some(dt) => Cd1Value::DateTime(dt),
+                            None => Cd1Value::Null,
+                        };
+                        set_field_cd1(writer, table, row, &col, &cd1)?;
+                    } else {
+                        return set_typed(writer, table, row, column, value, ty, refs);
+                    }
+                }
+                _ => {
+                    return set_typed(writer, table, row, column, value, ty, refs);
+                }
+            }
+            if let Some(col) = field("_TYPE") {
+                // Modeled discriminator for scalar composite values; the
+                // decoder selects the active sibling column by its content.
+                set_field_cd1(writer, table, row, &col, &Cd1Value::Binary(vec![1]))?;
+            }
+            return Ok(());
+        }
+    }
+    set_typed(writer, table, row, column, value, ty, refs)
+}
+
+/// Loads typed items of charts of accounts/characteristic types/calculation
+/// types, exchange plans and filter criteria from their mapped tables.
+fn load_mapped_items(
+    file: &Cd1File,
+    db: &mut Db,
+    ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+    any_refs: &HashMap<Vec<u8>, Value>,
+    table_objects: &HashMap<u32, String>,
+) -> Result<(), DbError> {
+    let mappings: Vec<ObjectTableMapping> = db
+        .config
+        .object_tables
+        .iter()
+        .filter(|m| is_mapped_item_kind(&m.kind))
+        .cloned()
+        .collect();
+    for mapping in mappings {
+        let Some(table) = resolve_file_table(file, &mapping.table) else {
+            continue;
+        };
+        let object = db.config.object(&mapping.object).cloned();
+        let id_col = mapping
+            .id_field
+            .as_deref()
+            .and_then(|f| resolve_raw_column(table, f));
+        let key_col = mapping
+            .code_field
+            .as_deref()
+            .or(mapping.number_field.as_deref())
+            .and_then(|f| resolve_raw_column(table, f));
+        let desc_col = mapping
+            .description_field
+            .as_deref()
+            .and_then(|f| resolve_raw_column(table, f));
+        let marked_col = mapping
+            .marked_field
+            .as_deref()
+            .and_then(|f| resolve_raw_column(table, f));
+        let mut columns: Vec<(String, String, TypeDef)> = Vec::new();
+        if let Some(object) = &object {
+            for (attr_name, field) in &mapping.fields {
+                let Some(attr) = object.attributes.iter().find(|a| &a.name == attr_name) else {
+                    continue;
+                };
+                let Some(column) = resolve_raw_column(table, field) else {
+                    continue;
+                };
+                columns.push((attr_name.clone(), column, attr.ty.clone()));
+            }
+        }
+        let rows = file
+            .table_rows(table)
+            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+        let mut items = Vec::new();
+        let mut id_index: HashMap<Vec<u8>, usize> = HashMap::new();
+        for row in rows.iter().filter(|r| !r.is_empty()) {
+            let id = match id_col.as_deref() {
+                Some(col) => match read_field(file, table, row, col) {
+                    Ok(Cd1Value::Binary(id)) => id,
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            let raw_key = key_col
+                .as_deref()
+                .and_then(|col| read_field(file, table, row, col).ok())
+                .map(|v| item_text(&v))
+                .unwrap_or_default();
+            let key = if raw_key.is_empty() {
+                if id.is_empty() {
+                    continue;
+                }
+                format!("#{}", hex_bytes(&id))
+            } else {
+                raw_key
+            };
+            let description = desc_col
+                .as_deref()
+                .and_then(|col| read_field(file, table, row, col).ok())
+                .map(|v| item_text(&v))
+                .unwrap_or_default();
+            let marked = marked_col
+                .as_deref()
+                .and_then(|col| read_field(file, table, row, col).ok())
+                .map(|v| item_bool(&v))
+                .unwrap_or(false);
+            let mut attrs = BTreeMap::new();
+            for (attr_name, column, ty) in &columns {
+                if let Some(value) = read_mapped_value(
+                    file,
+                    table,
+                    row,
+                    column,
+                    ty,
+                    ref_maps,
+                    any_refs,
+                    table_objects,
+                )? {
+                    attrs.insert(attr_name.clone(), value);
+                }
+            }
+            if !id.is_empty() {
+                id_index.insert(id, items.len());
+            }
+            items.push(ObjectItem {
+                code: key,
+                description,
+                marked,
+                attrs,
+                tabular: BTreeMap::new(),
+            });
+        }
+        // Tabular sections (`VT` sub-tables) of the mapped object.
+        if let Some(object) = &object {
+            for tm in &mapping.tabular {
+                let Some(sub) = resolve_file_table(file, &tm.table) else {
+                    continue;
+                };
+                let parent_col = sub
+                    .fields
+                    .iter()
+                    .find(|f| f.name.to_ascii_uppercase().ends_with("IDRREF"))
+                    .map(|f| f.name.clone())
+                    .or_else(|| {
+                        tm.parent_field
+                            .as_deref()
+                            .and_then(|f| resolve_raw_column(sub, f))
+                    });
+                let line_col = sub
+                    .fields
+                    .iter()
+                    .find(|f| f.name.to_ascii_uppercase().starts_with("_LINENO"))
+                    .map(|f| f.name.clone())
+                    .or_else(|| {
+                        tm.line_no_field
+                            .as_deref()
+                            .and_then(|f| resolve_raw_column(sub, f))
+                    });
+                let (Some(parent_col), Some(line_col)) = (parent_col, line_col) else {
+                    continue;
+                };
+                let Some(section) = object.tabular_section(&tm.section) else {
+                    continue;
+                };
+                let mut ts_columns: Vec<(String, String, TypeDef)> = Vec::new();
+                for attr in &section.attributes {
+                    let Some(raw) = tm.fields.get(&attr.name) else {
+                        continue;
+                    };
+                    let Some(column) = resolve_raw_column(sub, raw) else {
+                        continue;
+                    };
+                    ts_columns.push((attr.name.clone(), column, attr.ty.clone()));
+                }
+                let Ok(ts_rows) = file.table_rows(sub) else {
+                    continue;
+                };
+                let mut by_owner: HashMap<Vec<u8>, Vec<(i64, TabularRow)>> = HashMap::new();
+                for row in ts_rows.iter().filter(|r| !r.is_empty()) {
+                    let parent = match read_field(file, sub, row, &parent_col) {
+                        Ok(Cd1Value::Binary(bytes)) if !is_zero_ref(&bytes) => bytes,
+                        _ => continue,
+                    };
+                    let line_no = match read_field(file, sub, row, &line_col) {
+                        Ok(v) => expect_number(&v, &line_col)? as i64,
+                        Err(_) => continue,
+                    };
+                    let mut tab_row = TabularRow::new();
+                    for (attr_name, column, ty) in &ts_columns {
+                        if let Some(value) = read_mapped_value(
+                            file,
+                            sub,
+                            row,
+                            column,
+                            ty,
+                            ref_maps,
+                            any_refs,
+                            table_objects,
+                        )? {
+                            tab_row.insert(attr_name.clone(), value);
+                        }
+                    }
+                    by_owner.entry(parent).or_default().push((line_no, tab_row));
+                }
+                for (owner, lines) in by_owner {
+                    if let Some(index) = id_index.get(&owner) {
+                        items[*index]
+                            .tabular
+                            .insert(tm.section.clone(), sort_lines(lines));
+                    }
+                }
+            }
+        }
+        if let Some(store) = db.mapped_items_map_mut(&mapping.kind) {
+            store.insert(mapping.object.clone(), items);
+        }
+    }
+    Ok(())
+}
+
+/// Writes the tabular sections of mapped `ObjectItem`s.
+fn save_mapped_item_tabular(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    config: &Configuration,
+    object_mapping: &ObjectTableMapping,
+    items: &[ObjectItem],
+    refs: &RefIds,
+) -> Result<(), DbError> {
+    let Some(object) = config.object(&object_mapping.object) else {
+        return Ok(());
+    };
+    let owner_ids = refs
+        .ids
+        .get(&object_mapping.object.to_lowercase())
+        .cloned()
+        .unwrap_or_default();
+    for tm in &object_mapping.tabular {
+        let Some(table) = resolve_file_table(file, &tm.table) else {
+            continue;
+        };
+        let parent_col = table
+            .fields
+            .iter()
+            .find(|f| f.name.to_ascii_uppercase().ends_with("IDRREF"))
+            .map(|f| f.name.clone())
+            .or_else(|| {
+                tm.parent_field
+                    .as_deref()
+                    .and_then(|f| resolve_raw_column(table, f))
+            });
+        let line_col = table
+            .fields
+            .iter()
+            .find(|f| f.name.to_ascii_uppercase().starts_with("_LINENO"))
+            .map(|f| f.name.clone())
+            .or_else(|| {
+                tm.line_no_field
+                    .as_deref()
+                    .and_then(|f| resolve_raw_column(table, f))
+            });
+        let (Some(parent_col), Some(line_col)) = (parent_col, line_col) else {
+            continue;
+        };
+        let Some(section) = object.tabular_section(&tm.section) else {
+            continue;
+        };
+        let mut rows = writer
+            .table_rows(table)
+            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+        let mut by_owner: HashMap<Vec<u8>, Vec<(i64, usize)>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.is_empty() {
+                continue;
+            }
+            let owner = expect_binary(
+                &read_field(file, table, row, &parent_col)?,
+                &parent_col,
+            )?;
+            let line = expect_number(
+                &read_field(file, table, row, &line_col)?,
+                &line_col,
+            )? as i64;
+            by_owner.entry(owner).or_default().push((line, i));
+        }
+        for lines in by_owner.values_mut() {
+            lines.sort_by_key(|(line, _)| *line);
+        }
+        for item in items {
+            let Some(owner) = owner_ids.get(&item.code) else {
+                continue;
+            };
+            let db_lines: &[TabularRow] = item
+                .tabular
+                .get(&tm.section)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let source = by_owner.get(owner).cloned().unwrap_or_default();
+            let total = db_lines.len().max(source.len());
+            for j in 0..total {
+                if j < db_lines.len() {
+                    let idx = if j < source.len() {
+                        source[j].1
+                    } else {
+                        let i = alloc_row(&mut rows, table.row_length);
+                        writer
+                            .set_row_value(
+                                table,
+                                &mut rows[i],
+                                &parent_col,
+                                &Cd1Value::Binary(owner.clone()),
+                            )
+                            .map_err(|e| {
+                                storage_err(&format!("table {} owner", table.name), e)
+                            })?;
+                        i
+                    };
+                    writer
+                        .set_row_value(
+                            table,
+                            &mut rows[idx],
+                            &line_col,
+                            &Cd1Value::Number((j + 1) as f64),
+                        )
+                        .map_err(|e| storage_err(&format!("table {} line no", table.name), e))?;
+                    if let Some(key_col) = table
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case("_KEYFIELD"))
+                        .map(|f| f.name.clone())
+                    {
+                        writer
+                            .set_row_value(
+                                table,
+                                &mut rows[idx],
+                                &key_col,
+                                &Cd1Value::Binary((j as u32).to_le_bytes().to_vec()),
+                            )
+                            .map_err(|e| {
+                                storage_err(&format!("table {} key field", table.name), e)
+                            })?;
+                    }
+                    let line = &db_lines[j];
+                    for attr in &section.attributes {
+                        let key_or_name = line_key_match(line, &attr.name);
+                        let Some(value) = line.get(key_or_name.as_ref()) else {
+                            continue;
+                        };
+                        if matches!(value, Value::Undefined) {
+                            continue;
+                        }
+                        let Some(column) = tm
+                            .fields
+                            .get(&attr.name)
+                            .and_then(|raw| resolve_raw_column(table, raw))
+                        else {
+                            continue;
+                        };
+                        set_mapped_value(
+                            writer,
+                            table,
+                            &mut rows[idx],
+                            &column,
+                            value,
+                            &attr.ty,
+                            refs,
+                        )?;
+                    }
+                } else {
+                    mark_empty(&mut rows[source[j].1]);
+                }
+            }
+        }
+        writer
+            .write_table_rows(table, &rows)
+            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    }
+    Ok(())
+}
+
+/// Upserts mapped `ObjectItem`s (charts, exchange plans, filter criteria)
+/// into their physical tables.
+fn save_mapped_items(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    config: &Configuration,
+    mapping: &ObjectTableMapping,
+    items: &[ObjectItem],
+    refs: &mut RefIds,
+) -> Result<(), DbError> {
+    let Some(table) = resolve_file_table(file, &mapping.table) else {
+        return Ok(());
+    };
+    let Some(object) = config.object(&mapping.object) else {
+        return Ok(());
+    };
+    let id_col = mapping
+        .id_field
+        .as_deref()
+        .and_then(|f| resolve_raw_column(table, f));
+    let key_col = mapping
+        .code_field
+        .as_deref()
+        .or(mapping.number_field.as_deref())
+        .and_then(|f| resolve_raw_column(table, f));
+    let desc_col = mapping
+        .description_field
+        .as_deref()
+        .and_then(|f| resolve_raw_column(table, f));
+    let marked_col = mapping
+        .marked_field
+        .as_deref()
+        .and_then(|f| resolve_raw_column(table, f));
+    let mut rows = writer
+        .table_rows(table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        let id = id_col
+            .as_deref()
+            .and_then(|col| read_field(file, table, row, col).ok())
+            .and_then(|v| match v {
+                Cd1Value::Binary(b) => Some(b),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut key = key_col
+            .as_deref()
+            .and_then(|col| read_field(file, table, row, col).ok())
+            .map(|v| item_text(&v))
+            .unwrap_or_default();
+        if key.is_empty() {
+            if id.is_empty() {
+                continue;
+            }
+            key = format!("#{}", hex_bytes(&id));
+        }
+        by_key.entry(key).or_insert(i);
+    }
+    for (index, item) in items.iter().enumerate() {
+        let synthetic = item.code.starts_with('#')
+            && item.code.len() == 33
+            && item.code[1..].bytes().all(|b| b.is_ascii_hexdigit());
+        let idx = match by_key.get(&item.code) {
+            Some(&i) => i,
+            None => {
+                let Some(id_col) = id_col.as_deref() else {
+                    continue;
+                };
+                let i = alloc_row(&mut rows, table.row_length);
+                let id = synth_id(
+                    &format!("{:?}:{}", mapping.kind, mapping.object),
+                    &format!("{}:{}", item.code, index),
+                );
+                refs.ids
+                    .entry(mapping.object.to_lowercase())
+                    .or_default()
+                    .insert(item.code.clone(), id.clone());
+                writer
+                    .set_row_value(table, &mut rows[i], id_col, &Cd1Value::Binary(id))
+                    .map_err(|e| {
+                        storage_err(&format!("table {} field {}", table.name, id_col), e)
+                    })?;
+                i
+            }
+        };
+        if let Some(col) = key_col.as_deref() {
+            if !synthetic {
+                let value = text_or_number_cd1(table, col, &item.code)?;
+                writer
+                    .set_row_value(table, &mut rows[idx], col, &value)
+                    .map_err(|e| storage_err(&format!("table {} code", table.name), e))?;
+            }
+        }
+        if let Some(col) = desc_col.as_deref() {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    col,
+                    &Cd1Value::Text(item.description.clone()),
+                )
+                .map_err(|e| storage_err(&format!("table {} description", table.name), e))?;
+        }
+        if let Some(col) = marked_col.as_deref() {
+            writer
+                .set_row_value(table, &mut rows[idx], col, &Cd1Value::Bool(item.marked))
+                .map_err(|e| storage_err(&format!("table {} marked", table.name), e))?;
+        }
+        for (attr_name, raw) in &mapping.fields {
+            let Some(attr) = object.attributes.iter().find(|a| &a.name == attr_name) else {
+                continue;
+            };
+            let Some(value) = item.attrs.get(attr_name) else {
+                continue;
+            };
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
+            let Some(column) = resolve_raw_column(table, raw) else {
+                continue;
+            };
+            set_mapped_value(
+                writer,
+                table,
+                &mut rows[idx],
+                &column,
+                value,
+                &attr.ty,
+                refs,
+            )?;
+        }
+    }
+    writer
+        .write_table_rows(table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    save_mapped_item_tabular(file, writer, config, mapping, items, refs)
+}
+
+/// Loads sequence boundaries (`Seq<N>`) into [`SequenceBoundary`] records.
+fn load_sequences(
+    file: &Cd1File,
+    db: &mut Db,
+    ref_by_id: &HashMap<Vec<u8>, Ref>,
+    ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+    any_refs: &HashMap<Vec<u8>, Value>,
+    table_objects: &HashMap<u32, String>,
+) -> Result<(), DbError> {
+    let mappings: Vec<ObjectTableMapping> = db
+        .config
+        .object_tables
+        .iter()
+        .filter(|m| m.kind == ObjectKind::Sequence)
+        .cloned()
+        .collect();
+    for mapping in mappings {
+        let Some(table) = resolve_file_table(file, &mapping.table) else {
+            continue;
+        };
+        let object = db.config.object(&mapping.object).cloned();
+        let period_col = mapping
+            .period_field
+            .as_deref()
+            .unwrap_or("Period")
+            .pipe(|f| resolve_raw_column(table, f))
+            .or_else(|| resolve_raw_column(table, "Period"));
+        let recorder_col = mapping
+            .recorder_field
+            .as_deref()
+            .unwrap_or("Recorder")
+            .pipe(|f| resolve_raw_column(table, f));
+        let mut columns: Vec<(String, String, TypeDef, bool)> = Vec::new();
+        if let Some(object) = &object {
+            for (attr_name, field) in &mapping.fields {
+                let Some(attr) = object.attributes.iter().find(|a| &a.name == attr_name) else {
+                    continue;
+                };
+                let Some(column) = resolve_raw_column(table, field) else {
+                    continue;
+                };
+                columns.push((
+                    attr_name.clone(),
+                    column,
+                    attr.ty.clone(),
+                    attribute_is_dimension(attr),
+                ));
+            }
+        }
+        let rows = file
+            .table_rows(table)
+            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+        let mut boundaries = Vec::new();
+        for row in rows.iter().filter(|r| !r.is_empty()) {
+            let period = period_col
+                .as_deref()
+                .and_then(|col| read_field(file, table, row, col).ok())
+                .and_then(|v| item_date(&v));
+            let recorder = recorder_col
+                .as_deref()
+                .and_then(|col| read_field(file, table, row, col).ok())
+                .and_then(|v| match v {
+                    Cd1Value::Binary(bytes) if !is_zero_ref(&bytes) => ref_by_id.get(&bytes).cloned(),
+                    _ => None,
+                });
+            let mut dims = BTreeMap::new();
+            let mut resources = BTreeMap::new();
+            for (attr_name, column, ty, is_dim) in &columns {
+                let Some(value) = read_mapped_value(
+                    file,
+                    table,
+                    row,
+                    column,
+                    ty,
+                    ref_maps,
+                    any_refs,
+                    table_objects,
+                )? else {
+                    continue;
+                };
+                if *is_dim {
+                    dims.insert(attr_name.clone(), value);
+                } else {
+                    resources.insert(attr_name.clone(), value);
+                }
+            }
+            boundaries.push(SequenceBoundary {
+                period,
+                recorder,
+                dims,
+                resources,
+            });
+        }
+        db.sequences.insert(mapping.object.clone(), boundaries);
+    }
+    Ok(())
+}
+
+/// Helper for chained calls on a temporary value.
+trait Pipe: Sized {
+    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
+
+/// Rewrites sequence boundary tables from the typed store.
+fn save_sequences(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    config: &Configuration,
+    mapping: &ObjectTableMapping,
+    boundaries: &[SequenceBoundary],
+    refs: &RefIds,
+) -> Result<(), DbError> {
+    let Some(table) = resolve_file_table(file, &mapping.table) else {
+        return Ok(());
+    };
+    let object = config.object(&mapping.object);
+    let period_col = mapping
+        .period_field
+        .as_deref()
+        .unwrap_or("Period")
+        .pipe(|f| resolve_raw_column(table, f))
+        .or_else(|| resolve_raw_column(table, "Period"));
+    let recorder_col = mapping
+        .recorder_field
+        .as_deref()
+        .unwrap_or("Recorder")
+        .pipe(|f| resolve_raw_column(table, f));
+    let mut columns: Vec<(String, String, TypeDef, bool)> = Vec::new();
+    if let Some(object) = object {
+        for (attr_name, field) in &mapping.fields {
+            let Some(attr) = object.attributes.iter().find(|a| &a.name == attr_name) else {
+                continue;
+            };
+            let Some(column) = resolve_raw_column(table, field) else {
+                continue;
+            };
+            columns.push((
+                attr_name.clone(),
+                column,
+                attr.ty.clone(),
+                attribute_is_dimension(attr),
+            ));
+        }
+    }
+    let mut rows = writer
+        .table_rows(table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    let existing: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    for (i, boundary) in boundaries.iter().enumerate() {
+        let is_new = i >= existing.len();
+        let idx = if !is_new {
+            existing[i]
+        } else {
+            alloc_row(&mut rows, table.row_length)
+        };
+        if let Some(col) = period_col.as_deref() {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    col,
+                    &period_to_cd1(boundary.period.as_deref()),
+                )
+                .map_err(|e| storage_err(&format!("table {} period", table.name), e))?;
+        }
+        // An existing row whose recorder could not be resolved to a typed
+        // reference keeps its raw registrar id columns untouched.
+        if is_new || boundary.recorder.is_some() {
+            if let Some(col) = recorder_col.as_deref() {
+                let id = boundary
+                    .recorder
+                    .as_ref()
+                    .and_then(|r| refs.lookup(r))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        vec![
+                            0u8;
+                            table
+                                .field(col)
+                                .map(|f| f.data_length as usize)
+                                .unwrap_or(16)
+                        ]
+                    });
+                writer
+                    .set_row_value(table, &mut rows[idx], col, &Cd1Value::Binary(id))
+                    .map_err(|e| storage_err(&format!("table {} recorder", table.name), e))?;
+                let upper = col.to_ascii_uppercase();
+                if let Some(prefix) = upper.strip_suffix("RREF") {
+                    if let Some(tref) = table
+                        .field(&format!("{}TREF", prefix))
+                        .map(|f| f.name.clone())
+                    {
+                        let bytes = boundary
+                            .recorder
+                            .as_ref()
+                            .and_then(|r| refs.table_id(&r.object))
+                            .map(|id| id.to_le_bytes().to_vec())
+                            .unwrap_or_else(|| vec![0u8; 4]);
+                        writer
+                            .set_row_value(
+                                table,
+                                &mut rows[idx],
+                                &tref,
+                                &Cd1Value::Binary(bytes),
+                            )
+                            .map_err(|e| {
+                                storage_err(&format!("table {} recorder type", table.name), e)
+                            })?;
+                    }
+                }
+            }
+        }
+        for (attr_name, column, ty, is_dim) in &columns {
+            let value = if *is_dim {
+                boundary.dims.get(attr_name)
+            } else {
+                boundary.resources.get(attr_name)
+            };
+            let Some(value) = value else { continue };
+            set_mapped_value(writer, table, &mut rows[idx], column, value, ty, refs)?;
+        }
+    }
+    for &i in existing.iter().skip(boundaries.len()) {
+        mark_empty(&mut rows[i]);
+    }
+    writer
+        .write_table_rows(table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))
+}
+
 /// Rows of metadata objects that are mapped through `object_tables` but are
 /// not catalogs/documents/enumerations/registers (charts of accounts,
 /// characteristic types, calculation types, etc.): `(object, raw id, key)`.
@@ -562,18 +1583,36 @@ fn load_with_mapping(
                 &read_field(file, table, row, &cat.id_column)?,
                 &cat.id_column,
             )?;
-            let code = expect_text_or_number(
-                &read_field(file, table, row, &cat.code_column)?,
-                &cat.code_column,
-            )?;
-            let description = expect_text(
-                &read_field(file, table, row, &cat.description_column)?,
-                &cat.description_column,
-            )?;
-            let marked = expect_bool(
-                &read_field(file, table, row, &cat.marked_column)?,
-                &cat.marked_column,
-            )?;
+            let description = if cat.description_column.is_empty() {
+                String::new()
+            } else {
+                expect_text(
+                    &read_field(file, table, row, &cat.description_column)?,
+                    &cat.description_column,
+                )?
+            };
+            let code = if cat.code_column.is_empty() {
+                // Catalogs with code length zero keep no `_CODE` column: use
+                // the description (or the raw id as a last resort) as the key.
+                if description.is_empty() {
+                    format!("#{}", hex_bytes(&id))
+                } else {
+                    description.clone()
+                }
+            } else {
+                expect_text_or_number(
+                    &read_field(file, table, row, &cat.code_column)?,
+                    &cat.code_column,
+                )?
+            };
+            let marked = if cat.marked_column.is_empty() {
+                false
+            } else {
+                expect_bool(
+                    &read_field(file, table, row, &cat.marked_column)?,
+                    &cat.marked_column,
+                )?
+            };
             any_refs.insert(id.clone(), Value::Ref(Ref::new(&cat.object_name, &code)));
             let mut attrs = BTreeMap::new();
             for col in &cat.columns {
@@ -619,22 +1658,38 @@ fn load_with_mapping(
                 &read_field(file, table, row, &doc_map.id_column)?,
                 &doc_map.id_column,
             )?;
-            let number = expect_text_or_number(
-                &read_field(file, table, row, &doc_map.number_column)?,
-                &doc_map.number_column,
-            )?;
-            let date = expect_date(
-                &read_field(file, table, row, &doc_map.date_column)?,
-                &doc_map.date_column,
-            )?;
-            let posted = expect_bool(
-                &read_field(file, table, row, &doc_map.posted_column)?,
-                &doc_map.posted_column,
-            )?;
-            let marked = expect_bool(
-                &read_field(file, table, row, &doc_map.marked_column)?,
-                &doc_map.marked_column,
-            )?;
+            let number = if doc_map.number_column.is_empty() {
+                format!("#{}", hex_bytes(&id))
+            } else {
+                expect_text_or_number(
+                    &read_field(file, table, row, &doc_map.number_column)?,
+                    &doc_map.number_column,
+                )?
+            };
+            let date = if doc_map.date_column.is_empty() {
+                String::new()
+            } else {
+                expect_date(
+                    &read_field(file, table, row, &doc_map.date_column)?,
+                    &doc_map.date_column,
+                )?
+            };
+            let posted = if doc_map.posted_column.is_empty() {
+                false
+            } else {
+                expect_bool(
+                    &read_field(file, table, row, &doc_map.posted_column)?,
+                    &doc_map.posted_column,
+                )?
+            };
+            let marked = if doc_map.marked_column.is_empty() {
+                false
+            } else {
+                expect_bool(
+                    &read_field(file, table, row, &doc_map.marked_column)?,
+                    &doc_map.marked_column,
+                )?
+            };
             max_width = max_width.max(number.chars().count());
             any_refs.insert(
                 id.clone(),
@@ -841,6 +1896,12 @@ fn load_with_mapping(
         &table_objects,
     )?;
 
+    // ---- Mapped typed objects (charts, exchange plans, filters) -----------
+    load_mapped_items(file, &mut db, &ref_maps, &any_refs, &table_objects)?;
+
+    // ---- Sequences ----------------------------------------------------------
+    load_sequences(file, &mut db, &ref_by_id, &ref_maps, &any_refs, &table_objects)?;
+
     // ---- Raw store ---------------------------------------------------------
     // Every DBSCHEMA table in the file (modeled or not) is also kept in the
     // typed raw store, exactly like the `.dt` loader does for dump rows.
@@ -857,10 +1918,350 @@ fn load_with_mapping(
     Ok(db)
 }
 
+/// Tolerant physical mapping used when `derive_physical_mapping` rejects a
+/// real infobase because some catalog/document metadata declares no Code,
+/// Description or Marked field (1C tables whose code/description length is
+/// zero). Missing standard columns are left empty in the mapping and the
+/// load/save code treats an empty column as absent.
+fn derive_physical_mapping_lenient(
+    file: &Cd1File,
+    config: &Configuration,
+) -> Result<PhysicalMapping, String> {
+    let schema_text = load_dbschema(file)?;
+    let schema = parse_db_schema(&schema_text)?;
+    let params = load_params(file)?;
+    let db_names: Vec<DbNameEntry> = params
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case("DBNames"))
+        .and_then(|p| match &p.payload {
+            ParamPayload::V8(v) => parse_db_names(v).ok(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut name_mappings: Vec<MetaObjectMapping> = Vec::new();
+    for param in &params {
+        if !param.filename.to_ascii_lowercase().ends_with(".si") {
+            continue;
+        }
+        if let ParamPayload::V8(value) = &param.payload {
+            name_mappings.extend(parse_name_mapping(&param.filename, value));
+        }
+    }
+    let config_guids = load_config_object_guids(file).unwrap_or_default();
+    let optional_column = |st: &SchemaTable, ft: &Cd1Table, logical: &str| -> Option<String> {
+        let field = st
+            .fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(logical))?;
+        crate::meta::loader::resolve_physical_column(ft, field)
+    };
+    let optionally_compatible = |ty: &TypeDef, field: &SchemaField| -> bool {
+        let codes: Vec<&str> = field.types.iter().map(|t| t.code.as_str()).collect();
+        let has = |list: &[&str]| codes.iter().any(|c| list.iter().any(|l| c.eq_ignore_ascii_case(l)));
+        match ty {
+            TypeDef::Any => true,
+            TypeDef::String { .. } => has(&["S"]),
+            TypeDef::Number { .. } => has(&["N"]),
+            TypeDef::Date => has(&["T"]),
+            TypeDef::Boolean => has(&["L"]),
+            TypeDef::Ref { .. } => has(&["R", "E"]),
+        }
+    };
+    let is_fld = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("fld") && lower[3..].chars().all(|c| c.is_ascii_digit())
+    };
+    let custom_columns = |attrs: &[Attribute],
+                          attr_guids: &[crate::meta::loader::ConfigNamedGuid],
+                          st: &SchemaTable,
+                          ft: &Cd1Table,
+                          exclude: &[&str]|
+     -> Vec<AttributeColumnMapping> {
+        let mut used: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+        let available: Vec<&SchemaField> = st
+            .fields
+            .iter()
+            .filter(|f| {
+                !used.iter().any(|u| u.eq_ignore_ascii_case(&f.name))
+                    && !f.name.to_ascii_lowercase().starts_with("lineno")
+                    && is_fld(&f.name)
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (i, attr) in attrs.iter().enumerate() {
+            let guid = attr_guids
+                .iter()
+                .find(|g| g.name == attr.name)
+                .or_else(|| attr_guids.get(i))
+                .map(|g| g.guid.clone());
+            let mut chosen: Option<(&SchemaField, Option<u32>, bool)> = None;
+            if let Some(guid) = &guid {
+                if let Some(entry) = db_names.iter().find(|e| {
+                    e.name.eq_ignore_ascii_case("Fld") && e.guid.eq_ignore_ascii_case(guid)
+                }) {
+                    let field_name = format!("Fld{}", entry.id);
+                    if let Some(field) = st.fields.iter().find(|f| {
+                        f.name.eq_ignore_ascii_case(&field_name)
+                            && !used.iter().any(|u| u.eq_ignore_ascii_case(&f.name))
+                    }) {
+                        chosen = Some((field, Some(entry.id), true));
+                    }
+                }
+            }
+            // Positional fallback only when the object carries no attribute GUID
+            // descriptors at all (older layouts); otherwise an unmapped
+            // attribute is skipped so standard columns (ParentID, ...) are
+            // never mistaken for custom attributes.
+            if chosen.is_none() && attr_guids.is_empty() {
+                if let Some(field) = available.get(i) {
+                    let id = field
+                        .name
+                        .strip_prefix("Fld")
+                        .or_else(|| field.name.strip_prefix("FLD"))
+                        .and_then(|s| s.parse::<u32>().ok());
+                    chosen = Some((*field, id, false));
+                }
+            }
+            let Some((schema_field, db_name_id, confirmed)) = chosen else {
+                continue;
+            };
+            if !optionally_compatible(&attr.ty, schema_field) {
+                continue;
+            }
+            let Some(physical_column) = crate::meta::loader::resolve_physical_column(ft, schema_field)
+            else {
+                continue;
+            };
+            used.push(schema_field.name.clone());
+            out.push(AttributeColumnMapping {
+                attribute_name: attr.name.clone(),
+                attribute_guid: guid,
+                db_name_id,
+                schema_field: schema_field.name.clone(),
+                physical_column,
+                confirmed_by_guid: confirmed,
+                ty: attr.ty.clone(),
+            });
+        }
+        out
+    };
+
+    let mut result = PhysicalMapping::default();
+    for object in &config.objects {
+        let prefix = match object.kind {
+            ObjectKind::Catalog => "Catalog",
+            ObjectKind::Document => "Document",
+            _ => continue,
+        };
+        let object_guid = config_guids
+            .iter()
+            .find(|g| g.object_name == object.name)
+            .map(|g| g.object_guid.clone());
+        let Some(mapping) = name_mappings
+            .iter()
+            .find(|m| {
+                m.kind == prefix
+                    && m.name == object.name
+                    && object_guid
+                        .as_deref()
+                        .map(|g| m.object_guid.eq_ignore_ascii_case(g))
+                        .unwrap_or(true)
+            })
+            .or_else(|| {
+                name_mappings
+                    .iter()
+                    .find(|m| m.kind == prefix && m.name == object.name)
+            })
+        else {
+            continue;
+        };
+        let Some(st) = schema.table(&mapping.table_name) else {
+            continue;
+        };
+        if st.id != mapping.table_id && st.id != 0 {
+            continue;
+        }
+        let physical_expected = st.physical_name();
+        let Some(file_table) = file.table(&physical_expected) else {
+            continue;
+        };
+        let Some(id_column) = optional_column(st, file_table, "ID") else {
+            continue;
+        };
+        let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
+        let attr_guids = guid_info
+            .map(|g| g.attributes.as_slice())
+            .unwrap_or(&[]);
+        match object.kind {
+            ObjectKind::Catalog => {
+                let code_column =
+                    optional_column(st, file_table, "Code").unwrap_or_default();
+                let description_column =
+                    optional_column(st, file_table, "Description").unwrap_or_default();
+                let marked_column =
+                    optional_column(st, file_table, "Marked").unwrap_or_default();
+                let columns = custom_columns(
+                    &object.attributes,
+                    attr_guids,
+                    st,
+                    file_table,
+                    &["ID", "Version", "Marked", "PredefinedID", "Code", "Description"],
+                );
+                result.catalogs.push(CatalogMapping {
+                    object_name: object.name.clone(),
+                    object_guid: mapping.object_guid.clone(),
+                    schema_table: st.name.clone(),
+                    physical_table: file_table.name.clone(),
+                    id_column,
+                    code_column,
+                    description_column,
+                    marked_column,
+                    columns,
+                });
+            }
+            ObjectKind::Document => {
+                let number_column =
+                    optional_column(st, file_table, "Number").unwrap_or_default();
+                let date_column =
+                    optional_column(st, file_table, "Date_Time").unwrap_or_default();
+                let posted_column =
+                    optional_column(st, file_table, "Posted").unwrap_or_default();
+                let marked_column =
+                    optional_column(st, file_table, "Marked").unwrap_or_default();
+                let columns = custom_columns(
+                    &object.attributes,
+                    attr_guids,
+                    st,
+                    file_table,
+                    &["ID", "Version", "Marked", "Date_Time", "Number", "Posted"],
+                );
+                let ts_guids = guid_info
+                    .map(|g| g.tabular_sections.as_slice())
+                    .unwrap_or(&[]);
+                let mut tabular_sections = Vec::new();
+                for (ts_index, ts) in object.tabular_sections.iter().enumerate() {
+                    let ts_info = ts_guids
+                        .iter()
+                        .find(|g| g.name == ts.name)
+                        .or_else(|| ts_guids.get(ts_index));
+                    let ts_guid = ts_info.map(|g| g.guid.clone());
+                    let mut sub: Option<(&SchemaTable, bool)> = None;
+                    if let Some(guid) = &ts_guid {
+                        if let Some(vt) = db_names.iter().find(|e| {
+                            e.name.eq_ignore_ascii_case("VT")
+                                && e.guid.eq_ignore_ascii_case(guid)
+                        }) {
+                            let sub_name = format!("VT{}", vt.id);
+                            if let Some(found) = st
+                                .sub_tables
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case(&sub_name))
+                            {
+                                sub = Some((found, true));
+                            }
+                        }
+                    }
+                    if sub.is_none() {
+                        if let Some(found) = st.sub_tables.get(ts_index) {
+                            sub = Some((found, false));
+                        }
+                    }
+                    let Some((sub_table, ts_confirmed)) = sub else {
+                        continue;
+                    };
+                    let sub_physical = sub_table.physical_name();
+                    let Some(sub_file_table) = file.table(&sub_physical) else {
+                        continue;
+                    };
+                    let owner_name = if sub_table.owner.is_empty() {
+                        st.name.as_str()
+                    } else {
+                        sub_table.owner.as_str()
+                    };
+                    let owner_candidate =
+                        format!("_{}_IDRREF", owner_name.to_ascii_uppercase());
+                    let Some(document_id_column) = sub_file_table
+                        .field(&owner_candidate)
+                        .map(|f| f.name.clone())
+                    else {
+                        continue;
+                    };
+                    let line_field = sub_table
+                        .fields
+                        .iter()
+                        .find(|f| f.name.to_ascii_lowercase().starts_with("lineno"))
+                        .map(|f| f.name.clone());
+                    let Some(line_field) = line_field else {
+                        continue;
+                    };
+                    let Some(line_schema_field) = sub_table
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(&line_field))
+                    else {
+                        continue;
+                    };
+                    let Some(line_no_column) = crate::meta::loader::resolve_physical_column(
+                        sub_file_table,
+                        line_schema_field,
+                    ) else {
+                        continue;
+                    };
+                    let ts_attr_guids = ts_info.map(|g| g.attributes.as_slice()).unwrap_or(&[]);
+                    let ts_columns = custom_columns(
+                        &ts.attributes,
+                        ts_attr_guids,
+                        sub_table,
+                        sub_file_table,
+                        &[line_field.as_str()],
+                    );
+                    tabular_sections.push(TabularSectionMapping {
+                        name: ts.name.clone(),
+                        guid: ts_guid,
+                        schema_table: sub_table.name.clone(),
+                        physical_table: sub_file_table.name.clone(),
+                        document_id_column,
+                        line_no_schema_field: line_schema_field.name.clone(),
+                        line_no_column,
+                        columns: ts_columns,
+                        confirmed_by_guid: ts_confirmed,
+                    });
+                }
+                result.documents.push(DocumentMapping {
+                    object_name: object.name.clone(),
+                    object_guid: mapping.object_guid.clone(),
+                    schema_table: st.name.clone(),
+                    physical_table: file_table.name.clone(),
+                    id_column,
+                    number_column,
+                    date_column,
+                    posted_column,
+                    marked_column,
+                    columns,
+                    tabular_sections,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+/// Physical mapping for load/save paths: the standard mapping, with the
+/// tolerant mapper as fallback for real bases containing tables without
+/// code/description columns.
+fn derive_physical_mapping_for(
+    file: &Cd1File,
+    config: &Configuration,
+) -> Result<PhysicalMapping, String> {
+    derive_physical_mapping(file, config)
+        .or_else(|_| derive_physical_mapping_lenient(file, config))
+}
+
 /// Load data from `file` using the given configuration and a physical mapping
 /// derived from that file's CONFIG + DBNames + DBSCHEMA metadata.
 pub fn load_demo(file: &Cd1File, config: &Configuration) -> Result<Db, DbError> {
-    let mapping = derive_physical_mapping(file, config).map_err(DbError::Storage)?;
+    let mapping = derive_physical_mapping_for(file, config).map_err(DbError::Storage)?;
     load_with_mapping(file, config, &mapping)
 }
 
@@ -868,7 +2269,7 @@ pub fn load_demo(file: &Cd1File, config: &Configuration) -> Result<Db, DbError> 
 pub fn load_from_cd1(file: &Cd1File) -> Result<(Configuration, Db), DbError> {
     let mut config = load_configuration(file).map_err(DbError::Storage)?;
     fill_cd1_object_tables(file, &mut config);
-    let mapping = derive_physical_mapping(file, &config).map_err(DbError::Storage)?;
+    let mapping = derive_physical_mapping_for(file, &config).map_err(DbError::Storage)?;
     let db = load_with_mapping(file, &config, &mapping)?;
     Ok((config, db))
 }
@@ -1179,10 +2580,26 @@ fn build_ref_ids(
                 &read_field(file, table, &row, &cat.id_column)?,
                 &cat.id_column,
             )?;
-            let code = expect_text_or_number(
-                &read_field(file, table, &row, &cat.code_column)?,
-                &cat.code_column,
-            )?;
+            let code = if cat.code_column.is_empty() {
+                let description = if cat.description_column.is_empty() {
+                    String::new()
+                } else {
+                    expect_text(
+                        &read_field(file, table, &row, &cat.description_column)?,
+                        &cat.description_column,
+                    )?
+                };
+                if description.is_empty() {
+                    format!("#{}", hex_bytes(&id))
+                } else {
+                    description
+                }
+            } else {
+                expect_text_or_number(
+                    &read_field(file, table, &row, &cat.code_column)?,
+                    &cat.code_column,
+                )?
+            };
             ids.insert(code, id);
         }
         out.insert(cat.object_name.to_lowercase(), ids);
@@ -1195,10 +2612,14 @@ fn build_ref_ids(
                 &read_field(file, table, &row, &doc.id_column)?,
                 &doc.id_column,
             )?;
-            let number = expect_text_or_number(
-                &read_field(file, table, &row, &doc.number_column)?,
-                &doc.number_column,
-            )?;
+            let number = if doc.number_column.is_empty() {
+                format!("#{}", hex_bytes(&id))
+            } else {
+                expect_text_or_number(
+                    &read_field(file, table, &row, &doc.number_column)?,
+                    &doc.number_column,
+                )?
+            };
             ids.insert(number, id);
         }
         out.insert(doc.object_name.to_lowercase(), ids);
@@ -1265,10 +2686,30 @@ fn save_catalog(
         if row.is_empty() {
             continue;
         }
-        let code = expect_text_or_number(
-            &read_field(file, table, row, &map.code_column)?,
-            &map.code_column,
-        )?;
+        let code = if map.code_column.is_empty() {
+            let description = if map.description_column.is_empty() {
+                String::new()
+            } else {
+                expect_text(
+                    &read_field(file, table, row, &map.description_column)?,
+                    &map.description_column,
+                )?
+            };
+            if description.is_empty() {
+                let id = expect_binary(
+                    &read_field(file, table, row, &map.id_column)?,
+                    &map.id_column,
+                )?;
+                format!("#{}", hex_bytes(&id))
+            } else {
+                description
+            }
+        } else {
+            expect_text_or_number(
+                &read_field(file, table, row, &map.code_column)?,
+                &map.code_column,
+            )?
+        };
         by_code.insert(code, i);
     }
     let mut live: Vec<String> = Vec::with_capacity(items.len());
@@ -1291,28 +2732,40 @@ fn save_catalog(
                 i
             }
         };
-        let code_value = text_or_number_cd1(table, &map.code_column, &item.code)?;
-        writer
-            .set_row_value(table, &mut rows[idx], &map.code_column, &code_value)
-            .map_err(|e| storage_err(&format!("table {} code", table.name), e))?;
-        writer
-            .set_row_value(
-                table,
-                &mut rows[idx],
-                &map.description_column,
-                &Cd1Value::Text(item.description.clone()),
-            )
-            .map_err(|e| storage_err(&format!("table {} description", table.name), e))?;
-        writer
-            .set_row_value(
-                table,
-                &mut rows[idx],
-                &map.marked_column,
-                &Cd1Value::Bool(item.marked),
-            )
-            .map_err(|e| storage_err(&format!("table {} marked", table.name), e))?;
+        let synthetic = map.code_column.is_empty()
+            && map.description_column.is_empty()
+            && item.code.starts_with('#');
+        if !map.code_column.is_empty() && !synthetic {
+            let code_value = text_or_number_cd1(table, &map.code_column, &item.code)?;
+            writer
+                .set_row_value(table, &mut rows[idx], &map.code_column, &code_value)
+                .map_err(|e| storage_err(&format!("table {} code", table.name), e))?;
+        }
+        if !map.description_column.is_empty() {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    &map.description_column,
+                    &Cd1Value::Text(item.description.clone()),
+                )
+                .map_err(|e| storage_err(&format!("table {} description", table.name), e))?;
+        }
+        if !map.marked_column.is_empty() {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    &map.marked_column,
+                    &Cd1Value::Bool(item.marked),
+                )
+                .map_err(|e| storage_err(&format!("table {} marked", table.name), e))?;
+        }
         for col in &map.columns {
             if let Some(v) = item.attrs.get(&col.attribute_name) {
+                if matches!(v, Value::Undefined) {
+                    continue;
+                }
                 set_typed(
                     writer,
                     table,
@@ -1461,6 +2914,9 @@ fn save_catalog_tabular(
                         let Some(value) = line.get(key_or_name.as_ref()) else {
                             continue;
                         };
+                        if matches!(value, Value::Undefined) {
+                            continue;
+                        }
                         let Some(column) = tm
                             .fields
                             .get(&attr.name)
@@ -1546,36 +3002,47 @@ fn save_document_headers(
             .entry(map.object_name.to_lowercase())
             .or_default()
             .insert(doc.number.clone(), id.clone());
-        let number_value =
-            text_or_number_cd1(table, &map.number_column, &doc.number)?;
-        writer
-            .set_row_value(table, &mut rows[idx], &map.number_column, &number_value)
-            .map_err(|e| storage_err(&format!("table {} number", table.name), e))?;
-        let date = match parse_date_text(&doc.date)? {
-            Some(dt) => Cd1Value::DateTime(dt),
-            None => Cd1Value::Null,
-        };
-        writer
-            .set_row_value(table, &mut rows[idx], &map.date_column, &date)
-            .map_err(|e| storage_err(&format!("table {} date", table.name), e))?;
-        writer
-            .set_row_value(
-                table,
-                &mut rows[idx],
-                &map.posted_column,
-                &Cd1Value::Bool(doc.posted),
-            )
-            .map_err(|e| storage_err(&format!("table {} posted", table.name), e))?;
-        writer
-            .set_row_value(
-                table,
-                &mut rows[idx],
-                &map.marked_column,
-                &Cd1Value::Bool(doc.marked),
-            )
-            .map_err(|e| storage_err(&format!("table {} marked", table.name), e))?;
+        if !map.number_column.is_empty() {
+            let number_value =
+                text_or_number_cd1(table, &map.number_column, &doc.number)?;
+            writer
+                .set_row_value(table, &mut rows[idx], &map.number_column, &number_value)
+                .map_err(|e| storage_err(&format!("table {} number", table.name), e))?;
+        }
+        if !map.date_column.is_empty() {
+            let date = match parse_date_text(&doc.date)? {
+                Some(dt) => Cd1Value::DateTime(dt),
+                None => Cd1Value::Null,
+            };
+            writer
+                .set_row_value(table, &mut rows[idx], &map.date_column, &date)
+                .map_err(|e| storage_err(&format!("table {} date", table.name), e))?;
+        }
+        if !map.posted_column.is_empty() {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    &map.posted_column,
+                    &Cd1Value::Bool(doc.posted),
+                )
+                .map_err(|e| storage_err(&format!("table {} posted", table.name), e))?;
+        }
+        if !map.marked_column.is_empty() {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    &map.marked_column,
+                    &Cd1Value::Bool(doc.marked),
+                )
+                .map_err(|e| storage_err(&format!("table {} marked", table.name), e))?;
+        }
         for col in &map.columns {
             if let Some(v) = doc.attrs.get(&col.attribute_name) {
+                if matches!(v, Value::Undefined) {
+                    continue;
+                }
                 set_typed(
                     writer,
                     table,
@@ -1679,6 +3146,9 @@ fn save_tabular(
                 let line = &db_lines[j];
                 for col in &ts.columns {
                     if let Some(v) = line.get(&col.attribute_name) {
+                        if matches!(v, Value::Undefined) {
+                            continue;
+                        }
                         set_typed(
                             writer,
                             table,
@@ -1721,7 +3191,7 @@ fn save_tabular(
 /// document is therefore supported, but removing documents from `Db` directly
 /// is not.
 pub fn save_to_cd1(db: &Db, source: &Cd1File, target: &std::path::Path) -> Result<(), DbError> {
-    let mapping = derive_physical_mapping(source, &db.config).map_err(DbError::Storage)?;
+    let mapping = derive_physical_mapping_for(source, &db.config).map_err(DbError::Storage)?;
     let register_maps = derive_register_mappings(source, &db.config);
     let mut writer = Cd1Writer::new(source);
     save_with_mapping(db, source, &mut writer, &mapping, &register_maps)?;
@@ -1765,12 +3235,50 @@ fn save_with_mapping(
             )?;
         }
     }
+    // Mapped typed objects (charts, exchange plans, filter criteria).
+    for object_mapping in &db.config.object_tables {
+        if !is_mapped_item_kind(&object_mapping.kind) {
+            continue;
+        }
+        let Some(items) = db
+            .mapped_items_map(&object_mapping.kind)
+            .and_then(|store| store.get(&object_mapping.object))
+        else {
+            continue;
+        };
+        save_mapped_items(
+            file,
+            writer,
+            &db.config,
+            object_mapping,
+            items,
+            &mut ref_ids,
+        )?;
+    }
     for doc_map in &mapping.documents {
         let docs = db.documents(&doc_map.object_name);
         let doc_ids = save_document_headers(file, writer, doc_map, docs, &mut ref_ids)?;
         for ts in &doc_map.tabular_sections {
             save_tabular(file, writer, ts, docs, &doc_ids, &ref_ids)?;
         }
+    }
+    // Sequences are written after documents so their recorder references
+    // resolve to the updated document ids.
+    for object_mapping in &db.config.object_tables {
+        if object_mapping.kind != ObjectKind::Sequence {
+            continue;
+        }
+        let Some(boundaries) = db.sequences.get(&object_mapping.object) else {
+            continue;
+        };
+        save_sequences(
+            file,
+            writer,
+            &db.config,
+            object_mapping,
+            boundaries,
+            &ref_ids,
+        )?;
     }
     save_registers_with_refs(file, writer, db, register_maps, &ref_ids)
 }
@@ -2002,7 +3510,7 @@ fn derive_object_mapping(
         common_modules: Vec::new(),
         templates: Vec::new(),
     };
-    derive_physical_mapping(source, &config)
+    derive_physical_mapping_for(source, &config)
 }
 
 /// The source configuration's version of `object` (same name and kind), which
@@ -2507,6 +4015,43 @@ struct RegisterTotalsMapping {
     columns: Vec<RegisterColumnMapping>,
 }
 
+/// Standard physical columns of a calculation register (`РегистрРасчета`):
+/// all optional because older/modeled tables may only carry the attributes.
+#[derive(Debug, Clone, Default)]
+struct CalcStandardColumns {
+    storno: Option<String>,
+    calc_kind: Option<String>,
+    action_period: Option<String>,
+    action_period_from: Option<String>,
+    action_period_till: Option<String>,
+    base_period_from: Option<String>,
+    base_period_till: Option<String>,
+}
+
+/// Resolves the standard calculation-register columns from DBSCHEMA names.
+fn map_calc_columns(
+    file_table: &Cd1Table,
+    schema_table: &SchemaTable,
+) -> Option<CalcStandardColumns> {
+    let columns = CalcStandardColumns {
+        storno: map_special_field(file_table, schema_table, "Storno"),
+        calc_kind: map_special_field(file_table, schema_table, "CalcKind"),
+        action_period: map_special_field(file_table, schema_table, "ActionPeriod"),
+        action_period_from: map_special_field(file_table, schema_table, "APDateFrom"),
+        action_period_till: map_special_field(file_table, schema_table, "APDateTill"),
+        base_period_from: map_special_field(file_table, schema_table, "BPDateFrom"),
+        base_period_till: map_special_field(file_table, schema_table, "BPDateTill"),
+    };
+    let any = columns.storno.is_some()
+        || columns.calc_kind.is_some()
+        || columns.action_period.is_some()
+        || columns.action_period_from.is_some()
+        || columns.action_period_till.is_some()
+        || columns.base_period_from.is_some()
+        || columns.base_period_till.is_some();
+    any.then_some(columns)
+}
+
 #[derive(Debug, Clone)]
 struct RegisterMapping {
     object_name: String,
@@ -2520,6 +4065,8 @@ struct RegisterMapping {
     columns: Vec<RegisterColumnMapping>,
     totals: Option<RegisterTotalsMapping>,
     turnovers: Option<RegisterTotalsMapping>,
+    /// Calculation-register standard columns; `None` for other registers.
+    calc: Option<CalcStandardColumns>,
     /// Schema of the main table when it does not exist in the infobase yet.
     /// `None` means the table is already there and is only rewritten.
     create_schema: Option<Vec<FieldSpec>>,
@@ -2535,6 +4082,7 @@ struct PlannedRegisterTable {
     line_no_column: Option<String>,
     active_column: Option<String>,
     record_kind_column: Option<String>,
+    calc: Option<CalcStandardColumns>,
 }
 
 /// Physical column of a DBSCHEMA field (same candidates as the metadata
@@ -2697,6 +4245,7 @@ fn plan_register_table(
     db_names: &[DbNameEntry],
 ) -> PlannedRegisterTable {
     let is_accumulation = object.kind == ObjectKind::AccumulationRegister;
+    let is_calc = object.kind == ObjectKind::CalculationRegister;
     let schema_has_period = schema_table
         .map(|st| {
             st.fields
@@ -2705,19 +4254,19 @@ fn plan_register_table(
         })
         .unwrap_or(false);
     let mut fields = Vec::new();
-    let period_column = if is_accumulation || object.periodic || schema_has_period {
+    let period_column = if is_accumulation || is_calc || object.periodic || schema_has_period {
         fields.push(FieldSpec::new("_PERIOD", FieldType::DateTime, 0, 0));
         Some("_PERIOD".to_string())
     } else {
         None
     };
-    let recorder_column = if is_accumulation {
+    let recorder_column = if is_accumulation || is_calc {
         fields.push(FieldSpec::new("_RECORDER", FieldType::Binary, 16, 0));
         Some("_RECORDER".to_string())
     } else {
         None
     };
-    let line_no_column = if is_accumulation {
+    let line_no_column = if is_accumulation || is_calc {
         fields.push(FieldSpec::new("_LINENO", FieldType::Numeric, 9, 0));
         Some("_LINENO".to_string())
     } else {
@@ -2728,6 +4277,15 @@ fn plan_register_table(
     let record_kind_column = if is_accumulation {
         fields.push(FieldSpec::new("_RECORDKIND", FieldType::Numeric, 1, 0));
         Some("_RECORDKIND".to_string())
+    } else {
+        None
+    };
+    let calc_planned = if is_calc {
+        fields.push(FieldSpec::new("_STORNO", FieldType::Bool, 0, 0));
+        Some(CalcStandardColumns {
+            storno: Some("_STORNO".to_string()),
+            ..Default::default()
+        })
     } else {
         None
     };
@@ -2799,6 +4357,7 @@ fn plan_register_table(
         line_no_column,
         active_column,
         record_kind_column,
+        calc: calc_planned,
     }
 }
 
@@ -2859,10 +4418,12 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
     let mut out = Vec::new();
     let mut accum_index = 0usize;
     let mut info_index = 0usize;
+    let mut calc_index = 0usize;
     for object in &config.objects {
         let prefix = match object.kind {
             ObjectKind::AccumulationRegister => "AccumulationRegister",
             ObjectKind::InformationRegister => "InformationRegister",
+            ObjectKind::CalculationRegister => "CalculationRegister",
             _ => continue,
         };
         let mapping = name_mappings
@@ -2892,6 +4453,11 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
                     columns,
                     totals: None,
                     turnovers: None,
+                    calc: if object.kind == ObjectKind::CalculationRegister {
+                        map_calc_columns(file_table, schema_table)
+                    } else {
+                        None
+                    },
                     create_schema: None,
                 };
                 if object.kind == ObjectKind::AccumulationRegister {
@@ -2922,6 +4488,11 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
                 accum_index += 1;
                 i
             }
+            ObjectKind::CalculationRegister => {
+                let i = calc_index;
+                calc_index += 1;
+                i
+            }
             _ => {
                 let i = info_index;
                 info_index += 1;
@@ -2932,10 +4503,12 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
             st.physical_name()
         } else if let Some(m) = mapping {
             format!("_{}", m.table_name)
-        } else if object.kind == ObjectKind::AccumulationRegister {
-            format!("_AccumRg{}", index + 1)
         } else {
-            format!("_InfoRg{}", index + 1)
+            match object.kind {
+                ObjectKind::AccumulationRegister => format!("_AccumRg{}", index + 1),
+                ObjectKind::CalculationRegister => format!("_CalcRg{}", index + 1),
+                _ => format!("_InfoRg{}", index + 1),
+            }
         };
         let planned = plan_register_table(object, schema_table, guid_info, &db_names);
         let file_table = file.table(&physical_table);
@@ -2969,6 +4542,7 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
             columns,
             totals: None,
             turnovers: None,
+            calc: planned.calc,
             create_schema: file_table.is_none().then_some(planned.fields),
         };
         if object.kind == ObjectKind::AccumulationRegister {
@@ -3027,6 +4601,11 @@ fn save_registers_with_refs(
             ObjectKind::InformationRegister => {
                 if let Some(records) = db.information_registers.get(&map.object_name) {
                     save_information_register(file, writer, map, records, refs)?;
+                }
+            }
+            ObjectKind::CalculationRegister => {
+                if let Some(records) = db.calculation_registers.get(&map.object_name) {
+                    save_calculation_register(file, writer, map, records, refs)?;
                 }
             }
             _ => {}
@@ -3188,6 +4767,9 @@ fn save_accumulation_register(
             } else {
                 continue;
             };
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
             set_typed(
                 writer,
                 table,
@@ -3362,6 +4944,197 @@ fn save_information_register(
                     .cloned()
                     .unwrap_or_else(|| column.ty.default_value())
             };
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
+            set_typed(
+                writer,
+                table,
+                &mut rows[idx],
+                &column.physical_column,
+                &value,
+                &column.ty,
+                refs,
+            )?;
+        }
+    }
+    for &i in existing.iter().skip(records.len()) {
+        mark_empty(&mut rows[i]);
+    }
+    writer
+        .write_table_rows(table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))
+}
+
+/// Reads a scalar physical cell into a typed [`Value`] without needing a
+/// metadata type (standard calculation-register columns).
+fn read_dynamic_value(
+    file: &Cd1File,
+    table: &Cd1Table,
+    row: &Cd1Row,
+    column: &str,
+    any_refs: &HashMap<Vec<u8>, Value>,
+) -> Result<Value, DbError> {
+    Ok(match read_field(file, table, row, column)? {
+        Cd1Value::Null => Value::Null,
+        Cd1Value::Bool(b) => Value::Bool(b),
+        Cd1Value::Number(n) => Value::Number(n),
+        Cd1Value::Text(s) => Value::String(s),
+        Cd1Value::DateTime(d) => Value::Date(d.to_string()),
+        Cd1Value::Binary(bytes) => {
+            if bytes.iter().all(|&b| b == 0) {
+                Value::Null
+            } else {
+                any_refs.get(&bytes).cloned().unwrap_or(Value::Undefined)
+            }
+        }
+        _ => Value::Undefined,
+    })
+}
+
+/// Writes a dynamic typed value into a physical standard column.
+fn set_dynamic_value(
+    writer: &Cd1Writer,
+    table: &Cd1Table,
+    row: &mut Cd1Row,
+    column: &str,
+    value: &Value,
+    refs: &RefIds,
+) -> Result<(), DbError> {
+    match value {
+        Value::Undefined | Value::Null => {
+            set_field_cd1(writer, table, row, column, &Cd1Value::Null)
+        }
+        Value::Ref(r) if r.key.is_empty() => {
+            let zeros = vec![0u8; table.field(column).map(|f| f.data_length as usize).unwrap_or(16)];
+            set_field_cd1(writer, table, row, column, &Cd1Value::Binary(zeros))
+        }
+        _ => set_typed(writer, table, row, column, value, &TypeDef::Any, refs),
+    }
+}
+
+fn optional_date_field(
+    file: &Cd1File,
+    table: &Cd1Table,
+    row: &Cd1Row,
+    column: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    let Some(column) = column else {
+        return Ok(None);
+    };
+    match read_field(file, table, row, column)? {
+        Cd1Value::DateTime(d) => Ok(Some(d.to_string())),
+        Cd1Value::Text(s) if !s.is_empty() => Ok(Some(s)),
+        _ => Ok(None),
+    }
+}
+
+fn save_calculation_register(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    map: &RegisterMapping,
+    records: &[CalculationRecord],
+    refs: &RefIds,
+) -> Result<(), DbError> {
+    let table = register_table(file, writer, map)?;
+    let table = &table;
+    let mut rows = writer
+        .table_rows(table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    let existing: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    for (i, record) in records.iter().enumerate() {
+        let idx = if i < existing.len() {
+            existing[i]
+        } else {
+            alloc_row(&mut rows, table.row_length)
+        };
+        if let Some(column) = &map.period_column {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    column,
+                    &period_to_cd1(record.period.as_deref()),
+                )
+                .map_err(|e| storage_err(&format!("table {} period", table.name), e))?;
+        }
+        if let Some(column) = &map.recorder_column {
+            let id = record
+                .recorder
+                .as_ref()
+                .and_then(|r| refs.lookup(r))
+                .cloned()
+                .unwrap_or_else(|| vec![0u8; 16]);
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Binary(id))
+                .map_err(|e| storage_err(&format!("table {} recorder", table.name), e))?;
+        }
+        if let Some(column) = &map.line_no_column {
+            let line = if record.line_no == 0 { i as u32 + 1 } else { record.line_no };
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Number(line as f64))
+                .map_err(|e| storage_err(&format!("table {} line no", table.name), e))?;
+        }
+        if let Some(column) = &map.active_column {
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Bool(record.active))
+                .map_err(|e| storage_err(&format!("table {} active", table.name), e))?;
+        }
+        if let Some(calc) = &map.calc {
+            if let Some(column) = &calc.storno {
+                writer
+                    .set_row_value(
+                        table,
+                        &mut rows[idx],
+                        column,
+                        &Cd1Value::Bool(record.storno),
+                    )
+                    .map_err(|e| storage_err(&format!("table {} storno", table.name), e))?;
+            }
+            if let Some(column) = &calc.calc_kind {
+                set_dynamic_value(writer, table, &mut rows[idx], column, &record.calc_kind, refs)?;
+            }
+            for (column, value) in [
+                (&calc.action_period, &record.action_period),
+                (&calc.action_period_from, &record.action_period_from),
+                (&calc.action_period_till, &record.action_period_till),
+                (&calc.base_period_from, &record.base_period_from),
+                (&calc.base_period_till, &record.base_period_till),
+            ] {
+                if let Some(column) = column {
+                    writer
+                        .set_row_value(
+                            table,
+                            &mut rows[idx],
+                            column,
+                            &period_to_cd1(value.as_deref()),
+                        )
+                        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+                }
+            }
+        }
+        for column in &map.columns {
+            let value = if column.is_dimension {
+                record
+                    .dims
+                    .get(&column.attribute_name)
+                    .cloned()
+                    .unwrap_or_else(|| column.ty.default_value())
+            } else {
+                record
+                    .resources
+                    .get(&column.attribute_name)
+                    .cloned()
+                    .unwrap_or_else(|| column.ty.default_value())
+            };
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
             set_typed(
                 writer,
                 table,
@@ -3484,6 +5257,133 @@ fn load_registers(
                     });
                 }
                 db.information_registers
+                    .insert(map.object_name.clone(), records);
+            }
+            ObjectKind::CalculationRegister => {
+                let mut records = Vec::new();
+                let mut auto_line = 0u32;
+                for row in &rows {
+                    let active = match &map.active_column {
+                        Some(column) => match read_field(file, table, row, column)? {
+                            Cd1Value::Bool(b) => b,
+                            Cd1Value::Number(n) => n != 0.0,
+                            _ => true,
+                        },
+                        None => true,
+                    };
+                    let period = optional_date_field(
+                        file,
+                        table,
+                        row,
+                        map.period_column.as_deref(),
+                    )?;
+                    let recorder = match &map.recorder_column {
+                        Some(column) => match read_field(file, table, row, column)? {
+                            Cd1Value::Binary(bytes) if !is_zero_ref(&bytes) => {
+                                ref_by_id.get(&bytes).cloned()
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    let parsed_line = match &map.line_no_column {
+                        Some(column) => match read_field(file, table, row, column)? {
+                            Cd1Value::Number(n) if n > 0.0 => Some(n as u32),
+                            Cd1Value::Text(s) => s.trim().parse::<u32>().ok(),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    let line_no = parsed_line.unwrap_or_else(|| {
+                        auto_line += 1;
+                        auto_line
+                    });
+                    if line_no > auto_line {
+                        auto_line = line_no;
+                    }
+                    let calc = map.calc.clone().unwrap_or_default();
+                    let storno = match &calc.storno {
+                        Some(column) => match read_field(file, table, row, column)? {
+                            Cd1Value::Bool(b) => b,
+                            Cd1Value::Number(n) => n != 0.0,
+                            _ => false,
+                        },
+                        None => false,
+                    };
+                    let calc_kind = match &calc.calc_kind {
+                        Some(column) => {
+                            read_dynamic_value(file, table, row, column, any_refs)?
+                        }
+                        None => Value::Null,
+                    };
+                    let action_period = optional_date_field(
+                        file,
+                        table,
+                        row,
+                        calc.action_period.as_deref(),
+                    )?;
+                    let action_period_from = optional_date_field(
+                        file,
+                        table,
+                        row,
+                        calc.action_period_from.as_deref(),
+                    )?;
+                    let action_period_till = optional_date_field(
+                        file,
+                        table,
+                        row,
+                        calc.action_period_till.as_deref(),
+                    )?;
+                    let base_period_from = optional_date_field(
+                        file,
+                        table,
+                        row,
+                        calc.base_period_from.as_deref(),
+                    )?;
+                    let base_period_till = optional_date_field(
+                        file,
+                        table,
+                        row,
+                        calc.base_period_till.as_deref(),
+                    )?;
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for column in &map.columns {
+                        let Some(value) = read_mapped_value(
+                            file,
+                            table,
+                            row,
+                            &column.physical_column,
+                            &column.ty,
+                            ref_maps,
+                            any_refs,
+                            table_objects,
+                        )? else {
+                            continue;
+                        };
+                        if column.is_dimension {
+                            dims.insert(column.attribute_name.clone(), value);
+                        } else {
+                            resources.insert(column.attribute_name.clone(), value);
+                        }
+                    }
+                    records.push(CalculationRecord {
+                        recorder,
+                        line_no,
+                        period,
+                        calc_kind,
+                        active,
+                        storno,
+                        action_period,
+                        action_period_from,
+                        action_period_till,
+                        base_period_from,
+                        base_period_till,
+                        dims,
+                        resources,
+                    });
+                }
+                db.calculation_registers
                     .insert(map.object_name.clone(), records);
             }
             _ => {}
@@ -4391,6 +6291,7 @@ mod tests {
                 columns,
             }),
             turnovers: None,
+            calc: None,
             create_schema: None,
         }
     }
@@ -4700,6 +6601,7 @@ mod tests {
             ],
             totals: None,
             turnovers: None,
+            calc: None,
             create_schema: None,
         };
         let mut writer = Cd1Writer::new(&file);
@@ -6204,7 +8106,1131 @@ mod tests {
             if rk_before == 0.0 { 1.0 } else { 0.0 }
         );
         if movs.len() > 1 {
-            assert_eq!(movs[1].record_kind, db.registers["СтоимостьТуров"][1].record_kind);
+            assert_eq!(
+                movs[1].record_kind,
+                db.registers["СтоимостьТуров"][1].record_kind
+            );
         }
     }
+
+    // ---- W26-5: mapped object kinds, calculation registers, sequences ----
+
+    use crate::meta::TabularTableMapping;
+
+    fn empty_config() -> Configuration {
+        Configuration {
+            name: "W26-5".into(),
+            synonym: "W26-5".into(),
+            version: "1".into(),
+            objects: Vec::new(),
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        }
+    }
+
+    fn test_attr(name: &str, ty: TypeDef) -> Attribute {
+        Attribute {
+            name: name.into(),
+            synonym: name.into(),
+            ty,
+            required: false,
+            role: AttributeRole::Attribute,
+        }
+    }
+
+    fn test_object(
+        name: &str,
+        kind: ObjectKind,
+        attrs: Vec<Attribute>,
+        tabs: Vec<crate::meta::TabularSection>,
+    ) -> MetadataObject {
+        MetadataObject {
+            name: name.into(),
+            synonym: name.into(),
+            kind,
+            attributes: attrs,
+            tabular_sections: tabs,
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        }
+    }
+
+    fn test_tabular(name: &str, attrs: Vec<Attribute>) -> crate::meta::TabularSection {
+        crate::meta::TabularSection {
+            name: name.into(),
+            synonym: name.into(),
+            attributes: attrs,
+        }
+    }
+
+    fn mapped_object_table(
+        object: &str,
+        kind: ObjectKind,
+        table: &str,
+        code: Option<&str>,
+        fields: &[(&str, &str)],
+        tabular: Vec<TabularTableMapping>,
+    ) -> ObjectTableMapping {
+        ObjectTableMapping {
+            object: object.into(),
+            kind,
+            table: table.into(),
+            id_field: Some("ID".into()),
+            code_field: code.map(str::to_string),
+            description_field: Some("Description".into()),
+            marked_field: Some("Marked".into()),
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: None,
+            recorder_field: None,
+            active_field: None,
+            fields: fields
+                .iter()
+                .map(|(a, f)| ((*a).to_string(), (*f).to_string()))
+                .collect(),
+            tabular,
+            change_table: None,
+        }
+    }
+
+    fn remaining_kinds_fixture() -> (Configuration, Vec<Cd1Table>) {
+        let mut config = empty_config();
+
+        config.objects.push(test_object(
+            "ChartA",
+            ObjectKind::ChartOfAccounts,
+            vec![
+                test_attr("Flag", TypeDef::Boolean),
+                test_attr("Rate", TypeDef::Number { length: 10, precision: 2 }),
+            ],
+            Vec::new(),
+        ));
+        config.object_tables.push(mapped_object_table(
+            "ChartA",
+            ObjectKind::ChartOfAccounts,
+            "Acc1",
+            Some("Code"),
+            &[("Flag", "Fld1"), ("Rate", "Fld2")],
+            Vec::new(),
+        ));
+
+        config.objects.push(test_object(
+            "CharA",
+            ObjectKind::ChartOfCharacteristicTypes,
+            vec![test_attr("Flag", TypeDef::Boolean)],
+            vec![test_tabular(
+                "Lines",
+                vec![test_attr("Note", TypeDef::String { length: 40 })],
+            )],
+        ));
+        config.object_tables.push(mapped_object_table(
+            "CharA",
+            ObjectKind::ChartOfCharacteristicTypes,
+            "Chrc2",
+            Some("Code"),
+            &[("Flag", "Fld1")],
+            vec![TabularTableMapping {
+                section: "Lines".into(),
+                table: "Chrc2_VT3".into(),
+                line_no_field: Some("LineNo3".into()),
+                parent_field: None,
+                fields: BTreeMap::from([("Note".into(), "Fld4".into())]),
+            }],
+        ));
+
+        config.objects.push(test_object(
+            "CalcChart",
+            ObjectKind::ChartOfCalculationTypes,
+            vec![test_attr("Num", TypeDef::Number { length: 8, precision: 0 })],
+            Vec::new(),
+        ));
+        config.object_tables.push(mapped_object_table(
+            "CalcChart",
+            ObjectKind::ChartOfCalculationTypes,
+            "CKinds3",
+            Some("Code"),
+            &[("Num", "Fld1")],
+            Vec::new(),
+        ));
+
+        config.objects.push(test_object(
+            "PlanA",
+            ObjectKind::ExchangePlan,
+            vec![
+                test_attr("Flag", TypeDef::Boolean),
+                test_attr("Link", TypeDef::String { length: 30 }),
+            ],
+            vec![test_tabular(
+                "Nodes",
+                vec![test_attr("Note", TypeDef::String { length: 30 })],
+            )],
+        ));
+        config.object_tables.push(mapped_object_table(
+            "PlanA",
+            ObjectKind::ExchangePlan,
+            "Node4",
+            Some("Code"),
+            &[("Flag", "Fld1"), ("Link", "Fld2")],
+            vec![TabularTableMapping {
+                section: "Nodes".into(),
+                table: "Node4_VT5".into(),
+                line_no_field: Some("LineNo5".into()),
+                parent_field: None,
+                fields: BTreeMap::from([("Note".into(), "Fld3".into())]),
+            }],
+        ));
+
+        config.objects.push(test_object(
+            "FilterA",
+            ObjectKind::FilterCriterion,
+            vec![test_attr("Flag", TypeDef::Boolean)],
+            Vec::new(),
+        ));
+        config.object_tables.push(mapped_object_table(
+            "FilterA",
+            ObjectKind::FilterCriterion,
+            "FC6",
+            Some("Code"),
+            &[("Flag", "Fld1")],
+            Vec::new(),
+        ));
+
+        config.objects.push(test_object(
+            "SeqA",
+            ObjectKind::Sequence,
+            vec![
+                test_attr("Org", TypeDef::String { length: 30 }),
+                test_attr("Val", TypeDef::Number { length: 10, precision: 2 }),
+            ],
+            Vec::new(),
+        ));
+        config.object_tables.push(ObjectTableMapping {
+            object: "SeqA".into(),
+            kind: ObjectKind::Sequence,
+            table: "Seq7".into(),
+            id_field: None,
+            code_field: None,
+            description_field: None,
+            marked_field: None,
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: Some("Period".into()),
+            recorder_field: Some("Recorder".into()),
+            active_field: None,
+            fields: BTreeMap::from([
+                ("Org".into(), "Fld8".into()),
+                ("Val".into(), "Fld9".into()),
+            ]),
+            tabular: Vec::new(),
+            change_table: None,
+        });
+
+        let tables = vec![
+            test_table(
+                "_ACC1",
+                &[
+                    ("_IDRREF", FieldType::Binary, 16, 0),
+                    ("_MARKED", FieldType::Bool, 0, 0),
+                    ("_CODE", FieldType::TextVar, 20, 0),
+                    ("_DESCRIPTION", FieldType::TextVar, 100, 0),
+                    ("_FLD1", FieldType::Bool, 0, 0),
+                    ("_FLD2", FieldType::Numeric, 10, 2),
+                ],
+            ),
+            test_table(
+                "_CHRC2",
+                &[
+                    ("_IDRREF", FieldType::Binary, 16, 0),
+                    ("_MARKED", FieldType::Bool, 0, 0),
+                    ("_CODE", FieldType::TextVar, 20, 0),
+                    ("_DESCRIPTION", FieldType::TextVar, 100, 0),
+                    ("_FLD1", FieldType::Bool, 0, 0),
+                ],
+            ),
+            test_table(
+                "_CHRC2_VT3",
+                &[
+                    ("_CHRC2_IDRREF", FieldType::Binary, 16, 0),
+                    ("_LINENO3", FieldType::Numeric, 3, 0),
+                    ("_FLD4", FieldType::TextVar, 40, 0),
+                ],
+            ),
+            test_table(
+                "_CKINDS3",
+                &[
+                    ("_IDRREF", FieldType::Binary, 16, 0),
+                    ("_MARKED", FieldType::Bool, 0, 0),
+                    ("_CODE", FieldType::TextVar, 20, 0),
+                    ("_DESCRIPTION", FieldType::TextVar, 100, 0),
+                    ("_FLD1", FieldType::Numeric, 8, 0),
+                ],
+            ),
+            test_table(
+                "_NODE4",
+                &[
+                    ("_IDRREF", FieldType::Binary, 16, 0),
+                    ("_MARKED", FieldType::Bool, 0, 0),
+                    ("_CODE", FieldType::TextVar, 20, 0),
+                    ("_DESCRIPTION", FieldType::TextVar, 100, 0),
+                    ("_FLD1", FieldType::Bool, 0, 0),
+                    ("_FLD2", FieldType::TextVar, 30, 0),
+                ],
+            ),
+            test_table(
+                "_NODE4_VT5",
+                &[
+                    ("_NODE4_IDRREF", FieldType::Binary, 16, 0),
+                    ("_LINENO5", FieldType::Numeric, 3, 0),
+                    ("_FLD3", FieldType::TextVar, 30, 0),
+                ],
+            ),
+            test_table(
+                "_FC6",
+                &[
+                    ("_IDRREF", FieldType::Binary, 16, 0),
+                    ("_MARKED", FieldType::Bool, 0, 0),
+                    ("_CODE", FieldType::TextVar, 20, 0),
+                    ("_DESCRIPTION", FieldType::TextVar, 100, 0),
+                    ("_FLD1", FieldType::Bool, 0, 0),
+                ],
+            ),
+            test_table(
+                "_SEQ7",
+                &[
+                    ("_PERIOD", FieldType::DateTime, 0, 0),
+                    ("_RECORDERRREF", FieldType::Binary, 16, 0),
+                    ("_FLD8", FieldType::TextVar, 30, 0),
+                    ("_FLD9", FieldType::Numeric, 10, 2),
+                ],
+            ),
+        ];
+        (config, tables)
+    }
+
+    #[test]
+    fn remaining_mapped_kinds_and_sequences_load_save_round_trip() {
+        let (config, tables) = remaining_kinds_fixture();
+        let (dir, _source, empty_file) = open_test_file(tables);
+        let populated = dir.0.join("populated.1CD");
+        let acc_id = vec![0xAAu8; 16];
+        let char_id = vec![0x22u8; 16];
+        let calc_id = vec![0x33u8; 16];
+        let node_id = vec![0x44u8; 16];
+        let filter_id = vec![0x55u8; 16];
+        let when = DateTime {
+            year: 2026,
+            month: 2,
+            day: 1,
+            hour: 9,
+            minute: 30,
+            second: 0,
+        };
+        {
+            let mut writer = Cd1Writer::new(&empty_file);
+            let t = empty_file.table("_ACC1").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_IDRREF", Cd1Value::Binary(acc_id.clone())),
+                        ("_MARKED", Cd1Value::Bool(false)),
+                        ("_CODE", Cd1Value::Text("01".into())),
+                        ("_DESCRIPTION", Cd1Value::Text("Main".into())),
+                        ("_FLD1", Cd1Value::Bool(true)),
+                        ("_FLD2", Cd1Value::Number(3.5)),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_CHRC2").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_IDRREF", Cd1Value::Binary(char_id.clone())),
+                        ("_MARKED", Cd1Value::Bool(true)),
+                        ("_CODE", Cd1Value::Text("C1".into())),
+                        ("_DESCRIPTION", Cd1Value::Text("Char".into())),
+                        ("_FLD1", Cd1Value::Bool(false)),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_CHRC2_VT3").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_CHRC2_IDRREF", Cd1Value::Binary(char_id.clone())),
+                        ("_LINENO3", Cd1Value::Number(1.0)),
+                        ("_FLD4", Cd1Value::Text("alpha".into())),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_CKINDS3").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_IDRREF", Cd1Value::Binary(calc_id.clone())),
+                        ("_MARKED", Cd1Value::Bool(false)),
+                        ("_CODE", Cd1Value::Text("K1".into())),
+                        ("_DESCRIPTION", Cd1Value::Text("Kind".into())),
+                        ("_FLD1", Cd1Value::Number(7.0)),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_NODE4").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_IDRREF", Cd1Value::Binary(node_id.clone())),
+                        ("_MARKED", Cd1Value::Bool(false)),
+                        ("_CODE", Cd1Value::Text(String::new())),
+                        ("_DESCRIPTION", Cd1Value::Text("Node".into())),
+                        ("_FLD1", Cd1Value::Bool(true)),
+                        ("_FLD2", Cd1Value::Text("link".into())),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_NODE4_VT5").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_NODE4_IDRREF", Cd1Value::Binary(node_id.clone())),
+                        ("_LINENO5", Cd1Value::Number(1.0)),
+                        ("_FLD3", Cd1Value::Text("sub".into())),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_FC6").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_IDRREF", Cd1Value::Binary(filter_id.clone())),
+                        ("_MARKED", Cd1Value::Bool(false)),
+                        ("_CODE", Cd1Value::Text("F1".into())),
+                        ("_DESCRIPTION", Cd1Value::Text("Filter".into())),
+                        ("_FLD1", Cd1Value::Bool(true)),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_SEQ7").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_PERIOD", Cd1Value::DateTime(when)),
+                        ("_RECORDERRREF", Cd1Value::Binary(vec![0x99u8; 16])),
+                        ("_FLD8", Cd1Value::Text("OrgA".into())),
+                        ("_FLD9", Cd1Value::Number(12.5)),
+                    ],
+                )
+                .unwrap();
+            writer.save(&populated).unwrap();
+        }
+        let file = Cd1File::open(&populated).unwrap();
+        let mut db = load_with_mapping(&file, &config, &PhysicalMapping::default()).unwrap();
+
+        let accounts = db.chart_of_account_items("ChartA");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].code, "01");
+        assert_eq!(accounts[0].description, "Main");
+        assert!(!accounts[0].marked);
+        assert_eq!(accounts[0].attrs.get("Flag"), Some(&Value::Bool(true)));
+        assert_eq!(accounts[0].attrs.get("Rate"), Some(&Value::Number(3.5)));
+
+        let chars = db.chart_of_characteristic_type_items("CharA");
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0].code, "C1");
+        assert!(chars[0].marked);
+        assert_eq!(chars[0].tabular_rows("Lines").len(), 1);
+        assert_eq!(
+            chars[0].tabular_rows("Lines")[0].get("Note"),
+            Some(&Value::String("alpha".into()))
+        );
+
+        let calc_chart = db.chart_of_calculation_type_items("CalcChart");
+        assert_eq!(calc_chart.len(), 1);
+        assert_eq!(calc_chart[0].code, "K1");
+        assert_eq!(calc_chart[0].attrs.get("Num"), Some(&Value::Number(7.0)));
+
+        let nodes = db.exchange_plan_items("PlanA");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].code, format!("#{}", hex_bytes(&node_id)));
+        assert_eq!(nodes[0].description, "Node");
+        assert_eq!(
+            nodes[0].attrs.get("Link"),
+            Some(&Value::String("link".into()))
+        );
+        assert_eq!(
+            nodes[0].tabular_rows("Nodes")[0].get("Note"),
+            Some(&Value::String("sub".into()))
+        );
+
+        let filters = db.filter_criterion_items("FilterA");
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].code, "F1");
+        assert_eq!(filters[0].attrs.get("Flag"), Some(&Value::Bool(true)));
+
+        let boundaries = db.sequence_boundaries("SeqA");
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].period.as_deref(), Some("01.02.2026 9:30:00"));
+        assert_eq!(
+            boundaries[0].dims.get("Org"),
+            Some(&Value::String("OrgA".into()))
+        );
+        assert_eq!(
+            boundaries[0].resources.get("Val"),
+            Some(&Value::Number(12.5))
+        );
+        assert!(boundaries[0].recorder.is_none());
+
+        // Mutate existing rows, append new items/rows and save.
+        {
+            let item = &mut db.chart_of_accounts.get_mut("ChartA").unwrap()[0];
+            item.description = "Main changed".into();
+            item.attrs.insert("Rate".into(), Value::Number(9.0));
+            let extra = ObjectItem {
+                code: "02".into(),
+                description: "Second".into(),
+                marked: true,
+                attrs: BTreeMap::from([
+                    ("Flag".into(), Value::Bool(false)),
+                    ("Rate".into(), Value::Number(1.25)),
+                ]),
+                tabular: BTreeMap::new(),
+            };
+            db.chart_of_accounts
+                .get_mut("ChartA")
+                .unwrap()
+                .push(extra);
+        }
+        {
+            let item = &mut db.chart_of_characteristic_types.get_mut("CharA").unwrap()[0];
+            let rows = item.tabular_rows_mut("Lines");
+            rows[0].insert("Note".into(), Value::String("beta".into()));
+            rows.push(BTreeMap::from([(
+                "Note".into(),
+                Value::String("gamma".into()),
+            )]));
+        }
+        {
+            let mut node = ObjectItem {
+                code: "N2".into(),
+                description: "Node 2".into(),
+                marked: true,
+                attrs: BTreeMap::from([
+                    ("Flag".into(), Value::Bool(false)),
+                    ("Link".into(), Value::String("other".into())),
+                ]),
+                tabular: BTreeMap::new(),
+            };
+            node.tabular.insert(
+                "Nodes".into(),
+                vec![BTreeMap::from([(
+                    "Note".into(),
+                    Value::String("child".into()),
+                )])],
+            );
+            db.exchange_plans.get_mut("PlanA").unwrap().push(node);
+        }
+        db.filter_criteria.get_mut("FilterA").unwrap()[0].marked = true;
+        {
+            let list = db.sequences.get_mut("SeqA").unwrap();
+            list[0].period = Some("03.04.2026 10:00:00".into());
+            list[0].resources.insert("Val".into(), Value::Number(20.0));
+            list.push(SequenceBoundary {
+                period: Some("05.06.2026 11:15:00".into()),
+                recorder: None,
+                dims: BTreeMap::from([("Org".into(), Value::String("OrgB".into()))]),
+                resources: BTreeMap::from([("Val".into(), Value::Number(1.5))]),
+            });
+        }
+
+        let target = dir.0.join("saved.1CD");
+        let mut writer = Cd1Writer::new(&file);
+        save_with_mapping(&db, &file, &mut writer, &PhysicalMapping::default(), &[]).unwrap();
+        writer.save(&target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let db2 = load_with_mapping(&saved, &config, &PhysicalMapping::default()).unwrap();
+        let accounts = db2.chart_of_account_items("ChartA");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].code, "01");
+        assert_eq!(accounts[0].description, "Main changed");
+        assert_eq!(accounts[0].attrs.get("Rate"), Some(&Value::Number(9.0)));
+        assert_eq!(accounts[1].code, "02");
+        assert!(accounts[1].marked);
+        assert_eq!(accounts[1].attrs.get("Rate"), Some(&Value::Number(1.25)));
+
+        let chars = db2.chart_of_characteristic_type_items("CharA");
+        assert_eq!(chars[0].tabular_rows("Lines").len(), 2);
+        assert_eq!(
+            chars[0].tabular_rows("Lines")[0].get("Note"),
+            Some(&Value::String("beta".into()))
+        );
+        assert_eq!(
+            chars[0].tabular_rows("Lines")[1].get("Note"),
+            Some(&Value::String("gamma".into()))
+        );
+
+        let calc_chart = db2.chart_of_calculation_type_items("CalcChart");
+        assert_eq!(calc_chart.len(), 1);
+        assert_eq!(calc_chart[0].attrs.get("Num"), Some(&Value::Number(7.0)));
+
+        let nodes = db2.exchange_plan_items("PlanA");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].description, "Node");
+        assert_eq!(nodes[1].code, "N2");
+        assert!(nodes[1].marked);
+        assert_eq!(
+            nodes[1].tabular_rows("Nodes")[0].get("Note"),
+            Some(&Value::String("child".into()))
+        );
+
+        let filters = db2.filter_criterion_items("FilterA");
+        assert_eq!(filters[0].code, "F1");
+        assert!(filters[0].marked);
+
+        let boundaries = db2.sequence_boundaries("SeqA");
+        assert_eq!(boundaries.len(), 2);
+        assert_eq!(
+            boundaries[0].period.as_deref(),
+            Some("03.04.2026 10:00:00")
+        );
+        assert_eq!(
+            boundaries[0].resources.get("Val"),
+            Some(&Value::Number(20.0))
+        );
+        assert_eq!(
+            boundaries[1].period.as_deref(),
+            Some("05.06.2026 11:15:00")
+        );
+        assert_eq!(
+            boundaries[1].dims.get("Org"),
+            Some(&Value::String("OrgB".into()))
+        );
+        assert_eq!(
+            boundaries[1].resources.get("Val"),
+            Some(&Value::Number(1.5))
+        );
+    }
+
+    fn calculation_register_mapping() -> RegisterMapping {
+        RegisterMapping {
+            object_name: "CalcReg".into(),
+            kind: ObjectKind::CalculationRegister,
+            physical_table: "_CalcRg7".into(),
+            period_column: Some("_PERIOD".into()),
+            recorder_column: Some("_RECORDER".into()),
+            line_no_column: Some("_LINENO".into()),
+            active_column: Some("_ACTIVE".into()),
+            record_kind_column: None,
+            columns: vec![
+                RegisterColumnMapping {
+                    attribute_name: "Org".into(),
+                    physical_column: "_FLD1RREF".into(),
+                    ty: TypeDef::Ref {
+                        object: "Org".into(),
+                    },
+                    is_dimension: true,
+                },
+                RegisterColumnMapping {
+                    attribute_name: "Amount".into(),
+                    physical_column: "_FLD2".into(),
+                    ty: TypeDef::Number { length: 10, precision: 2 },
+                    is_dimension: false,
+                },
+            ],
+            totals: None,
+            turnovers: None,
+            calc: Some(CalcStandardColumns {
+                storno: Some("_STORNO".into()),
+                calc_kind: Some("_CALCKIND".into()),
+                action_period: Some("_ACTIONPERIOD".into()),
+                action_period_from: Some("_APDATEFROM".into()),
+                action_period_till: Some("_APDATETILL".into()),
+                base_period_from: Some("_BPDATEFROM".into()),
+                base_period_till: Some("_BPDATETILL".into()),
+            }),
+            create_schema: None,
+        }
+    }
+
+    #[test]
+    fn calculation_register_typed_load_save_round_trip() {
+        let mut config = empty_config();
+        config.objects.push(test_object(
+            "CalcReg",
+            ObjectKind::CalculationRegister,
+            vec![
+                test_attr("Org", TypeDef::Ref { object: "Org".into() }),
+                test_attr("Amount", TypeDef::Number { length: 10, precision: 2 }),
+            ],
+            Vec::new(),
+        ));
+        config.objects.push(test_object(
+            "CalcChart",
+            ObjectKind::ChartOfCalculationTypes,
+            Vec::new(),
+            Vec::new(),
+        ));
+        config.objects.push(test_object(
+            "Doc",
+            ObjectKind::Document,
+            Vec::new(),
+            Vec::new(),
+        ));
+        let table = test_table(
+            "_CalcRg7",
+            &[
+                ("_PERIOD", FieldType::DateTime, 0, 0),
+                ("_RECORDER", FieldType::Binary, 16, 0),
+                ("_LINENO", FieldType::Numeric, 5, 0),
+                ("_ACTIVE", FieldType::Bool, 0, 0),
+                ("_STORNO", FieldType::Bool, 0, 0),
+                ("_CALCKIND", FieldType::Binary, 16, 0),
+                ("_ACTIONPERIOD", FieldType::DateTime, 0, 0),
+                ("_APDATEFROM", FieldType::DateTime, 0, 0),
+                ("_APDATETILL", FieldType::DateTime, 0, 0),
+                ("_BPDATEFROM", FieldType::DateTime, 0, 0),
+                ("_BPDATETILL", FieldType::DateTime, 0, 0),
+                ("_FLD1RREF", FieldType::Binary, 16, 0),
+                ("_FLD2", FieldType::Numeric, 10, 2),
+            ],
+        );
+        let (dir, _source, file) = open_test_file(vec![table]);
+        let mapping = calculation_register_mapping();
+        let mut db = Db::new(config);
+        db.calculation_registers.insert(
+            "CalcReg".into(),
+            vec![
+                CalculationRecord {
+                    recorder: Some(Ref::new("Doc", "1")),
+                    line_no: 1,
+                    period: Some("10.01.2026 12:00:00".into()),
+                    calc_kind: Value::Ref(Ref::new("CalcChart", "K1")),
+                    active: true,
+                    storno: false,
+                    action_period: Some("01.01.2026 0:00:00".into()),
+                    action_period_from: Some("10.01.2026 0:00:00".into()),
+                    action_period_till: Some("31.01.2026 0:00:00".into()),
+                    base_period_from: Some("01.12.2025 0:00:00".into()),
+                    base_period_till: Some("31.12.2025 0:00:00".into()),
+                    dims: BTreeMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
+                    resources: BTreeMap::from([("Amount".into(), Value::Number(123.45))]),
+                },
+                CalculationRecord {
+                    recorder: None,
+                    line_no: 2,
+                    period: Some("10.02.2026 8:15:00".into()),
+                    calc_kind: Value::Null,
+                    active: false,
+                    storno: true,
+                    action_period: None,
+                    action_period_from: None,
+                    action_period_till: None,
+                    base_period_from: None,
+                    base_period_till: None,
+                    dims: BTreeMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O2")))]),
+                    resources: BTreeMap::from([("Amount".into(), Value::Number(7.0))]),
+                },
+            ],
+        );
+        let doc_id = vec![0x01u8; 16];
+        let kind_id = vec![0x77u8; 16];
+        let org1 = vec![0x81u8; 16];
+        let org2 = vec![0x82u8; 16];
+        let ids = HashMap::from([
+            (
+                "doc".to_string(),
+                HashMap::from([("1".to_string(), doc_id.clone())]),
+            ),
+            (
+                "calcchart".to_string(),
+                HashMap::from([("K1".to_string(), kind_id.clone())]),
+            ),
+            (
+                "org".to_string(),
+                HashMap::from([
+                    ("O1".to_string(), org1.clone()),
+                    ("O2".to_string(), org2.clone()),
+                ]),
+            ),
+        ]);
+        let refs = RefIds::from_ids(ids, &db.config, &PhysicalMapping::default());
+        let target = dir.0.join("calc_saved.1CD");
+        {
+            let mut writer = Cd1Writer::new(&file);
+            save_registers_with_refs(
+                &file,
+                &mut writer,
+                &db,
+                std::slice::from_ref(&mapping),
+                &refs,
+            )
+            .unwrap();
+            writer.save(&target).unwrap();
+        }
+        let saved = Cd1File::open(&target).unwrap();
+        let mut loaded = Db::new(db.config.clone());
+        let ref_by_id = HashMap::from([(doc_id.clone(), Ref::new("Doc", "1"))]);
+        let ref_maps = HashMap::from([(
+            "org".to_string(),
+            HashMap::from([
+                (org1.clone(), "O1".to_string()),
+                (org2.clone(), "O2".to_string()),
+            ]),
+        )]);
+        let any_refs = HashMap::from([(
+            kind_id.clone(),
+            Value::Ref(Ref::new("CalcChart", "K1")),
+        )]);
+        load_registers(
+            &saved,
+            &mut loaded,
+            std::slice::from_ref(&mapping),
+            &ref_by_id,
+            &ref_maps,
+            &any_refs,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let records = loaded.calculation_records("CalcReg");
+        assert_eq!(records.len(), 2);
+        let first = &records[0];
+        assert_eq!(first.recorder, Some(Ref::new("Doc", "1")));
+        assert_eq!(first.line_no, 1);
+        assert_eq!(first.period.as_deref(), Some("10.01.2026 12:00:00"));
+        assert_eq!(first.calc_kind, Value::Ref(Ref::new("CalcChart", "K1")));
+        assert!(first.active);
+        assert!(!first.storno);
+        assert_eq!(
+            first.action_period.as_deref(),
+            Some("01.01.2026 0:00:00")
+        );
+        assert_eq!(
+            first.action_period_from.as_deref(),
+            Some("10.01.2026 0:00:00")
+        );
+        assert_eq!(
+            first.action_period_till.as_deref(),
+            Some("31.01.2026 0:00:00")
+        );
+        assert_eq!(
+            first.base_period_from.as_deref(),
+            Some("01.12.2025 0:00:00")
+        );
+        assert_eq!(
+            first.base_period_till.as_deref(),
+            Some("31.12.2025 0:00:00")
+        );
+        assert_eq!(
+            first.dims.get("Org"),
+            Some(&Value::Ref(Ref::new("Org", "O1")))
+        );
+        assert_eq!(first.resources.get("Amount"), Some(&Value::Number(123.45)));
+        let second = &records[1];
+        assert!(second.recorder.is_none());
+        assert_eq!(second.line_no, 2);
+        assert_eq!(second.period.as_deref(), Some("10.02.2026 8:15:00"));
+        assert_eq!(second.calc_kind, Value::Null);
+        assert!(!second.active);
+        assert!(second.storno);
+        assert_eq!(
+            second.dims.get("Org"),
+            Some(&Value::Ref(Ref::new("Org", "O2")))
+        );
+        assert_eq!(second.resources.get("Amount"), Some(&Value::Number(7.0)));
+    }
+
+    #[test]
+    fn catalogs_and_documents_without_optional_columns_round_trip() {
+        let mut config = empty_config();
+        config.objects.push(test_object(
+            "NoCode",
+            ObjectKind::Catalog,
+            vec![test_attr("Flag", TypeDef::Boolean)],
+            Vec::new(),
+        ));
+        config.objects.push(test_object(
+            "BareDoc",
+            ObjectKind::Document,
+            Vec::new(),
+            Vec::new(),
+        ));
+        let tables = vec![
+            test_table(
+                "_Ref9",
+                &[
+                    ("_IDRREF", FieldType::Binary, 16, 0),
+                    ("_MARKED", FieldType::Bool, 0, 0),
+                    ("_FLD1", FieldType::Bool, 0, 0),
+                ],
+            ),
+            test_table("_Doc9", &[("_IDRREF", FieldType::Binary, 16, 0)]),
+        ];
+        let (dir, _source, empty_file) = open_test_file(tables);
+        let populated = dir.0.join("populated.1CD");
+        let cat_id = vec![0xC1u8; 16];
+        let doc_id = vec![0xD1u8; 16];
+        {
+            let mut writer = Cd1Writer::new(&empty_file);
+            let t = empty_file.table("_Ref9").unwrap();
+            writer
+                .write_row(
+                    t,
+                    &[
+                        ("_IDRREF", Cd1Value::Binary(cat_id.clone())),
+                        ("_MARKED", Cd1Value::Bool(true)),
+                        ("_FLD1", Cd1Value::Bool(false)),
+                    ],
+                )
+                .unwrap();
+            let t = empty_file.table("_Doc9").unwrap();
+            writer
+                .write_row(t, &[("_IDRREF", Cd1Value::Binary(doc_id.clone()))])
+                .unwrap();
+            writer.save(&populated).unwrap();
+        }
+        let mapping = PhysicalMapping {
+            catalogs: vec![CatalogMapping {
+                object_name: "NoCode".into(),
+                object_guid: String::new(),
+                schema_table: "Ref9".into(),
+                physical_table: "_Ref9".into(),
+                id_column: "_IDRREF".into(),
+                code_column: String::new(),
+                description_column: String::new(),
+                marked_column: "_MARKED".into(),
+                columns: vec![AttributeColumnMapping {
+                    attribute_name: "Flag".into(),
+                    attribute_guid: None,
+                    db_name_id: Some(1),
+                    schema_field: "Fld1".into(),
+                    physical_column: "_FLD1".into(),
+                    confirmed_by_guid: false,
+                    ty: TypeDef::Boolean,
+                }],
+            }],
+            documents: vec![DocumentMapping {
+                object_name: "BareDoc".into(),
+                object_guid: String::new(),
+                schema_table: "Doc9".into(),
+                physical_table: "_Doc9".into(),
+                id_column: "_IDRREF".into(),
+                number_column: String::new(),
+                date_column: String::new(),
+                posted_column: String::new(),
+                marked_column: String::new(),
+                columns: Vec::new(),
+                tabular_sections: Vec::new(),
+            }],
+        };
+        let file = Cd1File::open(&populated).unwrap();
+        let db = load_with_mapping(&file, &config, &mapping).unwrap();
+        let items = db.catalog_items("NoCode");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].code, format!("#{}", hex_bytes(&cat_id)));
+        assert_eq!(items[0].description, "");
+        assert!(items[0].marked);
+        assert_eq!(items[0].attrs.get("Flag"), Some(&Value::Bool(false)));
+        let docs = db.documents("BareDoc");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].number, format!("#{}", hex_bytes(&doc_id)));
+        assert_eq!(docs[0].date, "");
+        assert!(!docs[0].posted);
+        assert!(!docs[0].marked);
+
+        let target = dir.0.join("saved.1CD");
+        let mut writer = Cd1Writer::new(&file);
+        save_with_mapping(&db, &file, &mut writer, &mapping, &[]).unwrap();
+        writer.save(&target).unwrap();
+        let saved = Cd1File::open(&target).unwrap();
+        let db2 = load_with_mapping(&saved, &config, &mapping).unwrap();
+        assert_eq!(
+            db2.catalog_items("NoCode")[0].attrs.get("Flag"),
+            Some(&Value::Bool(false))
+        );
+        assert!(db2.catalog_items("NoCode")[0].marked);
+        assert_eq!(
+            db2.documents("BareDoc")[0].number,
+            format!("#{}", hex_bytes(&doc_id))
+        );
+    }
+
+    fn remaining_kinds_count(db: &Db) -> String {
+        format!(
+            "chart_of_accounts={} chart_of_characteristic_types={} chart_of_calculation_types={} exchange_plans={} filter_criteria={} calculation_registers={} sequences={}",
+            db.chart_of_accounts.values().map(Vec::len).sum::<usize>(),
+            db.chart_of_characteristic_types
+                .values()
+                .map(Vec::len)
+                .sum::<usize>(),
+            db.chart_of_calculation_types
+                .values()
+                .map(Vec::len)
+                .sum::<usize>(),
+            db.exchange_plans.values().map(Vec::len).sum::<usize>(),
+            db.filter_criteria.values().map(Vec::len).sum::<usize>(),
+            db.calculation_registers.values().map(Vec::len).sum::<usize>(),
+            db.sequences.values().map(Vec::len).sum::<usize>(),
+        )
+    }
+
+    /// Loads only the typed remaining-kind stores from a real base (the full
+    /// catalog/document load of a 1.1 GB base needs several GB of RAM).
+    fn load_remaining_kinds(file: &Cd1File, config: &Configuration) -> Db {
+        let mut db = Db::new(config.clone());
+        let mut ref_maps: HashMap<String, HashMap<Vec<u8>, String>> = HashMap::new();
+        let mut any_refs: HashMap<Vec<u8>, Value> = HashMap::new();
+        for (object, id, key) in mapped_object_rows(file, config) {
+            any_refs.insert(id.clone(), Value::Ref(Ref::new(&object, &key)));
+            ref_maps
+                .entry(object.to_lowercase())
+                .or_default()
+                .insert(id, key);
+        }
+        let table_objects = table_object_names(config);
+        load_mapped_items(file, &mut db, &ref_maps, &any_refs, &table_objects).unwrap();
+        load_sequences(
+            file,
+            &mut db,
+            &HashMap::new(),
+            &ref_maps,
+            &any_refs,
+            &table_objects,
+        )
+        .unwrap();
+        db
+    }
+
+    /// Saves only the typed remaining-kind tables into a target copy.
+    fn save_remaining_kinds(db: &Db, source: &Cd1File, target: &std::path::Path) {
+        let config = &db.config;
+        let mut ids: HashMap<String, HashMap<String, Vec<u8>>> = HashMap::new();
+        for (object, id, key) in mapped_object_rows(source, config) {
+            ids.entry(object.to_lowercase())
+                .or_default()
+                .insert(key, id);
+        }
+        let mut refs = RefIds::from_ids(ids, config, &PhysicalMapping::default());
+        let mut writer = Cd1Writer::new(source);
+        for object_mapping in &config.object_tables {
+            if !is_mapped_item_kind(&object_mapping.kind) {
+                continue;
+            }
+            if let Some(items) = db
+                .mapped_items_map(&object_mapping.kind)
+                .and_then(|store| store.get(&object_mapping.object))
+            {
+                save_mapped_items(source, &mut writer, config, object_mapping, items, &mut refs)
+                    .unwrap();
+            }
+        }
+        for object_mapping in &config.object_tables {
+            if object_mapping.kind != ObjectKind::Sequence {
+                continue;
+            }
+            if let Some(boundaries) = db.sequences.get(&object_mapping.object) {
+                save_sequences(source, &mut writer, config, object_mapping, boundaries, &refs)
+                    .unwrap();
+            }
+        }
+        writer.save(target).unwrap();
+    }
+
+    #[test]
+    fn remaining_kinds_real_base_round_trip_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        for (tag, path) in [
+            (
+                "AccBase",
+                std::path::PathBuf::from(r"C:\Users\victor\Documents\AccBase\1Cv8.1CD"),
+            ),
+            (
+                "InfoBaseClone",
+                std::path::PathBuf::from(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD"),
+            ),
+        ] {
+            if !path.exists() {
+                continue;
+            }
+            let file = Cd1File::open(&path).unwrap();
+            let mut config = load_configuration(&file).unwrap();
+            fill_cd1_object_tables(&file, &mut config);
+            let db = load_remaining_kinds(&file, &config);
+            if tag == "AccBase" {
+                assert!(!db.chart_of_accounts.values().all(Vec::is_empty));
+                assert!(!db.chart_of_characteristic_types.values().all(Vec::is_empty));
+                assert!(!db.chart_of_calculation_types.values().all(Vec::is_empty));
+                assert!(!db.exchange_plans.values().all(Vec::is_empty));
+                assert!(!db.sequences.values().all(Vec::is_empty));
+            }
+            let before = remaining_kinds_count(&db);
+            let dir = TempDir::new("w26-5-real");
+            let target = dir.0.join("saved.1CD");
+            save_remaining_kinds(&db, &file, &target);
+            let saved = Cd1File::open(&target).unwrap();
+            let db2 = load_remaining_kinds(&saved, &config);
+            let after = remaining_kinds_count(&db2);
+            assert_eq!(before, after, "{} typed counts differ after save", tag);
+            for (name, items) in &db.chart_of_accounts {
+                assert_eq!(
+                    db2.chart_of_accounts.get(name).map(Vec::len),
+                    Some(items.len())
+                );
+            }
+            for (name, items) in &db.chart_of_characteristic_types {
+                assert_eq!(
+                    db2.chart_of_characteristic_types.get(name).map(Vec::len),
+                    Some(items.len())
+                );
+            }
+            for (name, items) in &db.chart_of_calculation_types {
+                assert_eq!(
+                    db2.chart_of_calculation_types.get(name).map(Vec::len),
+                    Some(items.len())
+                );
+            }
+            for (name, items) in &db.exchange_plans {
+                assert_eq!(
+                    db2.exchange_plans.get(name).map(Vec::len),
+                    Some(items.len())
+                );
+            }
+            for (name, items) in &db.filter_criteria {
+                assert_eq!(
+                    db2.filter_criteria.get(name).map(Vec::len),
+                    Some(items.len())
+                );
+            }
+            for (name, items) in &db.sequences {
+                assert_eq!(db2.sequences.get(name).map(Vec::len), Some(items.len()));
+            }
+            if tag == "AccBase" {
+                let items = db.chart_of_accounts.values().find(|v| !v.is_empty()).unwrap();
+                let item2 = &db2.chart_of_accounts.values().find(|v| !v.is_empty()).unwrap()[0];
+                assert_eq!(item2.code, items[0].code);
+                assert_eq!(item2.description, items[0].description);
+            }
+            println!("W26-5 {} loaded: {}; saved+reloaded: {}", tag, before, after);
+        }
+    }
+
 }
