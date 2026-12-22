@@ -177,6 +177,85 @@ impl FormLayoutElement {
     }
 }
 
+/// One conditional appearance rule decoded from a form layout's base64
+/// `<Settings><conditionalAppearance>` XML (`УсловноеОформление`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormLayoutAppearanceRule {
+    pub presentation: String,
+    /// `use=false` rules stay in the layout but are not applied.
+    pub enabled: bool,
+    /// Selected element names (`selection/item/field`).
+    pub selection: Vec<String>,
+    pub filter: Option<FormLayoutFilter>,
+    pub appearance: Vec<FormLayoutAppearanceParam>,
+}
+
+impl Default for FormLayoutAppearanceRule {
+    fn default() -> Self {
+        Self {
+            presentation: String::new(),
+            enabled: true,
+            selection: Vec::new(),
+            filter: None,
+            appearance: Vec::new(),
+        }
+    }
+}
+
+/// Boolean condition tree of a layout conditional appearance rule.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormLayoutFilter {
+    Comparison(FormLayoutComparison),
+    And(Vec<FormLayoutFilter>),
+    Or(Vec<FormLayoutFilter>),
+    Not(Box<FormLayoutFilter>),
+}
+
+/// One comparison (`left <comparisonType> right...`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FormLayoutComparison {
+    pub left: String,
+    pub comparison: String,
+    /// Right operands (`InList`/`NotInList` can have several `<right>` nodes).
+    pub rights: Vec<FormLayoutAppearanceValue>,
+}
+
+/// Typed value from a DCS settings XML (`xsi:type` + text/content + attrs).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FormLayoutAppearanceValue {
+    pub value_type: String,
+    pub text: String,
+    /// XML attributes of the value node (used by `v8ui:Font`: bold, italic...).
+    pub attrs: Vec<(String, String)>,
+}
+
+impl FormLayoutAppearanceValue {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// One appearance parameter (`ЦветТекста`, `Видимость`, `Шрифт`, ...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormLayoutAppearanceParam {
+    pub parameter: String,
+    pub value: FormLayoutAppearanceValue,
+    pub enabled: bool,
+}
+
+impl Default for FormLayoutAppearanceParam {
+    fn default() -> Self {
+        Self {
+            parameter: String::new(),
+            value: FormLayoutAppearanceValue::default(),
+            enabled: true,
+        }
+    }
+}
+
 /// Extracted structure of a form layout.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormLayout {
@@ -187,6 +266,9 @@ pub struct FormLayout {
     pub elements: Vec<FormLayoutElement>,
     pub events: Vec<FormEventBinding>,
     pub module: String,
+    /// Conditional appearance rules (`УсловноеОформление`) decoded from the
+    /// base64 DCS `<Settings>` XML stored in the layout's attributes block.
+    pub conditional_appearance: Vec<FormLayoutAppearanceRule>,
 }
 
 /// Parsed procedure/function name from a form module.
@@ -387,6 +469,7 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
     layout.title = extract_layout_title(top);
     if let Some(attrs) = top.get(3) {
         layout.attributes = parse_attributes(attrs);
+        layout.conditional_appearance = parse_conditional_appearance(attrs);
     }
     if let Some(params) = top.get(4) {
         layout.parameters = parse_parameters(params);
@@ -670,6 +753,551 @@ fn parse_parameters(value: &V8Value) -> Vec<FormLayoutParameter> {
                 }
             }
         }
+    }
+    out
+}
+
+/// Decodes the `#base64:` payload of a V8 atom (whitespace is insignificant).
+fn decode_layout_base64(input: &str) -> Option<Vec<u8>> {
+    let input = input.trim();
+    let input = input.strip_prefix("#base64:").unwrap_or(input);
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum XmlChild {
+    Element(XmlNode),
+    Text(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct XmlNode {
+    name: String,
+    attrs: Vec<(String, String)>,
+    children: Vec<XmlChild>,
+}
+
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+impl XmlNode {
+    fn child(&self, name: &str) -> Option<&XmlNode> {
+        self.children.iter().find_map(|child| match child {
+            XmlChild::Element(node) if node.name.eq_ignore_ascii_case(name) => Some(node),
+            _ => None,
+        })
+    }
+
+    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a XmlNode> + 'a {
+        self.children.iter().filter_map(move |child| match child {
+            XmlChild::Element(node) if node.name.eq_ignore_ascii_case(name) => Some(node),
+            _ => None,
+        })
+    }
+
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn direct_text(&self) -> String {
+        let mut out = String::new();
+        for child in &self.children {
+            if let XmlChild::Text(text) = child {
+                out.push_str(text);
+            }
+        }
+        out
+    }
+
+    fn all_text(&self) -> String {
+        let mut out = String::new();
+        for child in &self.children {
+            match child {
+                XmlChild::Text(text) => out.push_str(text),
+                XmlChild::Element(node) => out.push_str(&node.all_text()),
+            }
+        }
+        out
+    }
+
+    fn text_trim(&self) -> String {
+        self.all_text().trim().to_string()
+    }
+}
+
+fn decode_xml_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(end) = after.find(';').filter(|end| *end <= 12) {
+            let entity = &after[1..end];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Minimal fail-closed XML reader for DCS settings embedded in layouts.
+fn parse_xml_document(text: &str) -> Option<XmlNode> {
+    let text = text.trim_start_matches('\u{feff}');
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut stack: Vec<XmlNode> = Vec::new();
+    let mut root: Option<XmlNode> = None;
+    let attach = |node: XmlNode, stack: &mut Vec<XmlNode>, root: &mut Option<XmlNode>| {
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(XmlChild::Element(node));
+        } else if root.is_none() {
+            *root = Some(node);
+        }
+    };
+    while pos < len {
+        if bytes[pos] != b'<' {
+            let start = pos;
+            while pos < len && bytes[pos] != b'<' {
+                pos += 1;
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent
+                    .children
+                    .push(XmlChild::Text(decode_xml_entities(&text[start..pos])));
+            }
+            continue;
+        }
+        if text[pos..].starts_with("<!--") {
+            match text[pos + 4..].find("-->") {
+                Some(end) => pos = pos + 4 + end + 3,
+                None => return None,
+            }
+            continue;
+        }
+        if text[pos..].starts_with("<![CDATA[") {
+            match text[pos + 9..].find("]]>") {
+                Some(end) => {
+                    if let Some(parent) = stack.last_mut() {
+                        parent
+                            .children
+                            .push(XmlChild::Text(text[pos + 9..pos + 9 + end].to_string()));
+                    }
+                    pos = pos + 9 + end + 3;
+                }
+                None => return None,
+            }
+            continue;
+        }
+        if text[pos..].starts_with("<?") {
+            match text[pos + 2..].find("?>") {
+                Some(end) => pos = pos + 2 + end + 2,
+                None => return None,
+            }
+            continue;
+        }
+        if text[pos..].starts_with("<!") {
+            match text[pos + 2..].find('>') {
+                Some(end) => pos = pos + 2 + end + 1,
+                None => return None,
+            }
+            continue;
+        }
+        if text[pos..].starts_with("</") {
+            let start = pos + 2;
+            let end = text[start..].find('>')? + start;
+            let name = xml_local_name(text[start..end].trim()).to_string();
+            pos = end + 1;
+            if let Some(index) = stack
+                .iter()
+                .rposition(|node| node.name.eq_ignore_ascii_case(&name))
+            {
+                while stack.len() > index {
+                    let node = stack.pop()?;
+                    attach(node, &mut stack, &mut root);
+                }
+            }
+            continue;
+        }
+        // Start tag.
+        pos += 1;
+        let name_start = pos;
+        while pos < len
+            && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        {
+            pos += 1;
+        }
+        if pos == name_start {
+            return None;
+        }
+        let mut node = XmlNode {
+            name: xml_local_name(&text[name_start..pos]).to_string(),
+            attrs: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut self_closing = false;
+        loop {
+            while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+            }
+            if pos >= len {
+                return None;
+            }
+            if bytes[pos] == b'>' {
+                pos += 1;
+                break;
+            }
+            if bytes[pos] == b'/' {
+                if pos + 1 < len && bytes[pos + 1] == b'>' {
+                    pos += 2;
+                    self_closing = true;
+                    break;
+                }
+                return None;
+            }
+            let attr_start = pos;
+            while pos < len
+                && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'>' | b'/')
+            {
+                pos += 1;
+            }
+            if pos == attr_start {
+                return None;
+            }
+            let attr_name = xml_local_name(&text[attr_start..pos]).to_string();
+            while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+            }
+            let mut value = String::new();
+            if pos < len && bytes[pos] == b'=' {
+                pos += 1;
+                while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                    pos += 1;
+                }
+                if pos >= len {
+                    return None;
+                }
+                if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+                    let quote = bytes[pos];
+                    pos += 1;
+                    let value_start = pos;
+                    while pos < len && bytes[pos] != quote {
+                        pos += 1;
+                    }
+                    if pos >= len {
+                        return None;
+                    }
+                    value = decode_xml_entities(&text[value_start..pos]);
+                    pos += 1;
+                } else {
+                    let value_start = pos;
+                    while pos < len
+                        && !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b'>')
+                    {
+                        pos += 1;
+                    }
+                    value = decode_xml_entities(&text[value_start..pos]);
+                }
+            }
+            if !attr_name.is_empty() {
+                node.attrs.push((attr_name, value));
+            }
+        }
+        if self_closing {
+            attach(node, &mut stack, &mut root);
+        } else {
+            stack.push(node);
+        }
+    }
+    if !stack.is_empty() || root.is_none() {
+        return None;
+    }
+    root
+}
+
+/// Extracts the Russian (or first) `<item><lang>..</lang><content>..`
+/// localized string below `node`.
+fn xml_localized_text(node: &XmlNode) -> Option<String> {
+    fn walk(node: &XmlNode, first: &mut Option<String>) -> Option<String> {
+        if node.name.eq_ignore_ascii_case("item") {
+            if let Some(content) = node.child("content") {
+                let text = content.all_text().trim().to_string();
+                let lang = node
+                    .child("lang")
+                    .map(|lang| lang.all_text().trim().to_string())
+                    .unwrap_or_default();
+                if lang.eq_ignore_ascii_case("ru") {
+                    return Some(text);
+                }
+                if first.is_none() && !text.is_empty() {
+                    *first = Some(text);
+                }
+            }
+        }
+        for child in &node.children {
+            if let XmlChild::Element(child) = child {
+                if let Some(found) = walk(child, first) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let mut first = None;
+    walk(node, &mut first).or(first)
+}
+
+fn xml_value_text(node: &XmlNode) -> String {
+    if let Some(localized) = xml_localized_text(node) {
+        return localized;
+    }
+    node.all_text().trim().to_string()
+}
+
+fn parse_layout_value_node(node: &XmlNode) -> FormLayoutAppearanceValue {
+    let value_type = node.attr("type").unwrap_or("").to_string();
+    let text = if value_type.to_ascii_lowercase().ends_with("standardbeginningdate") {
+        node.child("date").map(|d| d.all_text().trim().to_string()).unwrap_or_default()
+    } else {
+        xml_value_text(node)
+    };
+    FormLayoutAppearanceValue {
+        value_type,
+        text,
+        attrs: node.attrs.clone(),
+    }
+}
+
+fn parse_layout_filter_item(node: &XmlNode) -> Option<FormLayoutFilter> {
+    let value_type = node.attr("type").unwrap_or("");
+    if value_type.to_ascii_lowercase().ends_with("filteritemgroup")
+        || node.child("groupType").is_some()
+    {
+        let group = node
+            .child("groupType")
+            .map(|g| g.all_text().trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "andgroup".to_string());
+        let items: Vec<FormLayoutFilter> = node
+            .children_named("item")
+            .filter_map(parse_layout_filter_item)
+            .collect();
+        if group.contains("not") {
+            let inner = if items.len() == 1 {
+                items.into_iter().next()?
+            } else {
+                FormLayoutFilter::And(items)
+            };
+            Some(FormLayoutFilter::Not(Box::new(inner)))
+        } else if group.contains("or") {
+            Some(FormLayoutFilter::Or(items))
+        } else {
+            Some(FormLayoutFilter::And(items))
+        }
+    } else if value_type.to_ascii_lowercase().ends_with("filteritemcomparison")
+        || node.child("left").is_some()
+    {
+        let left = node
+            .child("left")
+            .map(xml_value_text)
+            .unwrap_or_default();
+        let comparison = node
+            .child("comparisonType")
+            .map(|c| c.all_text().trim().to_string())
+            .unwrap_or_default();
+        let rights = node
+            .children_named("right")
+            .map(parse_layout_value_node)
+            .collect();
+        Some(FormLayoutFilter::Comparison(FormLayoutComparison {
+            left,
+            comparison,
+            rights,
+        }))
+    } else {
+        None
+    }
+}
+
+fn parse_layout_appearance_param(node: &XmlNode) -> Option<FormLayoutAppearanceParam> {
+    let parameter = node
+        .child("parameter")
+        .map(|p| p.all_text().trim().to_string())
+        .filter(|p| !p.is_empty())?;
+    let enabled = node
+        .child("use")
+        .map(|u| !u.all_text().trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let value = node
+        .child("value")
+        .map(parse_layout_value_node)
+        .unwrap_or_default();
+    Some(FormLayoutAppearanceParam {
+        parameter,
+        value,
+        enabled,
+    })
+}
+
+fn parse_layout_appearance_rule(node: &XmlNode) -> FormLayoutAppearanceRule {
+    let enabled = node
+        .child("use")
+        .map(|u| !u.all_text().trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let presentation = node
+        .child("presentation")
+        .map(xml_value_text)
+        .unwrap_or_default();
+    let selection = node
+        .child("selection")
+        .map(|selection| {
+            selection
+                .children_named("item")
+                .filter_map(|item| item.child("field").map(xml_value_text))
+                .map(|field| field.trim().to_string())
+                .filter(|field| !field.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let filter = node.child("filter").and_then(|filter| {
+        let items: Vec<FormLayoutFilter> = filter
+            .children_named("item")
+            .filter_map(parse_layout_filter_item)
+            .collect();
+        match items.len() {
+            0 => None,
+            1 => items.into_iter().next(),
+            _ => Some(FormLayoutFilter::And(items)),
+        }
+    });
+    let appearance = node
+        .child("appearance")
+        .map(|appearance| {
+            appearance
+                .children_named("item")
+                .filter_map(parse_layout_appearance_param)
+                .collect()
+        })
+        .unwrap_or_default();
+    FormLayoutAppearanceRule {
+        presentation,
+        enabled,
+        selection,
+        filter,
+        appearance,
+    }
+}
+
+/// Parses decoded DCS `<Settings>` XML and returns its conditional appearance
+/// rules. Returns an empty list when the XML has no conditional appearance.
+fn parse_conditional_appearance_xml(xml: &str) -> Vec<FormLayoutAppearanceRule> {
+    let Some(root) = parse_xml_document(xml) else {
+        return Vec::new();
+    };
+    fn find_section<'a>(node: &'a XmlNode, out: &mut Vec<&'a XmlNode>) {
+        if node.name.eq_ignore_ascii_case("conditionalAppearance") {
+            out.push(node);
+            return;
+        }
+        for child in &node.children {
+            if let XmlChild::Element(child) = child {
+                find_section(child, out);
+            }
+        }
+    }
+    let mut sections = Vec::new();
+    find_section(&root, &mut sections);
+    let mut rules = Vec::new();
+    for section in sections {
+        for item in section.children_named("item") {
+            rules.push(parse_layout_appearance_rule(item));
+        }
+    }
+    rules
+}
+
+/// Extracts conditional appearance rules from the direct base64 `<Settings>`
+/// blobs stored inside the layout's attributes block (`top[3][N][0]`).
+fn parse_conditional_appearance(attrs: &V8Value) -> Vec<FormLayoutAppearanceRule> {
+    let Some(items) = attrs.as_list() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter() {
+        let encoded = match item {
+            V8Value::List(list) if list.len() == 1 => match &list[0] {
+                V8Value::Atom(s) if s.starts_with("#base64:") => Some(s.as_str()),
+                _ => None,
+            },
+            V8Value::Atom(s) if s.starts_with("#base64:") => Some(s.as_str()),
+            _ => None,
+        };
+        let Some(encoded) = encoded else { continue };
+        let Some(bytes) = decode_layout_base64(encoded) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if !text.contains("conditionalAppearance") && !text.contains("ConditionalAppearance") {
+            continue;
+        }
+        let rules = parse_conditional_appearance_xml(text);
+        out.extend(rules);
     }
     out
 }
@@ -1445,5 +2073,107 @@ mod tests {
         );
         assert_eq!(tooltip.kind, FormLayoutElementKind::ExtendedTooltip);
         assert!(!tooltip.kind.is_visual());
+    }
+
+    #[test]
+    fn extracts_conditional_appearance_rules_from_base64_settings_xml() {
+        const B64: &str = "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPFNldHRpbmdzIHhtbG5zPSJodHRwOi8vdjguMWMucnUvOC4xL2RhdGEtY29tcG9zaXRpb24tc3lzdGVtL3NldHRpbmdzIiB4bWxuczpkY3Njb3I9Imh0dHA6Ly92OC4xYy5ydS84LjEvZGF0YS1jb21wb3NpdGlvbi1zeXN0ZW0vY29yZSIgeG1sbnM6djg9Imh0dHA6Ly92OC4xYy5ydS84LjEvZGF0YS9jb3JlIiB4bWxuczp2OHVpPSJodHRwOi8vdjguMWMucnUvOC4xL2RhdGEvdWkiIHhtbG5zOnhzPSJodHRwOi8vd3d3LnczLm9yZy8yMDAxL1hNTFNjaGVtYSIgeG1sbnM6eHNpPSJodHRwOi8vd3d3LnczLm9yZy8yMDAxL1hNTFNjaGVtYS1pbnN0YW5jZSI+Cjxjb25kaXRpb25hbEFwcGVhcmFuY2U+CjxpdGVtPgo8c2VsZWN0aW9uPjxpdGVtPjxmaWVsZD7QodC/0LjRgdC+0LrQndC+0LzQtdGAPC9maWVsZD48L2l0ZW0+PGl0ZW0+PGZpZWxkPtCh0L/QuNGB0L7QutCh0YLQsNGC0YPRgTwvZmllbGQ+PC9pdGVtPjwvc2VsZWN0aW9uPgo8ZmlsdGVyPjxpdGVtIHhzaTp0eXBlPSJGaWx0ZXJJdGVtR3JvdXAiPjxncm91cFR5cGU+QW5kR3JvdXA8L2dyb3VwVHlwZT4KPGl0ZW0geHNpOnR5cGU9IkZpbHRlckl0ZW1Db21wYXJpc29uIj48bGVmdCB4c2k6dHlwZT0iZGNzY29yOkZpZWxkIj7QodC/0LjRgdC+0Lou0KHRgtCw0YLRg9GBPC9sZWZ0Pjxjb21wYXJpc29uVHlwZT5Ob3RFcXVhbDwvY29tcGFyaXNvblR5cGU+PHJpZ2h0IHhzaTp0eXBlPSJkY3Njb3I6RGVzaWduVGltZVZhbHVlIj7Qn9C10YDQtdGH0LjRgdC70LXQvdC40LUu0KHRgtCw0YLRg9GB0Ysu0JfQsNC60YDRi9GCPC9yaWdodD48L2l0ZW0+CjxpdGVtIHhzaTp0eXBlPSJGaWx0ZXJJdGVtQ29tcGFyaXNvbiI+PGxlZnQgeHNpOnR5cGU9ImRjc2NvcjpGaWVsZCI+0KHQv9C40YHQvtC6LtCh0YPQvNC80LA8L2xlZnQ+PGNvbXBhcmlzb25UeXBlPkluTGlzdDwvY29tcGFyaXNvblR5cGU+PHJpZ2h0IHhzaTp0eXBlPSJ4czpkZWNpbWFsIj4wPC9yaWdodD48cmlnaHQgeHNpOnR5cGU9InhzOmRlY2ltYWwiPjEwPC9yaWdodD48L2l0ZW0+CjxpdGVtIHhzaTp0eXBlPSJGaWx0ZXJJdGVtR3JvdXAiPjxncm91cFR5cGU+T3JHcm91cDwvZ3JvdXBUeXBlPgo8aXRlbSB4c2k6dHlwZT0iRmlsdGVySXRlbUNvbXBhcmlzb24iPjxsZWZ0IHhzaTp0eXBlPSJkY3Njb3I6RmllbGQiPtCh0L/QuNGB0L7Qui7QlNCw0YLQsDwvbGVmdD48Y29tcGFyaXNvblR5cGU+Tm90RmlsbGVkPC9jb21wYXJpc29uVHlwZT48L2l0ZW0+CjxpdGVtIHhzaTp0eXBlPSJGaWx0ZXJJdGVtR3JvdXAiPjxncm91cFR5cGU+Tm90R3JvdXA8L2dyb3VwVHlwZT48aXRlbSB4c2k6dHlwZT0iRmlsdGVySXRlbUNvbXBhcmlzb24iPjxsZWZ0IHhzaTp0eXBlPSJkY3Njb3I6RmllbGQiPtCh0L/QuNGB0L7Qui7QpNC70LDQszwvbGVmdD48Y29tcGFyaXNvblR5cGU+RXF1YWw8L2NvbXBhcmlzb25UeXBlPjxyaWdodCB4c2k6dHlwZT0ieHM6Ym9vbGVhbiI+dHJ1ZTwvcmlnaHQ+PC9pdGVtPjwvaXRlbT4KPC9pdGVtPgo8L2l0ZW0+CjwvZmlsdGVyPgo8YXBwZWFyYW5jZT4KPGRjc2NvcjppdGVtIHhzaTp0eXBlPSJTZXR0aW5nc1BhcmFtZXRlclZhbHVlIj48ZGNzY29yOnBhcmFtZXRlcj7QptCy0LXRgtCk0L7QvdCwPC9kY3Njb3I6cGFyYW1ldGVyPjxkY3Njb3I6dmFsdWUgeHNpOnR5cGU9InY4dWk6Q29sb3IiPiNGRkY4Q0I8L2Rjc2Nvcjp2YWx1ZT48L2Rjc2NvcjppdGVtPgo8ZGNzY29yOml0ZW0geHNpOnR5cGU9IlNldHRpbmdzUGFyYW1ldGVyVmFsdWUiPjxkY3Njb3I6cGFyYW1ldGVyPtCm0LLQtdGC0KLQtdC60YHRgtCwPC9kY3Njb3I6cGFyYW1ldGVyPjxkY3Njb3I6dmFsdWUgeHNpOnR5cGU9InY4dWk6Q29sb3IiPndlYjpEYXJrR3JlZW48L2Rjc2Nvcjp2YWx1ZT48L2Rjc2NvcjppdGVtPgo8ZGNzY29yOml0ZW0geHNpOnR5cGU9IlNldHRpbmdzUGFyYW1ldGVyVmFsdWUiPjxkY3Njb3I6cGFyYW1ldGVyPtCS0LjQtNC40LzQvtGB0YLRjDwvZGNzY29yOnBhcmFtZXRlcj48ZGNzY29yOnZhbHVlIHhzaTp0eXBlPSJ4czpib29sZWFuIj5mYWxzZTwvZGNzY29yOnZhbHVlPjwvZGNzY29yOml0ZW0+CjxkY3Njb3I6aXRlbSB4c2k6dHlwZT0iU2V0dGluZ3NQYXJhbWV0ZXJWYWx1ZSI+PGRjc2NvcjpwYXJhbWV0ZXI+0KLQvtC70YzQutC+0J/RgNC+0YHQvNC+0YLRgDwvZGNzY29yOnBhcmFtZXRlcj48ZGNzY29yOnZhbHVlIHhzaTp0eXBlPSJ4czpib29sZWFuIj50cnVlPC9kY3Njb3I6dmFsdWU+PC9kY3Njb3I6aXRlbT4KPGRjc2NvcjppdGVtIHhzaTp0eXBlPSJTZXR0aW5nc1BhcmFtZXRlclZhbHVlIj48ZGNzY29yOnBhcmFtZXRlcj7QqNGA0LjRhNGCPC9kY3Njb3I6cGFyYW1ldGVyPjxkY3Njb3I6dmFsdWUgeHNpOnR5cGU9InY4dWk6Rm9udCIgcmVmPSJzeXM6RGVmYXVsdEdVSUZvbnQiIGJvbGQ9InRydWUiIGl0YWxpYz0idHJ1ZSIgdW5kZXJsaW5lPSJmYWxzZSIgc3RyaWtlb3V0PSJ0cnVlIi8+PC9kY3Njb3I6aXRlbT4KPGRjc2NvcjppdGVtIHhzaTp0eXBlPSJTZXR0aW5nc1BhcmFtZXRlclZhbHVlIj48ZGNzY29yOnVzZT5mYWxzZTwvZGNzY29yOnVzZT48ZGNzY29yOnBhcmFtZXRlcj7QlNC+0YHRgtGD0L/QvdC+0YHRgtGMPC9kY3Njb3I6cGFyYW1ldGVyPjxkY3Njb3I6dmFsdWUgeHNpOnR5cGU9InhzOmJvb2xlYW4iPmZhbHNlPC9kY3Njb3I6dmFsdWU+PC9kY3Njb3I6aXRlbT4KPGRjc2NvcjppdGVtIHhzaTp0eXBlPSJTZXR0aW5nc1BhcmFtZXRlclZhbHVlIj48ZGNzY29yOnBhcmFtZXRlcj7QotC10LrRgdGCPC9kY3Njb3I6cGFyYW1ldGVyPjxkY3Njb3I6dmFsdWUgeHNpOnR5cGU9InY4OkxvY2FsU3RyaW5nVHlwZSI+PHY4Oml0ZW0+PHY4Omxhbmc+cnU8L3Y4Omxhbmc+PHY4OmNvbnRlbnQ+0JfQsNC60YDRi9GCPC92ODpjb250ZW50Pjwvdjg6aXRlbT48L2Rjc2Nvcjp2YWx1ZT48L2Rjc2NvcjppdGVtPgo8L2FwcGVhcmFuY2U+CjxwcmVzZW50YXRpb24geHNpOnR5cGU9InY4OkxvY2FsU3RyaW5nVHlwZSI+PHY4Oml0ZW0+PHY4Omxhbmc+cnU8L3Y4Omxhbmc+PHY4OmNvbnRlbnQ+0JfQsNC60YDRi9GC0YvQtSDQt9Cw0LrQsNC30Ys8L3Y4OmNvbnRlbnQ+PC92ODppdGVtPjwvcHJlc2VudGF0aW9uPgo8L2l0ZW0+CjxpdGVtPgo8dXNlPmZhbHNlPC91c2U+CjxzZWxlY3Rpb24+PGl0ZW0+PGZpZWxkPtCh0L/QuNGB0L7QutCf0L7QvNC10YLQutCwPC9maWVsZD48L2l0ZW0+PC9zZWxlY3Rpb24+CjxmaWx0ZXI+PGl0ZW0geHNpOnR5cGU9IkZpbHRlckl0ZW1Db21wYXJpc29uIj48bGVmdCB4c2k6dHlwZT0iZGNzY29yOkZpZWxkIj7QodC/0LjRgdC+0Lou0J/QvtC80LXRgtC60LDQo9C00LDQu9C10L3QuNGPPC9sZWZ0Pjxjb21wYXJpc29uVHlwZT5FcXVhbDwvY29tcGFyaXNvblR5cGU+PHJpZ2h0IHhzaTp0eXBlPSJ4czpib29sZWFuIj50cnVlPC9yaWdodD48L2l0ZW0+PC9maWx0ZXI+CjxhcHBlYXJhbmNlPjxkY3Njb3I6aXRlbSB4c2k6dHlwZT0iU2V0dGluZ3NQYXJhbWV0ZXJWYWx1ZSI+PGRjc2NvcjpwYXJhbWV0ZXI+0KbQstC10YLQotC10LrRgdGC0LA8L2Rjc2NvcjpwYXJhbWV0ZXI+PGRjc2Nvcjp2YWx1ZSB4c2k6dHlwZT0idjh1aTpDb2xvciI+d2ViOlJlZDwvZGNzY29yOnZhbHVlPjwvZGNzY29yOml0ZW0+PC9hcHBlYXJhbmNlPgo8L2l0ZW0+CjxpdGVtPgo8c2VsZWN0aW9uPjxpdGVtPjxmaWVsZD7QodC/0LjRgdC+0LrQptC10L3QsDwvZmllbGQ+PC9pdGVtPjwvc2VsZWN0aW9uPgo8ZmlsdGVyPjxpdGVtIHhzaTp0eXBlPSJGaWx0ZXJJdGVtQ29tcGFyaXNvbiI+PGxlZnQgeHNpOnR5cGU9ImRjc2NvcjpGaWVsZCI+0J7QsdGK0LXQutGCLtCm0LXQvdCwPC9sZWZ0Pjxjb21wYXJpc29uVHlwZT5HcmVhdGVyT3JFcXVhbDwvY29tcGFyaXNvblR5cGU+PHJpZ2h0IHhzaTp0eXBlPSJkY3Njb3I6RmllbGQiPtCe0LHRitC10LrRgi7QnNC40L3QptC10L3QsDwvcmlnaHQ+PC9pdGVtPjwvZmlsdGVyPgo8YXBwZWFyYW5jZT48ZGNzY29yOml0ZW0geHNpOnR5cGU9IlNldHRpbmdzUGFyYW1ldGVyVmFsdWUiPjxkY3Njb3I6cGFyYW1ldGVyPtCk0L7RgNC80LDRgjwvZGNzY29yOnBhcmFtZXRlcj48ZGNzY29yOnZhbHVlIHhzaTp0eXBlPSJ2ODpMb2NhbFN0cmluZ1R5cGUiPjx2ODppdGVtPjx2ODpsYW5nPnJ1PC92ODpsYW5nPjx2ODpjb250ZW50PtCn0JTQpj0yPC92ODpjb250ZW50Pjwvdjg6aXRlbT48L2Rjc2Nvcjp2YWx1ZT48L2Rjc2NvcjppdGVtPjwvYXBwZWFyYW5jZT4KPC9pdGVtPgo8L2NvbmRpdGlvbmFsQXBwZWFyYW5jZT4KPG91dHB1dFBhcmFtZXRlcnMvPgo8L1NldHRpbmdzPg==";
+        let text = format!(
+            r##"{{4,
+                {{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,
+                    {{1,0}},0,0,1,1,1,0,0,0,{{0}},1,0,1,0}},
+                "",
+                {{4,1,
+                    {{9,{{1}},0,"Список",{{1,0}},{{"Pattern",{{"#",65abad24-838b-4987-8b35-ed9e2bd4d9c8}}}},
+                        {{0,0}},{{0,0}},{{0,0}},{{0,0}},1,0}},
+                    0,0,{{#base64:{}}}}},
+                {{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}"##,
+            B64
+        );
+        let layout = parse_form_layout_text(&text).expect("layout with CA");
+        assert_eq!(layout.conditional_appearance.len(), 3);
+        let first = &layout.conditional_appearance[0];
+        assert!(first.enabled);
+        assert_eq!(first.presentation, "Закрытые заказы");
+        assert_eq!(first.selection, vec!["СписокНомер", "СписокСтатус"]);
+        let Some(FormLayoutFilter::And(and_items)) = &first.filter else {
+            panic!("expected AND filter, got {:?}", first.filter);
+        };
+        assert_eq!(and_items.len(), 3);
+        let FormLayoutFilter::Comparison(neq) = &and_items[0] else {
+            panic!("expected comparison");
+        };
+        assert_eq!(neq.left, "Список.Статус");
+        assert_eq!(neq.comparison, "NotEqual");
+        assert_eq!(neq.rights[0].value_type, "dcscor:DesignTimeValue");
+        assert_eq!(neq.rights[0].text, "Перечисление.Статусы.Закрыт");
+        let FormLayoutFilter::Comparison(in_list) = &and_items[1] else {
+            panic!("expected InList comparison");
+        };
+        assert_eq!(in_list.comparison, "InList");
+        assert_eq!(in_list.rights.len(), 2);
+        assert_eq!(in_list.rights[0].text, "0");
+        assert_eq!(in_list.rights[1].text, "10");
+        let FormLayoutFilter::Or(or_items) = &and_items[2] else {
+            panic!("expected OR group");
+        };
+        assert_eq!(or_items.len(), 2);
+        let FormLayoutFilter::Not(not_item) = &or_items[1] else {
+            panic!("expected NOT group");
+        };
+        let FormLayoutFilter::Comparison(not_eq) = not_item.as_ref() else {
+            panic!("expected comparison inside NOT");
+        };
+        assert_eq!(not_eq.left, "Список.Флаг");
+        assert_eq!(not_eq.rights[0].value_type, "xs:boolean");
+        assert_eq!(not_eq.rights[0].text, "true");
+
+        let params: std::collections::BTreeMap<_, _> = first
+            .appearance
+            .iter()
+            .map(|p| (p.parameter.as_str(), p))
+            .collect();
+        assert_eq!(params["ЦветФона"].value.text, "#FFF8CB");
+        assert_eq!(params["ЦветТекста"].value.text, "web:DarkGreen");
+        assert_eq!(params["Видимость"].value.text, "false");
+        assert_eq!(params["ТолькоПросмотр"].value.text, "true");
+        assert!(params["Доступность"].enabled == false);
+        assert_eq!(params["Текст"].value.text, "Закрыт");
+        let font = &params["Шрифт"].value;
+        assert_eq!(font.attr("bold"), Some("true"));
+        assert_eq!(font.attr("italic"), Some("true"));
+        assert_eq!(font.attr("underline"), Some("false"));
+        assert_eq!(font.attr("strikeout"), Some("true"));
+        assert_eq!(font.attr("ref"), Some("sys:DefaultGUIFont"));
+
+        let second = &layout.conditional_appearance[1];
+        assert!(!second.enabled);
+        assert_eq!(second.selection, vec!["СписокПометка"]);
+
+        let third = &layout.conditional_appearance[2];
+        assert!(third.enabled);
+        let Some(FormLayoutFilter::Comparison(field_cmp)) = &third.filter else {
+            panic!("expected comparison");
+        };
+        assert_eq!(field_cmp.comparison, "GreaterOrEqual");
+        assert_eq!(field_cmp.rights[0].value_type, "dcscor:Field");
+        assert_eq!(field_cmp.rights[0].text, "Объект.МинЦена");
+        assert_eq!(third.appearance[0].parameter, "Формат");
+        assert_eq!(third.appearance[0].value.text, "ЧДЦ=2");
+    }
+
+    #[test]
+    fn malformed_conditional_appearance_blobs_are_ignored_fail_closed() {
+        let bad_b64 = "{4,{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,{1,0},0,0,1,1,1,0,0,0,{0},1,0,1,0},\"\",{4,0,{#base64:not-base64!!},0},0,0,0,0,0,0}";
+        let layout = parse_form_layout_text(bad_b64).expect("layout");
+        assert!(layout.conditional_appearance.is_empty());
+        // Truncated XML inside valid base64 must not panic either.
+        let xml_b64 = "PGRjczpzZXR0aW5ncz48Y29uZGl0aW9uYWxBcHBlYXJhbmNlPjxpdGVtPjxmaWVsZD4=";
+        let broken_xml = format!(
+            "{{4,{{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,{{1,0}},0,0,1,1,1,0,0,0,{{0}},1,0,1,0}},\"\",{{4,0,{{#base64:{}}},0}},0,0,0,0,0,0}}",
+            xml_b64
+        );
+        let layout = parse_form_layout_text(&broken_xml).expect("layout");
+        assert!(layout.conditional_appearance.is_empty());
     }
 }

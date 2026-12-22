@@ -527,6 +527,9 @@ pub(super) struct GroupTableLayout {
     pub data_path: String,
     /// `(column name, column title)`.
     pub columns: Vec<(String, String)>,
+    /// `(layout element name, data path)` for each column, used for
+    /// conditional-appearance selection matching.
+    pub column_elements: Vec<(String, String)>,
 }
 
 /// Planned geometry of one form group/panel (buttons, fields, tables, texts,
@@ -671,31 +674,29 @@ fn layout_group_children(
             } else {
                 child.title.clone()
             };
-            let columns: Vec<(String, String)> = child
-                .children
-                .iter()
-                .filter(|c| c.visible)
-                .map(|c| {
-                    // Layout column elements may be named after the element
-                    // (`ТоварыНоменклатура`) while the data path points to the
-                    // tabular-section attribute (`Товары.Номенклатура`). Use
-                    // the data-path tail as the row-map key.
-                    let name = c
-                        .data_path
-                        .rsplit('.')
-                        .next()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(c.name.as_str())
-                        .to_string();
-                    let title = if c.title.trim().is_empty() {
-                        name.clone()
-                    } else {
-                        c.title.clone()
-                    };
-                    (name, title)
-                })
-                .collect();
+            let mut columns: Vec<(String, String)> = Vec::new();
+            let mut column_elements: Vec<(String, String)> = Vec::new();
+            for c in child.children.iter().filter(|c| c.visible) {
+                // Layout column elements may be named after the element
+                // (`ТоварыНоменклатура`) while the data path points to the
+                // tabular-section attribute (`Товары.Номенклатура`). Use
+                // the data-path tail as the row-map key.
+                let name = c
+                    .data_path
+                    .rsplit('.')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(c.name.as_str())
+                    .to_string();
+                let title = if c.title.trim().is_empty() {
+                    name.clone()
+                } else {
+                    c.title.clone()
+                };
+                column_elements.push((c.name.clone(), c.data_path.clone()));
+                columns.push((name, title));
+            }
             let table_top = y + 22.0;
             let table_h = 22.0
                 + 22.0 * GROUP_TABLE_VISIBLE_ROWS as f32
@@ -708,6 +709,7 @@ fn layout_group_children(
                 name: child.name.clone(),
                 data_path: child.data_path.clone(),
                 columns,
+                column_elements,
             });
             texts.push((egui::pos2(left + 8.0, y + 2.0), title));
             y = table_top + table_h + 8.0;
@@ -836,6 +838,55 @@ pub(super) fn layout_group_panel(
         fields,
         tables,
     }
+}
+
+/// Conditional appearance of a whole list row (rules selecting the list/table
+/// element or a rule with an empty selection).
+pub(super) fn list_row_appearance(
+    model: &FormModel,
+    table_names: &[String],
+    values: &BTreeMap<String, Value>,
+) -> AppearanceFormat {
+    let mut names = table_names.to_vec();
+    if names.is_empty() {
+        names.push("Список".to_string());
+    }
+    model.appearance_format_for_names(&names, values)
+}
+
+/// Conditional appearance of one list cell: matches rules selecting the
+/// column (key/name/title/data path), its table/list element, or form-wide
+/// rules.
+pub(super) fn list_cell_appearance(
+    model: &FormModel,
+    table_names: &[String],
+    column: &ListColumn,
+    values: &BTreeMap<String, Value>,
+) -> AppearanceFormat {
+    let mut names: Vec<String> = Vec::new();
+    for name in [
+        column.key.as_str(),
+        column.name.as_str(),
+        column.title.as_str(),
+        column.data_path.as_str(),
+    ] {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            names.push(name.to_string());
+        }
+        if let Some((_, tail)) = name.split_once('.') {
+            let tail = tail.trim();
+            if !tail.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(tail)) {
+                names.push(tail.to_string());
+            }
+        }
+    }
+    for table in table_names {
+        if !table.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(table)) {
+            names.push(table.clone());
+        }
+    }
+    model.appearance_format_for_names(&names, values)
 }
 
 /// Confirmation text of the catalog list Delete command. The dialog really
@@ -2623,6 +2674,12 @@ impl App {
             }
             None => (standard_list_column_specs(), Vec::new(), Vec::new()),
         };
+        let table_names: Vec<String> = self
+            .session
+            .list
+            .as_ref()
+            .map(|list| list.model.list_table_names())
+            .unwrap_or_default();
         let table_w = (w - 16.0).max(80.0);
         let widths = list_column_widths(&columns, table_w);
         let offsets: Vec<f32> = widths
@@ -2677,6 +2734,33 @@ impl App {
         for vi in first..last {
             let ri = visible[vi];
             let ry = visible_top + (vi as f32) * 29.0 - self.list_scroll;
+            let row_clone = self
+                .session
+                .list
+                .as_ref()
+                .and_then(|l| l.rows.get(ri))
+                .cloned();
+            let (row_appearance, cell_appearances) = match (
+                self.session.list.as_ref(),
+                row_clone.as_ref(),
+            ) {
+                (Some(list), Some(row)) => (
+                    list_row_appearance(&list.model, &table_names, &row.values),
+                    columns
+                        .iter()
+                        .map(|column| {
+                            list_cell_appearance(
+                                &list.model,
+                                &table_names,
+                                column,
+                                &row.values,
+                            )
+                        })
+                        .collect(),
+                ),
+                _ => (AppearanceFormat::default(), Vec::new()),
+            };
+            let row_hidden = appearance_hidden(&row_appearance);
             if ri == self.doc_sel {
                 let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry), egui::vec2(first_w - 1.0, 29.0));
                 tp.rect_filled(date_cell, 0.0, SEL_DATE);
@@ -2697,49 +2781,68 @@ impl App {
                 };
                 tp.rect_filled(
                     egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 29.0)),
-                    0.0, zebra,
+                    0.0,
+                    appearance_back_color(&row_appearance).unwrap_or(zebra),
                 );
             }
-            let row_clone = self
-                .session
-                .list
-                .as_ref()
-                .and_then(|l| l.rows.get(ri))
-                .cloned();
             let posted = row_clone.as_ref().map(|r| r.posted).unwrap_or(false);
-            // doc icon (drawn, measured geometry)
-            let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(16.0, 14.0));
-            tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
-            tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
-            if posted {
-                tp.line_segment(
-                    [egui::pos2(icon.right() - 1.0, icon.bottom() - 2.0), egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0)],
-                    egui::Stroke::new(2.0, GREEN),
-                );
-                tp.line_segment(
-                    [egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0), egui::pos2(icon.right() + 7.0, icon.bottom() - 5.0)],
-                    egui::Stroke::new(2.0, GREEN),
-                );
+            if !row_hidden {
+                // doc icon (drawn, measured geometry)
+                let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(16.0, 14.0));
+                tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
+                tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+                if posted {
+                    tp.line_segment(
+                        [egui::pos2(icon.right() - 1.0, icon.bottom() - 2.0), egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0)],
+                        egui::Stroke::new(2.0, GREEN),
+                    );
+                    tp.line_segment(
+                        [egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0), egui::pos2(icon.right() + 7.0, icon.bottom() - 5.0)],
+                        egui::Stroke::new(2.0, GREEN),
+                    );
+                }
             }
-            if let Some(row) = row_clone.as_ref() {
+            if let Some(row) = row_clone.as_ref().filter(|_| !row_hidden) {
                 for (ci, column) in columns.iter().enumerate() {
                     let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
                     let cw = widths.get(ci).copied().unwrap_or(0.0);
+                    let cell_appearance = cell_appearances.get(ci);
+                    if cell_appearance.map(appearance_hidden).unwrap_or(false) {
+                        continue;
+                    }
+                    if ri != self.doc_sel {
+                        if let Some(back) = cell_appearance.and_then(appearance_back_color) {
+                            tp.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(cx, ry),
+                                    egui::vec2(cw, 29.0),
+                                ),
+                                0.0,
+                                back,
+                            );
+                        }
+                    }
                     let left_pad = if ci == 0 { 36.0 } else { 8.0 };
                     let cell_text = list_row_cell(row, column);
                     if cell_text.is_empty() || cw <= left_pad + 4.0 {
                         continue;
                     }
+                    let shown_text = cell_appearance
+                        .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                        .unwrap_or_else(|| cell_text.clone());
+                    let text_color = cell_appearance
+                        .and_then(appearance_text_color)
+                        .unwrap_or(egui::Color32::BLACK);
                     let clip = tp.with_clip_rect(egui::Rect::from_min_max(
                         egui::pos2(cx, ry),
                         egui::pos2(cx + cw - 2.0, ry + 29.0),
                     ));
                     let label = super::fit_text_ellipsis(
                         &clip,
-                        &cell_text,
+                        &shown_text,
                         (cw - left_pad - 6.0).max(8.0),
                     );
-                    text(&clip, cx + left_pad, ry + 2.0, &label, 13.0, egui::Color32::BLACK);
+                    text(&clip, cx + left_pad, ry + 2.0, &label, 13.0, text_color);
                 }
             }
             // separator
@@ -4010,6 +4113,12 @@ impl App {
         } else {
             (standard_list_column_specs(), std::sync::Arc::new(Vec::new()), Vec::new())
         };
+        let table_names: Vec<String> = self
+            .session
+            .list
+            .as_ref()
+            .map(|list| list.model.list_table_names())
+            .unwrap_or_default();
         let table_w = (w - 16.0).max(80.0);
         let widths = list_column_widths(&columns, table_w);
         let offsets: Vec<f32> = widths
@@ -4068,6 +4177,14 @@ impl App {
                     continue;
                 };
                 let ry = visible_top + (vi as f32) * 28.0 - self.list_scroll;
+                let row_appearance = list_row_appearance(&list.model, &table_names, &row.values);
+                let cell_appearances: Vec<AppearanceFormat> = columns
+                    .iter()
+                    .map(|column| {
+                        list_cell_appearance(&list.model, &table_names, column, &row.values)
+                    })
+                    .collect();
+                let row_hidden = appearance_hidden(&row_appearance);
                 if row_index == self.cat_sel {
                     tp.rect_filled(
                         egui::Rect::from_min_max(egui::pos2(x + 1.0, ry), egui::pos2(x + first_w, ry + 28.0)),
@@ -4077,39 +4194,69 @@ impl App {
                         egui::Rect::from_min_max(egui::pos2(x + first_w, ry), egui::pos2(x + w - 1.0, ry + 28.0)),
                         0.0, SEL_FILL,
                     );
-                }
-                let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(12.0, 14.0));
-                tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
-                tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
-                if row.marked {
-                    // small red cross marks items flagged for deletion
-                    tp.line_segment(
-                        [egui::pos2(icon.left() + 2.0, icon.top() + 3.0), egui::pos2(icon.right() - 2.0, icon.bottom() - 3.0)],
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
-                    );
-                    tp.line_segment(
-                        [egui::pos2(icon.right() - 2.0, icon.top() + 3.0), egui::pos2(icon.left() + 2.0, icon.bottom() - 3.0)],
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
+                } else if let Some(back) = appearance_back_color(&row_appearance) {
+                    tp.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 28.0)),
+                        0.0,
+                        back,
                     );
                 }
-                for (ci, column) in columns.iter().enumerate() {
-                    let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
-                    let cw = widths.get(ci).copied().unwrap_or(0.0);
-                    let left_pad = if ci == 0 { 36.0 } else { 8.0 };
-                    let cell_text = list_row_cell(row, column);
-                    if cell_text.is_empty() || cw <= left_pad + 4.0 {
-                        continue;
+                if !row_hidden {
+                    let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(12.0, 14.0));
+                    tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
+                    tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+                    if row.marked {
+                        // small red cross marks items flagged for deletion
+                        tp.line_segment(
+                            [egui::pos2(icon.left() + 2.0, icon.top() + 3.0), egui::pos2(icon.right() - 2.0, icon.bottom() - 3.0)],
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
+                        );
+                        tp.line_segment(
+                            [egui::pos2(icon.right() - 2.0, icon.top() + 3.0), egui::pos2(icon.left() + 2.0, icon.bottom() - 3.0)],
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
+                        );
                     }
-                    let clip = tp.with_clip_rect(egui::Rect::from_min_max(
-                        egui::pos2(cx, ry),
-                        egui::pos2(cx + cw - 2.0, ry + 28.0),
-                    ));
-                    let label = super::fit_text_ellipsis(
-                        &clip,
-                        &cell_text,
-                        (cw - left_pad - 6.0).max(8.0),
-                    );
-                    text(&clip, cx + left_pad, ry + 2.0, &label, 13.0, egui::Color32::BLACK);
+                    for (ci, column) in columns.iter().enumerate() {
+                        let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
+                        let cw = widths.get(ci).copied().unwrap_or(0.0);
+                        let cell_appearance = cell_appearances.get(ci);
+                        if cell_appearance.map(appearance_hidden).unwrap_or(false) {
+                            continue;
+                        }
+                        if row_index != self.cat_sel {
+                            if let Some(back) = cell_appearance.and_then(appearance_back_color) {
+                                tp.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(cx, ry),
+                                        egui::vec2(cw, 28.0),
+                                    ),
+                                    0.0,
+                                    back,
+                                );
+                            }
+                        }
+                        let left_pad = if ci == 0 { 36.0 } else { 8.0 };
+                        let cell_text = list_row_cell(row, column);
+                        if cell_text.is_empty() || cw <= left_pad + 4.0 {
+                            continue;
+                        }
+                        let shown_text = cell_appearance
+                            .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                            .unwrap_or_else(|| cell_text.clone());
+                        let text_color = cell_appearance
+                            .and_then(appearance_text_color)
+                            .unwrap_or(egui::Color32::BLACK);
+                        let clip = tp.with_clip_rect(egui::Rect::from_min_max(
+                            egui::pos2(cx, ry),
+                            egui::pos2(cx + cw - 2.0, ry + 28.0),
+                        ));
+                        let label = super::fit_text_ellipsis(
+                            &clip,
+                            &shown_text,
+                            (cw - left_pad - 6.0).max(8.0),
+                        );
+                        text(&clip, cx + left_pad, ry + 2.0, &label, 13.0, text_color);
+                    }
                 }
             }
         }
@@ -5028,18 +5175,29 @@ impl App {
             info_map,
             buttons_height,
             field_values,
+            appearance_values,
         ) = {
             let Some(item) = self.session.item.as_ref() else {
                 return;
             };
-            let appearance = item.model.appearance_format(&item.fields);
+            let mut appearance_values = item.fields.clone();
+            appearance_values
+                .entry("Номер".to_string())
+                .or_insert_with(|| Value::String(item.number.clone()));
+            appearance_values
+                .entry("Дата".to_string())
+                .or_insert_with(|| Value::Date(item.date.clone()));
+            appearance_values
+                .entry("Проведен".to_string())
+                .or_insert_with(|| Value::Bool(item.posted));
+            let appearance = item.model.appearance_format_form(&appearance_values);
             let title = appearance
                 .title
                 .clone()
                 .unwrap_or_else(|| item.title());
-            let appearance_text = parse_ui_color(appearance.text_color.as_deref())
+            let appearance_text = appearance_text_color(&appearance)
                 .unwrap_or(egui::Color32::BLACK);
-            let appearance_back = parse_ui_color(appearance.back_color.as_deref())
+            let appearance_back = appearance_back_color(&appearance)
                 .unwrap_or(egui::Color32::WHITE);
             let is_doc = item.model.object_kind == ObjectKind::Document;
             let number = item.number.clone();
@@ -5049,7 +5207,7 @@ impl App {
                 .iter()
                 .filter(|(k, _)| {
                     element_in_tree(&item.model.elements, k)
-                        .map(|_| item.model.element_visible(k, &item.fields))
+                        .map(|_| item.model.element_visible(k, &appearance_values))
                         .unwrap_or(false)
                 })
                 .map(|(k, v)| {
@@ -5133,6 +5291,7 @@ impl App {
                 info_map,
                 buttons_height,
                 field_values,
+                appearance_values,
             )
         };
         let x = base.x;
@@ -5266,17 +5425,39 @@ impl App {
             fy += 33.0;
         }
         for (name, title, value) in &fields {
+            let element_appearance = self
+                .session
+                .item
+                .as_ref()
+                .map(|it| {
+                    let mut names = vec![name.clone()];
+                    if let Some(el) = it.model.find_element_named(name) {
+                        if !el.name.eq_ignore_ascii_case(name) {
+                            names.push(el.name.clone());
+                        }
+                        if !el.data_path.trim().is_empty() {
+                            names.push(el.data_path.clone());
+                        }
+                    }
+                    it.model
+                        .appearance_format_for_names(&names, &appearance_values)
+                })
+                .unwrap_or_default();
+            let field_text = appearance_text_color(&element_appearance).unwrap_or(appearance_text);
+            let field_back = appearance_back_color(&element_appearance).unwrap_or(appearance_back);
+            let shown_value =
+                appearance_display_text(&element_appearance, &appearance_values, value);
             text(
                 &cp,
                 x + 12.0,
                 fy + 4.0,
                 &format!("{}:", title),
                 13.0,
-                appearance_text,
+                field_text,
             );
             let fw = (w - 160.0).max(120.0);
             let fr = egui::Rect::from_min_size(egui::pos2(x + 150.0, fy), egui::vec2(fw, 25.0));
-            cp.rect_filled(fr, 0.0, appearance_back);
+            cp.rect_filled(fr, 0.0, field_back);
             let focused = self.field_focus == 3 && self.generic_field.as_deref() == Some(name.as_str());
             cp.rect_stroke(
                 fr,
@@ -5287,8 +5468,8 @@ impl App {
                 ),
                 egui::StrokeKind::Inside,
             );
-            let shown = if focused { &self.field_buf } else { value };
-            text(&cp, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, appearance_text);
+            let shown = if focused { self.field_buf.as_str() } else { shown_value.as_str() };
+            text(&cp, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, field_text);
             field_rects.push((fr, name.clone(), value.clone(), 3));
             fy += 30.0;
         }
@@ -5321,12 +5502,62 @@ impl App {
             }
             fy += 24.0;
             for (ri, row) in rows.iter().enumerate() {
+                let mut row_values = appearance_values.clone();
+                for (k, val) in row {
+                    row_values.insert(k.clone(), val.clone());
+                }
                 for (i, c) in cols.iter().enumerate() {
                     let v = row.get(c).map(|v| v.to_1c_string()).unwrap_or_default();
                     let cell = egui::Rect::from_min_size(
                         egui::pos2(x + (i as f32) * col_w, fy),
                         egui::vec2(col_w, 24.0),
                     );
+                    let cell_appearance = self
+                        .session
+                        .item
+                        .as_ref()
+                        .map(|it| {
+                            let mut names = vec![
+                                section.clone(),
+                                format!("{}.{}", section, c),
+                                c.clone(),
+                            ];
+                            if let Some(table_el) = it.model.find_element_named(section) {
+                                if !table_el.name.eq_ignore_ascii_case(section) {
+                                    names.push(table_el.name.clone());
+                                }
+                                if !table_el.data_path.trim().is_empty() {
+                                    names.push(table_el.data_path.clone());
+                                }
+                                if let Some(col_el) = table_el.children.iter().find(|child| {
+                                    child
+                                        .data_path
+                                        .rsplit('.')
+                                        .next()
+                                        .map(|tail| tail.eq_ignore_ascii_case(c))
+                                        .unwrap_or(false)
+                                        || child.name.eq_ignore_ascii_case(c)
+                                }) {
+                                    names.push(col_el.name.clone());
+                                    if !col_el.data_path.trim().is_empty() {
+                                        names.push(col_el.data_path.clone());
+                                    }
+                                }
+                            }
+                            it.model
+                                .appearance_format_for_names(&names, &row_values)
+                        })
+                        .unwrap_or_default();
+                    if appearance_hidden(&cell_appearance) {
+                        continue;
+                    }
+                    if let Some(back) = appearance_back_color(&cell_appearance) {
+                        cp.rect_filled(cell, 0.0, back);
+                    }
+                    let cell_text_color = appearance_text_color(&cell_appearance)
+                        .unwrap_or(egui::Color32::BLACK);
+                    let shown_cell =
+                        appearance_display_text(&cell_appearance, &row_values, &v);
                     let key = format!("table:{}:{}:{}", section, ri, c);
                     let focused = self.field_focus == 3
                         && self.generic_field.as_deref() == Some(key.as_str());
@@ -5338,9 +5569,9 @@ impl App {
                             egui::Stroke::new(2.0, FOCUS_YELLOW),
                             egui::StrokeKind::Inside,
                         );
-                        text(&cp, cell.left() + 8.0, fy + 4.0, &self.field_buf, 13.0, egui::Color32::BLACK);
+                        text(&cp, cell.left() + 8.0, fy + 4.0, &self.field_buf, 13.0, cell_text_color);
                     } else {
-                        text(&cp, cell.left() + 8.0, fy + 4.0, &v, 13.0, egui::Color32::BLACK);
+                        text(&cp, cell.left() + 8.0, fy + 4.0, &shown_cell, 13.0, cell_text_color);
                     }
                     table_cell_rects.push((cell, section.clone(), ri, c.clone(), v));
                 }
@@ -5361,6 +5592,19 @@ impl App {
         let mut checkbox_rects: Vec<(egui::Rect, String, bool, String)> = Vec::new();
         for (gi, group) in groups.iter().enumerate() {
             if !group.visible {
+                continue;
+            }
+            let group_appearance = self
+                .session
+                .item
+                .as_ref()
+                .map(|it| {
+                    let names = [group.name.as_str(), group.title.as_str()];
+                    it.model
+                        .appearance_format_for_names(&names, &appearance_values)
+                })
+                .unwrap_or_default();
+            if appearance_hidden(&group_appearance) {
                 continue;
             }
             let panel = layout_group_panel(group, &info_map, x + 8.0, fy, group_width);
@@ -5421,12 +5665,39 @@ impl App {
             for field in &panel.fields {
                 let key = resolve_item_field_key(&field.name, &field.data_path, &field_values);
                 let value = field_values.get(&key).cloned().unwrap_or_default();
+                let field_appearance = self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|it| {
+                        let names = [
+                            field.name.as_str(),
+                            field.data_path.as_str(),
+                            key.as_str(),
+                            field.title.as_str(),
+                        ];
+                        it.model
+                            .appearance_format_for_names(&names, &appearance_values)
+                    })
+                    .unwrap_or_default();
+                if appearance_hidden(&field_appearance) {
+                    continue;
+                }
+                let field_text = appearance_text_color(&field_appearance)
+                    .unwrap_or(appearance_text);
+                let field_back = appearance_back_color(&field_appearance)
+                    .unwrap_or(appearance_back);
+                let shown_value = appearance_display_text(
+                    &field_appearance,
+                    &appearance_values,
+                    &value,
+                );
                 if field.checkbox {
                     let checked = matches!(
                         value.trim().to_lowercase().as_str(),
                         "true" | "да" | "1" | "yes"
                     );
-                    cp.rect_filled(field.rect, 2.0, appearance_back);
+                    cp.rect_filled(field.rect, 2.0, field_back);
                     cp.rect_stroke(
                         field.rect,
                         2.0,
@@ -5440,7 +5711,7 @@ impl App {
                             field.rect.top() + 1.0,
                             "✓",
                             14.0,
-                            appearance_text,
+                            field_text,
                         );
                     }
                     text(
@@ -5449,7 +5720,7 @@ impl App {
                         field.label_pos.y,
                         &field.title,
                         13.0,
-                        appearance_text,
+                        field_text,
                     );
                     checkbox_rects.push((field.rect, key, checked, field.name.clone()));
                 } else {
@@ -5459,9 +5730,9 @@ impl App {
                         field.label_pos.y,
                         &format!("{}:", field.title.trim_end_matches(':')),
                         13.0,
-                        appearance_text,
+                        field_text,
                     );
-                    cp.rect_filled(field.rect, 0.0, appearance_back);
+                    cp.rect_filled(field.rect, 0.0, field_back);
                     let focused = self.field_focus == 3
                         && self.generic_field.as_deref() == Some(key.as_str());
                     cp.rect_stroke(
@@ -5473,14 +5744,14 @@ impl App {
                         ),
                         egui::StrokeKind::Inside,
                     );
-                    let shown = if focused { &self.field_buf } else { &value };
+                    let shown = if focused { self.field_buf.as_str() } else { shown_value.as_str() };
                     text(
                         &cp,
                         field.rect.left() + 6.0,
                         field.rect.top() + 4.0,
                         shown,
                         13.0,
-                        appearance_text,
+                        field_text,
                     );
                     field_rects.push((field.rect, key, value, 3));
                 }
@@ -5538,6 +5809,23 @@ impl App {
                 } else {
                     vec![(table.name.clone(), table.name.clone())]
                 };
+                let table_names = [
+                    table.name.clone(),
+                    table.data_path.clone(),
+                    section.clone(),
+                ];
+                let table_appearance = self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|it| {
+                        it.model
+                            .appearance_format_for_names(&table_names, &appearance_values)
+                    })
+                    .unwrap_or_default();
+                if appearance_hidden(&table_appearance) {
+                    continue;
+                }
 
                 // Mouse wheel over the table scrolls its rows (and cancels
                 // the page scroll already applied for this frame).
@@ -5606,6 +5894,10 @@ impl App {
                 for slot in 0..visible {
                     let ri = start + slot;
                     let Some(row) = rows.get(ri) else { continue };
+                    let mut row_values = appearance_values.clone();
+                    for (k, val) in row {
+                        row_values.insert(k.clone(), val.clone());
+                    }
                     let ry = table.rect.top() + 22.0 + slot as f32 * 22.0;
                     for (ci, (col_name, _)) in cols.iter().enumerate() {
                         let value = row
@@ -5618,6 +5910,41 @@ impl App {
                                 ry,
                             ),
                             egui::vec2(col_w, 22.0),
+                        );
+                        let mut cell_names = vec![
+                            col_name.clone(),
+                            format!("{}.{}", section, col_name),
+                            table.name.clone(),
+                            table.data_path.clone(),
+                            section.clone(),
+                        ];
+                        if let Some((el_name, data_path)) = table.column_elements.get(ci) {
+                            cell_names.push(el_name.clone());
+                            if !data_path.trim().is_empty() {
+                                cell_names.push(data_path.clone());
+                            }
+                        }
+                        let cell_appearance = self
+                            .session
+                            .item
+                            .as_ref()
+                            .map(|it| {
+                                it.model
+                                    .appearance_format_for_names(&cell_names, &row_values)
+                            })
+                            .unwrap_or_default();
+                        if appearance_hidden(&cell_appearance) {
+                            continue;
+                        }
+                        if let Some(back) = appearance_back_color(&cell_appearance) {
+                            cp.rect_filled(cell, 0.0, back);
+                        }
+                        let cell_text_color = appearance_text_color(&cell_appearance)
+                            .unwrap_or(egui::Color32::BLACK);
+                        let shown_value = appearance_display_text(
+                            &cell_appearance,
+                            &row_values,
+                            &value,
                         );
                         let key = format!("table:{}:{}:{}", section, ri, col_name);
                         let focused = self.field_focus == 3
@@ -5636,16 +5963,16 @@ impl App {
                                 ry + 4.0,
                                 &self.field_buf,
                                 12.5,
-                                egui::Color32::BLACK,
+                                cell_text_color,
                             );
                         } else {
                             text(
                                 &cp,
                                 cell.left() + 6.0,
                                 ry + 4.0,
-                                &value,
+                                &shown_value,
                                 12.5,
-                                egui::Color32::BLACK,
+                                cell_text_color,
                             );
                         }
                         table_cell_rects.push((

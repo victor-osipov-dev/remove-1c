@@ -8,7 +8,7 @@
 use super::value::{Ref, Value};
 use super::eventlog::{EventLevel, EventLog};
 use super::raw_store::{RawTable, RawTableStore};
-use crate::meta::rights::{Right, RightsManager};
+use crate::meta::rights::{Right, RightsManager, RlsTemplate};
 use crate::meta::{Configuration, ObjectKind, TypeDef};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -272,6 +272,14 @@ pub struct Db {
     /// User and timestamp stamped into new event log entries.
     session_user: String,
     session_date: String,
+    /// Session parameter values available to RLS expressions
+    /// (`&ИмяПараметра`). Lowercase name -> value. These are runtime session
+    /// state and are not persisted into snapshots/project files.
+    session_parameters: BTreeMap<String, Value>,
+    /// RLS access-restriction templates (`#Имя(...)`) available for expanding
+    /// template scripts during RLS evaluation. Empty by default (unknown
+    /// templates stay fail-closed).
+    rls_templates: Vec<RlsTemplate>,
     /// Object module source (1C built-in language) per document type.
     /// Attached programmatically via [`Db::set_document_module`]; the real
     /// `CONFIG` module extraction is a later slice.
@@ -361,6 +369,8 @@ impl Db {
             rights,
             session_user: String::new(),
             session_date: String::new(),
+            session_parameters: BTreeMap::new(),
+            rls_templates: Vec::new(),
             document_modules: BTreeMap::new(),
             module_depth: 0,
             next_catalog_code: BTreeMap::new(),
@@ -434,6 +444,80 @@ impl Db {
 
     pub fn session_date(&self) -> &str {
         &self.session_date
+    }
+
+    /// Sets a session parameter available to RLS expressions as
+    /// `&ИмяПараметра` (case-insensitive name; a leading `&` is allowed).
+    ///
+    /// Session parameters are runtime session state; they are not written to
+    /// data snapshots or project files.
+    pub fn set_session_parameter(&mut self, name: &str, value: Value) {
+        let key = name
+            .trim()
+            .trim_start_matches('&')
+            .to_lowercase();
+        if !key.is_empty() {
+            self.session_parameters.insert(key, value);
+        }
+    }
+
+    /// Current value of a session parameter (case-insensitive lookup).
+    pub fn session_parameter(&self, name: &str) -> Option<Value> {
+        let key = name
+            .trim()
+            .trim_start_matches('&')
+            .to_lowercase();
+        self.session_parameters.get(&key).cloned()
+    }
+
+    /// All session parameter values (lowercase names).
+    pub fn session_parameters(&self) -> &BTreeMap<String, Value> {
+        &self.session_parameters
+    }
+
+    /// Removes a session parameter; returns the previous value when present.
+    pub fn remove_session_parameter(&mut self, name: &str) -> Option<Value> {
+        let key = name
+            .trim()
+            .trim_start_matches('&')
+            .to_lowercase();
+        self.session_parameters.remove(&key)
+    }
+
+    /// Clears every session parameter.
+    pub fn clear_session_parameters(&mut self) {
+        self.session_parameters.clear();
+    }
+
+    /// Registers an RLS access-restriction template (`#Имя(...)`) so template
+    /// scripts decoded from CONFIG can be expanded during RLS evaluation.
+    pub fn set_rls_template(&mut self, template: RlsTemplate) {
+        if let Some(existing) = self
+            .rls_templates
+            .iter_mut()
+            .find(|t| t.name.to_lowercase() == template.name.to_lowercase())
+        {
+            *existing = template;
+        } else {
+            self.rls_templates.push(template);
+        }
+    }
+
+    /// Registers several RLS templates, replacing same-named ones.
+    pub fn set_rls_templates(&mut self, templates: impl IntoIterator<Item = RlsTemplate>) {
+        for template in templates {
+            self.set_rls_template(template);
+        }
+    }
+
+    /// Registered RLS templates.
+    pub fn rls_templates(&self) -> &[RlsTemplate] {
+        &self.rls_templates
+    }
+
+    /// Removes all registered RLS templates.
+    pub fn clear_rls_templates(&mut self) {
+        self.rls_templates.clear();
     }
 
     // ---- Rights and authentication ----------------------------------------
@@ -618,9 +702,14 @@ impl Db {
         if expressions.is_empty() {
             return true;
         }
-        expressions
-            .iter()
-            .any(|expression| crate::meta::rights::row_matches_restriction(expression, fields))
+        expressions.iter().any(|expression| {
+            crate::meta::rights::row_matches_restriction_with_context(
+                expression,
+                fields,
+                &self.session_parameters,
+                &self.rls_templates,
+            )
+        })
     }
 
     /// Evaluates RLS for one row of `object` where the field map is not
@@ -2309,5 +2398,95 @@ mod tests {
         open.create_catalog_item("Номенклатура", "", "A").unwrap();
         assert_eq!(open.visible_catalog_items("Номенклатура").len(), 1);
         assert!(!open.row_access_denied());
+    }
+
+    #[test]
+    fn db_rls_uses_session_parameters_and_templates() {
+        use crate::meta::rights::{Role, User};
+        let mut db = demo_db();
+        db.create_catalog_item("Номенклатура", "", "Товар1").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Товар2").unwrap();
+
+        let mut manager = RightsManager::new();
+        let mut role = Role::new("Менеджер");
+        role.grant_object("Номенклатура", Right::Read);
+        manager.add_role(role).unwrap();
+        manager
+            .set_row_restriction(
+                "Менеджер",
+                "Номенклатура",
+                "ГДЕ Наименование = &Товар И &Флаг",
+            )
+            .unwrap();
+        manager
+            .add_user(User::new("Иванов").with_role("Менеджер"))
+            .unwrap();
+        db.rights = manager;
+        db.authenticate("Иванов").unwrap();
+
+        // Parameters are not set: fail-closed (even with NOT/unknown fields).
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 0);
+        assert_eq!(db.session_parameter("Товар"), None);
+
+        // Setting parameters (case-insensitive, optional leading '&') opens
+        // only the matching row.
+        db.set_session_parameter("&Товар", Value::String("Товар2".into()));
+        db.set_session_parameter("флаг", Value::Bool(true));
+        assert_eq!(
+            db.session_parameter("товар"),
+            Some(Value::String("Товар2".into()))
+        );
+        let visible: Vec<&str> = db
+            .visible_catalog_items("Номенклатура")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(visible, vec!["Товар2"]);
+        let mut fields = BTreeMap::new();
+        fields.insert("наименование".to_string(), Value::String("Товар1".into()));
+        assert!(!db.row_allowed("Номенклатура", &fields));
+        fields.insert("наименование".to_string(), Value::String("Товар2".into()));
+        assert!(db.row_allowed("Номенклатура", &fields));
+
+        // A missing/removed parameter fails closed again.
+        assert_eq!(
+            db.remove_session_parameter("ТОВАР"),
+            Some(Value::String("Товар2".into()))
+        );
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 0);
+        db.set_session_parameter("Товар", Value::String("Товар2".into()));
+        db.set_session_parameter("Флаг", Value::Bool(false));
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 0);
+        db.clear_session_parameters();
+        assert!(db.session_parameters().is_empty());
+
+        // Template scripts are expanded with registered templates/parameters.
+        // The model API validates restrictions with `parse` (which rejects
+        // template scripts), so attach the raw expression like CONFIG loading.
+        db.set_rls_template(crate::meta::rights::RlsTemplate::from_signature(
+            "ДляОбъекта(ПолеОбъекта)",
+            "ГДЕ #ПолеОбъекта = &Товар",
+        ));
+        db.rights_mut()
+            .role_mut("Менеджер")
+            .unwrap()
+            .restrictions
+            .insert(
+                "Номенклатура".into(),
+                vec!["#ДляОбъекта(\"Наименование\")".into()],
+            );
+        db.set_session_parameter("Товар", Value::String("Товар1".into()));
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 1);
+        // Unknown template remains fail-closed.
+        db.rights_mut()
+            .role_mut("Менеджер")
+            .unwrap()
+            .restrictions
+            .insert(
+                "Номенклатура".into(),
+                vec!["#Неизвестный(\"x\")".into()],
+            );
+        db.clear_rls_templates();
+        assert_eq!(db.visible_catalog_items("Номенклатура").len(), 0);
     }
 }

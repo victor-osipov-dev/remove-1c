@@ -254,6 +254,40 @@ fn fill_cd1_object_tables(file: &Cd1File, config: &mut Configuration) {
     }
 }
 
+/// Finds a 1CD physical table by raw mapping name (`Reference36_VT38`) with
+/// or without the leading underscore used in physical table descriptions.
+fn resolve_file_table<'a>(file: &'a Cd1File, name: &str) -> Option<&'a Cd1Table> {
+    let trimmed = name.trim_start_matches('_');
+    file.table(name)
+        .or_else(|| file.table(trimmed))
+        .or_else(|| file.table(&format!("_{}", trimmed)))
+}
+
+/// Resolves a logical/raw 1CD column name (`Fld43`, `LineNo39`, `ID`) to the
+/// physical field name, covering reference (`RREF`), composite (`_RRREF`) and
+/// plain columns.
+fn resolve_raw_column(table: &Cd1Table, raw: &str) -> Option<String> {
+    let upper = raw.trim_start_matches('_').to_ascii_uppercase();
+    let candidates = [
+        format!("_{}_RRREF", upper),
+        format!("_{}RREF", upper),
+        format!("_{}_RREF", upper),
+        format!("_{}", upper),
+        upper.clone(),
+        raw.to_string(),
+    ];
+    for candidate in candidates {
+        if let Some(field) = table
+            .fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&candidate))
+        {
+            return Some(field.name.clone());
+        }
+    }
+    None
+}
+
 fn load_with_mapping(
     file: &Cd1File,
     config: &Configuration,
@@ -514,6 +548,97 @@ fn load_with_mapping(
                 if let Some(doc) = db.document_mut(&doc_map.object_name, &doc_number) {
                     doc.tabular
                         .insert(ts.name.clone(), sort_lines(lines));
+                }
+            }
+        }
+    }
+
+    // ---- Catalog tabular sections -----------------------------------------
+    // `PhysicalMapping` only maps catalogs' header columns; catalog tabular
+    // sections come from `Configuration.object_tables` (derived from the
+    // source `.si`/`DBNames`/DBSCHEMA in `load_from_cd1`). Load them into
+    // `CatalogItem.tabular` like document sections so BSL object access and
+    // typed queries see them.
+    for object_mapping in &config.object_tables {
+        if object_mapping.kind != ObjectKind::Catalog || object_mapping.tabular.is_empty() {
+            continue;
+        }
+        let Some(object) = config.object(&object_mapping.object) else {
+            continue;
+        };
+        for tm in &object_mapping.tabular {
+            let Some(table) = resolve_file_table(file, &tm.table) else {
+                continue;
+            };
+            let parent_col = table
+                .fields
+                .iter()
+                .find(|f| f.name.to_ascii_uppercase().ends_with("IDRREF"))
+                .map(|f| f.name.clone());
+            let line_col = table
+                .fields
+                .iter()
+                .find(|f| f.name.to_ascii_uppercase().starts_with("_LINENO"))
+                .map(|f| f.name.clone())
+                .or_else(|| {
+                    tm.line_no_field
+                        .as_deref()
+                        .and_then(|f| resolve_raw_column(table, f))
+                });
+            let (Some(parent_col), Some(line_col)) = (parent_col, line_col) else {
+                continue;
+            };
+            let Some(section) = object.tabular_section(&tm.section) else {
+                continue;
+            };
+            let Ok(rows) = file.table_rows(table) else {
+                continue;
+            };
+            let mut lines_by_owner: HashMap<String, Vec<(i64, TabularRow)>> = HashMap::new();
+            for row in rows.iter().filter(|r| !r.is_empty()) {
+                let parent = match read_field(file, table, row, &parent_col) {
+                    Ok(Cd1Value::Binary(bytes)) if !is_zero_ref(&bytes) => bytes,
+                    _ => continue,
+                };
+                let Some(code) = ref_maps
+                    .get(&object_mapping.object.to_lowercase())
+                    .and_then(|m| m.get(&parent))
+                else {
+                    continue;
+                };
+                let line_no = match read_field(file, table, row, &line_col) {
+                    Ok(value) => expect_number(&value, &line_col)? as i64,
+                    Err(_) => continue,
+                };
+                let mut tab_row = TabularRow::new();
+                for attr in &section.attributes {
+                    let value = match tm
+                        .fields
+                        .get(&attr.name)
+                        .and_then(|raw| resolve_raw_column(table, raw))
+                    {
+                        Some(column) => read_typed_value(
+                            file,
+                            table,
+                            row,
+                            &column,
+                            &attr.ty,
+                            &ref_maps,
+                            &any_refs,
+                        )?,
+                        None => attr.ty.default_value(),
+                    };
+                    tab_row.insert(attr.name.clone(), value);
+                }
+                lines_by_owner
+                    .entry(code.clone())
+                    .or_default()
+                    .push((line_no, tab_row));
+            }
+            for (code, lines) in lines_by_owner {
+                if let Some(item) = db.catalog_item_mut(&object_mapping.object, &code) {
+                    item.tabular
+                        .insert(section.name.clone(), sort_lines(lines));
                 }
             }
         }
@@ -4692,6 +4817,31 @@ mod tests {
         let store = raw_tables_from_cd1(&file, &raw_cd1_schema());
         assert!(store.is_empty());
         assert_eq!(store.total_rows(), 0);
+    }
+
+    #[test]
+    fn resolves_raw_catalog_columns_and_composite_suffixes() {
+        let table = Cd1Table::from_schema(
+            "_Reference36_VT38",
+            &[
+                FieldSpec::new("_REFERENCE36_IDRREF", FieldType::Binary, 16, 0),
+                FieldSpec::new("_LINENO39", FieldType::Numeric, 3, 0),
+                FieldSpec::new("_FLD40", FieldType::TextVar, 100, 0),
+                FieldSpec::new("_FLD81RREF", FieldType::Binary, 16, 0),
+                FieldSpec::new("_FLD88_RRREF", FieldType::Binary, 16, 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(resolve_raw_column(&table, "Fld40").as_deref(), Some("_FLD40"));
+        assert_eq!(
+            resolve_raw_column(&table, "Fld81").as_deref(),
+            Some("_FLD81RREF")
+        );
+        assert_eq!(
+            resolve_raw_column(&table, "Fld88").as_deref(),
+            Some("_FLD88_RRREF")
+        );
+        assert_eq!(resolve_raw_column(&table, "Missing"), None);
     }
 
     #[test]

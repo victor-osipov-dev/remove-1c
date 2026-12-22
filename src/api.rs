@@ -219,6 +219,32 @@ impl Session {
         self.db.row_restrictions(object)
     }
 
+    /// Sets a session parameter value available to RLS expressions as
+    /// `&ИмяПараметра` (case-insensitive name; a leading `&` is allowed).
+    pub fn set_session_parameter(&mut self, name: &str, value: Value) {
+        self.db.set_session_parameter(name, value);
+    }
+
+    /// Current value of a session parameter (case-insensitive lookup).
+    pub fn session_parameter(&self, name: &str) -> Option<Value> {
+        self.db.session_parameter(name)
+    }
+
+    /// All session parameter values (lowercase names).
+    pub fn session_parameters(&self) -> &BTreeMap<String, Value> {
+        self.db.session_parameters()
+    }
+
+    /// Removes a session parameter; returns the previous value when present.
+    pub fn remove_session_parameter(&mut self, name: &str) -> Option<Value> {
+        self.db.remove_session_parameter(name)
+    }
+
+    /// Clears every session parameter.
+    pub fn clear_session_parameters(&mut self) {
+        self.db.clear_session_parameters();
+    }
+
     /// Catalog items visible to the current session user (RLS-filtered).
     pub fn visible_catalog_items(&self, catalog: &str) -> Vec<&crate::core::CatalogItem> {
         self.db.visible_catalog_items(catalog)
@@ -2506,5 +2532,25 @@ mod tests {
         fresh.logout();
         fresh.login_with_password("Админ", "админ").unwrap();
         assert!(fresh.row_restrictions("Товары").is_empty());
+    }
+
+    #[test]
+    fn session_session_parameters_wrappers() {
+        let mut s = Session::new();
+        assert_eq!(s.session_parameter("Организация"), None);
+        s.set_session_parameter("Организация", Value::String("Заря".into()));
+        assert_eq!(
+            s.session_parameter("организация"),
+            Some(Value::String("Заря".into()))
+        );
+        assert_eq!(s.session_parameters().len(), 1);
+        assert_eq!(
+            s.remove_session_parameter("ОРГАНИЗАЦИЯ"),
+            Some(Value::String("Заря".into()))
+        );
+        s.set_session_parameter("&A", Value::Number(1.0));
+        assert_eq!(s.session_parameter("a"), Some(Value::Number(1.0)));
+        s.clear_session_parameters();
+        assert!(s.session_parameters().is_empty());
     }
 }

@@ -1708,16 +1708,53 @@ fn is_module_start(trimmed: &str) -> bool {
 
 /// Magic prefix of 1C's binary module container (observed on real object
 /// module resources that are not stored as plain BSL text):
-/// `FF FF FF 7F 00 02 00 00 01 00 00 00 00 00 00 00`, followed by
-/// CRLF-delimited records `<hex> <length hex> 7fffffff CRLF <bytes>`.
+/// `FF FF FF 7F 00 02 00 00 01 00 00 00 00 00 00 00`. It is the header of a
+/// legacy 1C block container (page size 0x200): a TOC block at offset 0x10
+/// with 12-byte `(header_block, data_block, reserved)` records, named header
+/// blocks (`info`, `text`) and data blocks whose header is
+/// `CRLF <logical hex> <physical hex> <next hex> CRLF`.
 const MODULE_CONTAINER_MAGIC: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
 
-/// Parse a binary module container into its payload chunks. Returns `None`
-/// when the payload does not have the observed valid container framing.
-fn module_container_payloads(data: &[u8]) -> Option<Vec<&[u8]>> {
+/// Parse a binary module container into its logical payload chunks. Returns
+/// `None` when the payload does not have valid container framing.
+///
+/// Each data block stores `<logical>` meaningful bytes in a `<physical>` byte
+/// block. When `logical < physical` the rest of the physical block is
+/// uninitialised padding: 1C reuses 512-byte pages without clearing them, so
+/// it can contain stale bytes of a previously written stream (another module,
+/// V8 serialization, ...). Only the `logical` bytes (and continuation blocks
+/// linked by `next`) belong to the stream; including padding corrupts module
+/// texts with trailing garbage or, for modules whose real text is empty
+/// (BOM only), fabricates a truncated module out of stale bytes.
+fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     if data.len() < 16 || !data.starts_with(&MODULE_CONTAINER_MAGIC) {
         return None;
     }
+    // Real module containers use the legacy 1C block container layout, so the
+    // .cf reader can follow the TOC, decode block chains and truncate each
+    // stream to its logical size. Data blocks here are stored uncompressed.
+    if let Ok(mut cf) =
+        crate::storage::cf::CfReader::from_reader(std::io::Cursor::new(data))
+    {
+        let names: Vec<String> = cf.names().into_iter().map(str::to_string).collect();
+        let mut chunks = Vec::with_capacity(names.len());
+        let mut readable = true;
+        for name in names {
+            match cf.read_entry(&name) {
+                Ok(bytes) => chunks.push(bytes),
+                Err(_) => {
+                    readable = false;
+                    break;
+                }
+            }
+        }
+        if readable && !chunks.is_empty() {
+            return Some(chunks);
+        }
+    }
+    // Fallback for minimal synthetic containers that place block records
+    // directly after the 16-byte header without a TOC. The header fields are
+    // still `<logical> <physical> <next>`; truncate each block to `logical`.
     let mut pos = 16usize;
     let mut out = Vec::new();
     while pos < data.len() {
@@ -1730,22 +1767,23 @@ fn module_container_payloads(data: &[u8]) -> Option<Vec<&[u8]>> {
         let line = std::str::from_utf8(&rest[..rel_end]).ok()?;
         pos += rel_end + 2;
         let mut parts = line.split_whitespace();
-        let id = parts.next()?;
-        let len = parts.next()?;
+        let logical = parts.next()?;
+        let physical = parts.next()?;
         let marker = parts.next()?;
         if parts.next().is_some() {
             return None;
         }
-        u64::from_str_radix(id, 16).ok()?;
-        let len = usize::try_from(u64::from_str_radix(len, 16).ok()?).ok()?;
+        let logical = usize::try_from(u64::from_str_radix(logical, 16).ok()?).ok()?;
+        let physical = usize::try_from(u64::from_str_radix(physical, 16).ok()?).ok()?;
         if u64::from_str_radix(marker, 16).ok()? != 0x7fff_ffff {
             return None;
         }
-        let end = pos.checked_add(len)?;
+        let end = pos.checked_add(physical)?;
         if end > data.len() {
             return None;
         }
-        out.push(&data[pos..end]);
+        let take = logical.min(physical);
+        out.push(data[pos..pos + take].to_vec());
         pos = end;
     }
     if out.is_empty() {
@@ -1757,19 +1795,21 @@ fn module_container_payloads(data: &[u8]) -> Option<Vec<&[u8]>> {
 
 fn module_from_container(decoded: &[u8]) -> Option<String> {
     let chunks = module_container_payloads(decoded)?;
-    let mut best: Option<&str> = None;
+    let mut best: Option<String> = None;
     for chunk in chunks {
-        let Ok(text) = std::str::from_utf8(chunk) else {
+        let Ok(text) = std::str::from_utf8(&chunk) else {
             continue;
         };
         let without_bom = text.trim_start_matches('\u{feff}');
         if is_module_start(without_bom.trim_start())
-            && best.map_or(true, |current| without_bom.len() > current.len())
+            && best
+                .as_ref()
+                .map_or(true, |current| without_bom.len() > current.len())
         {
-            best = Some(without_bom);
+            best = Some(without_bom.to_string());
         }
     }
-    best.map(str::to_string)
+    best
 }
 
 /// Decode a CONFIG resource payload: raw DEFLATE when compressed, or the raw
@@ -6369,6 +6409,183 @@ mod tests {
             data: crate::storage::deflate::encode(&broken),
         };
         assert!(process_config_entry(&broken_entry).1.is_none());
+    }
+
+    /// Minimal legacy 1C block container matching real module resources:
+    /// 16-byte header, a TOC block at offset 0x10, `info`/`text` header
+    /// blocks and data block chains. Data blocks are padded to 512-byte
+    /// physical pages; bytes past the logical stream length are filled with
+    /// `padding` (stale buffer data in real files).
+    fn build_legacy_module_container(
+        info: &[u8],
+        text: &[u8],
+        text_chunks: usize,
+        padding: &[u8],
+    ) -> Vec<u8> {
+        fn block_header(logical: usize, physical: usize, next: u32) -> Vec<u8> {
+            format!("\r\n{:08x} {:08x} {:08x} \r\n", logical, physical, next).into_bytes()
+        }
+        fn header_block(name: &str) -> Vec<u8> {
+            let mut data = vec![0u8; 20];
+            for unit in name.encode_utf16() {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0]);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            data
+        }
+        fn padded(payload: &[u8], physical: usize, padding: &[u8]) -> Vec<u8> {
+            let mut out = payload.to_vec();
+            let mut i = 0;
+            while out.len() < physical {
+                out.push(padding[i % padding.len()]);
+                i += 1;
+            }
+            out
+        }
+        let page = 512usize;
+        let info_header = header_block("info");
+        let text_header = header_block("text");
+        let info_phys = page.max(info.len());
+        let chunks = text_chunks.max(1);
+        let chunk_size = ((text.len() + chunks - 1) / chunks).max(1);
+        let mut ranges = Vec::new();
+        for ci in 0..chunks {
+            let start = (ci * chunk_size).min(text.len());
+            let end = ((ci + 1) * chunk_size).min(text.len()).max(start);
+            ranges.push((start, end));
+        }
+        // Non-final chain blocks contribute their whole physical payload; the
+        // last block is padded to a 512-byte page.
+        let block_phys = |ci: usize| -> usize {
+            let len = ranges[ci].1 - ranges[ci].0;
+            if ci + 1 < chunks {
+                len
+            } else {
+                page.max(len)
+            }
+        };
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x7F]);
+        out.extend_from_slice(&(page as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(out.len(), 16);
+
+        // TOC block (24-byte payload: two 12-byte records).
+        out.extend_from_slice(&block_header(24, 24, 0x7fff_ffff));
+        let toc_payload_pos = out.len();
+        out.extend_from_slice(&[0u8; 24]);
+
+        let info_header_off = out.len();
+        out.extend_from_slice(&block_header(
+            info_header.len(),
+            info_header.len(),
+            0x7fff_ffff,
+        ));
+        out.extend_from_slice(&info_header);
+
+        let info_data_off = out.len();
+        out.extend_from_slice(&block_header(info.len(), info_phys, 0x7fff_ffff));
+        out.extend_from_slice(&padded(info, info_phys, padding));
+
+        let text_header_off = out.len();
+        out.extend_from_slice(&block_header(
+            text_header.len(),
+            text_header.len(),
+            0x7fff_ffff,
+        ));
+        out.extend_from_slice(&text_header);
+
+        let text_data_off = out.len();
+        let mut offsets = Vec::new();
+        let mut cursor = out.len();
+        for ci in 0..chunks {
+            offsets.push(cursor);
+            cursor += 31 + block_phys(ci);
+        }
+        for ci in 0..chunks {
+            let (start, end) = ranges[ci];
+            let physical = block_phys(ci);
+            let next = if ci + 1 < chunks {
+                offsets[ci + 1] as u32
+            } else {
+                0x7fff_ffff
+            };
+            let logical = if ci == 0 { text.len() } else { 0 };
+            out.extend_from_slice(&block_header(logical, physical, next));
+            out.extend_from_slice(&padded(&text[start..end], physical, padding));
+        }
+
+        let mut toc = Vec::new();
+        toc.extend_from_slice(&(info_header_off as u32).to_le_bytes());
+        toc.extend_from_slice(&(info_data_off as u32).to_le_bytes());
+        toc.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        toc.extend_from_slice(&(text_header_off as u32).to_le_bytes());
+        toc.extend_from_slice(&(text_data_off as u32).to_le_bytes());
+        toc.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        out[toc_payload_pos..toc_payload_pos + 24].copy_from_slice(&toc);
+        out
+    }
+
+    #[test]
+    fn module_container_truncates_payload_to_logical_size() {
+        let module_text = "#Область ПрограммныйИнтерфейс\r\n\r\nПроцедура Тест() Экспорт\r\n\tВозврат;\r\nКонецПроцедуры\r\n\r\n#КонецОбласти\r\n";
+        // Stale bytes left in the 512-byte physical page after the real
+        // module text. Including them produces a trailing syntax error.
+        let stale = b"\r\n10},\r\n{4,0,\r\n{0},\"\",-1,-1,0,0,\"\"}";
+        let info = b"\xEF\xBB\xBF{3,1,0,\"\",0}";
+        let mut text = b"\xEF\xBB\xBF".to_vec();
+        text.extend_from_slice(module_text.as_bytes());
+        for chunks in [1usize, 2, 3] {
+            let container = build_legacy_module_container(info, &text, chunks, stale);
+            for (name, data) in [
+                (
+                    "11111111-2222-3333-4444-555555555558.0",
+                    crate::storage::deflate::encode(&container),
+                ),
+                (
+                    "11111111-2222-3333-4444-555555555559.0",
+                    container.clone(),
+                ),
+            ] {
+                let entry = crate::storage::dt::DtEntry {
+                    name: name.into(),
+                    data,
+                };
+                let (file, module) = process_config_entry(&entry);
+                assert!(file.is_none());
+                let (base, parsed) = module.expect("module from padded container");
+                assert_eq!(base, name.trim_end_matches(".0"));
+                assert_eq!(parsed, module_text);
+                assert!(!parsed.contains("10},"));
+                assert!(crate::lang::parse_module(&parsed).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn module_container_empty_text_is_not_fabricated_from_stale_padding() {
+        let info = b"\xEF\xBB\xBF{3,1,0,\"\",0}";
+        // The `text` stream is BOM only, so the module is empty. The physical
+        // page still holds a truncated fragment of some other module; it must
+        // not be reported as this module's source.
+        let text = b"\xEF\xBB\xBF";
+        let stale = "Процедура Обрезанная(Отказ)\r\n\tЕсли ОбменДанными.Загрузка Тогда\r\n\t\tВозврат;\r\n\tКонецЕсли;\r\n".as_bytes();
+        let container = build_legacy_module_container(info, text, 1, stale);
+        let entry = crate::storage::dt::DtEntry {
+            name: "11111111-2222-3333-4444-55555555555a.0".into(),
+            data: crate::storage::deflate::encode(&container),
+        };
+        let (file, module) = process_config_entry(&entry);
+        assert!(file.is_none());
+        assert!(
+            module.is_none(),
+            "empty module must not be fabricated from stale page bytes"
+        );
     }
 
     #[test]

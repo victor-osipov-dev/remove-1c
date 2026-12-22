@@ -3616,17 +3616,23 @@ fn apply_rls_filter(db: &Db, source: &mut SourceData, names: &[String]) {
     if expressions.is_empty() {
         return;
     }
+    let session_params = db.session_parameters();
+    let templates = db.rls_templates();
     let compiled: Vec<CompiledRestriction> = expressions
         .iter()
-        .filter_map(|expression| CompiledRestriction::parse(expression).ok())
+        .filter_map(|expression| {
+            CompiledRestriction::parse_with_context(expression, session_params, templates).ok()
+        })
         .collect();
     if compiled.is_empty() {
         source.rows.clear();
         return;
     }
-    source
-        .rows
-        .retain(|row| compiled.iter().any(|restriction| restriction.matches(&row.bare)));
+    source.rows.retain(|row| {
+        compiled
+            .iter()
+            .any(|restriction| restriction.matches_with_params(&row.bare, session_params))
+    });
 }
 
 fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
@@ -6413,5 +6419,60 @@ mod rls_tests {
         db.authenticate("Админ").unwrap();
         let all = crate::query::execute(&db, sql, &params()).unwrap();
         assert_eq!(column_strings(&all, "Code"), vec!["001", "002", "003"]);
+    }
+
+    #[test]
+    fn rls_query_uses_session_parameters_and_template_scripts() {
+        let mut db = rls_db();
+        db.authenticate("Иванов").unwrap();
+        let sql = "ВЫБРАТЬ Code, Description, Amount ИЗ Reference53 УПОРЯДОЧИТЬ ПО Code";
+
+        // Leading ГДЕ + session parameter; missing parameter fails closed.
+        db.rights_mut()
+            .set_row_restriction("Менеджер", "Reference53", "ГДЕ Code = &Код")
+            .unwrap();
+        db.rights_mut()
+            .set_row_restriction("ВторойОтдел", "Reference53", "ГДЕ ЛОЖЬ")
+            .unwrap();
+        let none = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(none.rows.is_empty());
+        db.set_session_parameter("&Код", Value::String("002".into()));
+        let one = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(column_strings(&one, "Code"), vec!["002"]);
+        db.remove_session_parameter("Код");
+
+        // Template scripts need raw attachment (model API validates via parse).
+        let script = "#Если &Флаг #Тогда ГДЕ Code = \"001\" #Иначе ГДЕ ЛОЖЬ #КонецЕсли";
+        assert!(db
+            .rights_mut()
+            .set_row_restriction("Менеджер", "Reference53", script)
+            .is_err());
+        db.rights_mut()
+            .role_mut("Менеджер")
+            .unwrap()
+            .restrictions
+            .insert("Reference53".into(), vec![script.to_string()]);
+        // Missing condition parameter -> expansion fails closed (no rows).
+        let missing = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(missing.rows.is_empty());
+        db.set_session_parameter("Флаг", Value::Bool(true));
+        let flag_on = crate::query::execute(&db, sql, &params()).unwrap();
+        assert_eq!(column_strings(&flag_on, "Code"), vec!["001"]);
+        db.set_session_parameter("Флаг", Value::Bool(false));
+        let flag_off = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(flag_off.rows.is_empty());
+
+        // Unknown template remains fail-closed.
+        db.rights_mut()
+            .role_mut("Менеджер")
+            .unwrap()
+            .restrictions
+            .insert(
+                "Reference53".into(),
+                vec!["#Неизвестный(\"x\")".into()],
+            );
+        db.set_session_parameter("Флаг", Value::Bool(true));
+        let unknown = crate::query::execute(&db, sql, &params()).unwrap();
+        assert!(unknown.rows.is_empty());
     }
 }

@@ -16,7 +16,8 @@ pub use runtime::{
 
 use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use self::managed::{
-    AppearanceFormat, AppearanceItem, ConditionalAppearance, FormGroup, FormPage, GroupKind,
+    AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison, ConditionalAppearance,
+    FilterExpr, FormGroup, FormPage, GroupKind,
 };
 use crate::core::Value;
 use std::collections::BTreeMap;
@@ -704,6 +705,273 @@ pub(crate) fn standard_column_title(field: &str) -> Option<&'static str> {
     }
 }
 
+fn layout_comparison_op(op: &str) -> Option<Comparison> {
+    match op.trim().to_ascii_lowercase().as_str() {
+        "equal" | "eq" => Some(Comparison::Eq),
+        "notequal" | "ne" => Some(Comparison::Ne),
+        "less" | "lt" => Some(Comparison::Lt),
+        "lessorequal" | "le" => Some(Comparison::Le),
+        "greater" | "gt" => Some(Comparison::Gt),
+        "greaterorequal" | "ge" => Some(Comparison::Ge),
+        "contains" => Some(Comparison::Contains),
+        "filled" => Some(Comparison::IsFilled),
+        "notfilled" => Some(Comparison::IsNotFilled),
+        "inlist" => Some(Comparison::InList),
+        "notinlist" => Some(Comparison::NotInList),
+        _ => None,
+    }
+}
+
+fn layout_value_type_is_field(value_type: &str) -> bool {
+    let lower = value_type.trim().to_ascii_lowercase();
+    lower == "dcscor:field"
+        || lower == "field"
+        || lower.ends_with(":field")
+        || lower.ends_with(".field")
+}
+
+fn layout_iso_date_to_1c(text: &str) -> String {
+    let text = text.trim();
+    if let Some((date, time)) = text.split_once('T') {
+        let parts: Vec<&str> = date.split('-').collect();
+        if parts.len() == 3 && parts[0].len() == 4 && parts[1].len() == 2 && parts[2].len() == 2 {
+            let time = time.trim_end_matches('Z');
+            return format!("{}.{}.{} {}", parts[2], parts[1], parts[0], time);
+        }
+    } else {
+        let parts: Vec<&str> = text.split('-').collect();
+        if parts.len() == 3 && parts[0].len() == 4 {
+            return format!("{}.{}.{}", parts[2], parts[1], parts[0]);
+        }
+    }
+    text.to_string()
+}
+
+fn layout_literal_value(value: &crate::meta::form_layout::FormLayoutAppearanceValue) -> Value {
+    let ty = value.value_type.trim().to_ascii_lowercase();
+    let text = value.text.trim();
+    if ty.ends_with("xs:boolean") || ty == "boolean" || ty == "bool" {
+        match text.to_lowercase().as_str() {
+            "true" | "истина" => Value::Bool(true),
+            "false" | "ложь" => Value::Bool(false),
+            _ => Value::String(text.to_string()),
+        }
+    } else if ty.ends_with("xs:decimal")
+        || ty.ends_with("xs:integer")
+        || ty.ends_with("xs:int")
+        || ty.ends_with("xs:double")
+        || ty == "number"
+    {
+        text.replace(',', ".")
+            .parse::<f64>()
+            .map(Value::Number)
+            .unwrap_or_else(|_| Value::String(text.to_string()))
+    } else if ty.contains("standardbeginningdate")
+        || ty.ends_with("xs:datetime")
+        || ty.ends_with("xs:date")
+    {
+        if text.is_empty() || text.starts_with("0001-01-01") {
+            Value::Date(String::new())
+        } else {
+            Value::Date(layout_iso_date_to_1c(text))
+        }
+    } else if ty.contains("designtimevalue") {
+        if text.ends_with(".ПустаяСсылка") || text.ends_with(".EmptyRef") {
+            Value::Undefined
+        } else {
+            // `Перечисление.Статусы.Закрыт` / `Документ.X.ПустаяСсылка`:
+            // runtime values in the clone carry the short value name.
+            let short = text.rsplit('.').next().unwrap_or(text);
+            Value::String(short.trim().to_string())
+        }
+    } else if ty.contains("localstringtype") {
+        Value::String(value.text.trim().to_string())
+    } else {
+        Value::String(text.to_string())
+    }
+}
+
+fn layout_filter_expr(
+    filter: &crate::meta::form_layout::FormLayoutFilter,
+) -> Option<FilterExpr> {
+    use crate::meta::form_layout::FormLayoutFilter as L;
+    match filter {
+        L::Comparison(cmp) => {
+            let left = cmp.left.trim();
+            if left.is_empty() {
+                return None;
+            }
+            let comparison = layout_comparison_op(&cmp.comparison)?;
+            let mut right_field: Option<String> = None;
+            let mut values: Vec<Value> = Vec::new();
+            for right in &cmp.rights {
+                if layout_value_type_is_field(&right.value_type) && right_field.is_none() {
+                    let field = right.text.trim();
+                    if !field.is_empty() {
+                        right_field = Some(field.to_string());
+                        continue;
+                    }
+                }
+                values.push(layout_literal_value(right));
+            }
+            if let Some(field) = right_field {
+                return Some(FilterExpr::Condition(AppearanceCondition::new_field(
+                    left,
+                    comparison,
+                    field,
+                )));
+            }
+            let value = match comparison {
+                Comparison::InList | Comparison::NotInList => Value::Array(values),
+                _ => values.into_iter().next().unwrap_or(Value::Undefined),
+            };
+            Some(FilterExpr::Condition(AppearanceCondition::new(
+                left,
+                comparison,
+                value,
+            )))
+        }
+        L::And(items) => {
+            let converted = items
+                .iter()
+                .map(layout_filter_expr)
+                .collect::<Option<Vec<_>>>()?;
+            Some(FilterExpr::And(converted))
+        }
+        L::Or(items) => {
+            let converted = items
+                .iter()
+                .map(layout_filter_expr)
+                .collect::<Option<Vec<_>>>()?;
+            Some(FilterExpr::Or(converted))
+        }
+        L::Not(item) => Some(FilterExpr::Not(Box::new(layout_filter_expr(item)?))),
+    }
+}
+
+fn layout_bool_text(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "true" | "истина" | "1" => Some(true),
+        "false" | "ложь" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn layout_format_from_rule(
+    rule: &crate::meta::form_layout::FormLayoutAppearanceRule,
+) -> AppearanceFormat {
+    let mut format = AppearanceFormat::default();
+    for param in &rule.appearance {
+        if !param.enabled {
+            continue;
+        }
+        let name = param.parameter.trim().to_lowercase();
+        let value = &param.value;
+        let text = value.text.trim();
+        match name.as_str() {
+            "цветтекста" => {
+                if !text.is_empty() {
+                    format.text_color = Some(text.to_string());
+                }
+            }
+            "цветфона" => {
+                if !text.is_empty() {
+                    format.back_color = Some(text.to_string());
+                }
+            }
+            "видимость" => {
+                if let Some(flag) = layout_bool_text(text) {
+                    format.visible = Some(flag);
+                }
+            }
+            "доступность" => {
+                if let Some(flag) = layout_bool_text(text) {
+                    format.available = Some(flag);
+                }
+            }
+            "отображать" => {
+                if let Some(flag) = layout_bool_text(text) {
+                    format.show = Some(flag);
+                }
+            }
+            "толькопросмотр" => {
+                if let Some(flag) = layout_bool_text(text) {
+                    format.read_only = Some(flag);
+                }
+            }
+            "отметканезаполненного" => {
+                if let Some(flag) = layout_bool_text(text) {
+                    format.mark_unfilled = Some(flag);
+                }
+            }
+            "текст" => {
+                if layout_value_type_is_field(&value.value_type) {
+                    if !text.is_empty() {
+                        format.text_field = Some(text.to_string());
+                        format.text = None;
+                    }
+                } else {
+                    format.text = Some(value.text.clone());
+                    format.text_field = None;
+                }
+            }
+            "формат" => {
+                if !text.is_empty() {
+                    format.format = Some(text.to_string());
+                }
+            }
+            "горизонтальноеположение" => {
+                if !text.is_empty() {
+                    format.horizontal_align = Some(text.to_string());
+                }
+            }
+            "шрифт" => {
+                if let Some(flag) = value.attr("bold").and_then(layout_bool_text) {
+                    format.bold = Some(flag);
+                }
+                if let Some(flag) = value.attr("italic").and_then(layout_bool_text) {
+                    format.italic = Some(flag);
+                }
+                if let Some(flag) = value.attr("underline").and_then(layout_bool_text) {
+                    format.underline = Some(flag);
+                }
+                if let Some(flag) = value.attr("strikeout").and_then(layout_bool_text) {
+                    format.strikeout = Some(flag);
+                }
+                if let Some(font_ref) = value.attr("ref").filter(|r| !r.trim().is_empty()) {
+                    format.font_ref = Some(font_ref.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    format
+}
+
+fn layout_appearance_item(
+    index: usize,
+    rule: &crate::meta::form_layout::FormLayoutAppearanceRule,
+) -> Option<AppearanceItem> {
+    let filter = match &rule.filter {
+        Some(filter) => Some(layout_filter_expr(filter)?),
+        None => None,
+    };
+    let fallback = format!("УсловноеОформление{}", index + 1);
+    let presentation = if rule.presentation.trim().is_empty() {
+        fallback.clone()
+    } else {
+        rule.presentation.trim().to_string()
+    };
+    let mut item = AppearanceItem::new(fallback, presentation)
+        .with_targets(rule.selection.clone())
+        .with_enabled(rule.enabled)
+        .with_format(layout_format_from_rule(rule));
+    if let Some(filter) = filter {
+        item = item.with_filter(filter);
+    }
+    Some(item)
+}
+
 fn layout_attr_is_dynamic(attr: &crate::meta::form_layout::FormLayoutAttribute) -> bool {
     attr.ty_hint
         .as_deref()
@@ -920,7 +1188,7 @@ impl FormModel {
             }
         }
         match visible {
-            Some(v) => v && self.appearance.element_visible(values),
+            Some(v) => v && self.appearance.element_visible_for(name, values),
             None => false,
         }
     }
@@ -946,6 +1214,56 @@ impl FormModel {
     /// Merged conditional appearance for the given field values.
     pub fn appearance_format(&self, values: &BTreeMap<String, Value>) -> AppearanceFormat {
         self.appearance.format_for(values)
+    }
+
+    /// Merged conditional appearance for one element (targets/selection are
+    /// respected; a rule with an empty selection still applies everywhere).
+    pub fn appearance_format_for(
+        &self,
+        element: &str,
+        values: &BTreeMap<String, Value>,
+    ) -> AppearanceFormat {
+        self.appearance.format_for_element(element, values)
+    }
+
+    /// Merged conditional appearance for an element known under several names
+    /// (element name, data path, column key, table name).
+    pub fn appearance_format_for_names<S: AsRef<str>>(
+        &self,
+        names: &[S],
+        values: &BTreeMap<String, Value>,
+    ) -> AppearanceFormat {
+        self.appearance.format_for_names(names, values)
+    }
+
+    /// Merged conditional appearance of form-wide rules (empty selection).
+    pub fn appearance_format_form(&self, values: &BTreeMap<String, Value>) -> AppearanceFormat {
+        self.appearance.format_for_form(values)
+    }
+
+    /// Names of the list table element and its data path, used as candidates
+    /// when a conditional appearance rule selects the whole list/table.
+    pub fn list_table_names(&self) -> Vec<String> {
+        let mut tables = Vec::new();
+        collect_tables(&self.elements, &mut tables);
+        collect_tables_in_groups(&self.groups, &mut tables);
+        let preferred: Vec<String> = if self.dynamic_list {
+            self.attributes
+                .iter()
+                .filter(|a| a.main || a.ty.is_none())
+                .map(|a| a.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some(table) = select_list_table(&tables, &preferred, &self.object) else {
+            return Vec::new();
+        };
+        let mut out = vec![table.name.clone()];
+        if !table.data_path.trim().is_empty() && !table.data_path.eq_ignore_ascii_case(&table.name) {
+            out.push(table.data_path.clone());
+        }
+        out
     }
 
     /// Positions form elements for drawing: uses `layout_geometry` when
@@ -1000,6 +1318,15 @@ impl FormModel {
                 .iter()
                 .filter_map(|e| e.geometry.map(|g| (e.name.clone(), g)))
                 .collect();
+            if !layout.conditional_appearance.is_empty() {
+                let mut appearance = ConditionalAppearance::new();
+                for (index, rule) in layout.conditional_appearance.iter().enumerate() {
+                    if let Some(item) = layout_appearance_item(index, rule) {
+                        appearance.add(item);
+                    }
+                }
+                self.appearance = appearance;
+            }
             if !layout.elements.is_empty() {
                 let nodes = build_layout_nodes(layout);
                 let mut elements = Vec::new();
@@ -2050,5 +2377,153 @@ mod tests {
             .map(|c| c.header().to_string())
             .collect();
         assert_eq!(headers, vec!["Код", "Наименование"]);
+    }
+
+    #[test]
+    fn apply_layout_maps_real_conditional_appearance_rules_to_the_model() {
+        use crate::meta::form_layout::{
+            FormLayout, FormLayoutAppearanceParam, FormLayoutAppearanceRule,
+            FormLayoutAppearanceValue, FormLayoutComparison, FormLayoutFilter,
+        };
+        use crate::meta::FormMeta;
+        let right = |value_type: &str, text: &str| FormLayoutAppearanceValue {
+            value_type: value_type.into(),
+            text: text.into(),
+            attrs: Vec::new(),
+        };
+        let param = |name: &str, value_type: &str, text: &str| FormLayoutAppearanceParam {
+            parameter: name.into(),
+            value: right(value_type, text),
+            enabled: true,
+        };
+        let font_value = FormLayoutAppearanceParam {
+            parameter: "Шрифт".into(),
+            value: FormLayoutAppearanceValue {
+                value_type: "v8ui:Font".into(),
+                text: String::new(),
+                attrs: vec![
+                    ("bold".into(), "true".into()),
+                    ("italic".into(), "true".into()),
+                    ("ref".into(), "sys:DefaultGUIFont".into()),
+                ],
+            },
+            enabled: true,
+        };
+        let rule1 = FormLayoutAppearanceRule {
+            presentation: "Просроченные".into(),
+            enabled: true,
+            selection: vec!["СписокНомер".into(), "СписокДата".into()],
+            filter: Some(FormLayoutFilter::And(vec![
+                FormLayoutFilter::Comparison(FormLayoutComparison {
+                    left: "Список.Статус".into(),
+                    comparison: "NotEqual".into(),
+                    rights: vec![right(
+                        "dcscor:DesignTimeValue",
+                        "Перечисление.Статусы.Закрыт",
+                    )],
+                }),
+                FormLayoutFilter::Comparison(FormLayoutComparison {
+                    left: "Список.Сумма".into(),
+                    comparison: "InList".into(),
+                    rights: vec![right("xs:decimal", "0"), right("xs:decimal", "10")],
+                }),
+            ])),
+            appearance: vec![
+                param("ЦветФона", "v8ui:Color", "#FFF8CB"),
+                param("ЦветТекста", "v8ui:Color", "web:DarkGreen"),
+                param("Текст", "v8:LocalStringType", "Закрыт"),
+                param("Формат", "v8:LocalStringType", "ЧДЦ=2"),
+                param("ТолькоПросмотр", "xs:boolean", "true"),
+                param("Отображать", "xs:boolean", "true"),
+                param("ОтметкаНезаполненного", "xs:boolean", "true"),
+                param("ГоризонтальноеПоложение", "v8ui:HorizontalAlign", "Center"),
+                font_value,
+                FormLayoutAppearanceParam {
+                    parameter: "Доступность".into(),
+                    value: right("xs:boolean", "false"),
+                    enabled: false,
+                },
+            ],
+        };
+        let rule2 = FormLayoutAppearanceRule {
+            presentation: "Скрыть непроведённые".into(),
+            enabled: true,
+            selection: vec!["Проведен".into()],
+            filter: Some(FormLayoutFilter::Comparison(FormLayoutComparison {
+                left: "Объект.Проведен".into(),
+                comparison: "Equal".into(),
+                rights: vec![right("xs:boolean", "false")],
+            })),
+            appearance: vec![param("Видимость", "xs:boolean", "false")],
+        };
+        let rule3 = FormLayoutAppearanceRule {
+            presentation: "Отключено".into(),
+            enabled: false,
+            selection: vec!["СписокНомер".into()],
+            filter: Some(FormLayoutFilter::Comparison(FormLayoutComparison {
+                left: "Список.Статус".into(),
+                comparison: "Filled".into(),
+                rights: Vec::new(),
+            })),
+            appearance: vec![param("ЦветТекста", "v8ui:Color", "web:Red")],
+        };
+        let layout = FormLayout {
+            conditional_appearance: vec![rule1, rule2, rule3],
+            ..Default::default()
+        };
+        let form = FormMeta {
+            name: "ФормаСписка".into(),
+            kind: FormKind::List,
+            module: String::new(),
+            layout: Some(layout),
+        };
+        let mut model = FormModel::build_list(&demo_configuration(), "Заказы").unwrap();
+        model.apply_layout(&form);
+        assert_eq!(model.appearance.items().len(), 3);
+        assert!(!model.appearance.items()[2].matches(&BTreeMap::new()));
+
+        let mut values = BTreeMap::new();
+        values.insert("Статус".into(), Value::String("В работе".into()));
+        values.insert("Сумма".into(), Value::Number(10.0));
+        values.insert("Проведен".into(), Value::Bool(false));
+        let number_fmt = model.appearance_format_for("СписокНомер", &values);
+        assert_eq!(number_fmt.text_color.as_deref(), Some("web:DarkGreen"));
+        assert_eq!(number_fmt.back_color.as_deref(), Some("#FFF8CB"));
+        assert_eq!(number_fmt.text.as_deref(), Some("Закрыт"));
+        assert_eq!(number_fmt.format.as_deref(), Some("ЧДЦ=2"));
+        assert_eq!(number_fmt.read_only, Some(true));
+        assert_eq!(number_fmt.show, Some(true));
+        assert_eq!(number_fmt.mark_unfilled, Some(true));
+        assert_eq!(number_fmt.horizontal_align.as_deref(), Some("Center"));
+        assert_eq!(number_fmt.bold, Some(true));
+        assert_eq!(number_fmt.italic, Some(true));
+        assert_eq!(number_fmt.font_ref.as_deref(), Some("sys:DefaultGUIFont"));
+        // Disabled appearance parameter is not applied.
+        assert_eq!(number_fmt.available, None);
+        // Another element does not receive the targeted rule.
+        let other_fmt = model.appearance_format_for("ДругоеПоле", &values);
+        assert_eq!(other_fmt.text_color, None);
+        assert_eq!(other_fmt.back_color, None);
+        // Form-wide formatting ignores targeted rules.
+        let form_fmt = model.appearance_format_form(&values);
+        assert_eq!(form_fmt.back_color, None);
+        assert_eq!(form_fmt.text_color, None);
+        // Rule 2 hides only the selected element.
+        assert!(!model.element_visible("Проведен", &values));
+        assert!(model.element_visible("Номер", &values));
+
+        values.insert("Сумма".into(), Value::Number(5.0));
+        assert_eq!(
+            model.appearance_format_for("СписокНомер", &values).back_color,
+            None
+        );
+        values.insert("Статус".into(), Value::String("Закрыт".into()));
+        values.insert("Сумма".into(), Value::Number(0.0));
+        assert_eq!(
+            model.appearance_format_for("СписокНомер", &values).back_color,
+            None
+        );
+        values.insert("Проведен".into(), Value::Bool(true));
+        assert!(model.element_visible("Проведен", &values));
     }
 }

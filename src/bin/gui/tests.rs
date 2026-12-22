@@ -6039,3 +6039,417 @@ fn w20_register_list_filter_button_opens_panel_and_persists() {
         .iter()
         .all(|c| !c.key.eq_ignore_ascii_case("Регистратор")));
 }
+
+#[test]
+fn appearance_colors_parse_hex_web_and_style_values() {
+    assert_eq!(
+        parse_ui_color(Some("#FF0000")),
+        Some(egui::Color32::from_rgb(0xFF, 0x00, 0x00))
+    );
+    assert_eq!(
+        parse_ui_color(Some("00FF00")),
+        Some(egui::Color32::from_rgb(0x00, 0xFF, 0x00))
+    );
+    assert_eq!(
+        parse_ui_color(Some("web:DarkGreen")),
+        Some(egui::Color32::from_rgb(0x00, 0x64, 0x00))
+    );
+    assert_eq!(
+        parse_ui_color(Some("web:Sienna")),
+        Some(egui::Color32::from_rgb(0xA0, 0x52, 0x2D))
+    );
+    assert_eq!(
+        parse_ui_color(Some("style:NegativeTextColor")),
+        Some(egui::Color32::from_rgb(0xC0, 0x20, 0x20))
+    );
+    // Unknown palette styles and palette GUIDs are ignored (caller keeps default).
+    assert_eq!(parse_ui_color(Some("0:a52cf71c-aa1d-4eaa-9366-ae74")), None);
+    assert_eq!(parse_ui_color(Some("style:UnknownColor")), None);
+    assert_eq!(parse_ui_color(None), None);
+}
+
+#[test]
+fn conditional_appearance_highlights_doc_list_rows_and_cells() {
+    use remove_1c::forms::managed::{
+        AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+    };
+    report_ui::close();
+    let mut app = app_with_layout_list(
+        "Заказы",
+        "Реестр заказов",
+        &[("Номер", "Номер заказа"), ("Дата", "Дата заказа"), ("Проведен", "Проведён")],
+    );
+    {
+        let list = app.session.list.as_mut().unwrap();
+        list.model.add_appearance(
+            AppearanceItem::new("Проведён", "Проведённые строки")
+                .with_target("Список")
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(true),
+                ))
+                .with_format(AppearanceFormat {
+                    back_color: Some("#FFF8CB".into()),
+                    ..Default::default()
+                }),
+        );
+        list.model.add_appearance(
+            AppearanceItem::new("Номер", "Номер заполнен")
+                .with_target("Номер")
+                .with_condition(AppearanceCondition::new(
+                    "Дата",
+                    Comparison::IsFilled,
+                    Value::Undefined,
+                ))
+                .with_format(AppearanceFormat {
+                    text_color: Some("web:Red".into()),
+                    text: Some("№".into()),
+                    ..Default::default()
+                }),
+        );
+        list.model.add_appearance(
+            AppearanceItem::new("СкрытьПроведен", "Скрыть непроведённые")
+                .with_target("Проведен")
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(false),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+    }
+    let list = app.session.list.as_ref().unwrap();
+    let table_names = list.model.list_table_names();
+    assert!(
+        table_names.iter().any(|n| n.eq_ignore_ascii_case("Список")),
+        "list table names: {:?}",
+        table_names
+    );
+    let posted = list
+        .rows
+        .iter()
+        .find(|r| r.posted)
+        .expect("seeded posted document");
+    let unposted = list
+        .rows
+        .iter()
+        .find(|r| !r.posted)
+        .expect("seeded unposted document");
+    let number_col = list_column_specs(&list.model)
+        .into_iter()
+        .find(|c| c.key.eq_ignore_ascii_case("Номер"))
+        .expect("number column");
+    let posted_col = list_column_specs(&list.model)
+        .into_iter()
+        .find(|c| c.key.eq_ignore_ascii_case("Проведен"))
+        .expect("posted column");
+
+    let row_fmt = list_row_appearance(&list.model, &table_names, &posted.values);
+    assert_eq!(row_fmt.back_color.as_deref(), Some("#FFF8CB"));
+    let number_fmt =
+        list_cell_appearance(&list.model, &table_names, &number_col, &posted.values);
+    assert_eq!(number_fmt.text_color.as_deref(), Some("web:Red"));
+    assert_eq!(number_fmt.text.as_deref(), Some("№"));
+    assert_eq!(
+        appearance_display_text(&number_fmt, &posted.values, &posted.key),
+        "№"
+    );
+    let hidden_fmt =
+        list_cell_appearance(&list.model, &table_names, &posted_col, &unposted.values);
+    assert!(appearance_hidden(&hidden_fmt));
+    let visible_fmt =
+        list_cell_appearance(&list.model, &table_names, &posted_col, &posted.values);
+    assert!(!appearance_hidden(&visible_fmt));
+    // A rule selecting only the column does not hit an unrelated column.
+    let date_col = list_column_specs(&list.model)
+        .into_iter()
+        .find(|c| c.key.eq_ignore_ascii_case("Дата"))
+        .expect("date column");
+    let date_fmt =
+        list_cell_appearance(&list.model, &table_names, &date_col, &posted.values);
+    assert_eq!(date_fmt.text_color, None);
+
+    // Real painter path applies the colors: the conditional background and
+    // red text are present in the frame shapes, and the hidden cell text is
+    // not painted.
+    app.doc_sel = usize::MAX;
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_pass(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_doc_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                None,
+                false,
+                false,
+                1.0,
+            );
+        },
+    );
+    out.textures_delta.clear();
+    let bg = egui::Color32::from_rgb(0xFF, 0xF8, 0xCB);
+    let red = egui::Color32::from_rgb(0xFF, 0x00, 0x00);
+    let has_bg = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Rect(rect) => rect.fill == bg,
+        _ => false,
+    });
+    let has_red_text = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(text) => {
+            text.fallback_color == red || text.override_text_color == Some(red)
+        }
+        _ => false,
+    });
+    assert!(has_bg, "conditional row background must be painted");
+    assert!(has_red_text, "conditional cell text color must be painted");
+    let has_no_special = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(text) => text.galley.text().contains("№"),
+        _ => false,
+    });
+    assert!(has_no_special, "conditional Текст override must be painted");
+}
+
+#[test]
+fn conditional_appearance_formats_item_fields_and_table_cells() {
+    use remove_1c::forms::managed::{
+        AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+    };
+    use remove_1c::meta::form_layout::FormLayoutElementKind as K;
+    let el = |tag: i64,
+              name: &str,
+              parent: Option<usize>,
+              kind: K,
+              title: Option<&str>,
+              path: Option<&str>| {
+        remove_1c::meta::form_layout::FormLayoutElement {
+            tag,
+            name: name.into(),
+            parent,
+            kind,
+            title: title.map(str::to_string),
+            data_path: path.map(str::to_string),
+            ..Default::default()
+        }
+    };
+    let elements = vec![
+        el(22, "ГруппаДанные", None, K::Group, Some("Данные"), None),
+        el(
+            37,
+            "Наименование",
+            Some(0),
+            K::Field,
+            Some("Наименование"),
+            Some("Наименование"),
+        ),
+        el(37, "Флаг", Some(0), K::CheckBox, Some("Флаг"), Some("Флаг")),
+        el(55, "Товары", Some(0), K::Table, Some("Товары"), Some("Товары")),
+        el(
+            37,
+            "ТоварыНоменклатура",
+            Some(3),
+            K::Field,
+            Some("Номенклатура"),
+            Some("Товары.Номенклатура"),
+        ),
+    ];
+    let mut app = app_with_configured_item("", elements);
+    {
+        let item = app.session.item.as_mut().unwrap();
+        item.fields.clear();
+        item.fields
+            .insert("Наименование".into(), Value::String("Товар А".into()));
+        item.fields.insert("Флаг".into(), Value::Bool(false));
+        item.tables.clear();
+        let mut row = BTreeMap::new();
+        row.insert("Номенклатура".to_string(), Value::String("Товар".into()));
+        item.tables.insert("Товары".into(), vec![row]);
+        item.model.add_appearance(
+            AppearanceItem::new("Наименование", "Особое наименование")
+                .with_target("Наименование")
+                .with_format(AppearanceFormat {
+                    back_color: Some("#FFF8CB".into()),
+                    text_color: Some("web:DarkGreen".into()),
+                    text: Some("Особое".into()),
+                    ..Default::default()
+                }),
+        );
+        item.model.add_appearance(
+            AppearanceItem::new("СкрытьФлаг", "Скрыть флаг")
+                .with_target("Флаг")
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        item.model.add_appearance(
+            AppearanceItem::new("Строка", "Строка таблицы")
+                .with_target("ТоварыНоменклатура")
+                .with_condition(AppearanceCondition::new(
+                    "Номенклатура",
+                    Comparison::Eq,
+                    Value::String("Товар".into()),
+                ))
+                .with_format(AppearanceFormat {
+                    back_color: Some("#E0FFE0".into()),
+                    ..Default::default()
+                }),
+        );
+    }
+    let model = app.session.item.as_ref().unwrap().model.clone();
+    let mut values = BTreeMap::new();
+    values.insert("Наименование".into(), Value::String("Товар А".into()));
+    values.insert("Флаг".into(), Value::Bool(false));
+    let name_fmt = model.appearance_format_for("Наименование", &values);
+    assert_eq!(name_fmt.back_color.as_deref(), Some("#FFF8CB"));
+    assert_eq!(name_fmt.text_color.as_deref(), Some("web:DarkGreen"));
+    assert_eq!(
+        appearance_display_text(&name_fmt, &values, "Товар А"),
+        "Особое"
+    );
+    assert!(!model.element_visible("Флаг", &values));
+    let mut row_values = values.clone();
+    row_values.insert("Номенклатура".into(), Value::String("Товар".into()));
+    let cell_fmt =
+        model.appearance_format_for_names(&["Товары", "ТоварыНоменклатура"], &row_values);
+    assert_eq!(cell_fmt.back_color.as_deref(), Some("#E0FFE0"));
+    assert_eq!(
+        list_cell_appearance(
+            &model,
+            &[],
+            &ListColumn {
+                name: "ТоварыНоменклатура".into(),
+                data_path: "Товары.Номенклатура".into(),
+                key: "Номенклатура".into(),
+                title: "Номенклатура".into(),
+                visible: true,
+                width: None,
+                checkbox: false,
+            },
+            &row_values
+        )
+        .back_color
+        .as_deref(),
+        Some("#E0FFE0")
+    );
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_pass(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_generic_item(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                None,
+                false,
+                1.0,
+            );
+        },
+    );
+    out.textures_delta.clear();
+    let field_bg = egui::Color32::from_rgb(0xFF, 0xF8, 0xCB);
+    let cell_bg = egui::Color32::from_rgb(0xE0, 0xFF, 0xE0);
+    let has_field_bg = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Rect(rect) => rect.fill == field_bg,
+        _ => false,
+    });
+    let has_cell_bg = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Rect(rect) => rect.fill == cell_bg,
+        _ => false,
+    });
+    assert!(has_field_bg, "conditional field background must be painted");
+    assert!(has_cell_bg, "conditional table cell background must be painted");
+    let has_override_text = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(text) => text.galley.text().contains("Особое"),
+        _ => false,
+    });
+    assert!(has_override_text, "conditional Текст must be painted");
+    let hides_flag_label = !out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(text) => text.galley.text() == "Флаг",
+        _ => false,
+    });
+    assert!(hides_flag_label, "hidden field label must not be painted");
+}
+
+#[test]
+fn conditional_appearance_highlights_catalog_list_rows() {
+    use remove_1c::forms::managed::{
+        AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+    };
+    report_ui::close();
+    let mut app = app_with_layout_list(
+        "Номенклатура",
+        "Список товаров",
+        &[("Наименование", "Товар"), ("Код", "Артикул")],
+    );
+    {
+        let list = app.session.list.as_mut().unwrap();
+        list.model.add_appearance(
+            AppearanceItem::new("Товар", "Строки с кодом")
+                .with_target("Список")
+                .with_condition(AppearanceCondition::new(
+                    "Код",
+                    Comparison::IsFilled,
+                    Value::Undefined,
+                ))
+                .with_format(AppearanceFormat {
+                    back_color: Some("#FFF8CB".into()),
+                    ..Default::default()
+                }),
+        );
+    }
+    let list = app.session.list.as_ref().unwrap();
+    let table_names = list.model.list_table_names();
+    let row = list.rows.first().expect("seeded catalog row");
+    let row_fmt = list_row_appearance(&list.model, &table_names, &row.values);
+    assert_eq!(row_fmt.back_color.as_deref(), Some("#FFF8CB"));
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_pass(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_catalog_list(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                650.0,
+                None,
+                false,
+                false,
+                1.0,
+            );
+        },
+    );
+    out.textures_delta.clear();
+    let bg = egui::Color32::from_rgb(0xFF, 0xF8, 0xCB);
+    assert!(out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Rect(rect) => rect.fill == bg,
+        _ => false,
+    }));
+}

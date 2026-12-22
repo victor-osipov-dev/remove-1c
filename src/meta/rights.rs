@@ -397,32 +397,117 @@ pub fn verify_password(
 /// The expression is a small, safe predicate language (never BSL):
 ///
 /// ```text
-/// expr    := or
+/// expr    := ['ГДЕ' | 'WHERE'] or
 /// or      := and (('ИЛИ' | 'OR') and)*
 /// and     := not (('И' | 'AND') not)*
 /// not     := ('НЕ' | 'NOT') not | primary
-/// primary := '(' expr ')' | comparison
-/// comparison := field op operand
-///             | field ('В' | 'IN') '(' operand (',' operand)* ')'
-///             | field ('НЕ В' | 'NOT IN') '(' operand (',' operand)* ')'
-///             | field ('ЕСТЬ' | 'IS') 'NULL'
-///             | field ('НЕ ЕСТЬ' | 'IS NOT') 'NULL'
+/// primary := '(' ['ГДЕ' | 'WHERE'] expr ')' | predicate
+/// predicate := operand op operand
+///             | operand ('В' | 'IN') '(' operand (',' operand)* ')'
+///             | operand ('НЕ В' | 'NOT IN') '(' operand (',' operand)* ')'
+///             | operand ('ЕСТЬ' | 'IS') 'NULL'
+///             | operand ('НЕ ЕСТЬ' | 'IS NOT') 'NULL'
+///             | bool-literal | &parameter
 /// op      := '=' | '<>' | '!=' | '<' | '<=' | '>' | '>='
-/// operand := string literal ('...' or "...") | number | Истина/True/Да |
-///            Ложь/False/Нет | NULL | field
+/// operand := string literal ('...' or "...") | number | date literal |
+///            Истина/True/Да | Ложь/False/Нет | NULL | field | &parameter
 /// ```
 ///
 /// Field names are matched case-insensitively against result/source columns
-/// (dotted names fall back to their last component). Unknown fields,
-/// type-incompatible comparisons and NULL operands make the predicate
-/// "unknown", which never allows a row (fail-closed). Expressions attached to
-/// the same object across a user's roles are combined with OR (a row is
-/// visible when at least one restriction allows it), as in 1C.
+/// (dotted names fall back to their last component). `&Параметр` operands are
+/// resolved from the session parameter map; a missing parameter makes the
+/// predicate "unknown", which never allows a row (fail-closed). Unknown
+/// fields, type-incompatible comparisons and NULL operands likewise never
+/// allow a row. Expressions attached to the same object across a user's roles
+/// are combined with OR (a row is visible when at least one restriction allows
+/// it), as in 1C.
+///
+/// Expressions may also be 1C access-restriction template scripts
+/// (`#Если ... #Тогда ... #Иначе ... #КонецЕсли`, `#Имя(аргументы)`). They are
+/// expanded by [`expand_rls_expression`] / [`CompiledRestriction::parse_with_context`]
+/// only when the condition and template can be resolved from the session
+/// parameters and supplied [`RlsTemplate`] definitions; unknown templates,
+/// conditions or placeholders stay fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowRestriction {
     pub role: String,
     pub object: String,
     pub expression: String,
+}
+
+/// A named RLS access-restriction template (`#Имя(...)`) used for expanding
+/// template scripts decoded from CONFIG role resources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RlsTemplate {
+    /// Template name without parentheses, for example `ДляОбъекта`.
+    pub name: String,
+    /// Named parameters from the template signature, for example `ПолеОбъекта`.
+    pub params: Vec<String>,
+    /// Template source (predicate or preprocessor script).
+    pub body: String,
+}
+
+impl RlsTemplate {
+    pub fn new(
+        name: impl Into<String>,
+        params: Vec<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            params,
+            body: body.into(),
+        }
+    }
+
+    /// Builds a template from a `Name(param1, param2)` signature and body.
+    pub fn from_signature(signature: &str, body: impl Into<String>) -> Self {
+        let signature = signature.trim();
+        let (name, params) = if let Some(open) = signature.find('(') {
+            let name = signature[..open].trim().to_string();
+            let rest = signature[open + 1..]
+                .trim_end()
+                .trim_end_matches(')')
+                .trim();
+            let params = if rest.is_empty() {
+                Vec::new()
+            } else {
+                rest.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            };
+            (name, params)
+        } else {
+            (signature.to_string(), Vec::new())
+        };
+        Self {
+            name,
+            params,
+            body: body.into(),
+        }
+    }
+
+    /// Converts a template decoded from a CONFIG role resource.
+    pub fn from_role_template(template: &super::config_headers::RoleRlsTemplate) -> Self {
+        Self {
+            name: template.name.clone(),
+            params: template.params.clone(),
+            body: template.body.clone(),
+        }
+    }
+}
+
+impl From<&super::config_headers::RoleRlsTemplate> for RlsTemplate {
+    fn from(template: &super::config_headers::RoleRlsTemplate) -> Self {
+        Self::from_role_template(template)
+    }
+}
+
+impl From<super::config_headers::RoleRlsTemplate> for RlsTemplate {
+    fn from(template: super::config_headers::RoleRlsTemplate) -> Self {
+        Self::from_role_template(&template)
+    }
 }
 
 /// Compiled RLS predicate.
@@ -434,12 +519,23 @@ pub struct CompiledRestriction {
 impl CompiledRestriction {
     /// Parses an RLS expression. Invalid syntax is an error and must not be
     /// stored or evaluated as "allow".
+    ///
+    /// Template scripts (`#Если ...`, `#Имя(...)`) are rejected here because
+    /// they need session parameters/template definitions; use
+    /// [`Self::parse_with_context`] to expand and parse them.
     pub fn parse(expression: &str) -> Result<CompiledRestriction, String> {
-        let tokens = rls_tokenize(expression)?;
+        let cleaned = strip_rls_comments(expression)?;
+        let tokens = rls_tokenize(&cleaned)?;
         if tokens.is_empty() {
             return Err("empty row restriction expression".to_string());
         }
         let mut parser = RlsParser { tokens, pos: 0 };
+        // Optional leading `ГДЕ` / `WHERE` (1C stores RLS predicates with it).
+        if let Some(token) = parser.peek() {
+            if rls_is_kw(token, &["где", "where"]) {
+                parser.pos += 1;
+            }
+        }
         let ast = parser.parse_or()?;
         if parser.pos < parser.tokens.len() {
             return Err(format!(
@@ -450,17 +546,75 @@ impl CompiledRestriction {
         Ok(CompiledRestriction { ast })
     }
 
-    /// Evaluates the predicate against a row (`lowercase field -> value`).
-    /// Missing fields/unknown comparisons evaluate to `false`.
+    /// Expands preprocessor directives and simple template calls using
+    /// `parameters` and `templates`, then parses the resulting predicate.
+    ///
+    /// Unknown templates/placeholders and conditions that cannot be decided
+    /// (for example a missing session parameter) are errors, never "allow".
+    pub fn parse_with_context(
+        expression: &str,
+        parameters: &BTreeMap<String, Value>,
+        templates: &[RlsTemplate],
+    ) -> Result<CompiledRestriction, String> {
+        let expanded = expand_rls_expression(expression, parameters, templates)?;
+        Self::parse(&expanded)
+    }
+
+    /// Alias for [`Self::parse_with_context`].
+    pub fn parse_expanded(
+        expression: &str,
+        parameters: &BTreeMap<String, Value>,
+        templates: &[RlsTemplate],
+    ) -> Result<CompiledRestriction, String> {
+        Self::parse_with_context(expression, parameters, templates)
+    }
+
+    /// Evaluates the predicate against a row (`lowercase field -> value`)
+    /// without session parameters. `&Параметр` operands are unknown and never
+    /// allow a row. Missing fields/unknown comparisons evaluate to `false`.
     pub fn matches(&self, fields: &BTreeMap<String, Value>) -> bool {
-        matches!(self.ast.eval(fields), Some(true))
+        self.matches_with_params(fields, &BTreeMap::new())
+    }
+
+    /// Evaluates the predicate against a row with session parameter values for
+    /// `&Параметр` operands. Missing parameters make comparisons unknown and
+    /// never allow a row (fail-closed).
+    pub fn matches_with_params(
+        &self,
+        fields: &BTreeMap<String, Value>,
+        params: &BTreeMap<String, Value>,
+    ) -> bool {
+        matches!(self.ast.eval(fields, params), Some(true))
     }
 }
 
 /// Parses and evaluates a restriction on one row in a single call.
 pub fn row_matches_restriction(expression: &str, fields: &BTreeMap<String, Value>) -> bool {
+    row_matches_restriction_with_params(expression, fields, &BTreeMap::new())
+}
+
+/// Parses and evaluates a restriction on one row with session parameters.
+pub fn row_matches_restriction_with_params(
+    expression: &str,
+    fields: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+) -> bool {
     match CompiledRestriction::parse(expression) {
-        Ok(compiled) => compiled.matches(fields),
+        Ok(compiled) => compiled.matches_with_params(fields, params),
+        Err(_) => false,
+    }
+}
+
+/// Expands a restriction script with `parameters`/`templates` and evaluates
+/// it on one row. Any expansion/parse error is fail-closed (`false`).
+pub fn row_matches_restriction_with_context(
+    expression: &str,
+    fields: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+    templates: &[RlsTemplate],
+) -> bool {
+    match CompiledRestriction::parse_with_context(expression, params, templates) {
+        Ok(compiled) => compiled.matches_with_params(fields, params),
         Err(_) => false,
     }
 }
@@ -471,12 +625,59 @@ pub fn row_matches_any_restriction(
     expressions: &[String],
     fields: &BTreeMap<String, Value>,
 ) -> bool {
+    row_matches_any_restriction_with_params(expressions, fields, &BTreeMap::new())
+}
+
+/// `true` when at least one restriction allows the row with session parameters.
+pub fn row_matches_any_restriction_with_params(
+    expressions: &[String],
+    fields: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+) -> bool {
     if expressions.is_empty() {
         return true;
     }
     expressions
         .iter()
-        .any(|expr| row_matches_restriction(expr, fields))
+        .any(|expr| row_matches_restriction_with_params(expr, fields, params))
+}
+
+/// Expands 1C RLS template scripts (`#Если ... #Тогда ... #Иначе ... #КонецЕсли`
+/// and `#Имя(аргументы)` calls) into a plain predicate.
+///
+/// Only resolvable constructs are expanded:
+/// * preprocessor conditions are evaluated against `parameters` using
+///   comparisons, `И/ИЛИ/НЕ`, boolean literals and `СтрСодержит`;
+/// * a template call is replaced by its body after substituting named
+///   parameters (`#ПолеОбъекта`) and positional arguments (`#Параметр(1)`).
+///
+/// Unknown templates, unrecognised placeholders, unresolved conditions and
+/// missing parameters return an error (callers treat it as fail-closed). The
+/// expansion never turns an unknown template into an allow-all predicate.
+pub fn expand_rls_expression(
+    expression: &str,
+    parameters: &BTreeMap<String, Value>,
+    templates: &[RlsTemplate],
+) -> Result<String, String> {
+    let cleaned = strip_rls_comments(expression)?;
+    if !has_hash_outside_strings(&cleaned)? {
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return Err("empty row restriction expression".to_string());
+        }
+        return Ok(trimmed.to_string());
+    }
+    let expanded = expand_rls_script(&cleaned, parameters, templates, 0)?;
+    if expanded.contains('#') {
+        return Err(
+            "unresolved RLS template macro or placeholder in expression".to_string(),
+        );
+    }
+    let trimmed = expanded.trim();
+    if trimmed.is_empty() {
+        return Err("empty row restriction expression after expansion".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -485,19 +686,20 @@ enum RlsExpr {
     And(Box<RlsExpr>, Box<RlsExpr>),
     Not(Box<RlsExpr>),
     Compare {
-        field: String,
+        left: RlsOperand,
         op: RlsCmpOp,
-        value: RlsOperand,
+        right: RlsOperand,
     },
     In {
-        field: String,
+        left: RlsOperand,
         values: Vec<RlsOperand>,
         negated: bool,
     },
     IsNull {
-        field: String,
+        value: RlsOperand,
         negated: bool,
     },
+    Truthy(RlsOperand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,6 +716,7 @@ enum RlsCmpOp {
 enum RlsOperand {
     Literal(Value),
     Field(String),
+    Param(String),
 }
 
 fn rls_lookup<'a>(fields: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
@@ -529,10 +732,50 @@ fn rls_lookup<'a>(fields: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a
     None
 }
 
-fn rls_operand_value(operand: &RlsOperand, fields: &BTreeMap<String, Value>) -> Option<Value> {
+fn rls_lookup_param(params: &BTreeMap<String, Value>, name: &str) -> Option<Value> {
+    let direct = name.trim().trim_start_matches('&');
+    if let Some(value) = params.get(direct) {
+        return Some(value.clone());
+    }
+    let wanted = direct.to_lowercase();
+    if let Some(value) = params.get(&wanted) {
+        return Some(value.clone());
+    }
+    if let Some((_, value)) = params.iter().find(|(key, _)| {
+        key.trim().trim_start_matches('&').to_lowercase() == wanted
+    }) {
+        return Some(value.clone());
+    }
+    // `&Параметр.Поле`: look up the parameter and then fields of a Structure.
+    if let Some((base, rest)) = direct.split_once('.') {
+        let mut current = rls_lookup_param(params, base)?;
+        for part in rest.split('.') {
+            match current {
+                Value::Structure(map) => {
+                    let key = part.to_lowercase();
+                    let found = map
+                        .iter()
+                        .find(|(name, _)| name.to_lowercase() == key)
+                        .map(|(_, value)| value.clone());
+                    current = found?;
+                }
+                _ => return None,
+            }
+        }
+        return Some(current);
+    }
+    None
+}
+
+fn rls_operand_value(
+    operand: &RlsOperand,
+    fields: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+) -> Option<Value> {
     match operand {
         RlsOperand::Literal(v) => Some(v.clone()),
         RlsOperand::Field(name) => rls_lookup(fields, name).cloned(),
+        RlsOperand::Param(name) => rls_lookup_param(params, name),
     }
 }
 
@@ -613,43 +856,64 @@ fn rls_compare(field_value: &Value, op: RlsCmpOp, other: &Value) -> Option<bool>
 }
 
 impl RlsExpr {
-    fn eval(&self, fields: &BTreeMap<String, Value>) -> Option<bool> {
+    fn eval(
+        &self,
+        fields: &BTreeMap<String, Value>,
+        params: &BTreeMap<String, Value>,
+    ) -> Option<bool> {
         match self {
-            RlsExpr::Or(a, b) => match (a.eval(fields), b.eval(fields)) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
-            RlsExpr::And(a, b) => match (a.eval(fields), b.eval(fields)) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            RlsExpr::Not(inner) => inner.eval(fields).map(|v| !v),
-            RlsExpr::Compare { field, op, value } => {
-                let left = rls_lookup(fields, field)?;
-                let right = rls_operand_value(value, fields)?;
-                rls_compare(left, *op, &right)
+            RlsExpr::Or(a, b) => {
+                match (a.eval(fields, params), b.eval(fields, params)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                }
+            }
+            RlsExpr::And(a, b) => {
+                match (a.eval(fields, params), b.eval(fields, params)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                }
+            }
+            RlsExpr::Not(inner) => inner.eval(fields, params).map(|v| !v),
+            RlsExpr::Compare { left, op, right } => {
+                let left = rls_operand_value(left, fields, params)?;
+                let right = rls_operand_value(right, fields, params)?;
+                rls_compare(&left, *op, &right)
             }
             RlsExpr::In {
-                field,
+                left,
                 values,
                 negated,
             } => {
-                let left = rls_lookup(fields, field)?;
-                if rls_is_unknown(left) {
+                let left = rls_operand_value(left, fields, params)?;
+                if rls_is_unknown(&left) {
                     return None;
                 }
                 let mut unknown = false;
+                let check = |right: &Value| -> Option<bool> {
+                    match rls_values_equal(&left, right) {
+                        Some(true) => Some(true),
+                        Some(false) => Some(false),
+                        None => None,
+                    }
+                };
                 for operand in values {
-                    let Some(right) = rls_operand_value(operand, fields) else {
+                    let Some(right) = rls_operand_value(operand, fields, params) else {
                         unknown = true;
                         continue;
                     };
-                    match rls_values_equal(left, &right) {
-                        Some(true) => return Some(!*negated),
-                        Some(false) => {}
-                        None => unknown = true,
+                    let candidates: Vec<Value> = match right {
+                        Value::Array(items) => items,
+                        other => vec![other],
+                    };
+                    for candidate in candidates {
+                        match check(&candidate) {
+                            Some(true) => return Some(!*negated),
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
                     }
                 }
                 if unknown {
@@ -658,10 +922,17 @@ impl RlsExpr {
                     Some(*negated)
                 }
             }
-            RlsExpr::IsNull { field, negated } => {
-                let value = rls_lookup(fields, field)?;
-                let is_null = rls_is_unknown(value);
+            RlsExpr::IsNull { value, negated } => {
+                let value = rls_operand_value(value, fields, params)?;
+                let is_null = rls_is_unknown(&value);
                 Some(if *negated { !is_null } else { is_null })
+            }
+            RlsExpr::Truthy(operand) => {
+                let value = rls_operand_value(operand, fields, params)?;
+                match value {
+                    Value::Bool(b) => Some(b),
+                    _ => None,
+                }
             }
         }
     }
@@ -672,6 +943,7 @@ enum RlsToken {
     Ident(String),
     String(String),
     Number(f64),
+    Param(String),
     LParen,
     RParen,
     Comma,
@@ -733,6 +1005,32 @@ fn rls_tokenize(text: &str) -> Result<Vec<RlsToken>, String> {
                 } else {
                     return Err("unexpected '!' (use '<>' for not equal)".to_string());
                 }
+            }
+            '&' => {
+                i += 1;
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                if i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '_') {
+                    i += 1;
+                    while i < chars.len()
+                        && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+                    {
+                        i += 1;
+                    }
+                }
+                if i == start {
+                    return Err("expected parameter name after '&'".to_string());
+                }
+                let name: String = chars[start..i].iter().collect();
+                tokens.push(RlsToken::Param(name));
+            }
+            '#' => {
+                return Err(
+                    "RLS template scripts/macros are not supported in this expression"
+                        .to_string(),
+                );
             }
             '\'' | '"' => {
                 let quote = c;
@@ -823,28 +1121,12 @@ fn rls_is_kw(token: &RlsToken, words: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn rls_operand(token: &RlsToken) -> Result<RlsOperand, String> {
-    match token {
-        RlsToken::String(s) => Ok(RlsOperand::Literal(Value::String(s.clone()))),
-        RlsToken::Number(n) => Ok(RlsOperand::Literal(Value::Number(*n))),
-        RlsToken::Ident(name) => {
-            let lower = name.to_lowercase();
-            match lower.as_str() {
-                "истина" | "true" | "да" => Ok(RlsOperand::Literal(Value::Bool(true))),
-                "ложь" | "false" | "нет" => Ok(RlsOperand::Literal(Value::Bool(false))),
-                "null" => Ok(RlsOperand::Literal(Value::Null)),
-                _ => Ok(RlsOperand::Field(name.clone())),
-            }
-        }
-        other => Err(format!("expected a value, got {}", describe_token(other))),
-    }
-}
-
 fn describe_token(token: &RlsToken) -> String {
     match token {
         RlsToken::Ident(s) => format!("'{}'", s),
         RlsToken::String(s) => format!("\"{}\"", s),
         RlsToken::Number(n) => format!("{}", n),
+        RlsToken::Param(s) => format!("&{}", s),
         RlsToken::LParen => "'('".to_string(),
         RlsToken::RParen => "')'".to_string(),
         RlsToken::Comma => "','".to_string(),
@@ -928,22 +1210,161 @@ impl RlsParser {
     fn parse_primary(&mut self) -> Result<RlsExpr, String> {
         if matches!(self.peek(), Some(RlsToken::LParen)) {
             self.pos += 1;
+            // Allow a wrapped `(ГДЕ ...)` expression as well.
+            if let Some(token) = self.peek() {
+                if rls_is_kw(token, &["где", "where"]) {
+                    self.pos += 1;
+                }
+            }
             let expr = self.parse_or()?;
             match self.next() {
                 Some(RlsToken::RParen) => Ok(expr),
                 _ => Err("expected ')'".to_string()),
             }
         } else {
-            self.parse_comparison()
+            self.parse_predicate()
         }
     }
 
-    fn expect_field(&mut self) -> Result<String, String> {
-        match self.next() {
-            Some(RlsToken::Ident(name)) => Ok(name),
-            Some(other) => Err(format!("expected a field name, got {}", describe_token(&other))),
-            None => Err("expected a field name, got end of expression".to_string()),
+    fn parse_operand(&mut self) -> Result<RlsOperand, String> {
+        let Some(token) = self.next() else {
+            return Err("expected a value, got end of expression".to_string());
+        };
+        match token {
+            RlsToken::String(s) => Ok(RlsOperand::Literal(Value::String(s))),
+            RlsToken::Number(n) => Ok(RlsOperand::Literal(Value::Number(n))),
+            RlsToken::Param(name) => Ok(RlsOperand::Param(name)),
+            RlsToken::Ident(name) => {
+                let lower = name.to_lowercase();
+                match lower.as_str() {
+                    "истина" | "true" | "да" => {
+                        Ok(RlsOperand::Literal(Value::Bool(true)))
+                    }
+                    "ложь" | "false" | "нет" => {
+                        Ok(RlsOperand::Literal(Value::Bool(false)))
+                    }
+                    "null" => Ok(RlsOperand::Literal(Value::Null)),
+                    "неопределено" | "undefined" => {
+                        Ok(RlsOperand::Literal(Value::Undefined))
+                    }
+                    "датавремя" | "datetime"
+                        if matches!(self.peek(), Some(RlsToken::LParen)) =>
+                    {
+                        let date = self.parse_datetime_literal()?;
+                        Ok(RlsOperand::Literal(Value::Date(date)))
+                    }
+                    _ => Ok(RlsOperand::Field(name)),
+                }
+            }
+            other => Err(format!("expected a value, got {}", describe_token(&other))),
         }
+    }
+
+    fn parse_datetime_literal(&mut self) -> Result<String, String> {
+        // Current token is '('.
+        self.pos += 1;
+        let mut nums: Vec<i64> = Vec::new();
+        loop {
+            match self.next() {
+                Some(RlsToken::Number(n)) if n.fract() == 0.0 => nums.push(n as i64),
+                Some(RlsToken::Comma) => continue,
+                Some(RlsToken::RParen) => break,
+                Some(other) => {
+                    return Err(format!(
+                        "expected a number in ДАТАВРЕМЯ(...), got {}",
+                        describe_token(&other)
+                    ))
+                }
+                None => return Err("unterminated ДАТАВРЕМЯ(...)".to_string()),
+            }
+        }
+        if nums.len() < 3 || nums.len() > 6 {
+            return Err("ДАТАВРЕМЯ(...) expects 3 to 6 numeric arguments".to_string());
+        }
+        let (year, month, day) = (nums[0], nums[1], nums[2]);
+        let hour = nums.get(3).copied().unwrap_or(0);
+        let minute = nums.get(4).copied().unwrap_or(0);
+        let second = nums.get(5).copied().unwrap_or(0);
+        Ok(format!(
+            "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+            day, month, year, hour, minute, second
+        ))
+    }
+
+    fn expect_field_like(&mut self, left: &RlsOperand) -> Result<RlsExpr, String> {
+        match left {
+            RlsOperand::Field(name) => {
+                Err(format!("expected an operator after field '{}'", name))
+            }
+            _ => Ok(RlsExpr::Truthy(left.clone())),
+        }
+    }
+
+    fn parse_predicate(&mut self) -> Result<RlsExpr, String> {
+        let left = self.parse_operand()?;
+        let Some(token) = self.peek().cloned() else {
+            return self.expect_field_like(&left);
+        };
+        // `operand IS NULL` / `operand IS NOT NULL`.
+        if rls_is_kw(&token, &["есть", "is"]) {
+            self.pos += 1;
+            let mut negated = false;
+            if let Some(next) = self.peek() {
+                if rls_is_kw(next, &["не", "not"]) {
+                    self.pos += 1;
+                    negated = true;
+                }
+            }
+            self.expect_null()?;
+            return Ok(RlsExpr::IsNull {
+                value: left,
+                negated,
+            });
+        }
+        // `operand NOT IN (...)` / `operand IS NOT NULL`.
+        if rls_is_kw(&token, &["не", "not"]) {
+            let save = self.pos;
+            self.pos += 1;
+            match self.peek() {
+                Some(next) if rls_is_kw(next, &["есть", "is"]) => {
+                    self.pos += 1;
+                    self.expect_null()?;
+                    return Ok(RlsExpr::IsNull {
+                        value: left,
+                        negated: true,
+                    });
+                }
+                Some(next) if rls_is_kw(next, &["в", "in"]) => {
+                    self.pos += 1;
+                    let values = self.parse_operand_list()?;
+                    return Ok(RlsExpr::In {
+                        left,
+                        values,
+                        negated: true,
+                    });
+                }
+                _ => {
+                    self.pos = save;
+                }
+            }
+            return self.expect_field_like(&left);
+        }
+        // `operand IN (...)`.
+        if rls_is_kw(&token, &["в", "in"]) {
+            self.pos += 1;
+            let values = self.parse_operand_list()?;
+            return Ok(RlsExpr::In {
+                left,
+                values,
+                negated: false,
+            });
+        }
+        if let RlsToken::Op(op) = token {
+            self.pos += 1;
+            let right = self.parse_operand()?;
+            return Ok(RlsExpr::Compare { left, op, right });
+        }
+        self.expect_field_like(&left)
     }
 
     fn parse_operand_list(&mut self) -> Result<Vec<RlsOperand>, String> {
@@ -953,102 +1374,32 @@ impl RlsParser {
         }
         let mut values = Vec::new();
         loop {
-            match self.next() {
+            match self.peek() {
                 Some(RlsToken::RParen) => {
+                    self.pos += 1;
                     if values.is_empty() {
                         return Err("empty value list in В/IN".to_string());
                     }
                     break;
                 }
-                Some(token) => {
-                    values.push(rls_operand(&token)?);
-                    match self.peek() {
-                        Some(RlsToken::Comma) => {
-                            self.pos += 1;
+                Some(_) => {
+                    values.push(self.parse_operand()?);
+                    match self.next() {
+                        Some(RlsToken::Comma) => continue,
+                        Some(RlsToken::RParen) => break,
+                        Some(other) => {
+                            return Err(format!(
+                                "expected ',' or ')' in value list, got {}",
+                                describe_token(&other)
+                            ))
                         }
-                        Some(RlsToken::RParen) => {}
-                        _ => return Err("expected ',' or ')' in value list".to_string()),
+                        None => return Err("unterminated value list".to_string()),
                     }
                 }
                 None => return Err("unterminated value list".to_string()),
             }
         }
         Ok(values)
-    }
-
-    fn parse_comparison(&mut self) -> Result<RlsExpr, String> {
-        let field = self.expect_field()?;
-        let Some(token) = self.peek().cloned() else {
-            return Err(format!("expected an operator after field '{}'", field));
-        };
-        // `field IS NULL` / `field IS NOT NULL`
-        if rls_is_kw(&token, &["есть", "is"]) {
-            self.pos += 1;
-            if let Some(next) = self.peek() {
-                if rls_is_kw(next, &["не", "not"]) {
-                    self.pos += 1;
-                    self.expect_null()?;
-                    return Ok(RlsExpr::IsNull {
-                        field,
-                        negated: true,
-                    });
-                }
-            }
-            self.expect_null()?;
-            return Ok(RlsExpr::IsNull {
-                field,
-                negated: false,
-            });
-        }
-        // `field IS NOT NULL` (order above) and `field NOT IN (...)`
-        if rls_is_kw(&token, &["не", "not"]) {
-            self.pos += 1;
-            match self.peek() {
-                Some(next) if rls_is_kw(next, &["есть", "is"]) => {
-                    self.pos += 1;
-                    self.expect_null()?;
-                    return Ok(RlsExpr::IsNull {
-                        field,
-                        negated: true,
-                    });
-                }
-                Some(next) if rls_is_kw(next, &["в", "in"]) => {
-                    self.pos += 1;
-                    let values = self.parse_operand_list()?;
-                    return Ok(RlsExpr::In {
-                        field,
-                        values,
-                        negated: true,
-                    });
-                }
-                _ => return Err("expected ЕСТЬ or В after НЕ".to_string()),
-            }
-        }
-        if rls_is_kw(&token, &["в", "in"]) {
-            self.pos += 1;
-            let values = self.parse_operand_list()?;
-            return Ok(RlsExpr::In {
-                field,
-                values,
-                negated: false,
-            });
-        }
-        let op = match token {
-            RlsToken::Op(op) => op,
-            other => {
-                return Err(format!(
-                    "expected comparison operator after field '{}', got {}",
-                    field,
-                    describe_token(&other)
-                ))
-            }
-        };
-        self.pos += 1;
-        let Some(value_token) = self.next() else {
-            return Err("expected a value after comparison operator".to_string());
-        };
-        let value = rls_operand(&value_token)?;
-        Ok(RlsExpr::Compare { field, op, value })
     }
 
     fn expect_null(&mut self) -> Result<(), String> {
@@ -1060,6 +1411,650 @@ impl RlsParser {
     }
 }
 
+// ---- RLS template script expansion ----------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RlsBranchStop {
+    ElseIf,
+    Else,
+    EndIf,
+}
+
+fn copy_rls_string(chars: &[char], start: usize) -> Result<(String, usize), String> {
+    let quote = chars[start];
+    let mut out = String::new();
+    out.push(quote);
+    let mut i = start + 1;
+    let mut closed = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        out.push(ch);
+        if ch == quote {
+            if i + 1 < chars.len() && chars[i + 1] == quote {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            closed = true;
+            break;
+        }
+        i += 1;
+    }
+    if !closed {
+        return Err("unterminated string literal".to_string());
+    }
+    Ok((out, i))
+}
+
+fn strip_rls_comments(text: &str) -> Result<String, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let (literal, next) = copy_rls_string(&chars, i)?;
+            out.push_str(&literal);
+            i = next;
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn has_hash_outside_strings(text: &str) -> Result<bool, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let (_, next) = copy_rls_string(&chars, i)?;
+            i = next;
+        } else if c == '#' {
+            return Ok(true);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(false)
+}
+
+fn parse_hash_word(chars: &[char], hash_idx: usize) -> (String, usize) {
+    let mut i = hash_idx + 1;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+        i += 1;
+    }
+    let word: String = chars[start..i].iter().collect();
+    (word, i)
+}
+
+fn find_directive_terminator(
+    chars: &[char],
+    start: usize,
+    targets: &[&str],
+) -> Result<(String, usize), String> {
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let (_, next) = copy_rls_string(chars, i)?;
+            i = next;
+            continue;
+        }
+        if c != '#' {
+            i += 1;
+            continue;
+        }
+        let (word, after) = parse_hash_word(chars, i);
+        if word.is_empty() {
+            return Err("unexpected '#' in RLS template script".to_string());
+        }
+        let lower = word.to_lowercase();
+        if targets.iter().any(|t| *t == lower) {
+            let raw: String = chars[start..i].iter().collect();
+            return Ok((raw, after));
+        }
+        if matches!(
+            lower.as_str(),
+            "если" | "if" | "конецесли" | "endif" | "иначе" | "else" | "иначеесли" | "elsif" | "elseif"
+        ) {
+            return Err(format!(
+                "expected #Тогда/#Then in preprocessor condition, got #{}",
+                word
+            ));
+        }
+        i = after;
+    }
+    Err("preprocessor condition without #Тогда/#Then".to_string())
+}
+
+fn scan_until_rls_branch_stop(
+    chars: &[char],
+    start: usize,
+) -> Result<(usize, usize, RlsBranchStop, usize), String> {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let (_, next) = copy_rls_string(chars, i)?;
+            i = next;
+            continue;
+        }
+        if c != '#' {
+            i += 1;
+            continue;
+        }
+        let (word, after) = parse_hash_word(chars, i);
+        if word.is_empty() {
+            return Err("unexpected '#' in RLS template script".to_string());
+        }
+        let lower = word.to_lowercase();
+        match lower.as_str() {
+            "если" | "if" => {
+                depth += 1;
+                i = after;
+            }
+            "конецесли" | "endif" => {
+                if depth == 0 {
+                    return Ok((start, i, RlsBranchStop::EndIf, after));
+                }
+                depth -= 1;
+                i = after;
+            }
+            "иначеесли" | "elsif" | "elseif" => {
+                if depth == 0 {
+                    return Ok((start, i, RlsBranchStop::ElseIf, after));
+                }
+                i = after;
+            }
+            "иначе" | "else" => {
+                if depth == 0 {
+                    return Ok((start, i, RlsBranchStop::Else, after));
+                }
+                i = after;
+            }
+            _ => {
+                i = after;
+            }
+        }
+    }
+    Err("preprocessor block without #КонецЕсли/#EndIf".to_string())
+}
+
+fn parse_template_args(chars: &[char], lparen: usize) -> Result<(Vec<String>, usize), String> {
+    let mut raw_args: Vec<String> = Vec::new();
+    let mut i = lparen + 1;
+    let mut arg_start = i;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let (_, next) = copy_rls_string(chars, i)?;
+            i = next;
+            continue;
+        }
+        match c {
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                if depth == 0 {
+                    let raw: String = chars[arg_start..i].iter().collect();
+                    raw_args.push(raw);
+                    i += 1;
+                    if raw_args.len() == 1 && raw_args[0].trim().is_empty() {
+                        return Ok((Vec::new(), i));
+                    }
+                    let args = raw_args
+                        .into_iter()
+                        .map(|arg| template_arg_value(arg.trim()))
+                        .collect();
+                    return Ok((args, i));
+                }
+                depth -= 1;
+                i += 1;
+            }
+            ',' if depth == 0 => {
+                let raw: String = chars[arg_start..i].iter().collect();
+                raw_args.push(raw);
+                i += 1;
+                arg_start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Err("unterminated template argument list".to_string())
+}
+
+fn template_arg_value(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() >= 2
+        && (chars[0] == '"' || chars[0] == '\'')
+        && chars[chars.len() - 1] == chars[0]
+    {
+        let quote = chars[0];
+        let inner: String = chars[1..chars.len() - 1].iter().collect();
+        return inner.replace(&format!("{q}{q}", q = quote), &quote.to_string());
+    }
+    raw.to_string()
+}
+
+fn substitute_template_body(
+    body: &str,
+    template: &RlsTemplate,
+    args: &[String],
+) -> Result<String, String> {
+    let chars: Vec<char> = body.chars().collect();
+    let param_index: BTreeMap<String, usize> = template
+        .params
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.to_lowercase(), idx))
+        .collect();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '#' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let (word, after) = parse_hash_word(&chars, i);
+        if word.is_empty() {
+            out.push('#');
+            i += 1;
+            continue;
+        }
+        let lower = word.to_lowercase();
+        if lower == "параметр" || lower == "parameter" {
+            let mut j = after;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'(') {
+                j += 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let number: String = chars[start..j].iter().collect();
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if !number.is_empty() && chars.get(j) == Some(&')') {
+                    let idx: usize = number
+                        .parse()
+                        .map_err(|_| format!("invalid template parameter number '{}'", number))?;
+                    let Some(value) = args.get(idx.saturating_sub(1)) else {
+                        return Err(format!(
+                            "template '{}' parameter #{} is not provided",
+                            template.name, number
+                        ));
+                    };
+                    out.push_str(value);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            return Err(format!(
+                "unsupported placeholder '#{}' in template '{}'",
+                word, template.name
+            ));
+        }
+        if let Some(idx) = param_index.get(&lower) {
+            let Some(value) = args.get(*idx) else {
+                return Err(format!(
+                    "template '{}' parameter '{}' is not provided",
+                    template.name, word
+                ));
+            };
+            out.push_str(value);
+            i = after;
+            continue;
+        }
+        // Leave unknown placeholders/directives for the script processor, which
+        // only rejects them when the containing branch is selected.
+        out.push('#');
+        out.push_str(&word);
+        i = after;
+    }
+    Ok(out)
+}
+
+fn expand_rls_script(
+    text: &str,
+    parameters: &BTreeMap<String, Value>,
+    templates: &[RlsTemplate],
+    depth: usize,
+) -> Result<String, String> {
+    if depth > 32 {
+        return Err("RLS template expansion is too deep".to_string());
+    }
+    let cleaned = strip_rls_comments(text)?;
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            let (literal, next) = copy_rls_string(&chars, i)?;
+            out.push_str(&literal);
+            i = next;
+            continue;
+        }
+        if c != '#' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let (word, after) = parse_hash_word(&chars, i);
+        if word.is_empty() {
+            return Err("unexpected '#' in RLS template script".to_string());
+        }
+        let lower = word.to_lowercase();
+        match lower.as_str() {
+            "если" | "if" => {
+                let (cond_raw, after_then) = find_directive_terminator(
+                    &chars,
+                    after,
+                    &["тогда", "then"],
+                )?;
+                if cond_raw.contains('#') {
+                    return Err(format!(
+                        "unresolved macro in preprocessor condition: {}",
+                        cond_raw.trim()
+                    ));
+                }
+                let mut branches: Vec<(Option<String>, String)> = Vec::new();
+                let mut next_cond = Some(cond_raw);
+                let mut cursor = after_then;
+                loop {
+                    let (body_start, body_end, stop, stop_after) =
+                        scan_until_rls_branch_stop(&chars, cursor)?;
+                    let body: String = chars[body_start..body_end].iter().collect();
+                    branches.push((next_cond.take(), body));
+                    match stop {
+                        RlsBranchStop::ElseIf => {
+                            let (cond, after_cond) = find_directive_terminator(
+                                &chars,
+                                stop_after,
+                                &["тогда", "then"],
+                            )?;
+                            if cond.contains('#') {
+                                return Err(format!(
+                                    "unresolved macro in preprocessor condition: {}",
+                                    cond.trim()
+                                ));
+                            }
+                            next_cond = Some(cond);
+                            cursor = after_cond;
+                        }
+                        RlsBranchStop::Else => {
+                            next_cond = None;
+                            cursor = stop_after;
+                        }
+                        RlsBranchStop::EndIf => {
+                            cursor = stop_after;
+                            break;
+                        }
+                    }
+                }
+                let mut chosen: Option<&str> = None;
+                for (cond, body) in &branches {
+                    match cond {
+                        Some(cond) => {
+                            if evaluate_rls_condition(cond, parameters)? {
+                                chosen = Some(body.as_str());
+                                break;
+                            }
+                        }
+                        None => {
+                            chosen = Some(body.as_str());
+                            break;
+                        }
+                    }
+                }
+                if let Some(body) = chosen {
+                    let expanded = expand_rls_script(body, parameters, templates, depth)?;
+                    out.push_str(&expanded);
+                }
+                i = cursor;
+            }
+            "иначе" | "else" | "иначеесли" | "elsif" | "elseif" | "конецесли"
+            | "endif" | "тогда" | "then" => {
+                return Err(format!(
+                    "unexpected preprocessor directive #{} in RLS expression",
+                    word
+                ))
+            }
+            _ => {
+                let mut j = after;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let (args, end) = if chars.get(j) == Some(&'(') {
+                    parse_template_args(&chars, j)?
+                } else {
+                    (Vec::new(), after)
+                };
+                let Some(template) = templates
+                    .iter()
+                    .find(|t| t.name.to_lowercase() == lower)
+                else {
+                    return Err(format!("unsupported RLS template '#{}'", word));
+                };
+                let substituted = substitute_template_body(&template.body, template, &args)?;
+                let expanded =
+                    expand_rls_script(&substituted, parameters, templates, depth + 1)?;
+                out.push_str(&expanded);
+                i = end;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn evaluate_rls_condition(
+    condition: &str,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<bool, String> {
+    let cleaned = strip_rls_comments(condition)?;
+    let tokens = rls_tokenize(&cleaned)?;
+    if tokens.is_empty() {
+        return Err("empty preprocessor condition".to_string());
+    }
+    let mut parser = RlsCondParser {
+        tokens,
+        pos: 0,
+        parameters,
+    };
+    let value = parser.parse_or()?;
+    if parser.pos < parser.tokens.len() {
+        return Err(format!(
+            "unexpected token in preprocessor condition: {}",
+            parser.describe_current()
+        ));
+    }
+    Ok(value)
+}
+
+struct RlsCondParser<'a> {
+    tokens: Vec<RlsToken>,
+    pos: usize,
+    parameters: &'a BTreeMap<String, Value>,
+}
+
+impl<'a> RlsCondParser<'a> {
+    fn peek(&self) -> Option<&RlsToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<RlsToken> {
+        let token = self.tokens.get(self.pos).cloned();
+        if token.is_some() {
+            self.pos += 1;
+        }
+        token
+    }
+
+    fn describe_current(&self) -> String {
+        self.peek()
+            .map(describe_token)
+            .unwrap_or_else(|| "end of condition".to_string())
+    }
+
+    fn parse_or(&mut self) -> Result<bool, String> {
+        let mut left = self.parse_and()?;
+        while let Some(token) = self.peek() {
+            if rls_is_kw(token, &["или", "or"]) {
+                self.pos += 1;
+                let right = self.parse_and()?;
+                left = left || right;
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<bool, String> {
+        let mut left = self.parse_not()?;
+        while let Some(token) = self.peek() {
+            if rls_is_kw(token, &["и", "and"]) {
+                self.pos += 1;
+                let right = self.parse_not()?;
+                left = left && right;
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<bool, String> {
+        if let Some(token) = self.peek() {
+            if rls_is_kw(token, &["не", "not"]) {
+                self.pos += 1;
+                return Ok(!self.parse_not()?);
+            }
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<bool, String> {
+        if matches!(self.peek(), Some(RlsToken::LParen)) {
+            self.pos += 1;
+            let value = self.parse_or()?;
+            match self.next() {
+                Some(RlsToken::RParen) => return Ok(value),
+                _ => return Err("expected ')' in preprocessor condition".to_string()),
+            }
+        }
+        if let Some(RlsToken::Ident(name)) = self.peek() {
+            let lower = name.to_lowercase();
+            if matches!(
+                lower.as_str(),
+                "стрсодержит" | "strcontains" | "стрначинаетсяс" | "strstartswith"
+                    | "стрзаканчиваетсяна" | "strendswith"
+            ) && matches!(self.tokens.get(self.pos + 1), Some(RlsToken::LParen))
+            {
+                let function = lower;
+                self.pos += 1;
+                return self.parse_condition_function(&function);
+            }
+        }
+        let left = self.parse_condition_value()?;
+        if let Some(RlsToken::Op(op)) = self.peek().cloned() {
+            self.pos += 1;
+            let right = self.parse_condition_value()?;
+            return rls_compare(&left, op, &right).ok_or_else(|| {
+                "cannot compare values in preprocessor condition".to_string()
+            });
+        }
+        match left {
+            Value::Bool(value) => Ok(value),
+            _ => Err("preprocessor condition is not boolean".to_string()),
+        }
+    }
+
+    fn parse_condition_value(&mut self) -> Result<Value, String> {
+        let Some(token) = self.next() else {
+            return Err("expected a value in preprocessor condition".to_string());
+        };
+        match token {
+            RlsToken::String(s) => Ok(Value::String(s)),
+            RlsToken::Number(n) => Ok(Value::Number(n)),
+            RlsToken::Param(name) => rls_lookup_param(self.parameters, &name)
+                .ok_or_else(|| format!("session parameter '&{}' is not set", name)),
+            RlsToken::Ident(name) => {
+                let lower = name.to_lowercase();
+                match lower.as_str() {
+                    "истина" | "true" | "да" => Ok(Value::Bool(true)),
+                    "ложь" | "false" | "нет" => Ok(Value::Bool(false)),
+                    "null" => Ok(Value::Null),
+                    "неопределено" | "undefined" => Ok(Value::Undefined),
+                    _ => Err(format!(
+                        "unsupported identifier '{}' in preprocessor condition",
+                        name
+                    )),
+                }
+            }
+            other => Err(format!(
+                "expected a value in preprocessor condition, got {}",
+                describe_token(&other)
+            )),
+        }
+    }
+
+    fn parse_condition_function(&mut self, function: &str) -> Result<bool, String> {
+        match self.next() {
+            Some(RlsToken::LParen) => {}
+            _ => return Err(format!("expected '(' after {}", function)),
+        }
+        let left = self.parse_condition_value()?;
+        match self.next() {
+            Some(RlsToken::Comma) => {}
+            _ => return Err(format!("expected ',' in {} argument list", function)),
+        }
+        let right = self.parse_condition_value()?;
+        match self.next() {
+            Some(RlsToken::RParen) => {}
+            _ => return Err(format!("expected ')' after {} arguments", function)),
+        }
+        let (Value::String(haystack), Value::String(needle)) = (left, right) else {
+            return Err(format!(
+                "{} expects string arguments in preprocessor condition",
+                function
+            ));
+        };
+        let result = match function {
+            "стрсодержит" | "strcontains" => haystack.contains(&needle),
+            "стрначинаетсяс" | "strstartswith" => haystack.starts_with(&needle),
+            "стрзаканчиваетсяна" | "strendswith" => haystack.ends_with(&needle),
+            _ => return Err(format!("unsupported condition function '{}'", function)),
+        };
+        Ok(result)
+    }
+}
 /// A named set of rights.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Role {
@@ -1311,9 +2306,12 @@ impl RightsManager {
     /// * Row-level restrictions decoded from CONFIG role resources
     ///   (`object_extras[*].row_restrictions`, role name -> expressions) are
     ///   attached to the role for that object as raw expressions. Expressions
-    ///   using 1C template scripts or `&Параметр` session parameters are
-    ///   preserved verbatim; [`CompiledRestriction::parse`] rejects them and
-    ///   evaluation stays fail-closed (no row matches).
+    ///   using `&Параметр` are parsed and resolved at evaluation time from
+    ///   session parameters (missing parameters stay fail-closed); expressions
+    ///   using 1C template scripts (`#Если ...`, `#Имя(...)`) are preserved
+    ///   verbatim and [`CompiledRestriction::parse`] rejects them, so
+    ///   evaluation stays fail-closed until they are expanded with
+    ///   [`expand_rls_expression`] / [`CompiledRestriction::parse_with_context`].
     ///
     /// The configuration does not contain infobase users, so the returned
     /// manager has no users; register them with [`Self::add_user`] or
@@ -2500,7 +3498,7 @@ mod tests {
             .set_row_restriction("Клерк", "заказы", "Организация = 'Фирма2'")
             .unwrap();
         manager
-            .add_row_restriction("Клерк", "Заказы", "Автор = &ТекущийПользователь")
+            .add_row_restriction("Клерк", "Заказы", "Организация ==")
             .unwrap_err();
         assert!(manager.has_any_restriction());
         assert_eq!(
@@ -2629,5 +3627,286 @@ mod tests {
             &manager.row_restrictions_for("Петров", "Заказы"),
             &fields
         ));
+    }
+
+    #[test]
+    fn rls_leading_gde_where_parentheses_params_and_literals() {
+        let row = rls_fields(&[
+            ("Автор", Value::String("Иванов".into())),
+            ("Склад", Value::String("Основной".into())),
+            ("Дата", Value::Date("02.01.2024 00:00:00".into())),
+            ("Активен", Value::Bool(true)),
+        ]);
+        let mut params = BTreeMap::new();
+        params.insert(
+            "ТекущийПользователь".to_string(),
+            Value::String("Иванов".into()),
+        );
+        params.insert("Флаг".to_string(), Value::Bool(true));
+        params.insert(
+            "Список".to_string(),
+            Value::Array(vec![
+                Value::String("Розница".into()),
+                Value::String("Основной".into()),
+            ]),
+        );
+        let mut structure = BTreeMap::new();
+        structure.insert("Автор".to_string(), Value::String("Иванов".into()));
+        params.insert("Объект".to_string(), Value::Structure(structure));
+
+        // Optional leading ГДЕ/WHERE and parenthesised wrappers.
+        assert!(CompiledRestriction::parse("ГДЕ Автор = &ТекущийПользователь").is_ok());
+        assert!(row_matches_restriction_with_params(
+            "ГДЕ Автор = &ТекущийПользователь",
+            &row,
+            &params
+        ));
+        assert!(row_matches_restriction_with_params(
+            "WHERE Автор = &ТекущийПользователь",
+            &row,
+            &params
+        ));
+        assert!(row_matches_restriction_with_params(
+            "(ГДЕ Автор = &ТекущийПользователь)",
+            &row,
+            &params
+        ));
+        // Parameters on either side, case-insensitive lookup, dotted parameter
+        // fields and boolean parameters used as predicates.
+        assert!(row_matches_restriction_with_params(
+            "(&ТекущийПользователь = Автор)",
+            &row,
+            &params
+        ));
+        assert!(row_matches_restriction_with_params(
+            "ГДЕ Автор = &ОБЪЕКТ.Автор",
+            &row,
+            &params
+        ));
+        assert!(row_matches_restriction_with_params("ГДЕ &Флаг", &row, &params));
+        assert!(!row_matches_restriction_with_params(
+            "ГДЕ НЕ &Флаг",
+            &row,
+            &params
+        ));
+        let mut lower_params = BTreeMap::new();
+        lower_params.insert(
+            "текущийпользователь".to_string(),
+            Value::String("Иванов".into()),
+        );
+        assert!(row_matches_restriction_with_params(
+            "ГДЕ Автор = &ТЕКУЩИЙПОЛЬЗОВАТЕЛЬ",
+            &row,
+            &lower_params
+        ));
+        // Array parameters in IN and date literals.
+        assert!(row_matches_restriction_with_params(
+            "Склад В (&Список)",
+            &row,
+            &params
+        ));
+        assert!(row_matches_restriction_with_params(
+            "Дата = ДатаВремя(2024, 1, 2)",
+            &row,
+            &params
+        ));
+        // Boolean constants after leading ГДЕ.
+        assert!(!row_matches_restriction("ГДЕ ЛОЖЬ", &row));
+        assert!(row_matches_restriction("ГДЕ ИСТИНА", &row));
+        // Missing parameters are unknown and never allow a row, even negated.
+        assert!(!row_matches_restriction_with_params(
+            "ГДЕ Автор = &Нет",
+            &row,
+            &params
+        ));
+        assert!(!row_matches_restriction_with_params(
+            "ГДЕ Автор <> &Нет",
+            &row,
+            &params
+        ));
+        assert!(!row_matches_restriction_with_params(
+            "ГДЕ НЕ (Автор = &Нет)",
+            &row,
+            &params
+        ));
+        assert!(!row_matches_restriction_with_params(
+            "ГДЕ &Нет",
+            &row,
+            &params
+        ));
+        assert!(!row_matches_restriction_with_params(
+            "Склад В (&Нет)",
+            &row,
+            &params
+        ));
+        assert!(!row_matches_restriction_with_params(
+            "Склад НЕ В (&Нет)",
+            &row,
+            &params
+        ));
+        assert!(!row_matches_restriction(
+            "ГДЕ Автор = &ТекущийПользователь",
+            &row
+        ));
+        // Doubled quote escaping inside string literals still works.
+        let mut quotes_row = rls_fields(&[("Имя", Value::String("О'Нил".into()))]);
+        assert!(row_matches_restriction(
+            "Имя = 'О''Нил'",
+            &quotes_row
+        ));
+        quotes_row.insert("имя".into(), Value::String("a\"b".into()));
+        assert!(row_matches_restriction("Имя = \"a\"\"b\"", &quotes_row));
+    }
+
+    #[test]
+    fn rls_template_expansion_and_preprocessor_fail_closed() {
+        let row = rls_fields(&[("Автор", Value::String("Иванов".into()))]);
+        let mut params = BTreeMap::new();
+        params.insert(
+            "ТекущийПользователь".to_string(),
+            Value::String("Иванов".into()),
+        );
+        params.insert("Флаг".to_string(), Value::Bool(true));
+        params.insert("Список".to_string(), Value::String(";Тест;".into()));
+        let templates = vec![
+            RlsTemplate::from_signature(
+                "ДляОбъекта(ПолеОбъекта)",
+                "ГДЕ #ПолеОбъекта = &ТекущийПользователь",
+            ),
+            RlsTemplate::from_signature(
+                "ПоЗначениям",
+                "#Если \"#Параметр(1)\" = \"x\" #Тогда ГДЕ Автор = \"#Параметр(2)\" #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+            RlsTemplate::from_signature("Плохой", "ГДЕ #Неизвестное = 'x'"),
+        ];
+
+        // Named template parameter substitution.
+        let compiled =
+            CompiledRestriction::parse_with_context("#ДляОбъекта(\"Автор\")", &params, &templates)
+                .unwrap();
+        assert!(compiled.matches_with_params(&row, &params));
+        assert!(row_matches_restriction_with_context(
+            "#ДляОбъекта(\"Автор\")",
+            &row,
+            &params,
+            &templates
+        ));
+        // Missing session parameter inside the predicate stays fail-closed.
+        let empty = BTreeMap::new();
+        assert!(!row_matches_restriction_with_context(
+            "#ДляОбъекта(\"Автор\")",
+            &row,
+            &empty,
+            &templates
+        ));
+
+        // Preprocessor condition selects the branch; missing condition param
+        // makes the script unparseable (fail-closed).
+        let script =
+            "#Если &Флаг #Тогда #ДляОбъекта(\"Автор\") #Иначе ГДЕ ЛОЖЬ #КонецЕсли";
+        assert!(row_matches_restriction_with_context(
+            script,
+            &row,
+            &params,
+            &templates
+        ));
+        let mut false_params = params.clone();
+        false_params.insert("Флаг".to_string(), Value::Bool(false));
+        assert!(!row_matches_restriction_with_context(
+            script,
+            &row,
+            &false_params,
+            &templates
+        ));
+        assert!(
+            CompiledRestriction::parse_with_context(script, &empty, &templates).is_err()
+        );
+        assert!(!row_matches_restriction_with_context(
+            script,
+            &row,
+            &empty,
+            &templates
+        ));
+
+        // #ИначеЕсли + СтрСодержит + nested blocks.
+        let elseif = "#Если &Нет #Тогда ГДЕ ЛОЖЬ #ИначеЕсли СтрСодержит(&Список, \";Тест;\") #Тогда #Если &Флаг #Тогда #ДляОбъекта(\"Автор\") #Иначе ГДЕ ЛОЖЬ #КонецЕсли #Иначе ГДЕ ЛОЖЬ #КонецЕсли";
+        let mut if_params = params.clone();
+        if_params.insert("Нет".to_string(), Value::Bool(false));
+        assert!(row_matches_restriction_with_context(
+            elseif,
+            &row,
+            &if_params,
+            &templates
+        ));
+
+        // Positional #Параметр(n) arguments.
+        assert!(row_matches_restriction_with_context(
+            "#ПоЗначениям(\"x\", \"Иванов\")",
+            &row,
+            &params,
+            &templates
+        ));
+        assert!(!row_matches_restriction_with_context(
+            "#ПоЗначениям(\"y\", \"Иванов\")",
+            &row,
+            &params,
+            &templates
+        ));
+
+        // Unknown templates, unresolved placeholders and malformed scripts are
+        // errors and never allow a row.
+        assert!(CompiledRestriction::parse_with_context(
+            "#Неизвестный(\"x\")",
+            &params,
+            &templates
+        )
+        .is_err());
+        assert!(!row_matches_restriction_with_context(
+            "#Неизвестный(\"x\")",
+            &row,
+            &params,
+            &templates
+        ));
+        assert!(CompiledRestriction::parse("#Неизвестный(\"x\")").is_err());
+        assert!(
+            CompiledRestriction::parse_with_context("#Плохой()", &params, &templates).is_err()
+        );
+        assert!(!row_matches_restriction_with_context(
+            "#Плохой()",
+            &row,
+            &params,
+            &templates
+        ));
+        assert!(CompiledRestriction::parse_with_context(
+            "#Если &Флаг #Тогда ГДЕ ЛОЖЬ",
+            &params,
+            &templates
+        )
+        .is_err());
+        // Confidence check: unknown template call fails closed even with all
+        // params present, while an unselected unknown branch is ignored.
+        let branch = "#Если &Флаг #Тогда ГДЕ Автор = \"Иванов\" #Иначе #Неизвестный() #КонецЕсли";
+        assert!(row_matches_restriction_with_context(
+            branch,
+            &row,
+            &params,
+            &templates
+        ));
+
+        // Decoded RoleRlsTemplate converts directly.
+        let role_template = crate::meta::config_headers::RoleRlsTemplate {
+            signature: "X(A)".into(),
+            name: "X".into(),
+            params: vec!["A".into()],
+            body: "ГДЕ #A = 'v'".into(),
+        };
+        let converted: RlsTemplate = (&role_template).into();
+        assert_eq!(converted.name, "X");
+        assert!(CompiledRestriction::parse_with_context(
+            "#X(\"Поле\")",
+            &params,
+            std::slice::from_ref(&converted)
+        )
+        .is_ok());
     }
 }

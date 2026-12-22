@@ -29,7 +29,8 @@ use remove_1c::designer::model::{
     TypeDef as DType,
 };
 use remove_1c::designer::project::{default_recent_path, Project, RecentProjects};
-use remove_1c::forms::managed::GroupKind;
+use remove_1c::forms::managed::{AppearanceFormat, GroupKind};
+use remove_1c::forms::managed::resolve_condition_value;
 use remove_1c::forms::{
     CompareOp, ElementKind, FormModel, ItemForm, ListColumn, ListFilter, ListForm, ListRow,
     ListSettings, RegisterListForm,
@@ -93,9 +94,81 @@ struct AppLoad {
     path: String,
 }
 
-/// Parses `#RRGGBB` / `RRGGBB` conditional-appearance colors.
+/// Parses conditional-appearance colors: `#RRGGBB` / `RRGGBB`, 1C web color
+/// names (`web:Red`, `web:DarkGreen`, ...) and a few standard style colors
+/// (`style:NegativeTextColor`). Unknown palette/style references yield `None`
+/// so the caller keeps its default color.
 fn parse_ui_color(text: Option<&str>) -> Option<egui::Color32> {
-    let text = text?.trim().trim_start_matches('#');
+    let text = text?.trim();
+    if let Some(name) = text.strip_prefix("web:") {
+        let rgb = match name.to_ascii_lowercase().as_str() {
+            "black" => (0x00, 0x00, 0x00),
+            "white" => (0xFF, 0xFF, 0xFF),
+            "red" => (0xFF, 0x00, 0x00),
+            "green" => (0x00, 0x80, 0x00),
+            "blue" => (0x00, 0x00, 0xFF),
+            "yellow" => (0xFF, 0xFF, 0x00),
+            "orange" => (0xFF, 0xA5, 0x00),
+            "purple" => (0x80, 0x00, 0x80),
+            "gray" | "grey" => (0x80, 0x80, 0x80),
+            "lightgray" | "lightgrey" => (0xD3, 0xD3, 0xD3),
+            "darkgray" | "darkgrey" => (0xA9, 0xA9, 0xA9),
+            "mediumgray" => (0xB0, 0xB0, 0xB0),
+            "silver" => (0xC0, 0xC0, 0xC0),
+            "maroon" => (0x80, 0x00, 0x00),
+            "olive" => (0x80, 0x80, 0x00),
+            "lime" | "limegreen" => (0x00, 0xFF, 0x00),
+            "teal" => (0x00, 0x80, 0x80),
+            "navy" => (0x00, 0x00, 0x80),
+            "aqua" | "cyan" => (0x00, 0xFF, 0xFF),
+            "fuchsia" | "magenta" => (0xFF, 0x00, 0xFF),
+            "brown" => (0xA5, 0x2A, 0x2A),
+            "sienna" => (0xA0, 0x52, 0x2D),
+            "saddlebrown" => (0x8B, 0x45, 0x13),
+            "crimson" => (0xDC, 0x14, 0x3C),
+            "darkgreen" => (0x00, 0x64, 0x00),
+            "darkorange" => (0xFF, 0x8C, 0x00),
+            "darkgoldenrod" => (0xB8, 0x86, 0x0B),
+            "darkcyan" => (0x00, 0x8B, 0x8B),
+            "darksalmon" => (0xE9, 0x96, 0x7A),
+            "indianred" => (0xCD, 0x5C, 0x5C),
+            "steelblue" => (0x46, 0x82, 0xB4),
+            "gold" => (0xFF, 0xD7, 0x00),
+            "goldenrod" => (0xDA, 0xA5, 0x20),
+            "dodgerblue" => (0x1E, 0x90, 0xFF),
+            "forestgreen" => (0x22, 0x8B, 0x22),
+            "firebrick" => (0xB2, 0x22, 0x22),
+            "rosybrown" => (0xBC, 0x8F, 0x8F),
+            "lightblue" => (0xAD, 0xD8, 0xE6),
+            "lightgreen" => (0x90, 0xEE, 0x90),
+            "lightyellow" => (0xFF, 0xFF, 0xE0),
+            "lightpink" => (0xFF, 0xB6, 0xC1),
+            "lightcoral" => (0xF0, 0x80, 0x80),
+            "pink" => (0xFF, 0xC0, 0xCB),
+            "violet" => (0xEE, 0x82, 0xEE),
+            "turquoise" => (0x40, 0xE0, 0xD0),
+            "darkred" => (0x8B, 0x00, 0x00),
+            "darkblue" => (0x00, 0x00, 0x8B),
+            "darkviolet" => (0x94, 0x00, 0xD3),
+            "darkolivegreen" => (0x55, 0x6B, 0x2F),
+            "darkmagenta" => (0x8B, 0x00, 0x8B),
+            _ => return None,
+        };
+        return Some(egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2));
+    }
+    if let Some(name) = text.strip_prefix("style:") {
+        return match name.to_ascii_lowercase().as_str() {
+            "negativetextcolor" | "errorcolor" => {
+                Some(egui::Color32::from_rgb(0xC0, 0x20, 0x20))
+            }
+            "warningtextcolor" => Some(egui::Color32::from_rgb(0xB8, 0x60, 0x00)),
+            "positivetextcolor" => {
+                Some(egui::Color32::from_rgb(0x20, 0x80, 0x20))
+            }
+            _ => None,
+        };
+    }
+    let text = text.trim_start_matches('#');
     if text.len() != 6 {
         return None;
     }
@@ -103,6 +176,36 @@ fn parse_ui_color(text: Option<&str>) -> Option<egui::Color32> {
     let g = u8::from_str_radix(&text[2..4], 16).ok()?;
     let b = u8::from_str_radix(&text[4..6], 16).ok()?;
     Some(egui::Color32::from_rgb(r, g, b))
+}
+
+fn appearance_text_color(format: &AppearanceFormat) -> Option<egui::Color32> {
+    parse_ui_color(format.text_color.as_deref())
+}
+
+fn appearance_back_color(format: &AppearanceFormat) -> Option<egui::Color32> {
+    parse_ui_color(format.back_color.as_deref())
+}
+
+fn appearance_hidden(format: &AppearanceFormat) -> bool {
+    format.visible == Some(false) || format.show == Some(false)
+}
+
+/// Text displayed for an element/cell after `Текст` conditional appearance
+/// (a literal or a `dcscor:Field` reference resolved in `values`).
+fn appearance_display_text(
+    format: &AppearanceFormat,
+    values: &BTreeMap<String, Value>,
+    original: &str,
+) -> String {
+    if let Some(field) = format.text_field.as_deref() {
+        if let Some(value) = resolve_condition_value(values, field) {
+            return value.to_1c_string();
+        }
+    }
+    if let Some(text) = format.text.as_deref() {
+        return text.to_string();
+    }
+    original.to_string()
 }
 
 #[derive(Clone, Default)]

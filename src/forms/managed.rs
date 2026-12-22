@@ -165,6 +165,12 @@ pub enum Comparison {
     IsNull,
     /// Value is filled (see [`is_filled`]).
     IsFilled,
+    /// Value is not filled (`Filled` / `NotFilled` in 1C settings).
+    IsNotFilled,
+    /// Value equals one of the list values stored in `value` as an array.
+    InList,
+    /// Value equals none of the list values stored in `value` as an array.
+    NotInList,
 }
 
 /// One condition of a conditional appearance item.
@@ -172,8 +178,10 @@ pub enum Comparison {
 pub struct AppearanceCondition {
     pub field: String,
     pub comparison: Comparison,
-    /// Ignored by `IsNull`/`IsFilled`.
+    /// Ignored by `IsNull`/`IsFilled`/`IsNotFilled`.
     pub value: Value,
+    /// Optional right-hand field for field-to-field comparisons.
+    pub right_field: Option<String>,
 }
 
 impl AppearanceCondition {
@@ -182,6 +190,21 @@ impl AppearanceCondition {
             field: field.into(),
             comparison,
             value,
+            right_field: None,
+        }
+    }
+
+    /// Field-to-field comparison (`Слева = Справа`, both resolved in the value map).
+    pub fn new_field(
+        field: impl Into<String>,
+        comparison: Comparison,
+        right_field: impl Into<String>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            comparison,
+            value: Value::Undefined,
+            right_field: Some(right_field.into()),
         }
     }
 
@@ -193,14 +216,31 @@ impl AppearanceCondition {
         Self::new(field, Comparison::IsFilled, Value::Undefined)
     }
 
+    pub fn is_not_filled(field: impl Into<String>) -> Self {
+        Self::new(field, Comparison::IsNotFilled, Value::Undefined)
+    }
+
     pub fn matches(&self, values: &BTreeMap<String, Value>) -> bool {
-        let Some(value) = values.get(&self.field) else {
-            return matches!(self.comparison, Comparison::IsNull);
+        let left = lookup_value(values, &self.field);
+        let Some(value) = left else {
+            return matches!(self.comparison, Comparison::IsNull | Comparison::IsNotFilled);
+        };
+        let right_owned;
+        let self_value = if let Some(right_field) = &self.right_field {
+            match lookup_value(values, right_field) {
+                Some(v) => {
+                    right_owned = v.clone();
+                    &right_owned
+                }
+                None => &Value::Undefined,
+            }
+        } else {
+            &self.value
         };
         match self.comparison {
-            Comparison::Eq => values_equal(value, &self.value),
-            Comparison::Ne => !values_equal(value, &self.value),
-            Comparison::Contains => match (value, &self.value) {
+            Comparison::Eq => values_equal(value, self_value),
+            Comparison::Ne => !values_equal(value, self_value),
+            Comparison::Contains => match (value, self_value) {
                 (Value::String(text), Value::String(pattern)) => {
                     text.to_lowercase().contains(&pattern.to_lowercase())
                 }
@@ -208,7 +248,19 @@ impl AppearanceCondition {
             },
             Comparison::IsNull => matches!(value, Value::Null | Value::Undefined),
             Comparison::IsFilled => is_filled(value),
-            comparison => compare_values(value, &self.value)
+            Comparison::IsNotFilled => !is_filled(value),
+            Comparison::InList | Comparison::NotInList => {
+                let found = match self_value {
+                    Value::Array(items) => items.iter().any(|item| values_equal(value, item)),
+                    other => values_equal(value, other),
+                };
+                if self.comparison == Comparison::InList {
+                    found
+                } else {
+                    !found
+                }
+            }
+            comparison => compare_values(value, self_value)
                 .map(|ordering| match comparison {
                     Comparison::Lt => ordering == std::cmp::Ordering::Less,
                     Comparison::Le => ordering != std::cmp::Ordering::Greater,
@@ -217,6 +269,82 @@ impl AppearanceCondition {
                     _ => false,
                 })
                 .unwrap_or(false),
+        }
+    }
+}
+
+/// Resolves a layout data path in a field-value map. Besides exact keys this
+/// accepts path prefixes (`Объект.Статус` -> `Статус`, `Список.Дата` -> `Дата`,
+/// `Таблица.Колонка` -> `Колонка`) and case-insensitive matches.
+fn lookup_value<'a>(values: &'a BTreeMap<String, Value>, field: &str) -> Option<&'a Value> {
+    let field = field.trim();
+    if field.is_empty() {
+        return None;
+    }
+    if let Some(value) = values.get(field) {
+        return Some(value);
+    }
+    if let Some((_, value)) = values
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(field))
+    {
+        return Some(value);
+    }
+    let mut rest = field;
+    while let Some((_, tail)) = rest.split_once('.') {
+        rest = tail;
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(value) = values.get(rest) {
+            return Some(value);
+        }
+        if let Some((_, value)) = values
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(rest))
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Public access to the data-path-aware lookup used by conditions.
+pub fn resolve_condition_value<'a>(
+    values: &'a BTreeMap<String, Value>,
+    field: &str,
+) -> Option<&'a Value> {
+    lookup_value(values, field)
+}
+
+/// Boolean condition tree of a conditional appearance rule (1C DCS filter:
+/// comparison items grouped by `И`/`Или`/`Не`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterExpr {
+    Condition(AppearanceCondition),
+    And(Vec<FilterExpr>),
+    Or(Vec<FilterExpr>),
+    Not(Box<FilterExpr>),
+}
+
+impl FilterExpr {
+    pub fn matches(&self, values: &BTreeMap<String, Value>) -> bool {
+        match self {
+            FilterExpr::Condition(condition) => condition.matches(values),
+            FilterExpr::And(items) => items.iter().all(|item| item.matches(values)),
+            FilterExpr::Or(items) => items.iter().any(|item| item.matches(values)),
+            FilterExpr::Not(item) => !item.matches(values),
+        }
+    }
+
+    /// True when the expression contains no conditions (empty filter).
+    pub fn is_empty(&self) -> bool {
+        match self {
+            FilterExpr::Condition(_) => false,
+            FilterExpr::And(items) | FilterExpr::Or(items) => {
+                items.is_empty() || items.iter().all(FilterExpr::is_empty)
+            }
+            FilterExpr::Not(item) => item.is_empty(),
         }
     }
 }
@@ -258,9 +386,27 @@ pub struct AppearanceFormat {
     pub back_color: Option<String>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikeout: Option<bool>,
+    /// Font reference (`v8ui:Font/@ref`, e.g. `sys:DefaultGUIFont`).
+    pub font_ref: Option<String>,
     pub visible: Option<bool>,
     pub available: Option<bool>,
     pub title: Option<String>,
+    /// `Текст`: literal replacement text for the selected elements/cells.
+    pub text: Option<String>,
+    /// `Текст` bound to a data field (`dcscor:Field`).
+    pub text_field: Option<String>,
+    /// `Формат`: 1C number/date format string.
+    pub format: Option<String>,
+    /// `ТолькоПросмотр`: read-only flag.
+    pub read_only: Option<bool>,
+    /// `Отображать`: display flag (distinct from visibility for list rows).
+    pub show: Option<bool>,
+    /// `ОтметкаНезаполненного`.
+    pub mark_unfilled: Option<bool>,
+    /// `ГоризонтальноеПоложение` (`Left`/`Center`/`Right`).
+    pub horizontal_align: Option<String>,
 }
 
 impl AppearanceFormat {
@@ -278,6 +424,15 @@ impl AppearanceFormat {
         if other.italic.is_some() {
             self.italic = other.italic;
         }
+        if other.underline.is_some() {
+            self.underline = other.underline;
+        }
+        if other.strikeout.is_some() {
+            self.strikeout = other.strikeout;
+        }
+        if other.font_ref.is_some() {
+            self.font_ref = other.font_ref.clone();
+        }
         if other.visible.is_some() {
             self.visible = other.visible;
         }
@@ -286,6 +441,27 @@ impl AppearanceFormat {
         }
         if other.title.is_some() {
             self.title = other.title.clone();
+        }
+        if other.text.is_some() {
+            self.text = other.text.clone();
+        }
+        if other.text_field.is_some() {
+            self.text_field = other.text_field.clone();
+        }
+        if other.format.is_some() {
+            self.format = other.format.clone();
+        }
+        if other.read_only.is_some() {
+            self.read_only = other.read_only;
+        }
+        if other.show.is_some() {
+            self.show = other.show;
+        }
+        if other.mark_unfilled.is_some() {
+            self.mark_unfilled = other.mark_unfilled;
+        }
+        if other.horizontal_align.is_some() {
+            self.horizontal_align = other.horizontal_align.clone();
         }
     }
 }
@@ -296,8 +472,16 @@ pub struct AppearanceItem {
     pub name: String,
     /// User-facing description ("Просроченные заказы").
     pub presentation: String,
+    /// Selected element names (`selection/field` in 1C DCS settings). Empty
+    /// means the rule applies to the whole form (all elements).
+    pub targets: Vec<String>,
+    /// Conditions (legacy flat list, all must match).
     pub conditions: Vec<AppearanceCondition>,
+    /// Full boolean filter tree from a real layout (`И`/`Или`/`Не`).
+    pub filter: Option<FilterExpr>,
     pub format: AppearanceFormat,
+    /// Disabled layout rules (`use=false`) never match.
+    pub enabled: bool,
 }
 
 impl AppearanceItem {
@@ -305,13 +489,40 @@ impl AppearanceItem {
         Self {
             name: name.into(),
             presentation: presentation.into(),
+            targets: Vec::new(),
             conditions: Vec::new(),
+            filter: None,
             format: AppearanceFormat::default(),
+            enabled: true,
         }
     }
 
     pub fn with_condition(mut self, condition: AppearanceCondition) -> Self {
         self.conditions.push(condition);
+        self
+    }
+
+    pub fn with_filter(mut self, filter: FilterExpr) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.targets.push(target.into());
+        self
+    }
+
+    pub fn with_targets<I, S>(mut self, targets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.targets.extend(targets.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 
@@ -321,7 +532,40 @@ impl AppearanceItem {
     }
 
     pub fn matches(&self, values: &BTreeMap<String, Value>) -> bool {
-        self.conditions.iter().all(|c| c.matches(values))
+        if !self.enabled {
+            return false;
+        }
+        if !self.conditions.iter().all(|c| c.matches(values)) {
+            return false;
+        }
+        match &self.filter {
+            Some(filter) => filter.matches(values),
+            None => true,
+        }
+    }
+
+    /// Whether the rule selects an element whose names/paths are in `names`.
+    /// A rule with an empty selection applies to every element.
+    pub fn applies_to<S: AsRef<str>>(&self, names: &[S]) -> bool {
+        if self.targets.is_empty() {
+            return true;
+        }
+        self.targets.iter().any(|target| {
+            let target = target.trim();
+            let target_lower = target.to_lowercase();
+            let target_tail = target.rsplit('.').next().unwrap_or(target).to_lowercase();
+            names.iter().any(|name| {
+                let name = name.as_ref().trim();
+                if name.is_empty() {
+                    return false;
+                }
+                let name_lower = name.to_lowercase();
+                let name_tail = name.rsplit('.').next().unwrap_or(name).to_lowercase();
+                name_lower == target_lower
+                    || name_lower == target_tail
+                    || name_tail == target_lower
+            })
+        })
     }
 }
 
@@ -341,6 +585,10 @@ impl ConditionalAppearance {
         self
     }
 
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
     pub fn items(&self) -> &[AppearanceItem] {
         &self.items
     }
@@ -349,12 +597,26 @@ impl ConditionalAppearance {
         self.items.is_empty()
     }
 
-    /// Items whose conditions all match, in registration order.
+    /// Items whose conditions all match, in registration order (targets are
+    /// ignored for backward compatibility; use [`Self::matching_for_names`]
+    /// when formatting a concrete element).
     pub fn matching<'a>(
         &'a self,
         values: &BTreeMap<String, Value>,
     ) -> Vec<&'a AppearanceItem> {
         self.items.iter().filter(|i| i.matches(values)).collect()
+    }
+
+    /// Items matching both their conditions and the selected element names.
+    pub fn matching_for_names<'a, S: AsRef<str>>(
+        &'a self,
+        names: &[S],
+        values: &BTreeMap<String, Value>,
+    ) -> Vec<&'a AppearanceItem> {
+        self.items
+            .iter()
+            .filter(|i| i.matches(values) && i.applies_to(names))
+            .collect()
     }
 
     /// Merged formatting of all matching items (later items win).
@@ -366,9 +628,53 @@ impl ConditionalAppearance {
         format
     }
 
+    /// Merged formatting of matching items that target one of `names`.
+    pub fn format_for_names<S: AsRef<str>>(
+        &self,
+        names: &[S],
+        values: &BTreeMap<String, Value>,
+    ) -> AppearanceFormat {
+        let mut format = AppearanceFormat::default();
+        for item in self.matching_for_names(names, values) {
+            format.merge(&item.format);
+        }
+        format
+    }
+
+    /// Merged formatting of matching items targeting a single element name.
+    pub fn format_for_element(
+        &self,
+        element: &str,
+        values: &BTreeMap<String, Value>,
+    ) -> AppearanceFormat {
+        self.format_for_names(&[element], values)
+    }
+
+    /// Merged formatting of rules that apply to the form as a whole (empty
+    /// selection), without element-specific rules.
+    pub fn format_for_form(&self, values: &BTreeMap<String, Value>) -> AppearanceFormat {
+        let mut format = AppearanceFormat::default();
+        for item in self.items.iter() {
+            if item.matches(values) && item.targets.is_empty() {
+                format.merge(&item.format);
+            }
+        }
+        format
+    }
+
     /// Element visibility from the merged formatting (default `true`).
     pub fn element_visible(&self, values: &BTreeMap<String, Value>) -> bool {
         self.format_for(values).visible.unwrap_or(true)
+    }
+
+    /// Element visibility considering selected elements (default `true`).
+    pub fn element_visible_for(
+        &self,
+        element: &str,
+        values: &BTreeMap<String, Value>,
+    ) -> bool {
+        let format = self.format_for_element(element, values);
+        format.visible.unwrap_or(true) && format.show.unwrap_or(true)
     }
 }
 
@@ -1281,5 +1587,170 @@ mod tests {
         assert_eq!(format.bold, Some(false));
         assert!(!appearance.element_visible(&zero));
         assert_eq!(appearance.matching(&zero).len(), 1);
+    }
+
+    #[test]
+    fn targeted_rules_apply_only_to_selected_elements() {
+        let mut appearance = ConditionalAppearance::new();
+        appearance.add(
+            AppearanceItem::new("Строка", "Недействующая строка")
+                .with_targets(["Код", "Наименование"])
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(false),
+                ))
+                .with_format(AppearanceFormat {
+                    text_color: Some("#C02020".into()),
+                    back_color: Some("#FFE0E0".into()),
+                    ..Default::default()
+                }),
+        );
+        appearance.add(
+            AppearanceItem::new("СкрытьСумму", "Скрыть сумму")
+                .with_target("Сумма")
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(false),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        let values = values(&[("Проведен", Value::Bool(false))]);
+        let code = appearance.format_for_element("код", &values);
+        assert_eq!(code.text_color.as_deref(), Some("#C02020"));
+        assert_eq!(code.back_color.as_deref(), Some("#FFE0E0"));
+        assert!(appearance.element_visible_for("Код", &values));
+
+        let sum = appearance.format_for_element("Сумма", &values);
+        assert_eq!(sum.text_color, None);
+        assert!(!appearance.element_visible_for("Сумма", &values));
+        assert!(appearance.element_visible_for("ДругоеПоле", &values));
+        // Backward-compatible global helpers still see all matching rules.
+        assert!(appearance.format_for(&values).text_color.is_some());
+        assert!(!appearance.element_visible(&values));
+        // The form title only sees form-wide rules (empty selection).
+        assert_eq!(appearance.format_for_form(&values).text_color, None);
+    }
+
+    #[test]
+    fn filter_tree_groups_and_extra_comparisons() {
+        let values = values(&[
+            ("Статус", Value::String("В работе".into())),
+            ("Количество", Value::Number(0.0)),
+            ("Цена", Value::Number(15.0)),
+            ("Ссылка", Value::Undefined),
+            ("Список.Дата", Value::Date("01.02.2025 10:00:00".into())),
+        ]);
+        // NotFilled works for zero/empty/undefined, not just null.
+        assert!(AppearanceCondition::is_not_filled("Количество").matches(&values));
+        assert!(!AppearanceCondition::is_not_filled("Статус").matches(&values));
+        assert!(AppearanceCondition::is_null("Ссылка").matches(&values));
+        // InList / NotInList
+        assert!(AppearanceCondition::new(
+            "Статус",
+            Comparison::InList,
+            Value::Array(vec![
+                Value::String("Закрыт".into()),
+                Value::String("В работе".into())
+            ])
+        )
+        .matches(&values));
+        assert!(!AppearanceCondition::new(
+            "Статус",
+            Comparison::NotInList,
+            Value::Array(vec![Value::String("В работе".into())])
+        )
+        .matches(&values));
+        // Field-to-field comparison and data-path suffixes.
+        assert!(AppearanceCondition::new_field(
+            "Список.Цена",
+            Comparison::Eq,
+            "Объект.Цена"
+        )
+        .matches(&values));
+        // Boolean tree: (Статус = В работе) AND (Цена > 100 OR Количество = 0)
+        let filter = FilterExpr::And(vec![
+            FilterExpr::Condition(AppearanceCondition::new(
+                "Объект.Статус",
+                Comparison::Eq,
+                Value::String("В работе".into()),
+            )),
+            FilterExpr::Or(vec![
+                FilterExpr::Condition(AppearanceCondition::new(
+                    "Цена",
+                    Comparison::Gt,
+                    Value::Number(100.0),
+                )),
+                FilterExpr::Condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Eq,
+                    Value::Number(0.0),
+                )),
+            ]),
+        ]);
+        assert!(filter.matches(&values));
+        let negated = FilterExpr::Not(Box::new(filter));
+        assert!(!negated.matches(&values));
+        let item = AppearanceItem::new("Правило", "Правило")
+            .with_filter(FilterExpr::And(vec![
+                FilterExpr::Condition(AppearanceCondition::new(
+                    "Список.Дата",
+                    Comparison::IsFilled,
+                    Value::Undefined,
+                )),
+                FilterExpr::Or(vec![]),
+            ]))
+            .with_format(AppearanceFormat {
+                visible: Some(false),
+                ..Default::default()
+            });
+        // OR of zero conditions is false -> whole AND is false.
+        assert!(!item.matches(&values));
+        let disabled = item.clone().with_enabled(false);
+        assert!(!disabled.matches(&values));
+    }
+
+    #[test]
+    fn format_merge_covers_extended_parameters() {
+        let mut format = AppearanceFormat::default();
+        format.merge(&AppearanceFormat {
+            text_color: Some("web:Red".into()),
+            back_color: Some("#FFF8CB".into()),
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            strikeout: Some(false),
+            font_ref: Some("sys:DefaultGUIFont".into()),
+            visible: Some(false),
+            available: Some(false),
+            title: Some("Заголовок".into()),
+            text: Some("∞".into()),
+            text_field: Some("ДатаСтрокой".into()),
+            format: Some("ЧДЦ=2".into()),
+            read_only: Some(true),
+            show: Some(false),
+            mark_unfilled: Some(true),
+            horizontal_align: Some("Center".into()),
+        });
+        assert_eq!(format.text_color.as_deref(), Some("web:Red"));
+        assert_eq!(format.back_color.as_deref(), Some("#FFF8CB"));
+        assert_eq!(format.bold, Some(true));
+        assert_eq!(format.italic, Some(true));
+        assert_eq!(format.underline, Some(true));
+        assert_eq!(format.strikeout, Some(false));
+        assert_eq!(format.font_ref.as_deref(), Some("sys:DefaultGUIFont"));
+        assert_eq!(format.visible, Some(false));
+        assert_eq!(format.available, Some(false));
+        assert_eq!(format.text.as_deref(), Some("∞"));
+        assert_eq!(format.text_field.as_deref(), Some("ДатаСтрокой"));
+        assert_eq!(format.format.as_deref(), Some("ЧДЦ=2"));
+        assert_eq!(format.read_only, Some(true));
+        assert_eq!(format.show, Some(false));
+        assert_eq!(format.mark_unfilled, Some(true));
+        assert_eq!(format.horizontal_align.as_deref(), Some("Center"));
     }
 }
