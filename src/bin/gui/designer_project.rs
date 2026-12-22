@@ -3,6 +3,7 @@ use super::*;
 impl App {
     pub(super) fn ensure_project(&mut self) {
         if self.project.is_none() {
+            self.project_revision = self.project_revision.wrapping_add(1);
             self.project = Some(Project::new(ConfigModel::from_configuration(
                 &self.session.db.config,
             )));
@@ -37,6 +38,7 @@ impl App {
     /// Make `project` the current one and mirror it into the designer tree.
     pub(super) fn adopt_project(&mut self, project: Project) {
         self.session.db.config = project.model.to_configuration();
+        self.project_revision = self.project_revision.wrapping_add(1);
         self.reset_designer_view();
         self.project = Some(project);
     }
@@ -419,6 +421,7 @@ impl App {
                     // (the project is only the part it describes) and rebuild
                     // the tree from the session instead of adopting the model.
                     self.reset_designer_view();
+                    self.project_revision = self.project_revision.wrapping_add(1);
                     self.project = Some(project);
                 } else {
                     // The session now runs the applied configuration; rebuilding
@@ -429,6 +432,7 @@ impl App {
                     Some(("Конфигурация применена".to_string(), summary, now));
             }
             Err(e) => {
+                self.project_revision = self.project_revision.wrapping_add(1);
                 self.project = Some(project);
                 self.notify(format!("Не удалось применить конфигурацию: {}", e), now);
             }

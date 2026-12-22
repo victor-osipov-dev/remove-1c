@@ -3,6 +3,16 @@ use super::*;
 /// egui temp-memory key holding the object name whose editor is minimized.
 const OBJECT_EDITOR_MINIMIZED_ID: &str = "remove1c_object_editor_minimized";
 
+/// Cache key of the prepared object-editor tab content: object name, page,
+/// cheap tree/model signature and project edit revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TabCacheKey {
+    pub object: String,
+    pub tab: ObjTabId,
+    pub sig: u64,
+    pub revision: u64,
+}
+
 impl App {
     /// Object-editing child window of the configurator (real 1C
     /// "Справочник Номенклатура" look): title bar, left vertical page list,
@@ -20,7 +30,7 @@ impl App {
             return hit;
         }
         let object = self.editor_object.clone();
-        let (info, tabs, main_fields, content, can_delete, can_module) = {
+        let (info, tabs, main_fields, can_delete, can_module) = {
             let Some(project) = self.project.as_ref() else {
                 self.editor_open = false;
                 return hit;
@@ -45,21 +55,31 @@ impl App {
             } else {
                 Vec::new()
             };
-            let content = if tab_id == ObjTabId::Main {
-                None
-            } else {
-                Some(obj_editor::tab_content_with_config(
-                    project,
-                    &self.session.db.config,
-                    &object,
-                    tab_id,
-                ))
-            };
             let can_delete = selected_object(&project.model, &format!("obj:{}", object)).is_some();
-            (info, tabs, main_fields, content, can_delete, can_module)
+            (info, tabs, main_fields, can_delete, can_module)
         };
         let page_tab = tabs[self.editor_page];
         let main_page = page_tab.id == ObjTabId::Main;
+        // Prepared tab content (sections/rows/actions) is cached per object,
+        // tab, model signature and project revision: large objects no longer
+        // rebuild every tab section on each repaint.
+        let content: Option<std::rc::Rc<obj_editor::TabContent>> = if main_page {
+            None
+        } else {
+            let sig = self.tree_rows_signature();
+            let key = TabCacheKey {
+                object: object.clone(),
+                tab: page_tab.id,
+                sig,
+                revision: self.project_revision,
+            };
+            let project = self.project.as_ref().expect("checked above");
+            let config = &self.session.db.config;
+            let cache = &mut self.editor_tab_cache;
+            Some(cache.get_or_build(key, || {
+                obj_editor::tab_content_with_config(project, config, &object, page_tab.id)
+            }))
+        };
         let minimized = self.object_editor_minimized(ctx);
 
         // ---- floating child window: drag by title, resize by edges --------

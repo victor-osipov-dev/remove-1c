@@ -518,37 +518,71 @@ pub(super) struct GenericButton {
 /// no declared command).
 pub(super) fn generic_button_infos(model: &FormModel) -> Vec<GenericButton> {
     let mut out = Vec::new();
-    for element in model.visible_elements() {
-        if element.kind != ElementKind::Button {
+    collect_generic_button_infos(&model.elements, model, &mut out);
+    for group in &model.groups {
+        if !group.visible {
             continue;
         }
-        let cmd = model
-            .commands
-            .iter()
-            .find(|c| {
-                c.name.eq_ignore_ascii_case(&element.name)
-                    || (!element.title.is_empty()
-                        && (c.title.eq_ignore_ascii_case(&element.title)
-                            || c.name.eq_ignore_ascii_case(&element.title)))
-            });
-        let action = cmd
-            .map(|c| c.action.clone())
-            .filter(|a| !a.trim().is_empty())
-            .unwrap_or_else(|| element.name.to_lowercase());
-        let title = if !element.title.trim().is_empty() {
-            element.title.clone()
-        } else if let Some(cmd) = cmd {
-            cmd.title.clone()
-        } else {
-            element.name.clone()
-        };
-        out.push(GenericButton {
-            name: element.name.clone(),
-            title,
-            action,
-        });
+        let children: &[remove_1c::forms::FormElement] =
+            if group.kind == GroupKind::Pages {
+                group
+                    .current_page()
+                    .map(|p| p.children.as_slice())
+                    .unwrap_or(&[])
+            } else {
+                group.children.as_slice()
+            };
+        collect_generic_button_infos(children, model, &mut out);
     }
     out
+}
+
+fn collect_generic_button_infos(
+    elements: &[remove_1c::forms::FormElement],
+    model: &FormModel,
+    out: &mut Vec<GenericButton>,
+) {
+    for element in elements {
+        if !element.visible {
+            continue;
+        }
+        if element.kind == ElementKind::Button {
+            push_generic_button_info(element, model, out);
+        }
+        collect_generic_button_infos(&element.children, model, out);
+    }
+}
+
+fn push_generic_button_info(
+    element: &remove_1c::forms::FormElement,
+    model: &FormModel,
+    out: &mut Vec<GenericButton>,
+) {
+    let cmd = model
+        .commands
+        .iter()
+        .find(|c| {
+            c.name.eq_ignore_ascii_case(&element.name)
+                || (!element.title.is_empty()
+                    && (c.title.eq_ignore_ascii_case(&element.title)
+                        || c.name.eq_ignore_ascii_case(&element.title)))
+        });
+    let action = cmd
+        .map(|c| c.action.clone())
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| element.name.to_lowercase());
+    let title = if !element.title.trim().is_empty() {
+        element.title.clone()
+    } else if let Some(cmd) = cmd {
+        cmd.title.clone()
+    } else {
+        element.name.clone()
+    };
+    out.push(GenericButton {
+        name: element.name.clone(),
+        title,
+        action,
+    });
 }
 
 /// Lays out buttons in wrapping rows inside `[left, left + width]`.
@@ -1130,7 +1164,7 @@ pub(super) fn last_choice_button_hits() -> Vec<(egui::Rect, ChoiceTarget, String
 }
 
 fn sync_choice_selection(form: &mut ChoiceForm) {
-    let visible = form.filtered_indices();
+    let visible = form.filtered_indices_view();
     if let Some(sel) = form.list.selected {
         if visible.contains(&sel) {
             return;
@@ -1324,6 +1358,211 @@ pub(super) fn draw_legacy_title_search(p: &egui::Painter, r: egui::Rect) {
             egui::Color32::BLACK
         },
     );
+}
+
+/// Prepared display data of the open generic item form, cached behind the
+/// item's content fingerprint and screen width. Building it converts every
+/// field value to a string, evaluates conditional appearance, resolves
+/// reference pickers and lays out command buttons/group panels once instead
+/// of doing that on every repaint.
+pub(super) struct ItemViewCache {
+    pub fingerprint: u64,
+    pub width_bits: u32,
+    pub title: String,
+    pub appearance_text: egui::Color32,
+    pub appearance_back: egui::Color32,
+    pub is_doc: bool,
+    pub number: String,
+    pub date: String,
+    pub fields: Vec<ItemFieldDisplay>,
+    pub field_values: BTreeMap<String, String>,
+    pub appearance_values: BTreeMap<String, Value>,
+    pub groups: Vec<FormGroup>,
+    pub panels: Vec<GroupPanelLayout>,
+    pub root_buttons: Vec<GenericButton>,
+    pub root_flow: Vec<(egui::Rect, usize)>,
+    pub buttons_height: f32,
+    pub tables: Vec<ItemTableCache>,
+}
+
+pub(super) struct ItemFieldDisplay {
+    pub name: String,
+    pub title: String,
+    pub value: String,
+    pub ref_object: Option<String>,
+    pub field_text: egui::Color32,
+    pub field_back: egui::Color32,
+    pub shown_value: String,
+}
+
+pub(super) struct ItemTableCache {
+    pub section: String,
+    pub label: String,
+    pub cols: Vec<String>,
+    pub col_refs: Vec<Option<String>>,
+}
+
+pub(super) fn build_item_view_cache(db: &remove_1c::core::Db, item: &ItemForm, w: f32) -> ItemViewCache {
+    let fingerprint = item.view_fingerprint();
+    let mut appearance_values = item.fields.clone();
+    appearance_values
+        .entry("Номер".to_string())
+        .or_insert_with(|| Value::String(item.number.clone()));
+    appearance_values
+        .entry("Дата".to_string())
+        .or_insert_with(|| Value::Date(item.date.clone()));
+    appearance_values
+        .entry("Проведен".to_string())
+        .or_insert_with(|| Value::Bool(item.posted));
+    let appearance = item.model.appearance_format_form(&appearance_values);
+    let title = appearance
+        .title
+        .clone()
+        .unwrap_or_else(|| item.title());
+    let appearance_text = appearance_text_color(&appearance).unwrap_or(egui::Color32::BLACK);
+    let appearance_back = appearance_back_color(&appearance).unwrap_or(egui::Color32::WHITE);
+    let is_doc = item.model.object_kind == ObjectKind::Document;
+    let number = item.number.clone();
+    let date = item.date.clone();
+
+    let mut fields: Vec<ItemFieldDisplay> = Vec::new();
+    for (k, v) in &item.fields {
+        let Some(_) = element_in_tree(&item.model.elements, k) else {
+            continue;
+        };
+        if !item.model.element_visible(k, &appearance_values) {
+            continue;
+        }
+        let title = item
+            .model
+            .find_element_named(k)
+            .map(|e| e.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| k.clone());
+        let ref_object = form_field_ref_target(&db.config, &item.model, &item.object, k);
+        let mut names = vec![k.clone()];
+        if let Some(el) = item.model.find_element_named(k) {
+            if !el.name.eq_ignore_ascii_case(k) {
+                names.push(el.name.clone());
+            }
+            if !el.data_path.trim().is_empty() {
+                names.push(el.data_path.clone());
+            }
+        }
+        let element_appearance = item
+            .model
+            .appearance_format_for_names(&names, &appearance_values);
+        let field_text =
+            appearance_text_color(&element_appearance).unwrap_or(appearance_text);
+        let field_back = appearance_back_color(&element_appearance).unwrap_or(appearance_back);
+        let value = v.to_1c_string();
+        let shown_value =
+            enterprise_appearance_text(&element_appearance, &appearance_values, &value);
+        fields.push(ItemFieldDisplay {
+            name: k.clone(),
+            title,
+            value,
+            ref_object,
+            field_text,
+            field_back,
+            shown_value,
+        });
+    }
+
+    let mut field_values: BTreeMap<String, String> = item
+        .fields
+        .iter()
+        .map(|(key, value)| (key.clone(), value.to_1c_string()))
+        .collect();
+    field_values
+        .entry("Номер".to_string())
+        .or_insert_with(|| item.number.clone());
+    field_values
+        .entry("Дата".to_string())
+        .or_insert_with(|| item.date.clone());
+    field_values.entry("Проведен".to_string()).or_insert_with(|| {
+        if item.posted { "Да".to_string() } else { "Нет".to_string() }
+    });
+
+    let obj = db.config.object(&item.object);
+    let tables: Vec<ItemTableCache> = item
+        .tables
+        .iter()
+        .map(|(section, rows)| {
+            let cols = report_ui::table_section_columns(item, db, section);
+            let label = obj
+                .and_then(|o| o.tabular_section(section))
+                .map(|s| s.synonym.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| section.clone());
+            let col_refs = cols
+                .iter()
+                .map(|c| tabular_field_ref_target(&db.config, &item.object, section, c))
+                .collect();
+            let _ = rows;
+            ItemTableCache {
+                section: section.clone(),
+                label,
+                cols,
+                col_refs,
+            }
+        })
+        .collect();
+
+    let groups: Vec<FormGroup> = item.model.groups.clone();
+    let all_infos = generic_button_infos(&item.model);
+    let root_names: HashSet<String> = item
+        .model
+        .elements
+        .iter()
+        .filter(|e| e.visible && e.kind == ElementKind::Button)
+        .map(|e| e.name.to_lowercase())
+        .collect();
+    let root_buttons: Vec<GenericButton> = all_infos
+        .iter()
+        .filter(|b| root_names.contains(&b.name.to_lowercase()))
+        .cloned()
+        .collect();
+    let info_map: BTreeMap<String, (String, String)> = all_infos
+        .iter()
+        .map(|b| (b.name.to_lowercase(), (b.title.clone(), b.action.clone())))
+        .collect();
+    let flow = flow_layout_buttons(&root_buttons, 0.0, 0.0, (w - 24.0).max(80.0));
+    let buttons_height = flow
+        .iter()
+        .map(|(r, _)| r.bottom())
+        .fold(0.0f32, f32::max)
+        + if flow.is_empty() { 0.0 } else { 8.0 };
+    let root_flow: Vec<(egui::Rect, usize)> = flow
+        .iter()
+        .enumerate()
+        .map(|(idx, (rect, _))| (*rect, idx))
+        .collect();
+    let group_width = (w - 16.0).max(120.0);
+    let panels: Vec<GroupPanelLayout> = groups
+        .iter()
+        .map(|group| layout_group_panel(group, &info_map, 0.0, 0.0, group_width))
+        .collect();
+
+    ItemViewCache {
+        fingerprint,
+        width_bits: w.to_bits(),
+        title,
+        appearance_text,
+        appearance_back,
+        is_doc,
+        number,
+        date,
+        fields,
+        field_values,
+        appearance_values,
+        groups,
+        panels,
+        root_buttons,
+        root_flow,
+        buttons_height,
+        tables,
+    }
 }
 
 impl App {
@@ -1815,6 +2054,7 @@ impl App {
 
     /// Tabular sections of the open item form with their columns. Empty
     /// sections are kept so their «Добавить» button and header stay visible.
+    #[allow(dead_code)]
     pub(super) fn generic_item_tables(
         &self,
     ) -> Vec<(String, Vec<remove_1c::core::TabularRow>, Vec<String>)> {
@@ -2981,11 +3221,22 @@ impl App {
         self.menu = None;
         self.doc_filter_menu = false;
         self.register_list = None;
-        self.enterprise_commands = enterprise_commands(&self.session.db.config);
+        self.refresh_enterprise_commands();
         self.session.go_home();
         reset_legacy_search();
         close_choice_dialog();
         self.reset_enterprise_shell();
+    }
+
+    /// Rebuild `enterprise_commands` only when the configuration's command
+    /// interface (objects/names/synonyms/kinds) changed since the last build.
+    pub(super) fn refresh_enterprise_commands(&mut self) {
+        let sig = enterprise_commands_signature(&self.session.db.config);
+        if sig != self.enterprise_commands_sig || self.enterprise_commands.is_empty() {
+            self.enterprise_commands = enterprise_commands(&self.session.db.config);
+            self.enterprise_commands_sig = sig;
+            self.enterprise_commands_rev = self.enterprise_commands_rev.wrapping_add(1);
+        }
     }
 
 
@@ -3150,44 +3401,59 @@ impl App {
         }
 
         // table: columns/titles come from the list form model (layout columns
-        // for configured forms, generated identity columns for defaults)
-        let (columns, visible, sort_dirs) = match self.session.list.as_mut() {
+        // for configured forms, generated identity columns for defaults).
+        // Column geometry is cached per list instance/revision/width and the
+        // filtered index list is shared (never cloned as a whole per frame).
+        let table_w = (w - 16.0).max(80.0);
+        if let Some(list) = self.session.list.as_mut() {
+            list.search = self.doc_search.clone();
+        }
+        let (layout, visible, sort_dirs) = match self.session.list.as_ref() {
             Some(list) => {
-                list.search = self.doc_search.clone();
-                let visible: Vec<usize> = (*list.filtered_indices()).clone();
-                let columns = list_column_specs(&list.model);
-                let dirs: Vec<(String, Option<bool>)> = columns
+                let key = (list.instance_id(), list.layout_revision(), table_w.to_bits());
+                let layout = self
+                    .list_layout_cache
+                    .get_or_build(key, || view_cache::build_list_table_layout(&list.model, table_w));
+                let visible = list.filtered_indices_view();
+                let dirs: Vec<(String, Option<bool>)> = layout
+                    .columns
                     .iter()
                     .map(|c| (c.key.clone(), list.sort_direction(&c.key)))
                     .collect();
-                (columns, visible, dirs)
+                (layout, visible, dirs)
             }
-            None => (standard_list_column_specs(), Vec::new(), Vec::new()),
+            None => {
+                let columns = standard_list_column_specs();
+                let widths = list_column_widths(&columns, table_w);
+                let offsets: Vec<f32> = widths
+                    .iter()
+                    .scan(0.0f32, |acc, width| {
+                        let at = *acc;
+                        *acc += *width;
+                        Some(at)
+                    })
+                    .collect();
+                let layout = std::sync::Arc::new(view_cache::ListTableLayout {
+                    columns,
+                    widths,
+                    offsets,
+                    table_names: Vec::new(),
+                });
+                (layout, std::sync::Arc::new(Vec::new()), Vec::new())
+            }
         };
-        let table_names: Vec<String> = self
-            .session
-            .list
-            .as_ref()
-            .map(|list| list.model.list_table_names())
-            .unwrap_or_default();
-        let table_w = (w - 16.0).max(80.0);
-        let widths = list_column_widths(&columns, table_w);
-        let offsets: Vec<f32> = widths
-            .iter()
-            .scan(0.0f32, |acc, width| {
-                let at = *acc;
-                *acc += *width;
-                Some(at)
-            })
-            .collect();
+        let columns = &layout.columns;
+        let widths = &layout.widths;
+        let offsets = &layout.offsets;
+        let table_names = &layout.table_names;
         let ty = cmd_y + 30.0 + layout_extra_h;
         let header_hits = paint_list_header(
             p,
             x,
             ty,
             table_w,
-            &columns,
-            &widths,
+            columns,
+            widths,
             |key| {
                 sort_dirs
                     .iter()
@@ -3221,37 +3487,31 @@ impl App {
         );
         let tp = p.with_clip_rect(table_clip);
         let first_w = widths.first().copied().unwrap_or(table_w);
+        let doc_sel = self.doc_sel;
         for vi in first..last {
             let ri = visible[vi];
             let ry = visible_top + (vi as f32) * 29.0 - self.list_scroll;
-            let row_clone = self
-                .session
-                .list
-                .as_ref()
-                .and_then(|l| l.rows.get(ri))
-                .cloned();
-            let (row_appearance, cell_appearances) = match (
-                self.session.list.as_ref(),
-                row_clone.as_ref(),
-            ) {
+            let list = self.session.list.as_ref();
+            let row_opt = list.and_then(|l| l.rows.get(ri));
+            let (row_appearance, cell_appearances) = match (list, row_opt) {
                 (Some(list), Some(row)) => (
-                    list_row_appearance(&list.model, &table_names, &row.values),
+                    list_row_appearance(&list.model, table_names, &row.values),
                     columns
                         .iter()
                         .map(|column| {
                             list_cell_appearance(
                                 &list.model,
-                                &table_names,
+                                table_names,
                                 column,
                                 &row.values,
                             )
                         })
                         .collect(),
                 ),
-                _ => (AppearanceFormat::default(), Vec::new()),
+                _ => (AppearanceFormat::default(), Vec::<AppearanceFormat>::new()),
             };
             let row_hidden = appearance_hidden(&row_appearance);
-            if ri == self.doc_sel {
+            if ri == doc_sel {
                 let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry), egui::vec2(first_w - 1.0, 29.0));
                 tp.rect_filled(date_cell, 0.0, SEL_DATE);
                 tp.rect_filled(
@@ -3275,7 +3535,7 @@ impl App {
                     appearance_back_color(&row_appearance).unwrap_or(zebra),
                 );
             }
-            let posted = row_clone.as_ref().map(|r| r.posted).unwrap_or(false);
+            let posted = row_opt.map(|r| r.posted).unwrap_or(false);
             if !row_hidden {
                 // doc icon (drawn, measured geometry)
                 let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(16.0, 14.0));
@@ -3292,7 +3552,7 @@ impl App {
                     );
                 }
             }
-            if let Some(row) = row_clone.as_ref().filter(|_| !row_hidden) {
+            if let Some(row) = row_opt.filter(|_| !row_hidden) {
                 for (ci, column) in columns.iter().enumerate() {
                     let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
                     let cw = widths.get(ci).copied().unwrap_or(0.0);
@@ -3300,7 +3560,7 @@ impl App {
                     if cell_appearance.map(appearance_hidden).unwrap_or(false) {
                         continue;
                     }
-                    if ri != self.doc_sel {
+                    if ri != doc_sel {
                         if let Some(back) = cell_appearance.and_then(appearance_back_color) {
                             tp.rect_filled(
                                 egui::Rect::from_min_size(
@@ -4579,58 +4839,79 @@ impl App {
             btn(p, *rect, &button.title, egui::Color32::WHITE, BTN_BORDER, false);
         }
         // table header/columns from the list form model (layout columns and
-        // titles for configured forms; default identity columns otherwise)
+        // titles for configured forms; default identity columns otherwise).
+        // Geometry is cached per list instance/revision/width; the marked-only
+        // filtered index list is cached behind the shared base indices and
+        // the rows' marked-flag fingerprint.
         let ty = cmd_y + 30.0 + layout_extra_h;
-        let (columns, indices, sort_dirs): (
-            Vec<ListColumn>,
+        let table_w = (w - 16.0).max(80.0);
+        if let Some(list) = self.session.list.as_mut() {
+            list.search = self.doc_search.clone();
+        }
+        let (layout, indices, sort_dirs): (
+            std::sync::Arc<view_cache::ListTableLayout>,
             std::sync::Arc<Vec<usize>>,
             Vec<(String, Option<bool>)>,
-        ) = if let Some(list) = self.session.list.as_mut() {
-            list.search = self.doc_search.clone();
-            let base_indices = list.filtered_indices();
-            let cols = list_column_specs(&list.model);
-            let dirs = cols
-                .iter()
-                .map(|c| (c.key.clone(), list.sort_direction(&c.key)))
-                .collect();
+        ) = if let Some(list) = self.session.list.as_ref() {
+            let key = (list.instance_id(), list.layout_revision(), table_w.to_bits());
+            let layout = self
+                .list_layout_cache
+                .get_or_build(key, || view_cache::build_list_table_layout(&list.model, table_w));
+            let base_indices = list.filtered_indices_view();
             let indices = if self.catalog_filter_marked {
-                std::sync::Arc::new(
-                    base_indices
-                        .iter()
-                        .copied()
-                        .filter(|&i| list.rows.get(i).map(|r| r.marked).unwrap_or(false))
-                        .collect(),
+                let marked_hash = view_cache::marked_rows_fingerprint(&list.rows);
+                let rows = &list.rows;
+                self.marked_filter_cache.get_or_build(
+                    list.instance_id(),
+                    &base_indices,
+                    marked_hash,
+                    || {
+                        base_indices
+                            .iter()
+                            .copied()
+                            .filter(|&i| rows.get(i).map(|r| r.marked).unwrap_or(false))
+                            .collect()
+                    },
                 )
             } else {
                 base_indices
             };
-            (cols, indices, dirs)
+            let dirs = layout
+                .columns
+                .iter()
+                .map(|c| (c.key.clone(), list.sort_direction(&c.key)))
+                .collect();
+            (layout, indices, dirs)
         } else {
-            (standard_list_column_specs(), std::sync::Arc::new(Vec::new()), Vec::new())
+            let columns = standard_list_column_specs();
+            let widths = list_column_widths(&columns, table_w);
+            let offsets: Vec<f32> = widths
+                .iter()
+                .scan(0.0f32, |acc, width| {
+                    let at = *acc;
+                    *acc += *width;
+                    Some(at)
+                })
+                .collect();
+            let layout = std::sync::Arc::new(view_cache::ListTableLayout {
+                columns,
+                widths,
+                offsets,
+                table_names: Vec::new(),
+            });
+            (layout, std::sync::Arc::new(Vec::new()), Vec::new())
         };
-        let table_names: Vec<String> = self
-            .session
-            .list
-            .as_ref()
-            .map(|list| list.model.list_table_names())
-            .unwrap_or_default();
-        let table_w = (w - 16.0).max(80.0);
-        let widths = list_column_widths(&columns, table_w);
-        let offsets: Vec<f32> = widths
-            .iter()
-            .scan(0.0f32, |acc, width| {
-                let at = *acc;
-                *acc += *width;
-                Some(at)
-            })
-            .collect();
+        let columns = &layout.columns;
+        let widths = &layout.widths;
+        let offsets = &layout.offsets;
+        let table_names = &layout.table_names;
         let header_hits = paint_list_header(
             p,
             x,
             ty,
             table_w,
-            &columns,
-            &widths,
+            columns,
+            widths,
             |key| {
                 sort_dirs
                     .iter()
@@ -4672,11 +4953,11 @@ impl App {
                     continue;
                 };
                 let ry = visible_top + (vi as f32) * 28.0 - self.list_scroll;
-                let row_appearance = list_row_appearance(&list.model, &table_names, &row.values);
+                let row_appearance = list_row_appearance(&list.model, table_names, &row.values);
                 let cell_appearances: Vec<AppearanceFormat> = columns
                     .iter()
                     .map(|column| {
-                        list_cell_appearance(&list.model, &table_names, column, &row.values)
+                        list_cell_appearance(&list.model, table_names, column, &row.values)
                     })
                     .collect();
                 let row_hidden = appearance_hidden(&row_appearance);
@@ -5172,20 +5453,21 @@ impl App {
             13.0,
             egui::Color32::from_gray(110),
         );
-        let columns = list_column_specs(&reg.list.model);
-        let table_names: Vec<String> = reg.list.model.list_table_names();
-        let indices = reg.list.filtered_indices();
         let ty = top + 82.0;
         let table_w = (w - 16.0).max(80.0);
-        let widths = list_column_widths(&columns, table_w);
-        let offsets: Vec<f32> = widths
-            .iter()
-            .scan(0.0f32, |acc, width| {
-                let at = *acc;
-                *acc += *width;
-                Some(at)
-            })
-            .collect();
+        let key = (
+            reg.list.instance_id(),
+            reg.list.layout_revision(),
+            table_w.to_bits(),
+        );
+        let layout = self
+            .list_layout_cache
+            .get_or_build(key, || view_cache::build_list_table_layout(&reg.list.model, table_w));
+        let columns = &layout.columns;
+        let widths = &layout.widths;
+        let offsets = &layout.offsets;
+        let table_names = &layout.table_names;
+        let indices = reg.list.filtered_indices_view();
         let sort_dirs: Vec<(String, Option<bool>)> = columns
             .iter()
             .map(|c| (c.key.clone(), reg.list.sort_direction(&c.key)))
@@ -5195,8 +5477,8 @@ impl App {
             x,
             ty,
             table_w,
-            &columns,
-            &widths,
+            columns,
+            widths,
             |key| {
                 sort_dirs
                     .iter()
@@ -5236,13 +5518,13 @@ impl App {
             let rr = egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 28.0));
             let (row_appearance, cell_appearances) = match reg.list.rows.get(ri) {
                 Some(row) => (
-                    list_row_appearance(&reg.list.model, &table_names, &row.values),
+                    list_row_appearance(&reg.list.model, table_names, &row.values),
                     columns
                         .iter()
                         .map(|column| {
                             list_cell_appearance(
                                 &reg.list.model,
-                                &table_names,
+                                table_names,
                                 column,
                                 &row.values,
                             )
@@ -5419,7 +5701,7 @@ impl App {
         form_header(p, x, top, w, &choice.list.model.title);
         let columns = list_column_specs(&choice.list.model);
         let table_names = choice.list.model.list_table_names();
-        let indices = choice.list.filtered_indices();
+        let indices = choice.list.filtered_indices_view();
         let ty = top + 52.0;
         let table_w = (w - 16.0).max(80.0);
         let widths = list_column_widths(&columns, table_w);
@@ -5911,145 +6193,44 @@ impl App {
         clicked: bool,
         now: f64,
     ) {
-        let (
-            title,
-            appearance_text,
-            appearance_back,
-            is_doc,
-            number,
-            date,
-            fields,
-            tables,
-            groups,
-            root_buttons,
-            info_map,
-            buttons_height,
-            field_values,
-            appearance_values,
-        ) = {
+        // Prepared display data is cached behind the item's content
+        // fingerprint and screen width: field strings, conditional
+        // appearance, reference targets, panels and buttons are rebuilt only
+        // when the item changes, not on every repaint.
+        let item_cache: std::rc::Rc<ItemViewCache> = {
             let Some(item) = self.session.item.as_ref() else {
                 return;
             };
-            let mut appearance_values = item.fields.clone();
-            appearance_values
-                .entry("Номер".to_string())
-                .or_insert_with(|| Value::String(item.number.clone()));
-            appearance_values
-                .entry("Дата".to_string())
-                .or_insert_with(|| Value::Date(item.date.clone()));
-            appearance_values
-                .entry("Проведен".to_string())
-                .or_insert_with(|| Value::Bool(item.posted));
-            let appearance = item.model.appearance_format_form(&appearance_values);
-            let title = appearance
-                .title
-                .clone()
-                .unwrap_or_else(|| item.title());
-            let appearance_text = appearance_text_color(&appearance)
-                .unwrap_or(egui::Color32::BLACK);
-            let appearance_back = appearance_back_color(&appearance)
-                .unwrap_or(egui::Color32::WHITE);
-            let is_doc = item.model.object_kind == ObjectKind::Document;
-            let number = item.number.clone();
-            let date = item.date.clone();
-            let fields: Vec<(String, String, String, Option<String>)> = item
-                .fields
-                .iter()
-                .filter(|(k, _)| {
-                    element_in_tree(&item.model.elements, k)
-                        .map(|_| item.model.element_visible(k, &appearance_values))
-                        .unwrap_or(false)
-                })
-                .map(|(k, v)| {
-                    let title = item
-                        .model
-                        .find_element_named(k)
-                        .map(|e| e.title.clone())
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| k.clone());
-                    let ref_object = form_field_ref_target(
-                        &self.session.db.config,
-                        &item.model,
-                        &item.object,
-                        k,
-                    );
-                    (k.clone(), title, v.to_1c_string(), ref_object)
-                })
-                .collect();
-            let mut field_values: BTreeMap<String, String> = item
-                .fields
-                .iter()
-                .map(|(key, value)| (key.clone(), value.to_1c_string()))
-                .collect();
-            field_values
-                .entry("Номер".to_string())
-                .or_insert_with(|| item.number.clone());
-            field_values
-                .entry("Дата".to_string())
-                .or_insert_with(|| item.date.clone());
-            field_values.entry("Проведен".to_string()).or_insert_with(|| {
-                if item.posted { "Да" } else { "Нет" }.to_string()
-            });
-            let raw_tables = self.generic_item_tables();
-            let cfg = &self.session.db.config;
-            let obj = cfg.object(&item.object);
-            let tables: Vec<(
-                String,
-                String,
-                Vec<remove_1c::core::TabularRow>,
-                Vec<String>,
-            )> = raw_tables
-                .into_iter()
-                .map(|(section, rows, cols)| {
-                    let label = obj
-                        .and_then(|o| o.tabular_section(&section))
-                        .map(|s| s.synonym.clone())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| section.clone());
-                    (section, label, rows, cols)
-                })
-                .collect();
-            let groups: Vec<FormGroup> = item.model.groups.clone();
-            let all_infos = generic_button_infos(&item.model);
-            let root_names: HashSet<String> = item
-                .model
-                .elements
-                .iter()
-                .filter(|e| e.visible && e.kind == ElementKind::Button)
-                .map(|e| e.name.to_lowercase())
-                .collect();
-            let root_buttons: Vec<GenericButton> = all_infos
-                .iter()
-                .filter(|b| root_names.contains(&b.name.to_lowercase()))
-                .cloned()
-                .collect();
-            let info_map: BTreeMap<String, (String, String)> = all_infos
-                .iter()
-                .map(|b| (b.name.to_lowercase(), (b.title.clone(), b.action.clone())))
-                .collect();
-            let flow = flow_layout_buttons(&root_buttons, 0.0, 0.0, (w - 24.0).max(80.0));
-            let buttons_height = flow
-                .iter()
-                .map(|(r, _)| r.bottom())
-                .fold(0.0f32, f32::max)
-                + if flow.is_empty() { 0.0 } else { 8.0 };
-            (
-                title,
-                appearance_text,
-                appearance_back,
-                is_doc,
-                number,
-                date,
-                fields,
-                tables,
-                groups,
-                root_buttons,
-                info_map,
-                buttons_height,
-                field_values,
-                appearance_values,
-            )
+            let fp = item.view_fingerprint();
+            let width_bits = w.to_bits();
+            if let Some(cached) = self.item_view_cache.as_ref() {
+                if cached.fingerprint == fp && cached.width_bits == width_bits {
+                    std::rc::Rc::clone(cached)
+                } else {
+                    let built = std::rc::Rc::new(build_item_view_cache(&self.session.db, item, w));
+                    self.item_view_cache = Some(std::rc::Rc::clone(&built));
+                    built
+                }
+            } else {
+                let built = std::rc::Rc::new(build_item_view_cache(&self.session.db, item, w));
+                self.item_view_cache = Some(std::rc::Rc::clone(&built));
+                built
+            }
         };
+        let cache = &*item_cache;
+        let title = cache.title.as_str();
+        let appearance_text = cache.appearance_text;
+        let appearance_back = cache.appearance_back;
+        let is_doc = cache.is_doc;
+        let number = cache.number.as_str();
+        let date = cache.date.as_str();
+        let fields = &cache.fields;
+        let tables = &cache.tables;
+        let groups = &cache.groups;
+        let root_buttons = &cache.root_buttons;
+        let buttons_height = cache.buttons_height;
+        let field_values = &cache.field_values;
+        let appearance_values = &cache.appearance_values;
         let item_object = self
             .session
             .item
@@ -6114,25 +6295,32 @@ impl App {
             egui::pos2(x, content_top),
             egui::vec2(w, (content_bottom - content_top).max(40.0)),
         );
-        let group_width = (w - 16.0).max(120.0);
         let mut pred_h = 8.0 + buttons_height;
         if is_doc {
             pred_h += 66.0;
         }
         pred_h += fields.len() as f32 * 30.0;
-        for (_, _, rows, cols) in &tables {
+        for t in tables {
+            let rows_len = self
+                .session
+                .item
+                .as_ref()
+                .and_then(|it| it.tables.get(&t.section))
+                .map(|r| r.len())
+                .unwrap_or(0);
             pred_h += 8.0 + 24.0;
-            if cols.is_empty() && rows.is_empty() {
+            if t.cols.is_empty() && rows_len == 0 {
                 continue;
             }
-            pred_h += 24.0 + rows.len() as f32 * 24.0;
+            pred_h += 24.0 + rows_len as f32 * 24.0;
         }
-        for group in &groups {
+        for (gi, group) in groups.iter().enumerate() {
             if !group.visible {
                 continue;
             }
-            let panel = layout_group_panel(group, &info_map, 0.0, 0.0, group_width);
-            pred_h += panel.rect.height() + 8.0;
+            if let Some(panel) = cache.panels.get(gi) {
+                pred_h += panel.rect.height() + 8.0;
+            }
         }
         pred_h += 12.0;
         let max_scroll = (pred_h - content_rect.height()).max(0.0);
@@ -6152,8 +6340,12 @@ impl App {
         // All root layout command buttons (no 8-button limit) wrap in rows.
         let mut layout_buttons: Vec<(egui::Rect, String, String, String)> = Vec::new();
         if !root_buttons.is_empty() {
-            let flow = flow_layout_buttons(&root_buttons, x + 12.0, fy, (w - 24.0).max(80.0));
-            for (rect, button) in flow {
+            let shift = egui::vec2(x + 12.0, fy);
+            for (rel, idx) in &cache.root_flow {
+                let Some(button) = root_buttons.get(*idx) else {
+                    continue;
+                };
+                let rect = rel.translate(shift);
                 btn(
                     &cp,
                     rect,
@@ -6162,7 +6354,12 @@ impl App {
                     BTN_BORDER,
                     false,
                 );
-                layout_buttons.push((rect, button.name, button.title, button.action));
+                layout_buttons.push((
+                    rect,
+                    button.name.clone(),
+                    button.title.clone(),
+                    button.action.clone(),
+                ));
             }
             fy += buttons_height;
         }
@@ -6174,88 +6371,75 @@ impl App {
             let nf = egui::Rect::from_min_size(egui::pos2(x + 60.0, fy), egui::vec2(101.0, 25.0));
             cp.rect_filled(nf, 0.0, egui::Color32::WHITE);
             cp.rect_stroke(nf, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
-            let shown = if self.field_focus == 1 { &self.field_buf } else { &number };
+            let shown = if self.field_focus == 1 { self.field_buf.as_str() } else { number };
             text(&cp, nf.left() + 6.0, nf.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
-            field_rects.push((nf, "Номер".into(), number.clone(), 1));
+            field_rects.push((nf, "Номер".into(), number.to_string(), 1));
             fy += 33.0;
             text(&cp, x + 12.0, fy + 4.0, "Дата:", 13.0, egui::Color32::BLACK);
             let df = egui::Rect::from_min_size(egui::pos2(x + 57.0, fy), egui::vec2(188.0, 25.0));
             cp.rect_filled(df, 0.0, egui::Color32::WHITE);
             cp.rect_stroke(df, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
-            let shown = if self.field_focus == 2 { &self.field_buf } else { &date };
+            let shown = if self.field_focus == 2 { self.field_buf.as_str() } else { date };
             text(&cp, df.left() + 6.0, df.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
-            field_rects.push((df, "Дата".into(), date.clone(), 2));
+            field_rects.push((df, "Дата".into(), date.to_string(), 2));
             fy += 33.0;
         }
-        for (name, title, value, ref_object) in &fields {
-            let element_appearance = self
-                .session
-                .item
-                .as_ref()
-                .map(|it| {
-                    let mut names = vec![name.clone()];
-                    if let Some(el) = it.model.find_element_named(name) {
-                        if !el.name.eq_ignore_ascii_case(name) {
-                            names.push(el.name.clone());
-                        }
-                        if !el.data_path.trim().is_empty() {
-                            names.push(el.data_path.clone());
-                        }
-                    }
-                    it.model
-                        .appearance_format_for_names(&names, &appearance_values)
-                })
-                .unwrap_or_default();
-            let field_text = appearance_text_color(&element_appearance).unwrap_or(appearance_text);
-            let field_back = appearance_back_color(&element_appearance).unwrap_or(appearance_back);
-            let shown_value =
-                enterprise_appearance_text(&element_appearance, &appearance_values, value);
-            text(
-                &cp,
-                x + 12.0,
-                fy + 4.0,
-                &format!("{}:", title),
-                13.0,
-                field_text,
-            );
-            let fw = (w - 160.0).max(120.0);
-            let fr = egui::Rect::from_min_size(egui::pos2(x + 150.0, fy), egui::vec2(fw, 25.0));
-            cp.rect_filled(fr, 0.0, field_back);
-            let focused = self.field_focus == 3 && self.generic_field.as_deref() == Some(name.as_str());
-            cp.rect_stroke(
-                fr,
-                0.0,
-                egui::Stroke::new(
-                    if focused { 2.0 } else { 1.0 },
-                    if focused { FOCUS_YELLOW } else { BTN_BORDER_A0 },
-                ),
-                egui::StrokeKind::Inside,
-            );
-            let shown = if focused { self.field_buf.as_str() } else { shown_value.as_str() };
-            text(&cp, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, field_text);
-            field_rects.push((fr, name.clone(), value.clone(), 3));
-            if let Some(ref_obj) = ref_object {
-                let pick = egui::Rect::from_min_size(
-                    egui::pos2(fr.right() - 26.0, fr.top() + 2.0),
-                    egui::vec2(23.0, 21.0),
-                );
-                btn(
+        for f in fields.iter() {
+            let name = &f.name;
+            let title = &f.title;
+            let value = &f.value;
+            let field_text = f.field_text;
+            let field_back = f.field_back;
+            let shown_value = f.shown_value.as_str();
+            if fy + 30.0 >= content_rect.top() && fy <= content_rect.bottom() {
+                text(
                     &cp,
-                    pick,
-                    "…",
-                    if focused {
-                        PRIMARY_YELLOW
-                    } else {
-                        egui::Color32::WHITE
-                    },
-                    BTN_BORDER_A0,
-                    false,
+                    x + 12.0,
+                    fy + 4.0,
+                    &format!("{}:", title),
+                    13.0,
+                    field_text,
                 );
-                choice_hits.push((
-                    pick,
-                    ChoiceTarget::Field(name.clone()),
-                    ref_obj.clone(),
-                ));
+                let fw = (w - 160.0).max(120.0);
+                let fr = egui::Rect::from_min_size(egui::pos2(x + 150.0, fy), egui::vec2(fw, 25.0));
+                cp.rect_filled(fr, 0.0, field_back);
+                let focused = self.field_focus == 3
+                    && self.generic_field.as_deref() == Some(name.as_str());
+                cp.rect_stroke(
+                    fr,
+                    0.0,
+                    egui::Stroke::new(
+                        if focused { 2.0 } else { 1.0 },
+                        if focused { FOCUS_YELLOW } else { BTN_BORDER_A0 },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                let shown = if focused { self.field_buf.as_str() } else { shown_value };
+                text(&cp, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, field_text);
+                field_rects.push((fr, name.clone(), value.clone(), 3));
+                if let Some(ref_obj) = &f.ref_object {
+                    let pick = egui::Rect::from_min_size(
+                        egui::pos2(fr.right() - 26.0, fr.top() + 2.0),
+                        egui::vec2(23.0, 21.0),
+                    );
+                    btn(
+                        &cp,
+                        pick,
+                        "…",
+                        if focused {
+                            PRIMARY_YELLOW
+                        } else {
+                            egui::Color32::WHITE
+                        },
+                        BTN_BORDER_A0,
+                        false,
+                    );
+                    choice_hits.push((
+                        pick,
+                        ChoiceTarget::Field(name.clone()),
+                        ref_obj.clone(),
+                    ));
+                }
             }
             fy += 30.0;
         }
@@ -6263,18 +6447,18 @@ impl App {
         let mut table_add_rects: Vec<(egui::Rect, String)> = Vec::new();
         let mut table_cell_rects: Vec<(egui::Rect, String, usize, String, String)> = Vec::new();
         let mut table_del_rects: Vec<(egui::Rect, String, usize)> = Vec::new();
-        for (section, label, rows, cols) in &tables {
-            let col_refs: Vec<Option<String>> = cols
-                .iter()
-                .map(|c| {
-                    tabular_field_ref_target(
-                        &self.session.db.config,
-                        &item_object,
-                        section,
-                        c,
-                    )
-                })
-                .collect();
+        for t in tables {
+            let section = &t.section;
+            let label = &t.label;
+            let cols = &t.cols;
+            let col_refs = &t.col_refs;
+            let rows = self
+                .session
+                .item
+                .as_ref()
+                .and_then(|it| it.tables.get(section))
+                .map(|r| r.as_slice())
+                .unwrap_or(&[]);
             fy += 8.0;
             text(&cp, x + 12.0, fy, label, 13.0, egui::Color32::from_gray(90));
             let add_rect = egui::Rect::from_min_size(
@@ -6289,16 +6473,26 @@ impl App {
             }
             let usable_w = (w - 34.0).max(100.0);
             let col_w = if cols.is_empty() { usable_w } else { usable_w / cols.len() as f32 };
-            cp.rect_filled(
-                egui::Rect::from_min_size(egui::pos2(x, fy), egui::vec2(w, 24.0)),
-                0.0,
-                HDR_FILL,
-            );
-            for (i, c) in cols.iter().enumerate() {
-                text(&cp, x + (i as f32) * col_w + 8.0, fy + 4.0, c, 13.0, egui::Color32::BLACK);
+            if fy + 24.0 >= content_rect.top() && fy <= content_rect.bottom() {
+                cp.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, fy), egui::vec2(w, 24.0)),
+                    0.0,
+                    HDR_FILL,
+                );
+                for (i, c) in cols.iter().enumerate() {
+                    text(&cp, x + (i as f32) * col_w + 8.0, fy + 4.0, c, 13.0, egui::Color32::BLACK);
+                }
             }
             fy += 24.0;
             for (ri, row) in rows.iter().enumerate() {
+                // Large tabular sections: skip rows outside the scrolled
+                // viewport instead of shaping every cell each frame.
+                let row_visible =
+                    fy + 24.0 >= content_rect.top() && fy <= content_rect.bottom();
+                if !row_visible {
+                    fy += 24.0;
+                    continue;
+                }
                 let mut row_values = appearance_values.clone();
                 for (k, val) in row {
                     row_values.insert(k.clone(), val.clone());
@@ -6427,25 +6621,30 @@ impl App {
             if appearance_hidden(&group_appearance) {
                 continue;
             }
-            let panel = layout_group_panel(group, &info_map, x + 8.0, fy, group_width);
-            cp.rect_filled(panel.rect, 2.0, egui::Color32::from_rgb(0xF7, 0xF7, 0xF7));
+            let Some(panel) = cache.panels.get(gi) else {
+                continue;
+            };
+            let shift = egui::vec2(x + 8.0, fy);
+            let panel_rect = panel.rect.translate(shift);
+            cp.rect_filled(panel_rect, 2.0, egui::Color32::from_rgb(0xF7, 0xF7, 0xF7));
             cp.rect_stroke(
-                panel.rect,
+                panel_rect,
                 2.0,
                 egui::Stroke::new(1.0, BTN_BORDER_A0),
                 egui::StrokeKind::Inside,
             );
             text(
                 &cp,
-                panel.rect.left() + 8.0,
-                panel.rect.top() + 6.0,
+                panel_rect.left() + 8.0,
+                panel_rect.top() + 6.0,
                 &panel.title,
                 13.0,
                 egui::Color32::from_gray(60),
             );
             for (rect, page_name, page_title, active) in &panel.tabs {
+                let rect = rect.translate(shift);
                 cp.rect_filled(
-                    *rect,
+                    rect,
                     0.0,
                     if *active {
                         egui::Color32::from_rgb(0xFF, 0xE8, 0x3C)
@@ -6454,18 +6653,19 @@ impl App {
                     },
                 );
                 cp.rect_stroke(
-                    *rect,
+                    rect,
                     0.0,
                     egui::Stroke::new(1.0, BTN_BORDER_A0),
                     egui::StrokeKind::Inside,
                 );
                 text(&cp, rect.left() + 6.0, rect.top() + 3.0, page_title, 13.0, egui::Color32::BLACK);
-                page_tab_rects.push((*rect, gi, page_name.clone()));
+                page_tab_rects.push((rect, gi, page_name.clone()));
             }
             for (rect, nested_title) in panel.nested.iter().rev() {
-                cp.rect_filled(*rect, 2.0, egui::Color32::from_rgb(0xEF, 0xEF, 0xEF));
+                let rect = rect.translate(shift);
+                cp.rect_filled(rect, 2.0, egui::Color32::from_rgb(0xEF, 0xEF, 0xEF));
                 cp.rect_stroke(
-                    *rect,
+                    rect,
                     2.0,
                     egui::Stroke::new(1.0, BTN_BORDER_A0),
                     egui::StrokeKind::Inside,
@@ -6480,9 +6680,11 @@ impl App {
                 );
             }
             for (pos, line) in &panel.texts {
-                text(&cp, pos.x, pos.y, line, 13.0, appearance_text);
+                text(&cp, pos.x + shift.x, pos.y + shift.y, line, 13.0, appearance_text);
             }
             for field in &panel.fields {
+                let field_rect = field.rect.translate(shift);
+                let label_pos = field.label_pos + shift;
                 let key = resolve_item_field_key(&field.name, &field.data_path, &field_values);
                 let value = field_values.get(&key).cloned().unwrap_or_default();
                 let field_appearance = self
@@ -6517,9 +6719,9 @@ impl App {
                         value.trim().to_lowercase().as_str(),
                         "true" | "да" | "1" | "yes"
                     );
-                    cp.rect_filled(field.rect, 2.0, field_back);
+                    cp.rect_filled(field_rect, 2.0, field_back);
                     cp.rect_stroke(
-                        field.rect,
+                        field_rect,
                         2.0,
                         egui::Stroke::new(1.0, BTN_BORDER_A0),
                         egui::StrokeKind::Inside,
@@ -6527,8 +6729,8 @@ impl App {
                     if checked {
                         text(
                             &cp,
-                            field.rect.left() + 3.0,
-                            field.rect.top() + 1.0,
+                            field_rect.left() + 3.0,
+                            field_rect.top() + 1.0,
                             "✓",
                             14.0,
                             field_text,
@@ -6536,27 +6738,27 @@ impl App {
                     }
                     text(
                         &cp,
-                        field.label_pos.x,
-                        field.label_pos.y,
+                        label_pos.x,
+                        label_pos.y,
                         &field.title,
                         13.0,
                         field_text,
                     );
-                    checkbox_rects.push((field.rect, key, checked, field.name.clone()));
+                    checkbox_rects.push((field_rect, key, checked, field.name.clone()));
                 } else {
                     text(
                         &cp,
-                        field.label_pos.x,
-                        field.label_pos.y,
+                        label_pos.x,
+                        label_pos.y,
                         &format!("{}:", field.title.trim_end_matches(':')),
                         13.0,
                         field_text,
                     );
-                    cp.rect_filled(field.rect, 0.0, field_back);
+                    cp.rect_filled(field_rect, 0.0, field_back);
                     let focused = self.field_focus == 3
                         && self.generic_field.as_deref() == Some(key.as_str());
                     cp.rect_stroke(
-                        field.rect,
+                        field_rect,
                         0.0,
                         egui::Stroke::new(
                             if focused { 2.0 } else { 1.0 },
@@ -6567,13 +6769,13 @@ impl App {
                     let shown = if focused { self.field_buf.as_str() } else { shown_value.as_str() };
                     text(
                         &cp,
-                        field.rect.left() + 6.0,
-                        field.rect.top() + 4.0,
+                        field_rect.left() + 6.0,
+                        field_rect.top() + 4.0,
                         shown,
                         13.0,
                         field_text,
                     );
-                    field_rects.push((field.rect, key.clone(), value, 3));
+                    field_rects.push((field_rect, key.clone(), value, 3));
                     if let Some(ref_obj) = self.session.item.as_ref().and_then(|it| {
                         form_field_ref_target(
                             &self.session.db.config,
@@ -6583,7 +6785,7 @@ impl App {
                         )
                     }) {
                         let pick = egui::Rect::from_min_size(
-                            egui::pos2(field.rect.right() - 26.0, field.rect.top() + 2.0),
+                            egui::pos2(field_rect.right() - 26.0, field_rect.top() + 2.0),
                             egui::vec2(23.0, 21.0),
                         );
                         btn(
@@ -6613,19 +6815,19 @@ impl App {
                 // or be the only section of a one-table document.
                 let matched = tables
                     .iter()
-                    .find(|(section, _, _, _)| {
-                        section.eq_ignore_ascii_case(&table.data_path)
-                            || section.eq_ignore_ascii_case(&table.name)
+                    .find(|t| {
+                        t.section.eq_ignore_ascii_case(&table.data_path)
+                            || t.section.eq_ignore_ascii_case(&table.name)
                             || table
                                 .data_path
                                 .split('.')
                                 .next()
-                                .map(|p| section.eq_ignore_ascii_case(p))
+                                .map(|p| t.section.eq_ignore_ascii_case(p))
                                 .unwrap_or(false)
                     })
                     .or_else(|| if tables.len() == 1 { tables.first() } else { None });
                 let section = matched
-                    .map(|(s, _, _, _)| s.clone())
+                    .map(|t| t.section.clone())
                     .unwrap_or_else(|| {
                         table
                             .data_path
@@ -6635,12 +6837,17 @@ impl App {
                             .unwrap_or(table.name.as_str())
                             .to_string()
                     });
-                let rows: &[remove_1c::core::TabularRow] = matched
-                    .map(|(_, _, r, _)| r.as_slice())
+                let rows: &[remove_1c::core::TabularRow] = self
+                    .session
+                    .item
+                    .as_ref()
+                    .and_then(|it| it.tables.get(&section))
+                    .map(|r| r.as_slice())
                     .unwrap_or(&[]);
                 let meta_cols: &[String] = matched
-                    .map(|(_, _, _, c)| c.as_slice())
+                    .map(|t| t.cols.as_slice())
                     .unwrap_or(&[]);
+                let trect = table.rect.translate(shift);
                 let layout_cols = &table.columns;
                 let layout_matches_rows = !layout_cols.is_empty()
                     && (rows.is_empty()
@@ -6686,7 +6893,7 @@ impl App {
                     let dy = p.ctx().input(|i| i.smooth_scroll_delta.y);
                     if dy != 0.0 {
                         if let Some(pt) = pointer {
-                            if table.rect.contains(pt) {
+                            if trect.contains(pt) {
                                 let before = self
                                     .group_table_scroll
                                     .get(&section_key)
@@ -6715,19 +6922,19 @@ impl App {
                     .unwrap_or(0)
                     .min(max_start);
 
-                cp.rect_filled(table.rect, 0.0, egui::Color32::WHITE);
+                cp.rect_filled(trect, 0.0, egui::Color32::WHITE);
                 cp.rect_stroke(
-                    table.rect,
+                    trect,
                     0.0,
                     egui::Stroke::new(1.0, BTN_BORDER_A0),
                     egui::StrokeKind::Inside,
                 );
                 let del_w = 26.0;
-                let usable_w = (table.rect.width() - del_w).max(40.0);
+                let usable_w = (trect.width() - del_w).max(40.0);
                 let col_w = (usable_w / cols.len().max(1) as f32).max(20.0);
                 let header = egui::Rect::from_min_size(
-                    table.rect.min,
-                    egui::vec2(table.rect.width(), 22.0),
+                    trect.min,
+                    egui::vec2(trect.width(), 22.0),
                 );
                 cp.rect_filled(header, 0.0, HDR_FILL);
                 for (ci, (_, col_title)) in cols.iter().enumerate() {
@@ -6748,7 +6955,7 @@ impl App {
                     for (k, val) in row {
                         row_values.insert(k.clone(), val.clone());
                     }
-                    let ry = table.rect.top() + 22.0 + slot as f32 * 22.0;
+                    let ry = trect.top() + 22.0 + slot as f32 * 22.0;
                     for (ci, (col_name, _)) in cols.iter().enumerate() {
                         let value = row
                             .get(col_name)
@@ -6756,7 +6963,7 @@ impl App {
                             .unwrap_or_default();
                         let cell = egui::Rect::from_min_size(
                             egui::pos2(
-                                table.rect.left() + ci as f32 * col_w,
+                                trect.left() + ci as f32 * col_w,
                                 ry,
                             ),
                             egui::vec2(col_w, 22.0),
@@ -6862,7 +7069,7 @@ impl App {
                         }
                     }
                     let del = egui::Rect::from_min_size(
-                        egui::pos2(table.rect.right() - 24.0, ry + 1.0),
+                        egui::pos2(trect.right() - 24.0, ry + 1.0),
                         egui::vec2(20.0, 20.0),
                     );
                     btn(
@@ -6876,8 +7083,8 @@ impl App {
                     table_del_rects.push((del, section.clone(), ri));
                     cp.line_segment(
                         [
-                            egui::pos2(table.rect.left(), ry + 21.0),
-                            egui::pos2(table.rect.right(), ry + 21.0),
+                            egui::pos2(trect.left(), ry + 21.0),
+                            egui::pos2(trect.right(), ry + 21.0),
                         ],
                         egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
                     );
@@ -6885,8 +7092,8 @@ impl App {
                 if rows.is_empty() {
                     text(
                         &cp,
-                        table.rect.left() + 6.0,
-                        table.rect.top() + 26.0,
+                        trect.left() + 6.0,
+                        trect.top() + 26.0,
                         "нет данных",
                         12.0,
                         egui::Color32::from_gray(120),
@@ -6894,9 +7101,9 @@ impl App {
                 }
                 // Inline footer: «Добавить» plus a row-range hint when the
                 // section has more rows than the visible window.
-                let footer_y = table.rect.bottom() - 24.0;
+                let footer_y = trect.bottom() - 24.0;
                 let add_rect = egui::Rect::from_min_size(
-                    egui::pos2(table.rect.left() + 6.0, footer_y + 1.0),
+                    egui::pos2(trect.left() + 6.0, footer_y + 1.0),
                     egui::vec2(82.0, 20.0),
                 );
                 btn(
@@ -6930,22 +7137,23 @@ impl App {
                 }
             }
             for (rect, name, button_title, action) in &panel.buttons {
+                let rect = rect.translate(shift);
                 btn(
                     &cp,
-                    *rect,
+                    rect,
                     button_title,
                     egui::Color32::WHITE,
                     BTN_BORDER,
                     false,
                 );
                 group_button_rects.push((
-                    *rect,
+                    rect,
                     name.clone(),
                     button_title.clone(),
                     action.clone(),
                 ));
             }
-            fy = panel.rect.bottom() + 8.0;
+            fy = panel.rect.bottom() + shift.y + 8.0;
         }
         let mut command_rects = layout_buttons;
         command_rects.extend(group_button_rects);
@@ -9209,11 +9417,11 @@ impl App {
                         sync_choice_selection(&mut state.form);
                     }
                 });
-                let total = state.form.filtered_indices().len();
+                let total = state.form.filtered_indices_view().len();
                 ui.label(format!("Объект: {}   Найдено: {}", state.object, total));
                 ui.separator();
                 let columns = state.form.columns();
-                let indices = state.form.filtered_indices();
+                let indices = state.form.filtered_indices_view();
                 egui::ScrollArea::both()
                     .max_height(280.0)
                     .auto_shrink([false, false])

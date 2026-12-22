@@ -1,9 +1,428 @@
-use super::*;
+﻿use super::*;
 use enterprise::*;
 use enterprise_shell::*;
 use enterprise_state::*;
 use remove_1c::core::migration::MigrationPlan;
 use std::collections::BTreeMap;
+
+#[test]
+#[test]
+fn command_band_cache_lays_out_only_visible_links_and_reuses_geometry() {
+    let commands: Vec<EnterpriseCommand> = (0..1500)
+        .map(|i| EnterpriseCommand {
+            name: format!("Объект{}", i),
+            title: format!("Объект конфигурации номер {}", i),
+            kind: EnterpriseObjectKind::Catalog,
+        })
+        .collect();
+    let mut cache = view_cache::CommandBandCache::default();
+    let measured = std::cell::Cell::new(0usize);
+    let mut measure = |title: &str| {
+        measured.set(measured.get() + 1);
+        title.chars().count() as f32 * 7.0
+    };
+    let first = cache
+        .layout(1, &commands, 0.0, 0.0, 800.0, &mut measure)
+        .to_vec();
+    assert!(!first.is_empty());
+    assert!(
+        measured.get() <= 20,
+        "only the links that fit the band may be measured, got {}",
+        measured.get()
+    );
+    assert!(measured.get() < commands.len());
+    let measured_after_first = measured.get();
+    // Measured band geometry: start x=18, 24px gap, visible links inside the band.
+    assert!((first[0].0.left() - 18.0).abs() < 0.01);
+    let width0 = commands[first[0].1].title.chars().count() as f32 * 7.0;
+    assert!((first[1].0.left() - (18.0 + width0 + 24.0)).abs() < 0.01);
+    for (rect, _) in &first {
+        assert!(rect.left() >= 18.0);
+        assert!(rect.right() <= 800.0 - 12.0 + 0.01 || first.len() == 1);
+        assert!(rect.height() == 22.0);
+    }
+    // Second frame with unchanged revision/width measures nothing.
+    let cached = cache.layout(1, &commands, 0.0, 0.0, 800.0, &mut measure);
+    assert_eq!(measured.get(), measured_after_first);
+    assert_eq!(cached, first.as_slice());
+    // A new revision or width recomputes.
+    let _ = cache.layout(2, &commands, 0.0, 0.0, 800.0, &mut measure);
+    assert_eq!(measured.get(), measured_after_first * 2);
+    let _ = cache.layout(2, &commands, 0.0, 0.0, 600.0, &mut measure);
+    assert!(measured.get() > measured_after_first * 2);
+    // Hit testing only matches visible links.
+    let visible = cache.visible().to_vec();
+    let hit = view_cache::command_at_visible(&commands, &visible, visible[1].0.center());
+    assert_eq!(hit.map(|c| c.name.as_str()), Some(commands[visible[1].1].name.as_str()));
+    assert!(view_cache::command_at_visible(
+        &commands,
+        &visible,
+        egui::pos2(799.0, 10.0)
+    )
+    .is_none());
+}
+
+#[test]
+fn list_table_layout_cache_reuses_layout_until_key_changes() {
+    let app = demo_app_with_list("Заказы");
+    let mut list = ListForm::open(&app.session.db, "Заказы").unwrap();
+    let mut cache = view_cache::ListLayoutCache::default();
+    let mut builds = 0usize;
+    let key = (list.instance_id(), list.layout_revision(), 784.0f32.to_bits());
+    let first = cache.get_or_build(key, || {
+        builds += 1;
+        view_cache::build_list_table_layout(&list.model, 784.0)
+    });
+    let second = cache.get_or_build(key, || {
+        builds += 1;
+        view_cache::build_list_table_layout(&list.model, 784.0)
+    });
+    assert_eq!(builds, 1);
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert!(!first.columns.is_empty());
+    assert_eq!(first.widths.len(), first.columns.len());
+    assert_eq!(first.offsets.len(), first.columns.len());
+    // Width change rebuilds.
+    let narrower = cache.get_or_build(
+        (list.instance_id(), list.layout_revision(), 500.0f32.to_bits()),
+        || {
+            builds += 1;
+            view_cache::build_list_table_layout(&list.model, 500.0)
+        },
+    );
+    assert_eq!(builds, 2);
+    assert!(!std::sync::Arc::ptr_eq(&first, &narrower));
+    // Settings changes bump the layout revision and rebuild even at same width.
+    let before_rev = list.layout_revision();
+    let mut settings = list.settings();
+    settings.hidden_columns.push(
+        list.columns()
+            .first()
+            .map(|c| c.key.clone())
+            .expect("column"),
+    );
+    list.apply_settings(&settings);
+    assert_eq!(list.layout_revision(), before_rev + 1);
+    let hidden = cache.get_or_build(
+        (
+            list.instance_id(),
+            list.layout_revision(),
+            784.0f32.to_bits(),
+        ),
+        || {
+            builds += 1;
+            view_cache::build_list_table_layout(&list.model, 784.0)
+        },
+    );
+    assert_eq!(builds, 3);
+    assert_eq!(hidden.columns.len() + 1, first.columns.len());
+}
+
+#[test]
+fn marked_filter_cache_reuses_indices_until_marks_or_base_change() {
+    let rows: Vec<ListRow> = (0..6)
+        .map(|i| ListRow {
+            key: format!("{:08}", i),
+            date: String::new(),
+            posted: false,
+            description: format!("Товар {}", i),
+            marked: i % 2 == 0,
+            values: BTreeMap::new(),
+        })
+        .collect();
+    let base = std::sync::Arc::new((0..rows.len()).collect::<Vec<usize>>());
+    let mut cache = view_cache::MarkedFilterCache::default();
+    let mut builds = 0usize;
+    let hash1 = view_cache::marked_rows_fingerprint(&rows);
+    let first = cache.get_or_build(7, &base, hash1, || {
+        builds += 1;
+        base.iter()
+            .copied()
+            .filter(|&i| rows[i].marked)
+            .collect()
+    });
+    assert_eq!(*first, vec![0, 2, 4]);
+    let second = cache.get_or_build(7, &base, hash1, || {
+        builds += 1;
+        Vec::new()
+    });
+    assert_eq!(builds, 1);
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    // A changed marked flag changes the fingerprint and rebuilds.
+    let mut rows2 = rows.clone();
+    rows2[1].marked = true;
+    let hash2 = view_cache::marked_rows_fingerprint(&rows2);
+    assert_ne!(hash1, hash2);
+    let third = cache.get_or_build(7, &base, hash2, || {
+        builds += 1;
+        base.iter()
+            .copied()
+            .filter(|&i| rows2[i].marked)
+            .collect()
+    });
+    assert_eq!(builds, 2);
+    assert_eq!(*third, vec![0, 1, 2, 4]);
+    // A different shared base vector (even same length/marks) rebuilds.
+    let base2 = std::sync::Arc::new((0..rows2.len()).collect::<Vec<usize>>());
+    let fourth = cache.get_or_build(7, &base2, hash2, || {
+        builds += 1;
+        base2
+            .iter()
+            .copied()
+            .filter(|&i| rows2[i].marked)
+            .collect()
+    });
+    assert_eq!(builds, 3);
+    assert!(!std::sync::Arc::ptr_eq(&third, &fourth));
+}
+
+#[test]
+fn keyed_cache_reuses_value_and_invalidates_on_key_change() {
+    let mut cache: view_cache::KeyedCache<u64, String> = view_cache::KeyedCache::default();
+    let mut builds = 0usize;
+    let a = cache.get_or_build(1, || {
+        builds += 1;
+        "one".to_string()
+    });
+    let b = cache.get_or_build(1, || {
+        builds += 1;
+        "other".to_string()
+    });
+    assert_eq!(builds, 1);
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+    assert_eq!(*a, "one");
+    let c = cache.get_or_build(2, || {
+        builds += 1;
+        "two".to_string()
+    });
+    assert_eq!(builds, 2);
+    assert_eq!(*c, "two");
+    cache.invalidate();
+    let d = cache.get_or_build(2, || {
+        builds += 1;
+        "two again".to_string()
+    });
+    assert_eq!(builds, 3);
+    assert_eq!(*d, "two again");
+}
+
+#[test]
+fn generic_item_view_cache_reuses_prepared_data_until_item_changes() {
+    let mut app = demo_app_with_list("Номенклатура");
+    assert!(app.begin_catalog_gui(None));
+    let ctx = egui::Context::default();
+    let draw = |app: &mut App| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        run_pass_clear(&ctx, input, |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_generic_item(
+                &p,
+                egui::pos2(0.0, -CONTENT_Y),
+                800.0,
+                None,
+                false,
+                1.0,
+            );
+        });
+    };
+    draw(&mut app);
+    let first = app.item_view_cache.clone().expect("item view cache");
+    draw(&mut app);
+    let second = app.item_view_cache.clone().expect("item view cache");
+    assert!(
+        std::rc::Rc::ptr_eq(&first, &second),
+        "unchanged item must reuse the prepared display cache"
+    );
+    // A field edit changes the fingerprint and rebuilds the cache.
+    {
+        let item = app.session.item.as_mut().unwrap();
+        let _ = item.set_field("Наименование", Value::String("Изменённый товар".into()));
+        item.dirty = true;
+    }
+    let old_fp = first.fingerprint;
+    draw(&mut app);
+    let third = app.item_view_cache.clone().expect("item view cache");
+    assert!(!std::rc::Rc::ptr_eq(&second, &third));
+    assert_ne!(third.fingerprint, old_fp);
+    // A width change also rebuilds the layout-dependent parts.
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(900.0, 700.0),
+        )),
+        ..Default::default()
+    };
+    run_pass_clear(&ctx, input, |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_generic_item(
+            &p,
+            egui::pos2(0.0, -CONTENT_Y),
+            640.0,
+            None,
+            false,
+            2.0,
+        );
+    });
+    let fourth = app.item_view_cache.clone().expect("item view cache");
+    assert!(!std::rc::Rc::ptr_eq(&third, &fourth));
+    assert_eq!(fourth.width_bits, 640.0f32.to_bits());
+}
+
+#[test]
+fn list_view_cache_reuses_filtered_indices_and_tracks_refresh_and_search_changes() {
+    let mut app = demo_app_with_list("Номенклатура");
+    let mut list = ListForm::open(&app.session.db, "Номенклатура").unwrap();
+    list.search = "000000001".into();
+    let first = list.filtered_indices_view();
+    let second = list.filtered_indices_view();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    // Changing the search invalidates.
+    list.search = "000000002".into();
+    let third = list.filtered_indices_view();
+    assert!(!std::sync::Arc::ptr_eq(&second, &third));
+    // A refresh bumps the row revision and rebuilds the view cache.
+    list.refresh(&app.session.db);
+    let fourth = list.filtered_indices_view();
+    assert!(!std::sync::Arc::ptr_eq(&third, &fourth));
+    // The full content-checked API still notices direct row mutations even
+    // after the fast view cache was populated.
+    list.search.clear();
+    let _ = list.filtered_indices_view();
+    if let Some(row) = list.rows.first_mut() {
+        row.description = "Совершенно другое наименование".into();
+    }
+    list.search = "совершенно другое".into();
+    let safe = list.filtered_indices();
+    assert_eq!(*safe, vec![0]);
+}
+
+#[test]
+fn object_editor_tab_content_is_cached_per_object_tab_and_revision() {
+    let mut app = designer_app_with_demo();
+    assert!(app.open_object_editor("Номенклатура", Some(ObjTabId::Data)));
+    let ctx = egui::Context::default();
+    let draw = |app: &mut App| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let work = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        run_pass_clear(&ctx, input, |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_object_editor(&p, work, ctx, None, 1.0);
+        });
+    };
+    draw(&mut app);
+    let key1 = designer_object_editor::TabCacheKey {
+        object: app.editor_object.clone(),
+        tab: ObjTabId::Data,
+        sig: app.tree_rows_signature(),
+        revision: app.project_revision,
+    };
+    let cached1 = app.editor_tab_cache.cached(&key1);
+    assert!(cached1.is_some(), "tab content must be cached after a frame");
+    draw(&mut app);
+    let cached2 = app.editor_tab_cache.cached(&key1);
+    assert!(cached2.is_some());
+    assert!(std::rc::Rc::ptr_eq(
+        &cached1.unwrap(),
+        &cached2.unwrap()
+    ));
+    // Any project edit invalidates the cached tab content.
+    app.refresh_project_view();
+    let key2 = designer_object_editor::TabCacheKey {
+        object: app.editor_object.clone(),
+        tab: ObjTabId::Data,
+        sig: app.tree_rows_signature(),
+        revision: app.project_revision,
+    };
+    assert_ne!(key1, key2);
+    assert!(app.editor_tab_cache.cached(&key2).is_none());
+    draw(&mut app);
+    assert!(app.editor_tab_cache.cached(&key2).is_some());
+    assert!(app.editor_tab_cache.cached(&key1).is_none());
+}
+
+#[test]
+fn home_blocks_signature_tracks_data_changes_and_page_cache_matches_direct_build() {
+    let cfg = test_enterprise_config();
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::with_db(remove_1c::core::Db::new(cfg));
+    app.reset_enterprise_shell();
+    app.confirm_ent_login(0);
+    let shell = app.enterprise_shell.as_ref().expect("shell");
+    let sig1 = home_blocks_signature(&app.session.db, &shell.sections);
+    let direct = home_blocks(&app.session.db, &shell.sections);
+    let cached = app
+        .ent_home_cache
+        .get_or_build(sig1, || home_blocks(&app.session.db, &shell.sections));
+    assert_eq!(cached.len(), direct.len());
+    for (a, b) in cached.iter().zip(direct.iter()) {
+        assert_eq!(a.title, b.title);
+        assert_eq!(a.items.len(), b.items.len());
+    }
+    // Adding a data map entry changes the signature and invalidates the cache.
+    app.session
+        .db
+        .catalogs
+        .entry("НовыйСправочник".into())
+        .or_default();
+    let shell = app.enterprise_shell.as_ref().unwrap();
+    let sig2 = home_blocks_signature(&app.session.db, &shell.sections);
+    assert_ne!(sig1, sig2);
+    // Page cache matches the direct builder.
+    let name = app
+        .session
+        .db
+        .config
+        .objects
+        .first()
+        .map(|o| o.name.clone())
+        .expect("object");
+    let page = build_ent_page_cache(&app.session.db, &name);
+    let cached_page = app
+        .ent_page_cache
+        .get_or_build(name.clone(), || build_ent_page_cache(&app.session.db, &name));
+    assert_eq!(cached_page.attr_count, page.attr_count);
+    assert_eq!(cached_page.forms.len(), page.forms.len());
+    assert_eq!(cached_page.module, page.module);
+    assert_eq!(cached_page.procedures, page.procedures);
+}
+
+#[test]
+fn enterprise_search_results_cached_matches_direct_search() {
+    let cfg = test_enterprise_config();
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::with_db(remove_1c::core::Db::new(cfg));
+    app.reset_enterprise_shell();
+    app.confirm_ent_login(0);
+    {
+        let shell = app.enterprise_shell.as_mut().unwrap();
+        shell.search_open = true;
+        shell.search_query = "Банк".into();
+    }
+    let direct = app.ent_search_results();
+    assert!(!direct.is_empty());
+    let cached = app.ent_search_results_cached();
+    assert_eq!(cached, direct);
+    // Same query again reuses the cache (same results).
+    assert_eq!(app.ent_search_results_cached(), direct);
+    // Query change recomputes.
+    app.enterprise_shell.as_mut().unwrap().search_query = "Касса".into();
+    let changed = app.ent_search_results_cached();
+    assert_eq!(changed, app.ent_search_results());
+}
 
 #[test]
 fn apply_summary_of_an_empty_report_says_nothing_changed() {

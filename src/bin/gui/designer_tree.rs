@@ -1114,6 +1114,7 @@ impl App {
     /// enumerations, constants, data processors) so the tree does not lose
     /// them after an edit.
     pub(super) fn refresh_project_view(&mut self) {
+        self.project_revision = self.project_revision.wrapping_add(1);
         let Some(project) = self.project.as_ref() else {
             return;
         };

@@ -248,33 +248,37 @@ impl eframe::App for App {
         );
         // command links of the running configuration, measured like the demo
         // band (start x=18, 24px gap); same geometry, colours and 14px font.
+        // The visible links are cached by command-list revision and band
+        // geometry; only the links that fit are measured on invalidation and
+        // no command is cloned into the hit list (indices point into
+        // `enterprise_commands`).
         let mut command_rects: Vec<(egui::Rect, EnterpriseCommand)> = Vec::new();
         if self.session.sel_tab == 1 {
-            // Only the links that fit the band are laid out and drawn: a large
-            // configuration has thousands of commands and laying out every one
-            // of them on every frame froze the UI.
             let font = egui::FontId::proportional(14.0);
-            let mut lx = 18.0f32;
-            for cmd in &self.enterprise_commands {
-                if lx >= w - 30.0 {
-                    break;
-                }
-                let width = p
-                    .layout_no_wrap(cmd.title.clone(), font.clone(), egui::Color32::BLACK)
+            let rev = self.enterprise_commands_rev;
+            let x_bits = x;
+            let commands = &self.enterprise_commands;
+            let cache = &mut self.command_band_cache;
+            let visible = cache.layout(rev, commands, 0.0, 0.0, w, |title| {
+                // Positions are baked relative to (0, 0) and shifted below,
+                // so moving the window does not re-measure the links or
+                // invalidate the cache.
+                p.layout_no_wrap(title.to_string(), font.clone(), egui::Color32::BLACK)
                     .size()
-                    .x;
-                if lx + width > w - 12.0 && !command_rects.is_empty() {
-                    break;
+                    .x
+            });
+            for (rect, idx) in visible.iter() {
+                if let Some(cmd) = commands.get(*idx) {
+                    let lx = x_bits + rect.left();
+                    text(&p, lx, band_y + 16.0, &cmd.title, 14.0, egui::Color32::BLACK);
+                    command_rects.push((
+                        egui::Rect::from_min_size(
+                            egui::pos2(lx, band_y + 16.0),
+                            egui::vec2(rect.width(), 22.0),
+                        ),
+                        cmd.clone(),
+                    ));
                 }
-                text(&p, x + lx, band_y + 16.0, &cmd.title, 14.0, egui::Color32::BLACK);
-                command_rects.push((
-                    egui::Rect::from_min_size(
-                        egui::pos2(x + lx, band_y + 16.0),
-                        egui::vec2(width, 22.0),
-                    ),
-                    cmd.clone(),
-                ));
-                lx += width + 24.0;
             }
         }
 
