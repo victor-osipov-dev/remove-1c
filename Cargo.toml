@@ -50,6 +50,10 @@ path = "src/bin/meta_info.rs"
 name = "bp_audit"
 path = "src/bin/bp_audit.rs"
 
+[[bin]]
+name = "mem_info"
+path = "src/bin/mem_info.rs"
+
 [dependencies]
 eframe = "0.38.1"
 flate2 = "1"

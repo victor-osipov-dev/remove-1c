@@ -424,6 +424,19 @@ pub fn work_dir_for(path: &Path) -> PathBuf {
     root.join(base_hash(path))
 }
 
+/// Load storage/memory settings (optional INI file + environment) into the
+/// process-global settings and return them. Invalid values fall back to
+/// defaults and are reported on stderr. Call once at process startup; lazy
+/// [`crate::core::storage::storage_settings`] also initializes on first use.
+pub fn init_storage_settings() -> crate::core::storage::StorageSettings {
+    let (settings, warnings) = crate::core::storage::StorageSettings::from_env_with_fallback();
+    for warning in warnings {
+        eprintln!("remove-1c: storage settings: {}", warning);
+    }
+    crate::core::storage::set_storage_settings(settings.clone());
+    settings
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1010,6 +1023,15 @@ WA=1\n";
             base.connect_path(),
             Some(PathBuf::from(r"D:\Bases\Новая база"))
         );
+    }
+
+    #[test]
+    fn init_storage_settings_updates_global() {
+        let previous = crate::core::storage::storage_settings();
+        let loaded = init_storage_settings();
+        assert_eq!(crate::core::storage::storage_settings(), loaded);
+        assert!(loaded.validate().is_ok());
+        crate::core::storage::set_storage_settings(previous);
     }
 
     #[test]

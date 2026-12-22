@@ -93,3 +93,78 @@ What dominates the load:
 - Loader phases already log under `DT_TIMING=1` (`DT_TIMING_LOG=<temp path>`): `timing plans.read_sections/params/decode_config_files/form_layout_modules/build_configuration/derive_tables` (`meta/loader.rs`) and `timing read_database`, `timing pass2+pass3` (`core/dt_load.rs`). Run once in designer mode on the `.dt` and once with `1CD` (after adding similar timers around `Cd1File::open`, `load_configuration`, `derive_physical_mapping`, `load_with_mapping`).
 - Add temporary `Instant` timers (behind an env flag) around: `initialize`, `ConfigModel::from_configuration`, `refresh_project_view`/`to_configuration`, `designer_rows`, `draw_props_view`, command-band layout, each list draw, and `draw_generic_item`; log duration + counts when >8 ms. Also log slow frames (>50 ms) from `App::ui` with the active mode/tab.
 - Success criteria: input-to-paint within one vsync (<=16 ms) on the 2,702-object `.dt`; editor edit commit <100 ms (target <50 ms); startup-to-interactive dominated solely by loader phases, with the spinner responsive throughout; no single `to_configuration`/`to_metadata` call on the UI thread per frame/click.
+
+## W27 memory/RSS baseline + storage settings (W27-1 / W27-5)
+
+### Tooling
+
+- `src/core/mem.rs`: process memory instrumentation without new crates.
+  - Windows: `K32GetProcessMemoryInfo` (kernel32) -> working set / peak working set.
+  - Non-Windows: `/proc/self/status` `VmRSS` / `VmHWM`, fallback `0`.
+  - API: `current_rss_bytes()`, `peak_rss_bytes()`, `memory_counters()`, `mb_string()`, `mb_delta_string()`, `PhaseTimer::new(name)` (RAII; logs on drop or on `finish()`), `timing_enabled()`, `timing_log()`, `format_phase_line()`.
+  - Timing log is enabled by `REMOVE1C_TIMING=1` or legacy `DT_TIMING=1`; lines go to stderr and, when `REMOVE1C_TIMING_LOG` / `DT_TIMING_LOG` is set, are appended to that file:
+    `timing phase=<name> ms=<elapsed> rss_delta_mb=<+/-delta> rss_mb=<current> peak_mb=<peak>`.
+- `src/bin/mem_info.rs` (`cargo build --release --bin mem_info`): loads a base read-only through the
+  existing `api::Session` loaders (`open_base` / `open_base_config` / `open_dt` / `open_dt_config` / `open_cf`)
+  and prints elapsed ms + RSS before/after/peak, loaded counts and effective memory/storage status.
+  ```
+  target\release\mem_info.exe <path-or-dir-with-1Cv8.1CD>              # full load (.dt/.1CD); config for .cf
+  target\release\mem_info.exe --mode config <path>                    # configuration metadata only
+  target\release\mem_info.exe --kind 1cd|dt|cf <path>                 # force source kind
+  $env:REMOVE1C_TIMING='1'; target\release\mem_info.exe <path>        # also emits timing phase line
+  ```
+  Source files are only opened for reading; the tool never writes to the source infobase.
+  Heavy bases (AccBase/UAT/ZUP/UPP) must be measured one at a time (`DT_WORKERS=2` on a 6 GB machine),
+  not concurrently with other heavy loads or compiles.
+- `src/core/storage.rs`: storage/memory settings (`StorageMode::{Auto,Memory,Hybrid,Disk}`,
+  `StorageSettings`, env + optional INI file `%APPDATA%\remove-1c\storage.ini` or `REMOVE1C_CONFIG`;
+  env vars `REMOVE1C_STORAGE_MODE`, `REMOVE1C_MEMORY_LIMIT_MB`, `REMOVE1C_MEMORY_HARD_LIMIT_MB`,
+  `REMOVE1C_PAGE_CACHE_MB`, `REMOVE1C_RAW_CACHE_MB`, `REMOVE1C_CACHE_DIR`, `REMOVE1C_FORMS_CACHE`,
+  `REMOVE1C_CACHE_COMPRESSION`). Defaults: `auto`, soft/hard limit `0` (unlimited/auto), page cache 64 MiB,
+  raw cache 128 MiB, cache dir `%LOCALAPPDATA%\remove-1c\cache` (fallback temp), forms cache on,
+  cache compression on. Global accessors: `storage_settings()`, `set_storage_settings()`,
+  `update_storage_settings()`, `with_storage_settings()`, `cache_dir_for(base_path)` (`<cache_dir>/<FNV base hash>`),
+  `effective_page_cache_bytes()`, `effective_raw_cache_bytes()`, `effective_storage_mode()`,
+  `memory_status()`, `check_memory_limit()` (clear error when RSS >= hard limit).
+  Startup hook: `startup::init_storage_settings()` (lazy global load also works without calling it).
+  Invalid env/INI values: strict `from_env()` returns a clear error naming the variable/line; the global
+  loader (`from_env_with_fallback()`) keeps the default for the offending field and warns on stderr.
+
+### Known baseline numbers (before W27 data-layout optimizations)
+
+| Base / scenario | Peak RSS | Time | Source |
+|---|---|---|---|
+| AccBase `1Cv8.1CD` full load (`auto`/memory, W26 state) | ~10 GB | ~441 s | W26-5 full load measurement (agent-b, read-only temp copy); target W27-7 is <= ~1.5-2 GB peak |
+| UAT 2.2.31.1 `.cf` (metadata only, e.g. `open_cf`/`load_configuration_from_cf`) | ~1.16 GB | not pinned in W27-1 | W26 measurement (agent-a/b); confirm with `mem_info --mode config` |
+| UAT 2.2.31.1 `.dt` full import | not pinned in W27-1 | ~37 s | W26 measurement; confirm with `mem_info` / `DT_TIMING=1` |
+| ZUP 3.1.40.24 / UPP 1.3.290.1 `.dt`/`.cf` | to be filled by W27-2/W27-3 measurements | not measured by agent-c | run `mem_info` serially, not concurrently with other heavy loads |
+| InfoBaseClone `1Cv8.1CD` full load (3.6 MB base, release, this host) | 17.3 MB peak (before 10.6 MB, +2.6 MB RSS) | 37.2 ms | `target\release\mem_info.exe C:\Users\victor\Documents\InfoBaseClone` |
+| InfoBaseClone `1Cv8.1CD` config-only (release, this host) | 15.1 MB peak (before 9.6 MB, +1.7 MB RSS) | 11.9 ms | `target\release\mem_info.exe --mode config C:\Users\victor\Documents\InfoBaseClone` |
+| InfoBaseClone full/config (debug build, this host) | 22.7 / 19.5 MB peak | 91.7 / 29.9 ms | same commands on `target\debug\mem_info.exe` |
+
+### Measurement commands (serial, read-only originals)
+
+```powershell
+# build
+$env:PATH = "C:\tmp\rea-tools\winlibs\app\mingw64\bin;" + $env:PATH
+cargo build --release --bin mem_info
+
+# release baseline + phase timings into a log file (example paths; read-only sources)
+$env:REMOVE1C_TIMING = '1'
+$env:REMOVE1C_TIMING_LOG = "$env:TEMP\remove1c-timing.log"
+$env:DT_WORKERS = '2'
+.\target\release\mem_info.exe --mode config "C:\Users\victor\Desktop\Projects\1c\configs\...\UATProf_2.2.31.1.cf"
+.\target\release\mem_info.exe --mode full   "C:\Users\victor\Desktop\Projects\1c\configs\...\UATProf_2.2.31.1_new_unlock.dt"
+.\target\release\mem_info.exe --mode full   "<path>\1Cv8.1CD"     # AccBase copy, never the pristine original
+
+# storage settings smoke check (prints effective settings in mem_info output)
+$env:REMOVE1C_STORAGE_MODE = 'hybrid'
+$env:REMOVE1C_MEMORY_LIMIT_MB = '768'
+$env:REMOVE1C_MEMORY_HARD_LIMIT_MB = '1024'
+$env:REMOVE1C_PAGE_CACHE_MB = '64'
+$env:REMOVE1C_RAW_CACHE_MB = '128'
+.\target\release\mem_info.exe --mode config "C:\Users\victor\Documents\InfoBaseClone"
+```
+
+Note: peak RSS is the process-lifetime peak from the OS (`GetProcessMemoryInfo` / `VmHWM`); run each
+measurement in a fresh `mem_info` process so previous loads do not inflate the peak.
