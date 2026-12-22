@@ -463,15 +463,35 @@ impl<'a> CatalogHeader<'a> {
     }
 }
 
+/// Kind of metadata record stored in the CONFIG class 4 family.
+///
+/// Real configurations mix several metadata kinds under raw class code 4:
+/// managed/common forms (`{4,{12|13|14,<desc>,...},...}`), legacy direct
+/// common forms (tag-1 descriptor), common templates (MXL/text/binary
+/// `{4,{3,<desc>,...},0}`) and common pictures (`{4,{3,<desc>,...},0,0}`,
+/// image payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommonFormKind {
+    Form,
+    Template,
+    Picture,
+}
+
 /// Typed common-form header (CONFIG metadata class 4).
 ///
 /// Observed on `AccBase/1Cv8.1CD` (452 records) in three shapes:
-/// * `{1,[4,{12,<desc>,0,1,{2,...}},[0],[0],1],0}` (240 records) — the
+/// * `{1,[4,{12,<desc>,0,1,{2,...}},[0],[0],1],0}` (240 records) - the
 ///   familiar form descriptor record with tag 12 wraps the named descriptor;
-/// * `{1,[4,{1,{0,0,<guid>},"Name",{0},...},0],0}` (193 records) — the named
-///   descriptor is stored directly in `header[1]`;
-/// * `{1,[4,<form record>,...],...,<extra collection>}` (19 records) — same
+/// * `{1,[4,{1,{0,0,<guid>},"Name",{0},...},0],0}` (193 records) - the named
+///   descriptor is stored directly in `header[1]` (legacy tag-1 descriptor);
+/// * `{1,[4,<form record>,...],...,<extra collection>}` (19 records) - same
 ///   descriptor position with an extra top-level collection.
+///
+/// Real UAT/HRM/UPP `.cf` files additionally store tag-3 descriptors in
+/// class 4: `{4,desc,0}` (109/122/327 records) are common templates and
+/// `{4,desc,0,0}` (1399/686/173 records) are common pictures. `kind()`
+/// distinguishes them; only [`CommonFormKind::Form`] records are common
+/// forms.
 ///
 /// Class 13 is *not* a common form in the observed bases: in InfoBaseClone
 /// forms use `{1,{0,{13,<desc>}}}` (object form metadata wrapper) and on
@@ -548,6 +568,24 @@ impl<'a> CommonFormHeader<'a> {
     /// descriptor record; `None` when the descriptor is stored directly.
     pub fn form_tag(&self) -> Option<i64> {
         self.form_tag
+    }
+
+    /// Metadata kind encoded by this class-4 record's header shape.
+    ///
+    /// Real UAT/HRM/UPP configurations store common templates as a direct
+    /// descriptor with header length 3 (`{4,desc,0}`), common pictures with
+    /// header length 4 (`{4,desc,0,0}`) and common forms with a form record
+    /// wrapper (`form_tag()` = 12/13/14). Older direct descriptor shapes that
+    /// are not covered by the known template/picture layouts remain forms.
+    pub fn kind(&self) -> CommonFormKind {
+        if self.form_tag.is_some() {
+            return CommonFormKind::Form;
+        }
+        match self.header.len() {
+            3 => CommonFormKind::Template,
+            4 => CommonFormKind::Picture,
+            _ => CommonFormKind::Form,
+        }
     }
 }
 
@@ -686,6 +724,12 @@ impl<'a> SequenceHeader<'a> {
     pub const CLASS_CODE: i64 = 14;
     /// New format (UATPro 2.2 / BP 3.0 metadata files) sequence class code.
     pub const NEW_CLASS_CODE: i64 = 6;
+    /// Old numbering (UPP 1.3) sequence class code: `[5, guid x6, {0,desc},
+    /// {0,N,content}, {0,0}, 1, 0]` (top-level record has 4 slots).
+    pub const OLD_CLASS_CODE: i64 = 5;
+    pub const OLD_DESC_INDEX: usize = 7;
+    pub const OLD_CONTENT_INDEX: usize = 8;
+    pub const OLD_MIN_FIELDS: usize = 9;
     /// Field h[5] is the sequence type descriptor `{2, desc, {Pattern,...}}`;
     /// a plain class 14 constant has a different shape here.
     pub const TYPE_INDEX: usize = 5;
@@ -703,6 +747,9 @@ impl<'a> SequenceHeader<'a> {
         let actual = header.header_code();
         if actual == Some(Self::NEW_CLASS_CODE) {
             return Self::decode_new(header);
+        }
+        if actual == Some(Self::OLD_CLASS_CODE) {
+            return Self::decode_old(header);
         }
         if actual != Some(Self::CLASS_CODE) {
             return Err(HeaderError::WrongHeaderClass {
@@ -773,6 +820,44 @@ impl<'a> SequenceHeader<'a> {
         })
     }
 
+    fn decode_old(header: ObjectHeader<'a>) -> Result<Self, HeaderError> {
+        // Class 5 is also used by old-numbering constants with a nested
+        // value/pattern header (top-level record has 3 slots); a sequence has
+        // four top-level slots and a descriptor/content list pair at h[7]/h[8].
+        let top_len = header.value().as_list().map(|t| t.len()).unwrap_or(0);
+        if top_len < 4 {
+            return Err(HeaderError::UnexpectedFieldShape {
+                field: "old sequence header",
+            });
+        }
+        header.require_len(Self::OLD_MIN_FIELDS)?;
+        let desc = header
+            .field(Self::OLD_DESC_INDEX)
+            .and_then(find_named_desc)
+            .or_else(|| header.descriptor())
+            .or_else(|| find_named_desc(header.value()))
+            .ok_or(HeaderError::MissingDescriptor)?;
+        let Some(content) = header
+            .field(Self::OLD_CONTENT_INDEX)
+            .and_then(V8Value::as_list)
+        else {
+            return Err(HeaderError::UnexpectedFieldShape {
+                field: "sequence content",
+            });
+        };
+        if content.first().and_then(V8Value::as_f64) != Some(0.0) {
+            return Err(HeaderError::UnexpectedFieldShape {
+                field: "sequence content",
+            });
+        }
+        Ok(Self {
+            header,
+            desc,
+            content_index: Self::OLD_CONTENT_INDEX,
+            class_code: Self::OLD_CLASS_CODE,
+        })
+    }
+
     pub fn raw(&self) -> ObjectHeader<'a> {
         self.header
     }
@@ -805,22 +890,33 @@ impl<'a> SequenceHeader<'a> {
     }
 }
 
-/// CONFIG class 2 comes in three distinct real shapes sharing the same raw
-/// class code: a spreadsheet/print template `[2, 0, desc]`, a data composition
-/// schema template `[2, 6, desc]` and a functional option `[2, desc, ...]`.
+/// CONFIG class 2 comes in several distinct real shapes sharing the same raw
+/// class code:
+/// * template `[2, <kind>, desc]` where kind 0 is a spreadsheet (MXL), kind 6 a
+///   data composition schema and other numeric kinds (1 text/binary, 3, 4, 7,
+///   9, ...) are other template containers;
+/// * functional option `[2, desc, parent_guid, {content}, 1]` (header length 5);
+/// * common command `[2, desc, "", comment, ..., handler, ...]` (header length
+///   10) or the compact form-record variant (`header length 2`);
+/// * HTTP service `[2, "name", desc, ...]` (header length 5, string h[1]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class2Header {
     Template(NamedDesc),
     DcsTemplate(NamedDesc),
+    /// Template with a numeric kind other than 0 (MXL) or 6 (DCS).
+    OtherTemplate(NamedDesc, i64),
     FunctionalOption(NamedDesc),
+    /// Common command (class 2 command record), not a functional option.
+    CommonCommand(NamedDesc),
 }
 
 impl Class2Header {
     pub const CLASS_CODE: i64 = 2;
 
     /// Decode a class 2 record. Returns `None` when the value is not a class 2
-    /// metadata record or matches neither known class 2 shape (for example a
-    /// form/help-like payload that happens to carry header code 2).
+    /// metadata record or matches neither known class 2 shape (for example an
+    /// HTTP service record with a string at `header[1]`, or a payload that
+    /// happens to carry header code 2).
     pub fn decode(value: &V8Value) -> Option<Self> {
         let top = value.as_list()?;
         if top.first()?.as_f64() != Some(1.0) {
@@ -830,17 +926,42 @@ impl Class2Header {
         if header.first()?.as_f64() != Some(2.0) {
             return None;
         }
-        if header.get(1)?.as_f64() == Some(0.0) {
-            return named_desc(header.get(2)?).map(Class2Header::Template);
+        let h1 = header.get(1)?;
+        if let Some(kind) = h1.as_f64() {
+            let kind = kind as i64;
+            let desc = named_desc(header.get(2)?)?;
+            return Some(match kind {
+                0 => Class2Header::Template(desc),
+                6 => Class2Header::DcsTemplate(desc),
+                other if other >= 0 => Class2Header::OtherTemplate(desc, other),
+                _ => return None,
+            });
         }
-        if header.get(1)?.as_f64() == Some(6.0) {
-            return named_desc(header.get(2)?).map(Class2Header::DcsTemplate);
+        let desc_list = h1.as_list()?;
+        if desc_list.is_empty() {
+            return None;
         }
-        if let Some(desc) = header.get(1)?.as_list() {
-            if desc.is_empty() {
-                return None;
+        // Common command variants: long command header (10 slots) and the
+        // nested compact command record (2 slots whose h[1] is `[0|1, ids,
+        // record]` with the descriptor inside the nested record).
+        if header.len() == 10 {
+            if let Some(desc) = named_desc(h1) {
+                return Some(Class2Header::CommonCommand(desc));
             }
-            return named_desc(header.get(1)?).map(Class2Header::FunctionalOption);
+        }
+        if header.len() == 2 {
+            let nested_tag = desc_list.first().and_then(V8Value::as_f64);
+            if matches!(nested_tag, Some(0.0) | Some(1.0)) {
+                if let Some(desc) = find_named_desc(h1) {
+                    return Some(Class2Header::CommonCommand(desc));
+                }
+            }
+        }
+        // Functional option: `[2, desc, parent, {content}, 1]`.
+        if header.len() <= 6 {
+            if let Some(desc) = named_desc(h1) {
+                return Some(Class2Header::FunctionalOption(desc));
+            }
         }
         None
     }
@@ -849,15 +970,30 @@ impl Class2Header {
         match self {
             Class2Header::Template(desc)
             | Class2Header::DcsTemplate(desc)
-            | Class2Header::FunctionalOption(desc) => desc,
+            | Class2Header::OtherTemplate(desc, _)
+            | Class2Header::FunctionalOption(desc)
+            | Class2Header::CommonCommand(desc) => desc,
         }
     }
 
-    /// Any CONFIG class 2 template, including data composition schemas.
+    /// Template kind code (`0` MXL, `6` DCS, or the raw numeric kind).
+    pub fn template_kind(&self) -> Option<i64> {
+        match self {
+            Class2Header::Template(_) => Some(0),
+            Class2Header::DcsTemplate(_) => Some(6),
+            Class2Header::OtherTemplate(_, kind) => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Any CONFIG class 2 template, including data composition schemas and
+    /// non-MXL template kinds.
     pub fn is_template(&self) -> bool {
         matches!(
             self,
-            Class2Header::Template(_) | Class2Header::DcsTemplate(_)
+            Class2Header::Template(_)
+                | Class2Header::DcsTemplate(_)
+                | Class2Header::OtherTemplate(_, _)
         )
     }
 
@@ -873,6 +1009,10 @@ impl Class2Header {
 
     pub fn is_functional_option(&self) -> bool {
         matches!(self, Class2Header::FunctionalOption(_))
+    }
+
+    pub fn is_common_command(&self) -> bool {
+        matches!(self, Class2Header::CommonCommand(_))
     }
 }
 
@@ -2120,5 +2260,110 @@ mod tests {
             CommonFormHeader::decode(&no_desc).unwrap_err(),
             HeaderError::MissingDescriptor
         );
+    }
+
+    #[test]
+    fn classifies_class4_forms_templates_and_pictures_by_header_shape() {
+        let guid = "10000000-0000-0000-0000-000000000051";
+        let desc_tag3 = format!(
+            r#"{{3,{{1,0,{guid}}},"Sample",{{1,"ru","Sample"}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        );
+        // Common form: form record wrapper tag 12/13/14.
+        let form = parse(&format!(
+            r#"{{1,{{4,{{13,{desc_tag3},0,1,{{2,{{0}}}}}},{{0}},{{0}},0}},0}}"#
+        ));
+        let h = CommonFormHeader::decode(&form).expect("form");
+        assert_eq!(h.kind(), CommonFormKind::Form);
+        assert_eq!(h.form_tag(), Some(13));
+        // Header length 3 with a direct descriptor is a common template
+        // (`{4, desc, 0}`), even when the descriptor uses tag 1/2/3.
+        let template = parse(&format!(r#"{{1,{{4,{desc_tag3},0}},0}}"#));
+        let h = CommonFormHeader::decode(&template).expect("template");
+        assert_eq!(h.kind(), CommonFormKind::Template);
+        // Header length 4 with a direct descriptor is a common picture
+        // (`{4, desc, 0, 0}`).
+        let picture = parse(&format!(r#"{{1,{{4,{desc_tag3},0,0}},0}}"#));
+        let h = CommonFormHeader::decode(&picture).expect("picture");
+        assert_eq!(h.kind(), CommonFormKind::Picture);
+        // Legacy direct tag-1 descriptor still decodes as a common form.
+        let legacy = parse(&format!(
+            r#"{{1,{{4,{{1,{{0,0,{guid}}},"Legacy",{{1,"ru","Legacy"}},"",0,0}},0}},0}}"#
+        ));
+        let h = CommonFormHeader::decode(&legacy).expect("legacy");
+        assert_eq!(h.guid(), guid);
+    }
+
+    #[test]
+    fn class2_decodes_other_templates_and_common_commands_separately() {
+        let guid = "10000000-0000-0000-0000-000000000052";
+        let desc = format!(
+            r#"{{1,{{0,0,{guid}}},"Sample",{{1,"ru","Sample"}},"",0,0}}"#
+        );
+        // Numeric template kinds other than 0/6 are templates with their kind.
+        for kind in [1_i64, 3, 4, 7, 9] {
+            let value = parse(&format!("{{1,{{2,{kind},{desc}}},0}}"));
+            let header = Class2Header::decode(&value).expect("other template");
+            assert_eq!(header.template_kind(), Some(kind));
+            assert!(header.is_template());
+            assert!(!header.is_mxl_template());
+            assert!(!header.is_dcs_template());
+            assert!(!header.is_functional_option());
+            assert!(!header.is_common_command());
+        }
+        // Functional option (5 header slots with content reference list).
+        let option = parse(&format!(
+            r##"{{1,{{2,{desc},"parent",{{0,1,{{"#",3ea29ea5-66f6-4e3b-8595-d8940db766a2,{{0,{{"#",157fa490-4ce9-11d4-9415-008048da11f9,{{1,aaaaaaaa-0000-0000-0000-000000000001}}}}}}}}}},1}},0}}"##
+        ));
+        let header = Class2Header::decode(&option).expect("functional option");
+        assert!(header.is_functional_option());
+        assert!(!header.is_common_command());
+        // Real long common-command header (10 slots).
+        let command = parse(&format!(
+            r#"{{1,{{2,{desc},"","Command comment",0,0,7fcbaff8-835c-4502-9aeb-7c6cb26530d2,"Handler",3,15}},0}}"#
+        ));
+        let header = Class2Header::decode(&command).expect("common command");
+        assert!(header.is_common_command());
+        assert!(!header.is_functional_option());
+        assert!(!header.is_template());
+        assert_eq!(header.desc().name, "Sample");
+        // Compact common-command record (2 header slots, nested descriptor).
+        let compact = parse(&format!(
+            r#"{{1,{{2,{{0,{{2,{guid},aaaaaaaa-0000-0000-0000-000000000001}},{{7,{{3,0,{{0}},"",-1,-1,1,0}},3,{{1,"ru","Open form"}},1,{{0,0,0}},0,{{1,{guid}}},{{"Pattern"}},{{0,{desc}}},0,0,0}}}}}},0}}"#
+        ));
+        let header = Class2Header::decode(&compact).expect("compact command");
+        assert!(header.is_common_command());
+        assert_eq!(header.desc().name, "Sample");
+        assert!(!header.is_functional_option());
+        // HTTP service (string h[1]) stays unknown instead of becoming an option.
+        let http = parse(&format!(r#"{{1,{{2,"edi",{desc},2,20}},1,{{0,0}}}}"#));
+        assert!(Class2Header::decode(&http).is_none());
+    }
+
+    #[test]
+    fn sequence_header_decodes_old_class5_and_rejects_class5_constants() {
+        let seq_guid = "10000000-0000-0000-0000-000000000061";
+        let doc_guid = "10000000-0000-0000-0000-000000000062";
+        let group = "40000000-0000-0000-0000-000000000001";
+        let g = "40000000-0000-0000-0000-000000000001";
+        let desc = format!(
+            r#"{{0,{{0,0,{seq_guid}}},"OldSequence",{{1,"ru","Old sequence"}},""}}"#
+        );
+        let item = r##"{"#",157fa490-4ce9-11d4-9415-008048da11f9,{1,DOC}}"##.replace("DOC", doc_guid);
+        let content = format!("{{0,1,{item}}}");
+        let header = format!(
+            "{{5,{g},{g},{g},{g},{g},{g},{{0,{desc}}},{content},{{0,0}},1,0}}"
+        );
+        let value = parse(&format!("{{1,{header},1,0}}"));
+        let decoded = SequenceHeader::decode(&value).expect("old class5 sequence");
+        assert_eq!(decoded.kind_code(), 5);
+        assert_eq!(decoded.guid(), seq_guid);
+        assert_eq!(decoded.name(), "OldSequence");
+        assert!(decoded.content_guids().contains(&doc_guid.to_string()));
+
+        // HRM 3.1 class 5 constant header (3 top slots, nested type container).
+        let constant = parse(&format!(
+            r#"{{1,{{5,{{27,{{2,{{2,{{1,0,{seq_guid}}},"Constant",{{1,"ru","Constant"}},""}},{{"Pattern",{{"S",150,1}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,0,2,0,{{1,0}},{{3,0,0}},{{0,0}},0,{{0}},{{"S",""}},0,0,0}},{{3,9,0,0}}}},0}}"#
+        ));
+        assert!(SequenceHeader::decode(&constant).is_err());
     }
 }

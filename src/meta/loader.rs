@@ -65,8 +65,8 @@ use std::path::Path;
 
 use crate::meta::config_headers::{
     collect_all_named_descs, collect_guid_tokens, find_named_desc, is_guid_token, named_desc,
-    value_token, CatalogHeader, Class2Header, CommonFormHeader, DocumentHeader, NamedDesc,
-    ObjectHeader, RoleRightsFile, SequenceHeader,
+    value_token, CatalogHeader, Class2Header, CommonFormHeader, CommonFormKind, DocumentHeader,
+    NamedDesc, ObjectHeader, RoleRightsFile, SequenceHeader,
 };
 use crate::meta::{
     Attribute, AttributeRole, CommonFormDef, CommonModule, Configuration,
@@ -1730,7 +1730,7 @@ const MODULE_CONTAINER_MAGIC: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
 /// linked by `next`) belong to the stream; including padding corrupts module
 /// texts with trailing garbage or, for modules whose real text is empty
 /// (BOM only), fabricates a truncated module out of stale bytes.
-fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+fn module_container_named_payloads(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     if data.len() < 16 || !data.starts_with(&MODULE_CONTAINER_MAGIC) {
         return None;
     }
@@ -1745,7 +1745,7 @@ fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
         let mut readable = true;
         for name in names {
             match cf.read_entry(&name) {
-                Ok(bytes) => chunks.push(bytes),
+                Ok(bytes) => chunks.push((name, bytes)),
                 Err(_) => {
                     readable = false;
                     break;
@@ -1760,7 +1760,7 @@ fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     // directly after the 16-byte header without a TOC. The header fields are
     // still `<logical> <physical> <next>`; truncate each block to `logical`.
     let mut pos = 16usize;
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     while pos < data.len() {
         if data.get(pos..pos + 2)? != b"\r\n" {
             return None;
@@ -1787,7 +1787,7 @@ fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
             return None;
         }
         let take = logical.min(physical);
-        out.push(data[pos..pos + take].to_vec());
+        out.push((format!("chunk{}", out.len()), data[pos..pos + take].to_vec()));
         pos = end;
     }
     if out.is_empty() {
@@ -1795,6 +1795,11 @@ fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     } else {
         Some(out)
     }
+}
+
+fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+    module_container_named_payloads(data)
+        .map(|chunks| chunks.into_iter().map(|(_, bytes)| bytes).collect())
 }
 
 fn module_from_container(decoded: &[u8]) -> Option<String> {
@@ -2000,10 +2005,45 @@ fn decode_form_resource(
             .to_ascii_lowercase()
     };
     if decoded.starts_with(&MODULE_CONTAINER_MAGIC) {
-        return (
-            module_from_container(&decoded).map(|source| (base(), source)),
-            None,
-        );
+        // Old ordinary forms store both the form layout and its module in one
+        // block container (named entries `form` and `module`). Keep the
+        // layout and module from their chunks instead of dropping the layout.
+        let chunks = module_container_named_payloads(&decoded).unwrap_or_default();
+        let mut module: Option<String> = None;
+        let mut layout: Option<crate::meta::form_layout::FormLayout> = None;
+        for (name, chunk) in chunks {
+            let Ok(text) = std::str::from_utf8(&chunk) else {
+                continue;
+            };
+            let without_bom = text.trim_start_matches('\u{feff}');
+            let trimmed = without_bom.trim_start();
+            if is_module_start(trimmed) {
+                let better = match &module {
+                    None => true,
+                    Some(current) => {
+                        name.eq_ignore_ascii_case("module")
+                            || without_bom.len() > current.len()
+                    }
+                };
+                if better {
+                    module = Some(without_bom.to_string());
+                }
+            } else if trimmed.starts_with('{') {
+                // Layout chunk: V8 JSON form tree (managed forms) or an old
+                // ordinary-form tree (tags 25/26/27); both parse into a
+                // FormLayout with at least title/structure preserved.
+                if let Ok(value) = parse_v8_json(trimmed) {
+                    let parsed = crate::meta::form_layout::parse_form_layout(&value);
+                    if layout.is_none() || name.eq_ignore_ascii_case("form") {
+                        layout = Some(parsed);
+                    }
+                }
+            }
+        }
+        if module.is_none() {
+            module = module_from_container(&decoded);
+        }
+        return (module.map(|source| (base(), source)), layout);
     }
     let Ok(text) = std::str::from_utf8(&decoded) else {
         return (None, None);
@@ -2033,6 +2073,9 @@ pub(crate) const METADATA_CLASS_TEMPLATE: i64 = 102;
 /// the functional-option header shape (forms/help-like payloads); kept out of
 /// the functional-options list.
 pub(crate) const METADATA_CLASS_OTHER_2: i64 = 103;
+/// Synthetic class code for CONFIG class 2 common-command records (distinct
+/// from functional options, with which they share the raw class code 2).
+pub(crate) const METADATA_CLASS_COMMON_COMMAND: i64 = 104;
 
 /// Metadata class code used by [`parse_subsystems_impl`]: templates get the
 /// synthetic [`METADATA_CLASS_TEMPLATE`] code instead of the shared raw code 2.
@@ -2040,10 +2083,11 @@ fn metadata_ref_class_code(value: &V8Value) -> Option<i64> {
     let raw = metadata_class_code(value)?;
     if raw == 2 {
         match Class2Header::decode(value) {
-            Some(Class2Header::Template(_)) | Some(Class2Header::DcsTemplate(_)) => {
-                Some(METADATA_CLASS_TEMPLATE)
-            }
+            Some(Class2Header::Template(_))
+            | Some(Class2Header::DcsTemplate(_))
+            | Some(Class2Header::OtherTemplate(_, _)) => Some(METADATA_CLASS_TEMPLATE),
             Some(Class2Header::FunctionalOption(_)) => Some(raw),
+            Some(Class2Header::CommonCommand(_)) => Some(METADATA_CLASS_COMMON_COMMAND),
             None => Some(METADATA_CLASS_OTHER_2),
         }
     } else {
@@ -2180,7 +2224,9 @@ fn collect_object_extras(
     for cf in files {
         let raw_code = metadata_class_code(&cf.value).unwrap_or(-999);
         match Class2Header::decode(&cf.value) {
-            Some(Class2Header::Template(desc)) | Some(Class2Header::DcsTemplate(desc)) => {
+            Some(Class2Header::Template(desc))
+            | Some(Class2Header::DcsTemplate(desc))
+            | Some(Class2Header::OtherTemplate(desc, _)) => {
                 let guid = desc.guid.to_ascii_lowercase();
                 template_names
                     .entry(guid.clone())
@@ -2198,6 +2244,13 @@ fn collect_object_extras(
                     .entry(desc.guid.to_ascii_lowercase())
                     .or_insert((2, desc.name.clone(), desc.synonym.clone()));
                 options.push((desc.guid.to_ascii_lowercase(), desc, tokens));
+            }
+            Some(Class2Header::CommonCommand(desc)) => {
+                all_meta.entry(desc.guid.to_ascii_lowercase()).or_insert((
+                    METADATA_CLASS_COMMON_COMMAND,
+                    desc.name.clone(),
+                    desc.synonym.clone(),
+                ));
             }
             None => {
                 if let Some(desc) = object_metadata_info(&cf.value)
@@ -2846,6 +2899,12 @@ fn parse_pattern_type(value: &V8Value, type_map: &HashMap<String, String>) -> Op
     if list.len() < 2 || list[0].as_str() != Some("Pattern") {
         return None;
     }
+    // Composite attribute types list more than one type record after
+    // `"Pattern"`; `TypeDef` cannot express a union, so keep it as `Any`
+    // instead of silently keeping only the first alternative as the type.
+    if list.len() > 2 {
+        return Some(TypeDef::Any);
+    }
     Some(parse_type_spec(&list[1], type_map))
 }
 
@@ -3309,11 +3368,51 @@ fn kind_for_document_or_exchange_plan(value: &V8Value, code: i64) -> ObjectKind 
     }
 }
 
+/// Old-numbering constants (UPP 1.3 class 11/13, HRM 3.1 class 5) expose a
+/// 3-slot top record whose `header[1]` is a nested value container
+/// (`{25|27, {2, desc, {Pattern,...}}, ...}`), unlike new ExternalDataSource
+/// (7-slot top record / flat descriptor) and object-form class 13 records
+/// (`{13, {3,desc}, ...}` where `header[1]` is the descriptor itself).
+fn is_legacy_nested_constant_header(value: &V8Value) -> bool {
+    let (top_len, hlen) = header_shape(value);
+    if top_len != 3 || hlen < 8 {
+        return false;
+    }
+    let Some(h1_value) = value
+        .as_list()
+        .and_then(|top| top.get(1))
+        .and_then(V8Value::as_list)
+        .and_then(|header| header.get(1))
+    else {
+        return false;
+    };
+    let Some(h1) = h1_value.as_list() else {
+        return false;
+    };
+    h1.len() > 2 && named_desc(h1_value).is_none()
+}
+
 fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectKind> {
     match code {
         Some(45) | Some(46) | Some(47) | Some(51) | Some(52) | Some(53) | Some(54)
         | Some(55) | Some(56) | Some(57) => Some(ObjectKind::Catalog),
         Some(38) | Some(39) | Some(40) => Some(ObjectKind::Document),
+        Some(5) => {
+            if is_legacy_nested_constant_header(value) {
+                Some(ObjectKind::Constant)
+            } else if header_shape(value).0 >= 4 {
+                Some(ObjectKind::Sequence)
+            } else {
+                Some(ObjectKind::Constant)
+            }
+        }
+        Some(13) => {
+            if is_legacy_nested_constant_header(value) {
+                Some(ObjectKind::Constant)
+            } else {
+                None
+            }
+        }
         Some(20) => kind_for_code20(value),
         Some(15) => Some(ObjectKind::Constant),
         Some(16) => Some(kind_for_code16(value)),
@@ -3380,7 +3479,13 @@ fn object_kind_from_header(value: &V8Value, code: Option<i64>) -> Option<ObjectK
             }
         }
         Some(21) => kind_for_code21(value),
-        Some(11) => Some(ObjectKind::ExternalDataSource),
+        Some(11) => {
+            if is_legacy_nested_constant_header(value) {
+                Some(ObjectKind::Constant)
+            } else {
+                Some(ObjectKind::ExternalDataSource)
+            }
+        }
         _ => None,
     }
 }
@@ -3702,6 +3807,30 @@ pub(crate) fn interface_panel_guids(value: &V8Value) -> Vec<String> {
     out
 }
 
+/// Applies the root configuration `.a` command-interface section panel to a
+/// loaded configuration when the resource is present in the CONFIG file store.
+fn apply_interface_panel_from_entries(
+    config: &mut Configuration,
+    files: &[ConfigFile],
+    config_entries: &[crate::storage::dt::DtEntry],
+) {
+    let interface_value: Option<V8Value> = files.iter().find_map(|cf| {
+        let desc = root_configuration_desc(cf)?;
+        let obj_guid = desc.guid.to_ascii_lowercase();
+        let res_name = format!("{}.a", obj_guid);
+        let entry = config_entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&res_name))?;
+        let decoded = inflate_raw(&entry.data).ok()?;
+        let text = std::str::from_utf8(&decoded).ok()?;
+        parse_v8_json(text).ok()
+    });
+    if let Some(iface) = interface_value {
+        let panel_guids = interface_panel_guids(&iface);
+        apply_interface_panel(config, &panel_guids);
+    }
+}
+
 /// Mark subsystems listed in the section-panel order and fill
 /// [`Configuration::subsystems`] with the visible (non-legacy) sections in
 /// interface order. Legacy `Интерфейс77*` subsystems belong to the old
@@ -3837,6 +3966,9 @@ fn extract_common_forms(
         let Ok(header) = CommonFormHeader::decode(&cf.value) else {
             continue;
         };
+        if header.kind() != CommonFormKind::Form {
+            continue;
+        }
         let desc = header.descriptor();
         let guid = desc.guid.to_ascii_lowercase();
         if !seen.insert(guid.clone()) {
@@ -4461,11 +4593,13 @@ fn config_resource_guid_maps(
             form_file_to_guid.insert(guid.clone(), guid);
         }
         if let Ok(header) = CommonFormHeader::decode(&cf.value) {
-            let guid = header.guid().to_ascii_lowercase();
-            file_to_guid.insert(key.clone(), guid.clone());
-            file_to_guid.insert(guid.clone(), guid.clone());
-            form_file_to_guid.insert(key.clone(), guid.clone());
-            form_file_to_guid.insert(guid.clone(), guid.clone());
+            if header.kind() == CommonFormKind::Form {
+                let guid = header.guid().to_ascii_lowercase();
+                file_to_guid.insert(key.clone(), guid.clone());
+                file_to_guid.insert(guid.clone(), guid.clone());
+                form_file_to_guid.insert(key.clone(), guid.clone());
+                form_file_to_guid.insert(guid.clone(), guid);
+            }
         }
     }
     (file_to_guid, form_file_to_guid)
@@ -4605,13 +4739,10 @@ fn decode_templates(
 ) -> Vec<PrintTemplateDef> {
     let mut defs: Vec<PrintTemplateDef> = Vec::new();
     let mut by_guid: HashMap<String, usize> = HashMap::new();
-    for cf in files {
-        let Some(Class2Header::Template(desc)) = Class2Header::decode(&cf.value) else {
-            continue;
-        };
+    let push_def = |desc: NamedDesc, defs: &mut Vec<PrintTemplateDef>, by_guid: &mut HashMap<String, usize>| {
         let guid = desc.guid.to_ascii_lowercase();
         if by_guid.contains_key(&guid) {
-            continue;
+            return;
         }
         by_guid.insert(guid.clone(), defs.len());
         defs.push(PrintTemplateDef {
@@ -4620,6 +4751,23 @@ fn decode_templates(
             synonym: desc.synonym,
             template: None,
         });
+    };
+    for cf in files {
+        match Class2Header::decode(&cf.value) {
+            // MXL templates (kind 0) and other numeric template kinds are
+            // modelled as configuration templates; DCS templates have their
+            // own `DcsTemplateDef` collection and are decoded separately.
+            Some(Class2Header::Template(desc)) | Some(Class2Header::OtherTemplate(desc, _)) => {
+                push_def(desc, &mut defs, &mut by_guid);
+            }
+            _ => {
+                if let Ok(header) = CommonFormHeader::decode(&cf.value) {
+                    if header.kind() == CommonFormKind::Template {
+                        push_def(header.descriptor().clone(), &mut defs, &mut by_guid);
+                    }
+                }
+            }
+        }
     }
     if defs.is_empty() {
         return defs;
@@ -4982,6 +5130,7 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
         schema.as_ref(),
         Some(&resources),
     )?;
+    apply_interface_panel_from_entries(&mut config, &files, &config_entries);
     if let Some(schema) = schema.as_ref() {
         let config_guids = config_object_guids(&files);
         let object_tables = crate::core::dt_load::derive_object_table_mappings(
@@ -5281,21 +5430,7 @@ fn build_configuration_from_cf_entries(
     ));
     // Root configuration `.a` resource holds the command interface section
     // panel order (visible subsystems for the modern interface).
-    let interface_value: Option<V8Value> = files.iter().find_map(|cf| {
-        let desc = root_configuration_desc(cf)?;
-        let obj_guid = desc.guid.to_ascii_lowercase();
-        let res_name = format!("{}.a", obj_guid);
-        let entry = config_entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(&res_name))?;
-        let decoded = inflate_raw(&entry.data).ok()?;
-        let text = std::str::from_utf8(&decoded).ok()?;
-        parse_v8_json(text).ok()
-    });
-    if let Some(iface) = interface_value {
-        let panel_guids = interface_panel_guids(&iface);
-        apply_interface_panel(&mut config, &panel_guids);
-    }
+    apply_interface_panel_from_entries(&mut config, &files, &config_entries);
     Ok(config)
 }
 
@@ -5705,23 +5840,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     )?;
     // Root configuration `.a` resource holds the command interface section
     // panel order (visible subsystems for the modern interface).
-    let interface_value: Option<V8Value> = files
-        .iter()
-        .find_map(|cf| {
-            let desc = root_configuration_desc(cf)?;
-            let obj_guid = desc.guid.to_ascii_lowercase();
-            let res_name = format!("{}.a", obj_guid);
-            let entry = config_entries
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(&res_name))?;
-            let decoded = inflate_raw(&entry.data).ok()?;
-            let text = std::str::from_utf8(&decoded).ok()?;
-            parse_v8_json(text).ok()
-        });
-    if let Some(iface) = interface_value {
-        let panel_guids = interface_panel_guids(&iface);
-        apply_interface_panel(&mut config, &panel_guids);
-    }
+    apply_interface_panel_from_entries(&mut config, &files, &config_entries);
     let build_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
     let config_guids = config_object_guids(&files);
@@ -10669,24 +10788,29 @@ mod tests {
     #[test]
     fn loads_common_forms_class4_with_layouts_and_rejects_web_services() {
         let wrapped_guid = "20000000-0000-0000-0000-000000000001";
-        let direct_guid = "20000000-0000-0000-0000-000000000002";
+        let template_guid = "20000000-0000-0000-0000-000000000002";
         let ws_guid = "20000000-0000-0000-0000-000000000003";
         let class13_guid = "20000000-0000-0000-0000-000000000004";
+        let picture_guid = "20000000-0000-0000-0000-000000000005";
         let common_desc = |guid: &str, name: &str, syn: &str| {
             format!(r#"{{1,{{0,0,{guid}}},"{name}",{{1,"ru","{syn}"}},"",0,0}}"#)
         };
         let wrapped_value = parse_v8_json(
             &r##"{1,{4,{12,DESC,0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},{0},{0},1},0}"##
-                .replace(
-                    "DESC",
-                    &common_desc(wrapped_guid, "ФормаНастройки", "Форма настройки"),
-                ),
+                .replace("DESC", &common_desc(wrapped_guid, "CommonForm1", "Common form one")),
         )
         .unwrap();
-        let direct_value = parse_v8_json(
+        let template_value = parse_v8_json(
             &r#"{1,{4,DESC,0},0}"#.replace(
                 "DESC",
-                &common_desc(direct_guid, "ФормаСпискаОтчетов", "Форма списка отчетов"),
+                &common_desc(template_guid, "CommonTemplate1", "Common template one"),
+            ),
+        )
+        .unwrap();
+        let picture_value = parse_v8_json(
+            &r#"{1,{4,DESC,0,0},0}"#.replace(
+                "DESC",
+                &common_desc(picture_guid, "CommonPicture1", "Common picture one"),
             ),
         )
         .unwrap();
@@ -10696,7 +10820,7 @@ mod tests {
         )
         .unwrap();
         let direct13_value = parse_v8_json(
-            &r#"{1,{13,{3,{1,0,GUID},"ФормаВыбора",{1,"ru","Форма выбора"},"",0,0},0,1},0}"#
+            &r#"{1,{13,{3,{1,0,GUID},"ObjectForm",{1,"ru","Object form"},"",0,0},0,1},0}"#
                 .replace("GUID", class13_guid),
         )
         .unwrap();
@@ -10707,8 +10831,13 @@ mod tests {
                 has_config_name: false,
             },
             ConfigFile {
-                filename: direct_guid.into(),
-                value: direct_value,
+                filename: template_guid.into(),
+                value: template_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: picture_guid.into(),
+                value: picture_value,
                 has_config_name: false,
             },
             ConfigFile {
@@ -10722,17 +10851,16 @@ mod tests {
                 has_config_name: false,
             },
         ];
-        // Resource mapping must associate class-4 common form GUIDs with
-        // their `<guid>.0` resources (the same path used by object forms).
+        // Resource mapping must associate real class-4 common form GUIDs with
+        // their `<guid>.0` resources; templates/pictures/webservices are not
+        // form resources.
         let (_, form_file_to_guid) = config_resource_guid_maps(&files);
         assert_eq!(
             form_file_to_guid.get(wrapped_guid),
             Some(&wrapped_guid.to_string())
         );
-        assert_eq!(
-            form_file_to_guid.get(direct_guid),
-            Some(&direct_guid.to_string())
-        );
+        assert!(!form_file_to_guid.contains_key(template_guid));
+        assert!(!form_file_to_guid.contains_key(picture_guid));
         assert!(!form_file_to_guid.contains_key(ws_guid));
         // Direct class 13 remains an object-form metadata stream.
         assert_eq!(
@@ -10744,31 +10872,34 @@ mod tests {
         // Common forms are not metadata objects.
         assert!(config.objects.is_empty());
         let forms = config.common_forms();
-        assert_eq!(forms.len(), 2);
-        assert_eq!(forms[0].name, "ФормаНастройки");
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0].name, "CommonForm1");
         assert_eq!(forms[0].guid, wrapped_guid);
-        assert_eq!(forms[0].synonym, "Форма настройки");
+        assert_eq!(forms[0].synonym, "Common form one");
         assert_eq!(forms[0].kind, FormKind::Item);
         assert!(forms[0].module.is_empty());
         assert!(forms[0].layout.is_none());
-        assert_eq!(forms[1].name, "ФормаСпискаОтчетов");
-        assert_eq!(forms[1].guid, direct_guid);
-        assert_eq!(forms[1].kind, FormKind::List);
         assert_eq!(
-            config.common_form("формаспискаотчетов").map(|f| f.guid.as_str()),
-            Some(direct_guid)
+            config.common_form("CommonForm1").map(|f| f.guid.as_str()),
+            Some(wrapped_guid)
         );
+        assert!(config.common_form("CommonTemplate1").is_none());
+        assert!(config.common_form("CommonPicture1").is_none());
         assert!(config.common_form("TestService").is_none());
-        // Common forms are still indexed in metadata_refs for subsystem
+        // Class-4 direct descriptors are still exposed as templates metadata
+        // (without a decoded MXL payload here), not as common forms.
+        let template_defs = decode_templates(&files, &[]);
+        assert_eq!(template_defs.len(), 1);
+        assert_eq!(template_defs[0].name, "CommonTemplate1");
+        assert!(template_defs[0].template.is_none());
+        // Common metadata records stay indexed in metadata_refs for subsystem
         // content / configuration tree references.
-        assert!(config
-            .metadata_refs
-            .iter()
-            .any(|r| r.name == "ФормаНастройки" && r.kind_code == 4));
-        assert!(config
-            .metadata_refs
-            .iter()
-            .any(|r| r.name == "ФормаСпискаОтчетов" && r.kind_code == 4));
+        for name in ["CommonForm1", "CommonTemplate1", "CommonPicture1"] {
+            assert!(config
+                .metadata_refs
+                .iter()
+                .any(|r| r.name == name && r.kind_code == 4));
+        }
 
         // Attach decoded resources (standalone module + parsed layout) through
         // the shared form-resource path.
@@ -10789,10 +10920,222 @@ mod tests {
         };
         let config =
             build_configuration_with_resources(&files, &[], None, Some(&resources)).unwrap();
-        let form = config.common_form("ФормаНастройки").unwrap();
+        let form = config.common_form("CommonForm1").unwrap();
         assert_eq!(form.module, "Процедура Тест()\nКонецПроцедуры");
         assert!(form.layout.is_some());
-        assert!(config.common_form("ФормаСпискаОтчетов").unwrap().layout.is_none());
+    }
+
+    #[test]
+    fn classifies_legacy_old_numbering_constants_and_sequences() {
+        let g = "40000000-0000-0000-0000-000000000001";
+        let nested_desc = |guid: &str, name: &str| {
+            format!(r#"{{0,{{0,0,{guid}}},"{name}",{{1,"ru","{name}"}},""}}"#)
+        };
+        let legacy_constant_value = |code: i64, guid: &str, name: &str| {
+            let desc = nested_desc(guid, name);
+            // Old-numbering constant header: 3 top-level slots and a nested
+            // `{25, {2, desc, {Pattern,...}}, ...}` container at h[1].
+            let h1 = format!(
+                r#"{{25,{{2,{desc},{{"Pattern",{{"B"}}}}}},0,{{0}},{{0}},0,"",0,{{"U"}},{{"U"}},0,0}}"#
+            );
+            parse_v8_json(&format!(
+                "{{1,{{{code},{h1},{g},{g},{g},{g},0,0,{{0}},{{0}},0}},0}}"
+            ))
+            .unwrap()
+        };
+        // UPP 1.3 class 11/13 and HRM 3.1 class 5 constants.
+        for (code, guid, name) in [
+            (11, "10000000-0000-0000-0000-000000000071", "OldConst11"),
+            (13, "10000000-0000-0000-0000-000000000072", "OldConst13"),
+            (5, "10000000-0000-0000-0000-000000000073", "OldConst5"),
+        ] {
+            let value = legacy_constant_value(code, guid, name);
+            assert_eq!(
+                object_kind_from_header(&value, Some(code)),
+                Some(ObjectKind::Constant),
+                "code {code}"
+            );
+        }
+        // UPP class 5 sequence: 4 top-level slots, descriptor/content at h[7]/h[8].
+        let doc_guid = "10000000-0000-0000-0000-000000000074";
+        let seq_guid = "10000000-0000-0000-0000-000000000075";
+        let seq_desc = nested_desc(seq_guid, "OldSequence");
+        let item = r##"{"#",157fa490-4ce9-11d4-9415-008048da11f9,{1,DOC}}"##.replace("DOC", doc_guid);
+        let content = format!("{{0,1,{item}}}");
+        let header = format!(
+            "{{5,{g},{g},{g},{g},{g},{g},{{0,{seq_desc}}},{content},{{0,0}},1,0}}"
+        );
+        let seq_value = parse_v8_json(&format!("{{1,{header},1,0}}")).unwrap();
+        assert_eq!(
+            object_kind_from_header(&seq_value, Some(5)),
+            Some(ObjectKind::Sequence)
+        );
+        // A real sequence attaches to its content documents through extras.
+        let mut doc_header = vec!["0".to_string(); DocumentHeader::MIN_FIELDS];
+        doc_header[0] = "40".into();
+        doc_header[1] = desc_v8(doc_guid, "DocForSequence", "DocForSequence");
+        let doc_value =
+            parse_v8_json(&format!("{{1,{{{}}},0}}", doc_header.join(","))).unwrap();
+        let files = vec![
+            ConfigFile {
+                filename: doc_guid.into(),
+                value: doc_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: seq_guid.into(),
+                value: seq_value,
+                has_config_name: false,
+            },
+        ];
+        let config = build_configuration_from_files(&files, &[], None).unwrap();
+        assert_eq!(
+            config.object("OldSequence").map(|o| o.kind.clone()),
+            Some(ObjectKind::Sequence)
+        );
+        let doc_extras = config.object_extras_for("DocForSequence").unwrap();
+        assert_eq!(doc_extras.sequences.len(), 1);
+        assert_eq!(doc_extras.sequences[0].name, "OldSequence");
+        assert_eq!(doc_extras.sequences[0].kind_code, 5);
+    }
+
+    #[test]
+    fn class2_common_commands_do_not_pollute_functional_option_extras() {
+        let cat_guid = "10000000-0000-0000-0000-000000000081";
+        let option_guid = "10000000-0000-0000-0000-000000000082";
+        let command_guid = "10000000-0000-0000-0000-000000000083";
+        let template_guid = "10000000-0000-0000-0000-000000000084";
+        let catalog = parse_v8_json(&format!(
+            r#"{{1,{{56,{}}},0}}"#,
+            desc_v8(cat_guid, "CatalogForOptions", "CatalogForOptions")
+        ))
+        .unwrap();
+        let option = parse_v8_json(
+            &r##"{1,{2,DESC,"parent",{0,1,{"#",3ea29ea5-66f6-4e3b-8595-d8940db766a2,{0,{"#",157fa490-4ce9-11d4-9415-008048da11f9,{1,CAT}}}}},1},0}"##
+                .replace("DESC", &desc_v8(option_guid, "OptionOne", "OptionOne"))
+                .replace("CAT", cat_guid),
+        )
+        .unwrap();
+        let command = parse_v8_json(&format!(
+            r#"{{1,{{2,{},"","Command comment",0,0,7fcbaff8-835c-4502-9aeb-7c6cb26530d2,"Handler",3,15}},0}}"#,
+            desc_v8(command_guid, "CommandOne", "CommandOne")
+        ))
+        .unwrap();
+        let template = parse_v8_json(&format!(
+            r#"{{1,{{2,3,{}}},0}}"#,
+            desc_v8(template_guid, "OtherTemplateOne", "OtherTemplateOne")
+        ))
+        .unwrap();
+        let files = vec![
+            ConfigFile {
+                filename: cat_guid.into(),
+                value: catalog,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: option_guid.into(),
+                value: option,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: command_guid.into(),
+                value: command,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: template_guid.into(),
+                value: template,
+                has_config_name: false,
+            },
+        ];
+        let config = build_configuration_from_files(&files, &[], None).unwrap();
+        let ref_kind = |name: &str| {
+            config
+                .metadata_refs
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.kind_code)
+        };
+        assert_eq!(ref_kind("OptionOne"), Some(2));
+        assert_eq!(ref_kind("CommandOne"), Some(METADATA_CLASS_COMMON_COMMAND));
+        assert_eq!(ref_kind("OtherTemplateOne"), Some(METADATA_CLASS_TEMPLATE));
+        let extras = config.object_extras_for("CatalogForOptions").unwrap();
+        assert_eq!(
+            extras
+                .functional_options
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["OptionOne"]
+        );
+        assert!(extras.functional_options.iter().all(|r| r.name != "CommandOne"));
+        // Non-MXL template metadata is preserved in `templates` with no MXL.
+        let defs = decode_templates(&files, &[]);
+        assert!(defs
+            .iter()
+            .any(|t| t.name == "OtherTemplateOne" && t.template.is_none()));
+    }
+
+    #[test]
+    fn decodes_common_template_resources_and_form_container_layouts() {
+        let template_guid = "10000000-0000-0000-0000-000000000091";
+        let template_desc = format!(
+            r#"{{3,{{1,0,{template_guid}}},"CommonMXL",{{1,"ru","Common MXL"}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        );
+        let template_value =
+            parse_v8_json(&format!(r#"{{1,{{4,{template_desc},0}},0}}"#)).unwrap();
+        let files = vec![ConfigFile {
+            filename: template_guid.into(),
+            value: template_value,
+            has_config_name: false,
+        }];
+        let text = r#"{8,1,11,{0},0,1,2,1,0,0,1,0,{16,1,{1,1,{"ru","Common MXL"}},0},0,{1,"Area1",{1,{1,-1,0,-1,0,00000000-0000-0000-0000-000000000000},0}}}"#;
+        let mut bytes = b"MOXCEL".to_vec();
+        bytes.extend_from_slice(&[0, 8, 0, 1, 0, 11, 0]);
+        bytes.extend_from_slice(UTF8_BOM);
+        bytes.extend_from_slice(text.as_bytes());
+        let entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{template_guid}.0"),
+            data: crate::storage::deflate::encode(&bytes),
+        }];
+        let templates = decode_templates(&files, &entries);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].name, "CommonMXL");
+        let mxl = templates[0].template.as_ref().expect("decoded common MXL");
+        assert_eq!(mxl.rows.len(), 1);
+
+        // Legacy ordinary-form `.0` container with named `form` and `module`
+        // chunks: both the layout and the module must be extracted.
+        let layout = b"\xef\xbb\xbf{3,{}}";
+        let module = "// module\nПроцедура Тест()\nКонецПроцедуры";
+        let container = build_module_container_fixture(&[layout, module.as_bytes()]);
+        let entry = crate::storage::dt::DtEntry {
+            name: "10000000-0000-0000-0000-000000000092.0".into(),
+            data: crate::storage::deflate::encode(&container),
+        };
+        let (module_out, layout_out) = decode_form_resource(&entry);
+        assert_eq!(module_out.map(|(_, source)| source), Some(module.to_string()));
+        assert!(layout_out.is_some());
+    }
+
+    #[test]
+    fn composite_attribute_patterns_decode_as_any_type() {
+        let cat_guid = "10000000-0000-0000-0000-0000000000a1";
+        let attr_guid = "10000000-0000-0000-0000-0000000000a2";
+        let text = format!(
+            r##"{{1,{{56,{}}},1,{{"c",1,{{2,{},{{"Pattern",{{"S",10}},{{"N",5,0}}}}}}}}}}"##,
+            desc_v8(cat_guid, "CompositeCatalog", "CompositeCatalog"),
+            desc_v8(attr_guid, "CompositeAttr", "CompositeAttr"),
+        );
+        let files = vec![ConfigFile {
+            filename: cat_guid.into(),
+            value: parse_v8_json(&text).unwrap(),
+            has_config_name: false,
+        }];
+        let config = build_configuration_from_files(&files, &[], None).unwrap();
+        let catalog = config.object("CompositeCatalog").expect("catalog");
+        assert_eq!(catalog.attributes.len(), 1);
+        assert_eq!(catalog.attributes[0].ty, TypeDef::Any);
     }
 
     #[test]
