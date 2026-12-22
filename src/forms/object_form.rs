@@ -104,6 +104,10 @@ pub struct ObjectForm {
     pub result_table: Option<ReportTable>,
     /// Attribute that produced [`Self::result_table`].
     pub result_source: Option<String>,
+    /// Selected settings variant index per DCS template name (GUI state).
+    pub dcs_selected_variants: BTreeMap<String, usize>,
+    /// DCS parameter input texts, keyed by `template::parameter` (GUI state).
+    pub dcs_parameter_inputs: BTreeMap<String, String>,
     /// Serialized `ТаблицаЗначений` attributes (`ЗначениеВСтрокуВнутр` format),
     /// keyed by lowercase attribute name.
     internal: BTreeMap<String, String>,
@@ -546,6 +550,8 @@ impl ObjectForm {
             closed: false,
             result_table: None,
             result_source: None,
+            dcs_selected_variants: BTreeMap::new(),
+            dcs_parameter_inputs: BTreeMap::new(),
             internal: BTreeMap::new(),
             params_by_name: BTreeMap::new(),
             object_module_source: obj.module.clone(),
@@ -593,6 +599,8 @@ impl ObjectForm {
             closed: false,
             result_table: None,
             result_source: None,
+            dcs_selected_variants: BTreeMap::new(),
+            dcs_parameter_inputs: BTreeMap::new(),
             internal: BTreeMap::new(),
             params_by_name: BTreeMap::new(),
             object_module_source: obj.module.clone(),
@@ -958,6 +966,16 @@ impl ObjectForm {
         template_name: Option<&str>,
         variant: Option<usize>,
     ) -> Result<(), FormError> {
+        self.run_data_composition_with(db, template_name, variant, &BTreeMap::new())
+    }
+
+    /// Parsed data composition report of the form's object for a template
+    /// name (or the first template), including its schema and settings XML.
+    pub fn data_composition_report(
+        &self,
+        db: &Db,
+        template_name: Option<&str>,
+    ) -> Result<crate::query::dcs::DcsReport, FormError> {
         let template = match template_name {
             Some(name) => db
                 .config
@@ -965,31 +983,80 @@ impl ObjectForm {
             None => db.config.data_composition_template(&self.object),
         };
         let Some(template) = template else {
-            let message = format!(
+            return Err(FormError::Module(format!(
                 "у объекта «{}» нет схемы компоновки данных",
                 self.object
-            );
-            self.last_error = Some(message.clone());
-            return Err(FormError::Module(message));
+            )));
         };
-        let report = match crate::query::dcs::DcsReport::from_template(template) {
+        crate::query::dcs::DcsReport::from_template(template).map_err(|error| {
+            let message = error.to_string();
+            FormError::Module(message)
+        })
+    }
+
+    /// Settings variant names of a DCS template (or of the first template).
+    pub fn data_composition_variants(
+        &self,
+        db: &Db,
+        template_name: Option<&str>,
+    ) -> Vec<String> {
+        match self.data_composition_report(db, template_name) {
+            Ok(report) => {
+                if report.variant_names().is_empty() {
+                    (1..=report.variant_count())
+                        .map(|index| format!("Вариант {}", index))
+                        .collect()
+                } else {
+                    report.variant_names().to_vec()
+                }
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Parameter definitions of a DCS template (or of the first template).
+    pub fn data_composition_parameters(
+        &self,
+        db: &Db,
+        template_name: Option<&str>,
+    ) -> Vec<crate::query::dcs::ParameterDef> {
+        self.data_composition_report(db, template_name)
+            .map(|report| report.schema.parameters.clone())
+            .unwrap_or_default()
+    }
+
+    /// Executes a data composition schema (СКД) report with explicit
+    /// parameters (merged over schema defaults and settings data parameters)
+    /// and the selected settings variant.
+    pub fn run_data_composition_with(
+        &mut self,
+        db: &mut Db,
+        template_name: Option<&str>,
+        variant: Option<usize>,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<(), FormError> {
+        let report = match self.data_composition_report(db, template_name) {
             Ok(report) => report,
-            Err(error) => {
-                let message = error.to_string();
+            Err(FormError::Module(message)) => {
                 self.last_error = Some(message.clone());
+                self.messages.push(message.clone());
                 return Err(FormError::Module(message));
             }
+            Err(error) => return Err(error),
         };
-        let params = BTreeMap::new();
-        match report.execute(db, &params, variant) {
+        match report.execute(db, params, variant) {
             Ok(result) => {
                 let table = ReportTable::from_composition(&result);
                 let cols = table.columns.len();
                 let rows = table.rows.len();
-                self.messages.push(format!(
+                let mut message = format!(
                     "СКД «{}» сформирована: строк {}, колонок {}",
                     report.name, rows, cols
-                ));
+                );
+                if !params.is_empty() {
+                    message.push_str(&format!(" (параметров: {})", params.len()));
+                }
+                self.messages.push(message);
                 self.result_table = Some(table);
                 self.result_source = Some(format!("СКД «{}»", report.name));
                 self.last_error = None;
@@ -2964,6 +3031,182 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("нет схемы компоновки данных"));
+    }
+
+    #[test]
+    fn report_form_selects_dcs_variant_and_parameters_and_reports_unsupported_schema() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>НаборДанных1</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена ИЗ Номенклатура ГДЕ Цена &gt;= &amp;МинЦена</query>
+    </dataSet>
+    <parameter>
+      <name>МинЦена</name>
+      <title xmlns:d4p1="http://v8.1c.ru/8.1/data/core" xsi:type="d4p1:LocalStringType">
+        <d4p1:item><d4p1:lang>ru</d4p1:lang><d4p1:content>Минимальная цена</d4p1:content></d4p1:item>
+      </title>
+      <value xsi:type="xs:decimal">50</value>
+    </parameter>
+    <settingsVariant><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">Основной</name></settingsVariant>
+    <settingsVariant><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">Дорогие</name></settingsVariant>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let settings_all = r#"<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+  <order><item xsi:type="OrderItemField"><field>Наименование</field><orderType>Asc</orderType></item></order>
+</Settings>"#;
+        let settings_expensive = r#"<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+  <filter>
+    <item xsi:type="FilterItemComparison">
+      <left xsi:type="dcscor:Field">Цена</left>
+      <comparisonType>GreaterOrEqual</comparisonType>
+      <right xsi:type="xs:decimal">150</right>
+    </item>
+  </filter>
+  <order><item xsi:type="OrderItemField"><field>Наименование</field><orderType>Asc</orderType></item></order>
+</Settings>"#;
+        let object_schema = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetObject">
+      <name>Объекты</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <objectName>Справочник.Номенклатура</objectName>
+    </dataSet>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let mut config = crate::meta::demo::demo_configuration();
+        for name in ["ОтчетВарианты", "ОтчетОбъектный"] {
+            config.objects.push(MetadataObject {
+                name: name.into(),
+                synonym: name.into(),
+                kind: ObjectKind::Report,
+                attributes: Vec::new(),
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            });
+        }
+        config.object_extras.insert(
+            "ОтчетВарианты".into(),
+            crate::meta::ObjectExtras {
+                dcs_templates: vec![crate::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000011".into(),
+                    name: "СхемаСВариантами".into(),
+                    synonym: "Схема с вариантами".into(),
+                    schema_xml: Some(schema_xml.into()),
+                    settings_xml: vec![settings_all.into(), settings_expensive.into()],
+                }],
+                ..Default::default()
+            },
+        );
+        config.object_extras.insert(
+            "ОтчетОбъектный".into(),
+            crate::meta::ObjectExtras {
+                dcs_templates: vec![crate::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000012".into(),
+                    name: "ОбъектнаяСхема".into(),
+                    synonym: "Объектная схема".into(),
+                    schema_xml: Some(object_schema.into()),
+                    settings_xml: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        );
+        let mut db = db_with(config);
+        for (name, price) in [("Дешёвый", 30.0), ("Средний", 100.0), ("Дорогой", 200.0)] {
+            let item = db
+                .create_catalog_item("Номенклатура", "", name)
+                .unwrap();
+            db.catalog_item_mut("Номенклатура", &item.key)
+                .unwrap()
+                .attrs
+                .insert("Цена".into(), Value::Number(price));
+        }
+        let mut form =
+            ObjectForm::open(&mut db, "ОтчетВарианты", None).expect("open report form");
+        assert_eq!(
+            form.data_composition_variants(&db, None),
+            vec!["Основной".to_string(), "Дорогие".to_string()]
+        );
+        let parameters = form.data_composition_parameters(&db, None);
+        assert_eq!(parameters.len(), 1);
+        assert_eq!(parameters[0].name, "МинЦена");
+        assert_eq!(parameters[0].title.as_deref(), Some("Минимальная цена"));
+        assert_eq!(
+            crate::query::dcs::dcs_parameter_default_text(&parameters[0]),
+            "50"
+        );
+
+        // First variant: default parameter 50 filters out the cheap item.
+        form.run_data_composition(&mut db).expect("variant 0 default");
+        let table = form.result_table.as_ref().expect("result table");
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Дорогой".to_string(), "200".to_string()],
+                vec!["Средний".to_string(), "100".to_string()],
+            ]
+        );
+        // First variant with an explicit parameter override.
+        let params = BTreeMap::from([(
+            "МинЦена".to_string(),
+            crate::query::dcs::coerce_dcs_parameter_value(&parameters[0], "150"),
+        )]);
+        form.run_data_composition_with(&mut db, None, Some(0), &params)
+            .expect("variant 0 override");
+        let table = form.result_table.as_ref().expect("result table");
+        assert_eq!(
+            table.rows,
+            vec![vec!["Дорогой".to_string(), "200".to_string()]]
+        );
+        assert!(form
+            .messages
+            .iter()
+            .any(|message| message.contains("(параметров: 1)")));
+        // Second variant adds a settings filter Цена >= 150.
+        form.run_data_composition_variant(&mut db, None, Some(1))
+            .expect("variant 1");
+        let table = form.result_table.as_ref().expect("result table");
+        assert_eq!(
+            table.rows,
+            vec![vec!["Дорогой".to_string(), "200".to_string()]]
+        );
+        assert!(form.last_error.is_none());
+
+        // Unsupported DataSetObject schema produces a clear message.
+        let mut object_form =
+            ObjectForm::open(&mut db, "ОтчетОбъектный", None).expect("open object report form");
+        let err = object_form
+            .run_data_composition(&mut db)
+            .expect_err("DataSetObject is unsupported");
+        let text = err.to_string();
+        assert!(text.contains("DataSetObject"), "{}", text);
+        assert!(text.contains("object data sources are not supported"), "{}", text);
+        assert!(object_form
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("DataSetObject"));
+        assert!(object_form
+            .messages
+            .iter()
+            .any(|message| message.contains("DataSetObject")));
     }
 
     #[test]

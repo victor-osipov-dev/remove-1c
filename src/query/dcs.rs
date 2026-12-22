@@ -111,6 +111,36 @@ impl FilterItem {
     }
 }
 
+/// Boolean filter expression tree: settings filters may combine comparisons
+/// with `И`/`AND` and nested `ИЛИ`/`OR` groups.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterTree {
+    Leaf(FilterItem),
+    And(Vec<FilterTree>),
+    Or(Vec<FilterTree>),
+}
+
+impl FilterTree {
+    fn flatten_leaves(&self, out: &mut Vec<FilterItem>) {
+        match self {
+            FilterTree::Leaf(item) => out.push(item.clone()),
+            FilterTree::And(items) | FilterTree::Or(items) => {
+                for item in items {
+                    item.flatten_leaves(out);
+                }
+            }
+        }
+    }
+
+    fn has_or(&self) -> bool {
+        match self {
+            FilterTree::Leaf(_) => false,
+            FilterTree::And(items) => items.iter().any(FilterTree::has_or),
+            FilterTree::Or(_) => true,
+        }
+    }
+}
+
 /// Aggregate function of a grouping row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateOp {
@@ -119,12 +149,20 @@ pub enum AggregateOp {
     Max,
     Min,
     Avg,
+    /// `Количество(Различные …)` / `COUNT(DISTINCT …)`.
+    CountDistinct,
+    /// Composite total expression evaluated by
+    /// [`Aggregate::expression`] (aggregate calls plus arithmetic/`ВЫБОР`).
+    Expression,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aggregate {
     pub field: String,
     pub op: AggregateOp,
+    /// Optional expression: the aggregate argument for `Sum`/`Count`/`Max`/
+    /// `Min`/`Avg`/`CountDistinct`, or the whole expression for `Expression`.
+    pub expression: Option<String>,
     /// Output column name.
     pub alias: String,
 }
@@ -134,6 +172,21 @@ impl Aggregate {
         Self {
             field: field.into(),
             op,
+            expression: None,
+            alias: alias.into(),
+        }
+    }
+
+    /// Aggregate over an expression evaluated per detail row.
+    pub fn over_expression(
+        op: AggregateOp,
+        expression: impl Into<String>,
+        alias: impl Into<String>,
+    ) -> Self {
+        Self {
+            field: String::new(),
+            op,
+            expression: Some(expression.into()),
             alias: alias.into(),
         }
     }
@@ -160,12 +213,54 @@ impl CalculatedField {
     }
 }
 
+/// Basic cell appearance settings of a DCS item (unconditional/conditional).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Appearance {
+    /// Replacement text (`Текст`).
+    pub text: Option<String>,
+    /// Foreground color as CSS/hex text when parsed (`ЦветТекста`).
+    pub color: Option<String>,
+    /// Background color as CSS/hex text when parsed (`ЦветФона`).
+    pub background: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub hidden: Option<bool>,
+    pub horizontal_align: Option<String>,
+    pub vertical_align: Option<String>,
+    pub format: Option<String>,
+}
+
+impl Appearance {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.color.is_none()
+            && self.background.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.hidden.is_none()
+            && self.horizontal_align.is_none()
+            && self.vertical_align.is_none()
+            && self.format.is_none()
+    }
+}
+
+/// One conditional appearance rule: a filter over result fields and the
+/// appearance applied to the rule's target fields (empty = all fields).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppearanceRule {
+    pub fields: Vec<String>,
+    pub filter: Option<FilterTree>,
+    pub appearance: Appearance,
+}
+
 /// Composition settings applied to the dataset result.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     /// Detail field names in output order; empty means every dataset column.
     pub fields: Vec<String>,
     pub filter: Vec<FilterItem>,
+    /// Full filter expression with OR groups (`None` = AND of `filter`).
+    pub filter_tree: Option<FilterTree>,
     pub order: Vec<OrderItem>,
     /// Grouping fields; empty means detail output.
     pub grouping: Vec<String>,
@@ -175,6 +270,12 @@ pub struct Settings {
     pub include_totals: bool,
     /// Columns computed before filtering/grouping; they can be used everywhere.
     pub calculated_fields: Vec<CalculatedField>,
+    /// Parameters visible to calculated-field and total expressions (`&Имя`).
+    pub parameters: BTreeMap<String, Value>,
+    /// Conditional appearance rules parsed from settings (modeled).
+    pub appearance: Vec<AppearanceRule>,
+    /// Unconditional appearance of the whole report.
+    pub report_appearance: Appearance,
 }
 
 /// Composed report output.
@@ -194,11 +295,15 @@ impl CompositionResult {
     }
 }
 
-/// A data composition schema: one query dataset plus settings.
+/// A data composition schema: query dataset(s), links and settings. The
+/// primary query remains in `data_set` for compatibility; additional query
+/// data sets and their `dataSetLink`s are in `extra_data_sets`/`relations`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionSchema {
     pub name: String,
     pub data_set: QueryDataSet,
+    pub extra_data_sets: Vec<QueryDataSet>,
+    pub relations: Vec<DataSetRelationDef>,
     pub settings: Settings,
 }
 
@@ -207,41 +312,84 @@ impl CompositionSchema {
         Self {
             name: name.into(),
             data_set: QueryDataSet::new("Набор данных", query),
+            extra_data_sets: Vec::new(),
+            relations: Vec::new(),
             settings: Settings::default(),
         }
     }
 
-    /// Runs the dataset query and composes the report.
+    /// Runs the dataset query (or joined datasets) and composes the report.
     pub fn execute(
         &self,
         db: &Db,
         params: &BTreeMap<String, Value>,
     ) -> Result<CompositionResult, QueryError> {
-        let data = execute(db, &self.data_set.query, params)?;
-        Ok(compose(&data, &self.settings))
+        let data = if self.extra_data_sets.is_empty() && self.relations.is_empty() {
+            let (query, augmented) = prepare_dcs_query(&self.data_set.query, params);
+            execute(db, &query, &augmented)?
+        } else {
+            let mut nodes = Vec::new();
+            nodes.push(QuerySetNode {
+                name: self.data_set.name.clone(),
+                fields: Vec::new(),
+                source: QuerySetSource::Query(self.data_set.query.clone()),
+            });
+            for extra in &self.extra_data_sets {
+                nodes.push(QuerySetNode {
+                    name: extra.name.clone(),
+                    fields: Vec::new(),
+                    source: QuerySetSource::Query(extra.query.clone()),
+                });
+            }
+            let component: Vec<usize> = (0..nodes.len()).collect();
+            execute_query_set_nodes(db, &nodes, 0, &component, &self.relations, params)
+                .map_err(|error| match error {
+                    DcsError::Query(query_error) => query_error,
+                    other => QueryError::Unsupported(other.to_string()),
+                })?
+        };
+        let mut settings = self.settings.clone();
+        for (name, value) in params {
+            settings.parameters.insert(name.clone(), value.clone());
+        }
+        Ok(compose(&data, &settings))
     }
 }
 
 /// Applies composition settings to an executed query result.
 pub fn compose(data: &QueryResult, settings: &Settings) -> CompositionResult {
-    let extended = extend(data, &settings.calculated_fields);
+    let extended = extend(data, &settings.calculated_fields, &settings.parameters);
     let data = &extended;
     let columns = &data.columns;
     let filtered: Vec<&Vec<Value>> = data
         .rows
         .iter()
-        .filter(|row| {
-            settings
-                .filter
-                .iter()
-                .all(|item| matches_filter(row, columns, item))
-        })
+        .filter(|row| row_matches_filter(row, columns, settings))
         .collect();
 
     if settings.grouping.is_empty() {
         return compose_detail(&filtered, columns, settings);
     }
     compose_groups(&filtered, columns, settings)
+}
+
+/// Evaluates the settings filter (OR-aware tree or the flat AND list).
+pub fn row_matches_filter(row: &[Value], columns: &[String], settings: &Settings) -> bool {
+    match &settings.filter_tree {
+        Some(tree) => matches_filter_tree(row, columns, tree),
+        None => settings
+            .filter
+            .iter()
+            .all(|item| matches_filter(row, columns, item)),
+    }
+}
+
+fn matches_filter_tree(row: &[Value], columns: &[String], tree: &FilterTree) -> bool {
+    match tree {
+        FilterTree::Leaf(item) => matches_filter(row, columns, item),
+        FilterTree::And(items) => items.iter().all(|t| matches_filter_tree(row, columns, t)),
+        FilterTree::Or(items) => items.iter().any(|t| matches_filter_tree(row, columns, t)),
+    }
 }
 
 fn compose_detail(
@@ -314,7 +462,12 @@ fn compose_groups(
     for (_, (values, group_rows)) in groups {
         let mut row = values;
         for aggregate in &settings.aggregates {
-            row.push(aggregate_value(aggregate, &group_rows, columns));
+            row.push(aggregate_value(
+                aggregate,
+                &group_rows,
+                columns,
+                &settings.parameters,
+            ));
         }
         out_rows.push(row);
     }
@@ -326,7 +479,12 @@ fn compose_groups(
             .map(|_| Value::String(String::new()))
             .collect();
         for aggregate in &settings.aggregates {
-            row.push(aggregate_value(aggregate, rows, columns));
+            row.push(aggregate_value(
+                aggregate,
+                rows,
+                columns,
+                &settings.parameters,
+            ));
         }
         out_rows.push(row);
     }
@@ -407,18 +565,83 @@ fn compare_rows(
     Ordering::Equal
 }
 
-fn aggregate_value(aggregate: &Aggregate, rows: &[&Vec<Value>], columns: &[String]) -> Value {
+fn aggregate_value(
+    aggregate: &Aggregate,
+    rows: &[&Vec<Value>],
+    columns: &[String],
+    params: &BTreeMap<String, Value>,
+) -> Value {
+    if aggregate.op == AggregateOp::Expression {
+        let expression = aggregate.expression.as_deref().unwrap_or("");
+        return eval_total_expression(expression, rows, columns, params)
+            .unwrap_or(Value::Undefined);
+    }
     if aggregate.op == AggregateOp::Count {
-        return Value::Number(rows.len() as f64);
+        if let Some(expression) = &aggregate.expression {
+            let count = rows
+                .iter()
+                .filter(|row| {
+                    eval_expression(expression, columns, row, params)
+                        .map(|value| !matches!(value, Value::Undefined | Value::Null))
+                        .unwrap_or(false)
+                })
+                .count();
+            return Value::Number(count as f64);
+        }
+        if aggregate.field.is_empty() {
+            return Value::Number(rows.len() as f64);
+        }
+        let Some(index) = field_index(columns, &aggregate.field) else {
+            return Value::Undefined;
+        };
+        let count = rows
+            .iter()
+            .filter(|row| !matches!(row[index], Value::Undefined | Value::Null))
+            .count();
+        return Value::Number(count as f64);
+    }
+    if aggregate.op == AggregateOp::CountDistinct {
+        let mut distinct: Vec<Value> = Vec::new();
+        for row in rows {
+            let value = if let Some(expression) = &aggregate.expression {
+                match eval_expression(expression, columns, row, params) {
+                    Some(value) => value,
+                    None => continue,
+                }
+            } else if let Some(index) = field_index(columns, &aggregate.field) {
+                row[index].clone()
+            } else {
+                continue;
+            };
+            if matches!(value, Value::Undefined | Value::Null) {
+                continue;
+            }
+            if !distinct.iter().any(|existing| values_equal(existing, &value)) {
+                distinct.push(value);
+            }
+        }
+        return Value::Number(distinct.len() as f64);
+    }
+    if let Some(expression) = &aggregate.expression {
+        let values: Vec<Value> = rows
+            .iter()
+            .filter_map(|row| eval_expression(expression, columns, row, params))
+            .collect();
+        return aggregate_over_values(aggregate.op, &values);
     }
     let Some(index) = field_index(columns, &aggregate.field) else {
         return Value::Undefined;
     };
-    let values = rows.iter().map(|row| &row[index]);
-    match aggregate.op {
-        AggregateOp::Sum => Value::Number(values.filter_map(number).sum()),
+    let values: Vec<Value> = rows.iter().map(|row| row[index].clone()).collect();
+    aggregate_over_values(aggregate.op, &values)
+}
+
+fn aggregate_over_values(op: AggregateOp, values: &[Value]) -> Value {
+    let numbers = || values.iter().filter_map(number);
+    match op {
+        AggregateOp::Sum => Value::Number(numbers().sum()),
         AggregateOp::Avg => {
-            let numbers: Vec<f64> = values.filter_map(number).collect();
+            let numbers: Vec<f64> = numbers().collect();
             if numbers.is_empty() {
                 Value::Undefined
             } else {
@@ -426,6 +649,8 @@ fn aggregate_value(aggregate: &Aggregate, rows: &[&Vec<Value>], columns: &[Strin
             }
         }
         AggregateOp::Max => values
+            .iter()
+            .filter(|value| !matches!(value, Value::Undefined | Value::Null))
             .cloned()
             .reduce(|best, value| {
                 if compare_values(&value, &best) == Some(Ordering::Greater) {
@@ -436,6 +661,8 @@ fn aggregate_value(aggregate: &Aggregate, rows: &[&Vec<Value>], columns: &[Strin
             })
             .unwrap_or(Value::Undefined),
         AggregateOp::Min => values
+            .iter()
+            .filter(|value| !matches!(value, Value::Undefined | Value::Null))
             .cloned()
             .reduce(|best, value| {
                 if compare_values(&value, &best) == Some(Ordering::Less) {
@@ -445,7 +672,25 @@ fn aggregate_value(aggregate: &Aggregate, rows: &[&Vec<Value>], columns: &[Strin
                 }
             })
             .unwrap_or(Value::Undefined),
-        AggregateOp::Count => unreachable!("handled above"),
+        AggregateOp::Count => Value::Number(
+            values
+                .iter()
+                .filter(|value| !matches!(value, Value::Undefined | Value::Null))
+                .count() as f64,
+        ),
+        AggregateOp::CountDistinct => {
+            let mut distinct: Vec<Value> = Vec::new();
+            for value in values {
+                if matches!(value, Value::Undefined | Value::Null) {
+                    continue;
+                }
+                if !distinct.iter().any(|existing| values_equal(existing, value)) {
+                    distinct.push(value.clone());
+                }
+            }
+            Value::Number(distinct.len() as f64)
+        }
+        AggregateOp::Expression => Value::Undefined,
     }
 }
 
@@ -475,7 +720,11 @@ fn presentation(value: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 /// Adds calculated columns to the dataset; later fields see earlier ones.
-fn extend(data: &QueryResult, calculated: &[CalculatedField]) -> QueryResult {
+fn extend(
+    data: &QueryResult,
+    calculated: &[CalculatedField],
+    params: &BTreeMap<String, Value>,
+) -> QueryResult {
     if calculated.is_empty() {
         return data.clone();
     }
@@ -488,8 +737,8 @@ fn extend(data: &QueryResult, calculated: &[CalculatedField]) -> QueryResult {
             let mut values = row.clone();
             let mut known = data.columns.clone();
             for field in calculated {
-                let value =
-                    eval_expression(&field.expression, &known, &values).unwrap_or(Value::Undefined);
+                let value = eval_expression(&field.expression, &known, &values, params)
+                    .unwrap_or(Value::Undefined);
                 known.push(field.name.clone());
                 values.push(value);
             }
@@ -499,12 +748,18 @@ fn extend(data: &QueryResult, calculated: &[CalculatedField]) -> QueryResult {
     QueryResult { columns, rows }
 }
 
-fn eval_expression(expression: &str, columns: &[String], values: &[Value]) -> Option<Value> {
+fn eval_expression(
+    expression: &str,
+    columns: &[String],
+    values: &[Value],
+    params: &BTreeMap<String, Value>,
+) -> Option<Value> {
     let mut parser = ExpressionParser {
         chars: expression.chars().collect(),
         pos: 0,
         columns,
         values,
+        params,
     };
     let value = parser.parse_or()?;
     parser.skip_ws();
@@ -520,6 +775,7 @@ struct ExpressionParser<'a> {
     pos: usize,
     columns: &'a [String],
     values: &'a [Value],
+    params: &'a BTreeMap<String, Value>,
 }
 
 impl ExpressionParser<'_> {
@@ -712,6 +968,21 @@ impl ExpressionParser<'_> {
     fn parse_primary(&mut self) -> Option<Value> {
         self.skip_ws();
         match self.peek()? {
+            '&' => {
+                self.bump();
+                let mut name = String::new();
+                while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
+                    name.push(self.bump().expect("peeked"));
+                }
+                if name.is_empty() {
+                    return None;
+                }
+                Some(
+                    lookup_parameter(self.params, &name)
+                        .cloned()
+                        .unwrap_or(Value::Undefined),
+                )
+            }
             '(' => {
                 self.bump();
                 let value = self.parse_or()?;
@@ -748,6 +1019,18 @@ impl ExpressionParser<'_> {
                 while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
                     name.push(self.bump().expect("peeked"));
                 }
+                // Qualified field paths such as `НаборДанных1.Поле` or
+                // `Поле.Реквизит`.
+                while self.peek() == Some('.') {
+                    let next = self.chars.get(self.pos + 1).copied();
+                    if !matches!(next, Some(c) if c.is_alphanumeric() || c == '_') {
+                        break;
+                    }
+                    name.push(self.bump().expect("peeked"));
+                    while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
+                        name.push(self.bump().expect("peeked"));
+                    }
+                }
                 let lower = name.to_lowercase();
                 match lower.as_str() {
                     "истина" | "true" => return Some(Value::Bool(true)),
@@ -779,7 +1062,7 @@ impl ExpressionParser<'_> {
                     }
                     return eval_dcs_function(&lower, &args);
                 }
-                if let Some(index) = field_index(self.columns, &name) {
+                if let Some(index) = resolve_expression_field(self.columns, &name) {
                     self.values.get(index).cloned()
                 } else {
                     Some(Value::Undefined)
@@ -960,6 +1243,295 @@ fn eval_dcs_function(name: &str, args: &[Value]) -> Option<Value> {
     }
 }
 
+fn lookup_parameter<'a>(params: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
+    if let Some(value) = params.get(name) {
+        return Some(value);
+    }
+    let wanted = name.to_lowercase();
+    params
+        .iter()
+        .find(|(key, _)| key.to_lowercase() == wanted)
+        .map(|(_, value)| value)
+}
+
+fn eval_parameter_reference(
+    expression: &str,
+    params: &BTreeMap<String, Value>,
+) -> Option<Value> {
+    let trimmed = expression.trim();
+    let rest = trimmed.strip_prefix('&')?;
+    let mut parts = rest.split('.');
+    let name = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut value = lookup_parameter(params, name)?.clone();
+    for field in parts {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        value = match value {
+            Value::Structure(map) => structure_lookup(&map, field)?.clone(),
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
+fn resolve_expression_field(columns: &[String], name: &str) -> Option<usize> {
+    if let Some(index) = field_index(columns, name) {
+        return Some(index);
+    }
+    let tail = name.rsplit('.').next()?;
+    let wanted = tail.to_lowercase();
+    let mut found: Option<usize> = None;
+    for (index, column) in columns.iter().enumerate() {
+        if column.to_lowercase() == wanted {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(index);
+        }
+    }
+    found
+}
+
+fn aggregate_function(name: &str) -> Option<AggregateOp> {
+    match name {
+        "сумма" | "sum" => Some(AggregateOp::Sum),
+        "количество" | "count" => Some(AggregateOp::Count),
+        "максимум" | "max" => Some(AggregateOp::Max),
+        "минимум" | "min" => Some(AggregateOp::Min),
+        "среднее" | "average" | "avg" => Some(AggregateOp::Avg),
+        _ => None,
+    }
+}
+
+fn strip_distinct_prefix(inner: &str) -> (bool, String) {
+    let trimmed = inner.trim();
+    let mut split = trimmed.splitn(2, |c: char| c.is_whitespace());
+    let first = split.next().unwrap_or("");
+    let first_lower = first.to_lowercase();
+    if first_lower == "различные" || first_lower == "distinct" {
+        let rest = split.next().unwrap_or("").trim();
+        (true, rest.to_string())
+    } else {
+        (false, trimmed.to_string())
+    }
+}
+
+/// Parses `Func(arg)` covering the whole expression, returning the function,
+/// its (distinct-stripped) argument and whether DISTINCT was requested.
+fn parse_single_aggregate_call(expression: &str) -> Option<(AggregateOp, String, bool)> {
+    let chars: Vec<char> = expression.trim().chars().collect();
+    if chars.is_empty() || !(chars[0].is_alphabetic() || chars[0] == '_') {
+        return None;
+    }
+    let mut i = 0;
+    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+        i += 1;
+    }
+    let name: String = chars[..i].iter().collect();
+    let op = aggregate_function(&name.to_lowercase())?;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if chars.get(i) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut close: Option<usize> = None;
+    let mut p = i;
+    while p < chars.len() {
+        let ch = chars[p];
+        if let Some(q) = quote {
+            if ch == q {
+                if q == '"' && p + 1 < chars.len() && chars[p + 1] == q {
+                    p += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(p);
+                break;
+            }
+        }
+        p += 1;
+    }
+    let close = close?;
+    if chars[close + 1..].iter().any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let inner: String = chars[i + 1..close].iter().collect();
+    let (distinct, arg) = strip_distinct_prefix(&inner);
+    Some((op, arg, distinct))
+}
+
+struct AggregateCall {
+    op: AggregateOp,
+    arg: String,
+    distinct: bool,
+}
+
+/// Replaces aggregate calls inside a composite total expression with
+/// synthetic field names (`_Итог0`, `_Итог1`, …).
+fn extract_total_expression(expression: &str) -> Option<(String, Vec<AggregateCall>)> {
+    let chars: Vec<char> = expression.chars().collect();
+    let len = chars.len();
+    let mut out = String::new();
+    let mut calls: Vec<AggregateCall> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            out.push(ch);
+            i += 1;
+            while i < len {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == quote {
+                    if quote == '"' && i < len && chars[i] == quote {
+                        out.push(chars[i]);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let mut j = i;
+            while j < len && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if let Some(op) = aggregate_function(&word.to_lowercase()) {
+                if chars.get(j) == Some(&'(') {
+                    let mut depth = 0usize;
+                    let mut quote: Option<char> = None;
+                    let mut close: Option<usize> = None;
+                    let mut p = j;
+                    while p < len {
+                        let c = chars[p];
+                        if let Some(q) = quote {
+                            if c == q {
+                                if q == '"' && p + 1 < len && chars[p + 1] == q {
+                                    p += 2;
+                                    continue;
+                                }
+                                quote = None;
+                            }
+                        } else if c == '"' || c == '\'' {
+                            quote = Some(c);
+                        } else if c == '(' {
+                            depth += 1;
+                        } else if c == ')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(p);
+                                break;
+                            }
+                        }
+                        p += 1;
+                    }
+                    let close = close?;
+                    let inner: String = chars[j + 1..close].iter().collect();
+                    let (distinct, arg) = strip_distinct_prefix(&inner);
+                    let index = calls.len();
+                    calls.push(AggregateCall { op, arg, distinct });
+                    out.push_str(&format!("_Итог{}", index));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            out.push_str(&word);
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    if calls.is_empty() {
+        None
+    } else {
+        Some((out, calls))
+    }
+}
+
+fn eval_aggregate_argument(
+    op: AggregateOp,
+    distinct: bool,
+    arg: &str,
+    rows: &[&Vec<Value>],
+    columns: &[String],
+    params: &BTreeMap<String, Value>,
+) -> Value {
+    let arg = arg.trim();
+    if op == AggregateOp::Count && (arg.is_empty() || arg == "*") {
+        return Value::Number(rows.len() as f64);
+    }
+    let mut values: Vec<Value> = Vec::new();
+    for row in rows {
+        if let Some(value) = eval_expression(arg, columns, row, params) {
+            values.push(value);
+        }
+    }
+    if distinct {
+        let mut unique: Vec<Value> = Vec::new();
+        for value in &values {
+            if matches!(value, Value::Undefined | Value::Null) {
+                continue;
+            }
+            if !unique.iter().any(|existing| values_equal(existing, value)) {
+                unique.push(value.clone());
+            }
+        }
+        if op == AggregateOp::Count {
+            return Value::Number(unique.len() as f64);
+        }
+        return aggregate_over_values(op, &unique);
+    }
+    aggregate_over_values(op, &values)
+}
+
+fn eval_total_expression(
+    expression: &str,
+    rows: &[&Vec<Value>],
+    columns: &[String],
+    params: &BTreeMap<String, Value>,
+) -> Option<Value> {
+    let (outer, calls) = extract_total_expression(expression)?;
+    let mut call_columns = Vec::new();
+    let mut call_values = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        call_columns.push(format!("_Итог{}", index));
+        call_values.push(eval_aggregate_argument(
+            call.op,
+            call.distinct,
+            &call.arg,
+            rows,
+            columns,
+            params,
+        ));
+    }
+    eval_expression(&outer, &call_columns, &call_values, params)
+}
+
 fn add_values(a: &Value, b: &Value) -> Option<Value> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => Some(Value::Number(x + y)),
@@ -1055,6 +1627,22 @@ pub fn compose_hierarchy(
     order: &[OrderItem],
     include_totals: bool,
 ) -> HierarchyResult {
+    compose_hierarchy_with_params(
+        data,
+        levels,
+        order,
+        include_totals,
+        &BTreeMap::new(),
+    )
+}
+
+fn compose_hierarchy_with_params(
+    data: &QueryResult,
+    levels: &[GroupLevel],
+    order: &[OrderItem],
+    include_totals: bool,
+    params: &BTreeMap<String, Value>,
+) -> HierarchyResult {
     let records: Vec<&Vec<Value>> = data.rows.iter().collect();
     let mut columns = data.columns.clone();
     for level in levels {
@@ -1069,7 +1657,7 @@ pub fn compose_hierarchy(
     }
 
     let mut rows = Vec::new();
-    walk_levels(&records, &data.columns, levels, order, 0, &[], &mut rows);
+    walk_levels(&records, &data.columns, levels, order, 0, &[], params, &mut rows);
 
     if include_totals {
         if let Some(first) = levels.first() {
@@ -1077,7 +1665,7 @@ pub fn compose_hierarchy(
             for aggregate in &first.aggregates {
                 cells.insert(
                     aggregate.alias.clone(),
-                    aggregate_value(aggregate, &records, &data.columns),
+                    aggregate_value(aggregate, &records, &data.columns, params),
                 );
             }
             rows.push(HierarchyRow {
@@ -1091,6 +1679,7 @@ pub fn compose_hierarchy(
     HierarchyResult { columns, rows }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_levels(
     records: &[&Vec<Value>],
     columns: &[String],
@@ -1098,6 +1687,7 @@ fn walk_levels(
     order: &[OrderItem],
     level: usize,
     parent: &[(String, Value)],
+    params: &BTreeMap<String, Value>,
     out: &mut Vec<HierarchyRow>,
 ) {
     if level >= levels.len() {
@@ -1137,7 +1727,7 @@ fn walk_levels(
         for aggregate in &levels[level].aggregates {
             cells.insert(
                 aggregate.alias.clone(),
-                aggregate_value(aggregate, &group_records, columns),
+                aggregate_value(aggregate, &group_records, columns, params),
             );
         }
         out.push(HierarchyRow {
@@ -1152,6 +1742,7 @@ fn walk_levels(
             order,
             level + 1,
             &values,
+            params,
             out,
         );
     }
@@ -1182,8 +1773,10 @@ pub struct DataSetField {
     pub resource: bool,
 }
 
-/// One `dataSet` of a DCS schema. Only a query data set (`DataSetQuery`) can
-/// be executed by this engine; other kinds are preserved for inspection.
+/// One `dataSet` of a DCS schema. Query data sets (`DataSetQuery`) and union
+/// data sets (`DataSetUnion`, with nested `items`) can be executed; object
+/// data sets (`DataSetObject`) are parsed for validation and report a clear
+/// unsupported error at execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataSetDef {
     pub name: String,
@@ -1192,6 +1785,31 @@ pub struct DataSetDef {
     pub object_name: Option<String>,
     pub query: Option<String>,
     pub fields: Vec<DataSetField>,
+    /// Nested data sets of a `DataSetUnion`.
+    pub items: Vec<DataSetDef>,
+}
+
+/// Join kind of a link between two data sets. 1C `dataSetLink` elements have
+/// no explicit kind; they are treated as left joins by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSetJoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+/// One `dataSetLink` / `dataSetRelation` of a schema, grouped by
+/// source/destination data set (multiple links between the same pair form an
+/// AND join condition).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataSetRelationDef {
+    pub name: String,
+    pub source_data_set: String,
+    pub destination_data_set: String,
+    pub source_expressions: Vec<String>,
+    pub destination_expressions: Vec<String>,
+    pub join_kind: DataSetJoinKind,
 }
 
 /// `calculatedField` element of a DCS schema.
@@ -1214,6 +1832,8 @@ pub struct ParameterDef {
     pub name: String,
     pub title: Option<String>,
     pub default_value: Option<Value>,
+    /// Schema expression (`<expression>`), e.g. `&Период.ДатаНачала`.
+    pub expression: Option<String>,
     pub value_type: Option<String>,
     pub use_restriction: Option<bool>,
 }
@@ -1224,6 +1844,8 @@ pub struct DcsSchema {
     pub name: String,
     pub data_sources: Vec<String>,
     pub data_sets: Vec<DataSetDef>,
+    /// Links/relations between data sets (`dataSetLink` / `dataSetRelation`).
+    pub relations: Vec<DataSetRelationDef>,
     pub calculated_fields: Vec<CalculatedFieldDef>,
     pub total_fields: Vec<TotalFieldDef>,
     pub parameters: Vec<ParameterDef>,
@@ -1287,6 +1909,91 @@ impl std::error::Error for DcsError {}
 impl From<QueryError> for DcsError {
     fn from(error: QueryError) -> Self {
         DcsError::Query(error)
+    }
+}
+
+/// Default textual representation of a DCS parameter value for UI inputs.
+pub fn dcs_parameter_default_text(parameter: &ParameterDef) -> String {
+    match &parameter.default_value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => {
+            if number.fract() == 0.0 {
+                format!("{:.0}", number)
+            } else {
+                format!("{}", number)
+            }
+        }
+        Some(Value::Bool(value)) => {
+            if *value {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Some(Value::Date(date)) => date.clone(),
+        Some(Value::Structure(_)) => String::new(),
+        _ => String::new(),
+    }
+}
+
+/// Converts a simple UI input string into a parameter value using the schema
+/// parameter default/type as a hint.
+pub fn coerce_dcs_parameter_value(parameter: &ParameterDef, input: &str) -> Value {
+    let type_hint = parameter
+        .value_type
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+    let trimmed = input.trim();
+    let as_number = || trimmed.replace(',', ".").parse::<f64>().ok().map(Value::Number);
+    let as_bool = || match trimmed.to_lowercase().as_str() {
+        "true" | "1" | "да" | "истина" => Some(Value::Bool(true)),
+        "false" | "0" | "нет" | "ложь" => Some(Value::Bool(false)),
+        _ => None,
+    };
+    let as_date = || {
+        let text = if trimmed.contains('T') {
+            parse_dcs_date(trimmed)
+        } else {
+            let parts: Vec<&str> = trimmed.split('.').collect();
+            if parts.len() == 3 {
+                let day: u32 = parts[0].parse().ok()?;
+                let month: u32 = parts[1].parse().ok()?;
+                let year: u32 = parts[2].parse().ok()?;
+                Some(format!(
+                    "{:02}.{:02}.{:04} 00:00:00",
+                    day, month, year
+                ))
+            } else {
+                parse_dcs_date(trimmed)
+            }
+        }?;
+        Some(Value::Date(text))
+    };
+    match &parameter.default_value {
+        Some(Value::Bool(_)) => as_bool().unwrap_or_else(|| Value::String(input.to_string())),
+        Some(Value::Number(_)) => as_number().unwrap_or(Value::Undefined),
+        Some(Value::Date(_)) => as_date().unwrap_or_else(|| Value::String(input.to_string())),
+        _ => {
+            if type_hint.contains("boolean") || type_hint.contains("булево") {
+                as_bool().unwrap_or_else(|| Value::String(input.to_string()))
+            } else if type_hint.contains("decimal")
+                || type_hint.contains("integer")
+                || type_hint.contains("double")
+                || type_hint.contains("float")
+                || type_hint.contains("number")
+                || type_hint.contains("число")
+            {
+                as_number().unwrap_or(Value::Undefined)
+            } else if type_hint.contains("datetime")
+                || type_hint.contains("date")
+                || type_hint.contains("дата")
+            {
+                as_date().unwrap_or_else(|| Value::String(input.to_string()))
+            } else {
+                Value::String(input.to_string())
+            }
+        }
     }
 }
 
@@ -1676,6 +2383,174 @@ fn parse_dcs_date(text: &str) -> Option<String> {
     ))
 }
 
+fn current_date_ymd() -> (i64, u32, u32) {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn format_dcs_datetime(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> String {
+    format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+        day, month, year, hour, minute, second
+    )
+}
+
+fn add_months(year: i64, month: u32, delta: i64) -> (i64, u32) {
+    let total = year * 12 + (month as i64 - 1) + delta;
+    let new_year = total.div_euclid(12);
+    let new_month = (total.rem_euclid(12) + 1) as u32;
+    (new_year, new_month)
+}
+
+fn compute_standard_period(variant: &str, start: Option<&str>, end: Option<&str>) -> Option<Value> {
+    let variant_lower = variant.trim().to_lowercase();
+    let dates: Option<(String, String)> = match variant_lower.as_str() {
+        "custom" | "" => {
+            let start = start.and_then(parse_dcs_date);
+            let end = end.and_then(parse_dcs_date);
+            match (start, end) {
+                (Some(s), Some(e)) => Some((s, e)),
+                _ => None,
+            }
+        }
+        "thisday" | "today" => {
+            let (y, m, d) = current_date_ymd();
+            Some((
+                format_dcs_datetime(y, m, d, 0, 0, 0),
+                format_dcs_datetime(y, m, d, 23, 59, 59),
+            ))
+        }
+        "thisweek" | "week" => {
+            let (y, m, d) = current_date_ymd();
+            let days = days_since_epoch(y, m, d);
+            // 1970-01-01 was Thursday; weekday Monday=0.
+            let weekday = (days + 3).rem_euclid(7);
+            let monday = monday_from_days(days - weekday);
+            let sunday = monday_from_days(days - weekday + 6);
+            Some((
+                format_dcs_datetime(monday.0, monday.1, monday.2, 0, 0, 0),
+                format_dcs_datetime(sunday.0, sunday.1, sunday.2, 23, 59, 59),
+            ))
+        }
+        "thismonth" | "month" => {
+            let (y, m, _) = current_date_ymd();
+            Some((
+                format_dcs_datetime(y, m, 1, 0, 0, 0),
+                format_dcs_datetime(y, m, days_in_month(y, m), 23, 59, 59),
+            ))
+        }
+        "lastmonth" => {
+            let (y, m, _) = current_date_ymd();
+            let (py, pm) = add_months(y, m, -1);
+            Some((
+                format_dcs_datetime(py, pm, 1, 0, 0, 0),
+                format_dcs_datetime(py, pm, days_in_month(py, pm), 23, 59, 59),
+            ))
+        }
+        "thisquarter" | "quarter" => {
+            let (y, m, _) = current_date_ymd();
+            let start_month = ((m - 1) / 3) * 3 + 1;
+            let end_month = start_month + 2;
+            Some((
+                format_dcs_datetime(y, start_month, 1, 0, 0, 0),
+                format_dcs_datetime(y, end_month, days_in_month(y, end_month), 23, 59, 59),
+            ))
+        }
+        "thishalfyear" | "halfyear" => {
+            let (y, m, _) = current_date_ymd();
+            let start_month = if m <= 6 { 1 } else { 7 };
+            let end_month = start_month + 5;
+            Some((
+                format_dcs_datetime(y, start_month, 1, 0, 0, 0),
+                format_dcs_datetime(y, end_month, days_in_month(y, end_month), 23, 59, 59),
+            ))
+        }
+        "thisyear" | "year" => {
+            let (y, _, _) = current_date_ymd();
+            Some((
+                format_dcs_datetime(y, 1, 1, 0, 0, 0),
+                format_dcs_datetime(y, 12, 31, 23, 59, 59),
+            ))
+        }
+        "lastyear" => {
+            let (y, _, _) = current_date_ymd();
+            let y = y - 1;
+            Some((
+                format_dcs_datetime(y, 1, 1, 0, 0, 0),
+                format_dcs_datetime(y, 12, 31, 23, 59, 59),
+            ))
+        }
+        _ => None,
+    };
+    let (start_date, end_date) = dates?;
+    let mut map = BTreeMap::new();
+    map.insert("variant".to_string(), Value::String(variant.trim().to_string()));
+    map.insert("ДатаНачала".to_string(), Value::Date(start_date.clone()));
+    map.insert("ДатаОкончания".to_string(), Value::Date(end_date.clone()));
+    map.insert("startDate".to_string(), Value::Date(start_date));
+    map.insert("endDate".to_string(), Value::Date(end_date));
+    Some(Value::Structure(map))
+}
+
+fn days_since_epoch(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month as i64 - 3 } else { month as i64 + 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn monday_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+fn parse_standard_period(node: &XmlNode) -> Option<Value> {
+    let variant = child_text(node, "variant").unwrap_or_default();
+    let start = child_text(node, "startDate");
+    let end = child_text(node, "endDate");
+    compute_standard_period(&variant, start.as_deref(), end.as_deref())
+}
+
 /// Decodes a typed scalar XML value (`xsi:type="xs:decimal"` etc.). Complex
 /// values (standard periods, value lists, type descriptors) return `None`.
 fn parse_typed_value(node: &XmlNode) -> Option<Value> {
@@ -1703,6 +2578,7 @@ fn parse_typed_value(node: &XmlNode) -> Option<Value> {
             _ => None,
         },
         "datetime" | "date" => parse_dcs_date(&text).map(Value::Date),
+        "standardperiod" => parse_standard_period(node),
         "" => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -1719,6 +2595,937 @@ fn parse_typed_value(node: &XmlNode) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// DCS query text preprocessing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum DcsGemKind {
+    Word(String),
+    StringLit,
+    Brace(String),
+    Symbol(char),
+    Space,
+}
+
+#[derive(Debug, Clone)]
+struct DcsGem {
+    kind: DcsGemKind,
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+fn tokenize_dcs_query(query: &str) -> Vec<DcsGem> {
+    let chars: Vec<(usize, char)> = query.char_indices().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        let (start, ch) = chars[i];
+        if ch.is_whitespace() {
+            let mut j = i + 1;
+            while j < len && chars[j].1.is_whitespace() {
+                j += 1;
+            }
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push(DcsGem {
+                kind: DcsGemKind::Space,
+                start,
+                end,
+                depth,
+            });
+            i = j;
+            continue;
+        }
+        if ch == '/' && i + 1 < len && chars[i + 1].1 == '/' {
+            let mut j = i + 2;
+            while j < len && chars[j].1 != '\n' {
+                j += 1;
+            }
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push(DcsGem {
+                kind: DcsGemKind::Space,
+                start,
+                end,
+                depth,
+            });
+            i = j;
+            continue;
+        }
+        if ch == '/' && i + 1 < len && chars[i + 1].1 == '*' {
+            let mut j = i + 2;
+            while j + 1 < len && !(chars[j].1 == '*' && chars[j + 1].1 == '/') {
+                j += 1;
+            }
+            let j = if j + 1 < len { j + 2 } else { len };
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push(DcsGem {
+                kind: DcsGemKind::Space,
+                start,
+                end,
+                depth,
+            });
+            i = j;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut j = i + 1;
+            while j < len {
+                if chars[j].1 == quote {
+                    if quote == '"' && j + 1 < len && chars[j + 1].1 == quote {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push(DcsGem {
+                kind: DcsGemKind::StringLit,
+                start,
+                end,
+                depth,
+            });
+            i = j;
+            continue;
+        }
+        if ch == '{' {
+            let mut j = i + 1;
+            let mut brace_depth = 1usize;
+            let mut quote: Option<char> = None;
+            while j < len {
+                let c = chars[j].1;
+                if let Some(q) = quote {
+                    if c == q {
+                        if q == '"' && j + 1 < len && chars[j + 1].1 == q {
+                            j += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '{' {
+                    brace_depth += 1;
+                } else if c == '}' {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let end = if j < len {
+                chars[j].0 + chars[j].1.len_utf8()
+            } else {
+                query.len()
+            };
+            let content_start = if i + 1 < len { chars[i + 1].0 } else { query.len() };
+            let content_end = if j < len { chars[j].0 } else { query.len() };
+            let content = if content_start <= content_end && content_end <= query.len() {
+                query[content_start..content_end].to_string()
+            } else {
+                String::new()
+            };
+            out.push(DcsGem {
+                kind: DcsGemKind::Brace(content),
+                start,
+                end,
+                depth,
+            });
+            i = if j < len { j + 1 } else { len };
+            continue;
+        }
+        if ch == '(' {
+            out.push(DcsGem {
+                kind: DcsGemKind::Symbol('('),
+                start,
+                end: start + 1,
+                depth,
+            });
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            depth = depth.saturating_sub(1);
+            out.push(DcsGem {
+                kind: DcsGemKind::Symbol(')'),
+                start,
+                end: start + 1,
+                depth,
+            });
+            i += 1;
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            let mut j = i + 1;
+            while j < len && (chars[j].1.is_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push(DcsGem {
+                kind: DcsGemKind::Word(query[start..end].to_string()),
+                start,
+                end,
+                depth,
+            });
+            i = j;
+            continue;
+        }
+        out.push(DcsGem {
+            kind: DcsGemKind::Symbol(ch),
+            start,
+            end: start + ch.len_utf8(),
+            depth,
+        });
+        i += 1;
+    }
+    out
+}
+
+fn gem_word_eq(gem: &DcsGem, words: &[&str]) -> bool {
+    match &gem.kind {
+        DcsGemKind::Word(word) => {
+            let lower = word.to_lowercase();
+            words.iter().any(|w| lower == *w)
+        }
+        _ => false,
+    }
+}
+
+struct DcsEdit {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+fn split_first_word(text: &str) -> (&str, &str) {
+    let trimmed = text.trim_start();
+    let end = trimmed
+        .char_indices()
+        .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_'))
+        .map(|(index, _)| index)
+        .unwrap_or(trimmed.len());
+    (&trimmed[..end], &trimmed[end..])
+}
+
+fn scan_top_level_chars(text: &str) -> Vec<(usize, char, usize)> {
+    // (byte offset, char, parenthesis depth)
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (pos, ch) = chars[i];
+        if let Some(q) = quote {
+            out.push((pos, ch, depth));
+            if ch == q {
+                if q == '"' && i + 1 < chars.len() && chars[i + 1].1 == q {
+                    i += 1;
+                    out.push((chars[i].0, chars[i].1, depth));
+                } else {
+                    quote = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push((pos, ch, depth));
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            out.push((pos, ch, depth));
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            depth = depth.saturating_sub(1);
+            out.push((pos, ch, depth));
+            i += 1;
+            continue;
+        }
+        out.push((pos, ch, depth));
+        i += 1;
+    }
+    out
+}
+
+/// Finds a top-level (parenthesis depth 0, outside strings) keyword and
+/// returns its byte span.
+fn find_top_level_keyword(text: &str, words: &[&str]) -> Option<(usize, usize, String)> {
+    let chars = scan_top_level_chars(text);
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (start, ch, depth) = chars[i];
+        if depth == 0 && (ch.is_alphabetic() || ch == '_') {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].1.is_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0
+            } else {
+                text.len()
+            };
+            let word = &text[start..end];
+            let lower = word.to_lowercase();
+            if words.iter().any(|w| lower == *w) {
+                return Some((start, end, word.to_string()));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_list(text: &str) -> Vec<String> {
+    let chars = scan_top_level_chars(text);
+    let mut out = Vec::new();
+    let mut item_start = 0usize;
+    for (pos, ch, depth) in chars {
+        if depth == 0 && ch == ',' {
+            let item = text[item_start..pos].trim();
+            if !item.is_empty() {
+                out.push(item.to_string());
+            }
+            item_start = pos + ch.len_utf8();
+        }
+    }
+    let item = text[item_start.min(text.len())..].trim();
+    if !item.is_empty() {
+        out.push(item.to_string());
+    }
+    out
+}
+
+fn normalize_dcs_query_expr(expr: &str) -> Option<String> {
+    let mut trimmed = expr.trim();
+    if let Some(stripped) = trimmed.strip_suffix(".*") {
+        trimmed = stripped.trim();
+    }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn normalize_dcs_select_item(item: &str) -> Option<(String, String)> {
+    let item = item.trim();
+    if item.is_empty() || item == "*" {
+        return None;
+    }
+    if let Some((kw_start, kw_end, _)) = find_top_level_keyword(item, &["как", "as"]) {
+        let expr_raw = item[..kw_start].trim();
+        let alias_raw = item[kw_end..].trim();
+        let expr = normalize_dcs_query_expr(expr_raw)?;
+        let alias = alias_raw.trim().trim_matches('"').trim();
+        if alias.is_empty() {
+            return None;
+        }
+        Some((
+            format!("{} КАК {}", expr, alias_raw),
+            alias.to_lowercase(),
+        ))
+    } else {
+        let expr = normalize_dcs_query_expr(item)?;
+        let last = expr
+            .rsplit('.')
+            .next()
+            .unwrap_or(&expr)
+            .trim()
+            .trim_matches(|c| c == '(' || c == ')')
+            .trim()
+            .to_string();
+        if last.is_empty() || last.contains(' ') {
+            return None;
+        }
+        Some((expr, last.to_lowercase()))
+    }
+}
+
+fn is_dcs_condition_item(item: &str) -> bool {
+    let chars = scan_top_level_chars(item);
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (start, ch, _) = chars[i];
+        if ch == '=' || ch == '<' || ch == '>' {
+            return true;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].1.is_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0
+            } else {
+                item.len()
+            };
+            let word = item[start..end].to_lowercase();
+            if matches!(
+                word.as_str(),
+                "между"
+                    | "between"
+                    | "в"
+                    | "in"
+                    | "подобно"
+                    | "like"
+                    | "есть"
+                    | "is"
+                    | "не"
+                    | "not"
+                    | "и"
+                    | "или"
+                    | "and"
+                    | "or"
+                    | "истина"
+                    | "ложь"
+                    | "true"
+                    | "false"
+            ) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_select_start(gems: &[DcsGem], before_idx: usize, depth: usize) -> Option<usize> {
+    let mut i = before_idx;
+    while i > 0 {
+        i -= 1;
+        let gem = &gems[i];
+        if gem.depth < depth {
+            break;
+        }
+        if gem.depth == depth {
+            if matches!(gem.kind, DcsGemKind::Symbol(';')) {
+                break;
+            }
+            if gem_word_eq(gem, &["выбрать", "select"]) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn select_has_where_before(gems: &[DcsGem], block_idx: usize, depth: usize) -> bool {
+    let Some(select_idx) = find_select_start(gems, block_idx, depth) else {
+        return false;
+    };
+    let mut has_where = false;
+    for gem in gems.iter().take(block_idx).skip(select_idx + 1) {
+        if gem.depth != depth {
+            continue;
+        }
+        if gem_word_eq(gem, &["где", "where"]) {
+            has_where = true;
+        } else if gem_word_eq(
+            gem,
+            &[
+                "сгруппировать",
+                "group",
+                "упорядочить",
+                "order",
+                "итоги",
+                "totals",
+            ],
+        ) {
+            has_where = false;
+        }
+    }
+    has_where
+}
+
+fn select_clause_stops() -> &'static [&'static str] {
+    &[
+        "поместить",
+        "into",
+        "из",
+        "from",
+        "где",
+        "where",
+        "сгруппировать",
+        "group",
+        "упорядочить",
+        "order",
+        "итоги",
+        "totals",
+        "объединить",
+        "union",
+    ]
+}
+
+fn find_select_insertion(
+    gems: &[DcsGem],
+    select_idx: usize,
+    block_idx: usize,
+    depth: usize,
+) -> Option<usize> {
+    let stops = select_clause_stops();
+    for (i, gem) in gems.iter().enumerate().skip(select_idx + 1) {
+        if gem.depth != depth {
+            continue;
+        }
+        if matches!(gem.kind, DcsGemKind::Symbol(';')) {
+            return Some(i);
+        }
+        if gem_word_eq(gem, stops) {
+            // Insert before the clause that ends the select list. If the block
+            // itself precedes that clause, use the clause; if it follows
+            // (e.g. after ПОМЕСТИТЬ), still insert before the first clause.
+            let _ = block_idx;
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn collect_select_aliases(gems: &[DcsGem], select_idx: usize, depth: usize) -> Vec<String> {
+    let stops = select_clause_stops();
+    let mut list_end = gems.len();
+    for (i, gem) in gems.iter().enumerate().skip(select_idx + 1) {
+        if gem.depth == depth
+            && (matches!(gem.kind, DcsGemKind::Symbol(';')) || gem_word_eq(gem, stops))
+        {
+            list_end = i;
+            break;
+        }
+    }
+    let mut aliases = Vec::new();
+    let mut item_start = select_idx + 1;
+    let process = |start: usize, end: usize, aliases: &mut Vec<String>| {
+        let slice: Vec<&DcsGem> = gems[start..end]
+            .iter()
+            .filter(|gem| !matches!(gem.kind, DcsGemKind::Space))
+            .collect();
+        if slice.is_empty() {
+            return;
+        }
+        let mut begin = 0usize;
+        while begin < slice.len()
+            && gem_word_eq(slice[begin], &["разрешенные", "различные", "allowed", "distinct"])
+        {
+            begin += 1;
+        }
+        if begin >= slice.len() {
+            return;
+        }
+        let mut as_pos = None;
+        for (i, gem) in slice.iter().enumerate().skip(begin) {
+            if gem_word_eq(gem, &["как", "as"]) && gem.depth == depth {
+                as_pos = Some(i);
+            }
+        }
+        if let Some(pos) = as_pos {
+            if let Some(next) = slice.get(pos + 1) {
+                if let DcsGemKind::Word(word) = &next.kind {
+                    aliases.push(word.to_lowercase());
+                }
+            }
+            return;
+        }
+        let last = slice[slice.len() - 1];
+        match &last.kind {
+            DcsGemKind::Word(word) => {
+                let has_call = slice
+                    .iter()
+                    .any(|gem| matches!(gem.kind, DcsGemKind::Symbol('(')));
+                if !has_call && !word.eq_ignore_ascii_case("distinct") {
+                    aliases.push(word.to_lowercase());
+                }
+            }
+            _ => {}
+        }
+    };
+    for (i, gem) in gems.iter().enumerate().skip(select_idx + 1).take(list_end.saturating_sub(select_idx + 1)) {
+        if gem.depth == depth && matches!(gem.kind, DcsGemKind::Symbol(',')) {
+            process(item_start, i, &mut aliases);
+            item_start = i + 1;
+        }
+    }
+    process(item_start, list_end, &mut aliases);
+    aliases
+}
+
+fn is_fully_parenthesized_dcs(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut last_close_start = 0usize;
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if q == '"' && chars.peek().map(|(_, c)| *c) == Some('"') {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                last_close_start = index;
+            }
+        }
+    }
+    depth == 0 && last_close_start == trimmed.len() - 1
+}
+
+fn parenthesize_dcs_condition(condition: &str) -> String {
+    if is_fully_parenthesized_dcs(condition) {
+        condition.trim().to_string()
+    } else {
+        format!("({})", condition.trim())
+    }
+}
+
+fn apply_dcs_edits(query: &str, mut edits: Vec<DcsEdit>) -> String {
+    if edits.is_empty() {
+        return query.to_string();
+    }
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+    let mut out = String::new();
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < edits.len() {
+        let start = edits[i].start;
+        if start < pos {
+            i += 1;
+            continue;
+        }
+        let mut inserts = String::new();
+        while i < edits.len() && edits[i].start == start && edits[i].end == start {
+            inserts.push_str(&edits[i].replacement);
+            i += 1;
+        }
+        out.push_str(&query[pos..start]);
+        out.push_str(&inserts);
+        if i < edits.len() && edits[i].start == start {
+            out.push_str(&edits[i].replacement);
+            pos = edits[i].end;
+            i += 1;
+        } else {
+            pos = start;
+        }
+    }
+    if pos <= query.len() {
+        out.push_str(&query[pos..]);
+    }
+    out
+}
+
+/// Expands DCS query-text extensions (`{ВЫБРАТЬ ...}`, `{ГДЕ ...}`,
+/// `{ЛЕВОЕ СОЕДИНЕНИЕ ...}` wrappers, parameter wrappers) into plain 1C
+/// query text understood by the query engine.
+pub fn preprocess_dcs_query(query: &str) -> String {
+    if !query.contains('{') {
+        return query.to_string();
+    }
+    let gems = tokenize_dcs_query(query);
+    struct Block {
+        gem_idx: usize,
+        depth: usize,
+        content: String,
+    }
+    let mut blocks = Vec::new();
+    for (idx, gem) in gems.iter().enumerate() {
+        if let DcsGemKind::Brace(content) = &gem.kind {
+            blocks.push(Block {
+                gem_idx: idx,
+                depth: gem.depth,
+                content: content.clone(),
+            });
+        }
+    }
+    if blocks.is_empty() {
+        return query.to_string();
+    }
+    let mut edits = Vec::new();
+    for block in &blocks {
+        let content = block.content.trim();
+        let (keyword, rest) = split_first_word(content);
+        let lower = keyword.to_lowercase();
+        let gem = &gems[block.gem_idx];
+        match lower.as_str() {
+            "выбрать" | "select" => {
+                let items = split_top_level_list(rest);
+                let Some(select_idx) = find_select_start(&gems, block.gem_idx, block.depth) else {
+                    edits.push(DcsEdit {
+                        start: gem.start,
+                        end: gem.end,
+                        replacement: String::new(),
+                    });
+                    continue;
+                };
+                let existing = collect_select_aliases(&gems, select_idx, block.depth);
+                let mut extras: Vec<(String, String)> = Vec::new();
+                for item in items {
+                    if let Some((sql, alias_key)) = normalize_dcs_select_item(&item) {
+                        if existing.iter().any(|alias| alias == &alias_key)
+                            || extras.iter().any(|(_, alias)| alias == &alias_key)
+                        {
+                            continue;
+                        }
+                        extras.push((sql, alias_key));
+                    }
+                }
+                if !extras.is_empty() {
+                    let insertion_idx =
+                        find_select_insertion(&gems, select_idx, block.gem_idx, block.depth)
+                            .unwrap_or(block.gem_idx);
+                    let insert_pos = gems[insertion_idx].start;
+                    let text = format!(
+                        ", {} ",
+                        extras
+                            .iter()
+                            .map(|(sql, _)| sql.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    edits.push(DcsEdit {
+                        start: insert_pos,
+                        end: insert_pos,
+                        replacement: text,
+                    });
+                }
+                edits.push(DcsEdit {
+                    start: gem.start,
+                    end: gem.end,
+                    replacement: String::new(),
+                });
+            }
+            "где" | "where" => {
+                let items = split_top_level_list(rest);
+                let mut conditions = Vec::new();
+                for item in items {
+                    let item = item.trim();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    if find_top_level_keyword(item, &["как", "as"]).is_some() {
+                        continue;
+                    }
+                    if item.contains(".*") {
+                        continue;
+                    }
+                    if is_dcs_condition_item(item) {
+                        conditions.push(item.to_string());
+                    }
+                }
+                let replacement = if conditions.is_empty() {
+                    String::new()
+                } else {
+                    let has_where = select_has_where_before(&gems, block.gem_idx, block.depth);
+                    let joined = conditions
+                        .iter()
+                        .map(|condition| parenthesize_dcs_condition(condition))
+                        .collect::<Vec<_>>()
+                        .join(" И ");
+                    if has_where {
+                        format!("И {}", joined)
+                    } else {
+                        format!("ГДЕ {}", joined)
+                    }
+                };
+                edits.push(DcsEdit {
+                    start: gem.start,
+                    end: gem.end,
+                    replacement,
+                });
+            }
+            _ => {
+                let trimmed = block.content.trim();
+                let (first_word, _) = split_first_word(trimmed);
+                let is_join = matches!(
+                    first_word.to_lowercase().as_str(),
+                    "левое"
+                        | "left"
+                        | "внутреннее"
+                        | "inner"
+                        | "правое"
+                        | "right"
+                        | "полное"
+                        | "full"
+                        | "соединение"
+                        | "join"
+                        | "объединить"
+                        | "union"
+                );
+                let replacement = if trimmed.is_empty() {
+                    String::new()
+                } else if is_join {
+                    block.content.clone()
+                } else if trimmed.contains(".*")
+                    || find_top_level_keyword(trimmed, &["как", "as"]).is_some()
+                {
+                    // Field-expansion list of a virtual table parameter.
+                    String::new()
+                } else {
+                    block.content.clone()
+                };
+                edits.push(DcsEdit {
+                    start: gem.start,
+                    end: gem.end,
+                    replacement,
+                });
+            }
+        }
+    }
+    apply_dcs_edits(query, edits)
+}
+
+/// Rewrites `&Параметр.Поле` references into simple synthetic parameters
+/// (`&Параметр__Поле`) understood by the query engine.
+fn rewrite_dcs_parameter_dots(
+    query: &str,
+) -> (String, Vec<(String, String, Vec<String>)>) {
+    let chars: Vec<(usize, char)> = query.char_indices().collect();
+    let len = chars.len();
+    let mut out = String::new();
+    let mut refs = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let (start, ch) = chars[i];
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut j = i + 1;
+            while j < len {
+                if chars[j].1 == quote {
+                    if quote == '"' && j + 1 < len && chars[j + 1].1 == quote {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push_str(&query[start..end]);
+            i = j;
+            continue;
+        }
+        if ch == '/' && i + 1 < len && chars[i + 1].1 == '/' {
+            let mut j = i + 2;
+            while j < len && chars[j].1 != '\n' {
+                j += 1;
+            }
+            let end = if j < len { chars[j].0 } else { query.len() };
+            out.push_str(&query[start..end]);
+            i = j;
+            continue;
+        }
+        if ch == '&'
+            && i + 1 < len
+            && (chars[i + 1].1.is_alphabetic() || chars[i + 1].1 == '_')
+        {
+            let mut j = i + 1;
+            while j < len && (chars[j].1.is_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let param_end = if j < len { chars[j].0 } else { query.len() };
+            let param = query[chars[i + 1].0..param_end].to_string();
+            let mut fields = Vec::new();
+            let mut k = j;
+            loop {
+                if k + 1 < len
+                    && chars[k].1 == '.'
+                    && (chars[k + 1].1.is_alphabetic() || chars[k + 1].1 == '_')
+                {
+                    let field_start = chars[k + 1].0;
+                    let mut m = k + 1;
+                    while m < len && (chars[m].1.is_alphanumeric() || chars[m].1 == '_') {
+                        m += 1;
+                    }
+                    let field_end = if m < len { chars[m].0 } else { query.len() };
+                    fields.push(query[field_start..field_end].to_string());
+                    k = m;
+                } else {
+                    break;
+                }
+            }
+            if fields.is_empty() {
+                let end = if j < len { chars[j].0 } else { query.len() };
+                out.push_str(&query[start..end]);
+                i = j;
+            } else {
+                let synthetic = format!("{}__{}", param, fields.join("__"));
+                out.push('&');
+                out.push_str(&synthetic);
+                refs.push((synthetic, param, fields));
+                i = k;
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    (out, refs)
+}
+
+fn structure_lookup<'a>(map: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
+    map.get(name).or_else(|| {
+        let wanted = name.to_lowercase();
+        map.iter()
+            .find(|(key, _)| key.to_lowercase() == wanted)
+            .map(|(_, value)| value)
+    })
+}
+
+fn prepare_dcs_query(
+    query: &str,
+    params: &BTreeMap<String, Value>,
+) -> (String, BTreeMap<String, Value>) {
+    let expanded = preprocess_dcs_query(query);
+    let (rewritten, refs) = rewrite_dcs_parameter_dots(&expanded);
+    let mut augmented = params.clone();
+    for (synthetic, param, fields) in refs {
+        if augmented.contains_key(&synthetic) {
+            continue;
+        }
+        let mut value = lookup_parameter(&augmented, &param).cloned();
+        for field in fields {
+            value = match value {
+                Some(Value::Structure(map)) => structure_lookup(&map, &field).cloned(),
+                _ => None,
+            };
+        }
+        if let Some(value) = value {
+            augmented.insert(synthetic, value);
+        }
+    }
+    (rewritten, augmented)
 }
 
 /// Parses a raw `<SchemaFile><dataCompositionSchema>…` XML document into a
@@ -1742,55 +3549,79 @@ pub fn parse_data_composition_schema(xml: &str) -> Result<DcsSchema, DcsError> {
         }
     }
     for data_set in schema_node.children_named("dataSet") {
-        let xsi_type = data_set.attr_local("type").unwrap_or("");
-        let local_type = xsi_type.rsplit(':').next().unwrap_or(xsi_type);
-        let kind = match local_type {
-            "DataSetQuery" => DataSetKind::Query,
-            "DataSetObject" => DataSetKind::Object,
-            "DataSetUnion" => DataSetKind::Union,
-            other => DataSetKind::Other(other.to_string()),
-        };
-        let name = child_text(data_set, "name").unwrap_or_default();
-        let data_source = child_text(data_set, "dataSource").unwrap_or_default();
-        let object_name = child_text(data_set, "objectName").filter(|name| !name.is_empty());
-        let query = child_text(data_set, "query")
-            .map(|query| query.trim().to_string())
-            .filter(|query| !query.is_empty());
-        let mut fields = Vec::new();
-        for field in data_set.children_named("field") {
-            let data_path = child_text(field, "dataPath").unwrap_or_default();
-            let name = child_text(field, "field")
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| data_path.clone());
-            if data_path.is_empty() && name.is_empty() {
-                continue;
-            }
-            let mut dimension = false;
-            let mut resource = false;
-            if let Some(role) = field.child("role") {
-                dimension = child_text(role, "dimension")
-                    .map(|value| value.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                resource = child_text(role, "resource")
-                    .map(|value| value.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-            }
-            fields.push(DataSetField {
-                data_path,
-                field: name,
-                title: title_text(field),
-                dimension,
-                resource,
-            });
+        schema.data_sets.push(parse_data_set_node(data_set));
+    }
+    for link in schema_node.children_named("dataSetLink") {
+        let source = child_text(link, "sourceDataSet").unwrap_or_default();
+        let destination = child_text(link, "destinationDataSet").unwrap_or_default();
+        let source_expression = child_text(link, "sourceExpression").unwrap_or_default();
+        let destination_expression = child_text(link, "destinationExpression").unwrap_or_default();
+        let source_expression = source_expression.trim().to_string();
+        let destination_expression = destination_expression.trim().to_string();
+        if source.trim().is_empty()
+            || destination.trim().is_empty()
+            || source_expression.is_empty()
+            || destination_expression.is_empty()
+        {
+            continue;
         }
-        schema.data_sets.push(DataSetDef {
+        let join_kind = parse_join_kind(
+            child_text(link, "joinType")
+                .or_else(|| child_text(link, "joinKind"))
+                .or_else(|| child_text(link, "relationType"))
+                .as_deref(),
+        );
+        let name = child_text(link, "name").unwrap_or_default();
+        add_schema_relation(
+            &mut schema.relations,
             name,
-            kind,
-            data_source,
-            object_name,
-            query,
-            fields,
-        });
+            source.trim(),
+            destination.trim(),
+            source_expression,
+            destination_expression,
+            join_kind,
+        );
+    }
+    for relation in schema_node.children_named("dataSetRelation") {
+        let source = child_text(relation, "parentDataSet")
+            .or_else(|| child_text(relation, "sourceDataSet"))
+            .unwrap_or_default();
+        let destination = child_text(relation, "childDataSet")
+            .or_else(|| child_text(relation, "destinationDataSet"))
+            .unwrap_or_default();
+        let join_kind = parse_join_kind(
+            child_text(relation, "joinType")
+                .or_else(|| child_text(relation, "joinKind"))
+                .as_deref(),
+        );
+        let name = child_text(relation, "name").unwrap_or_default();
+        let mut expressions = Vec::new();
+        if let Some(container) = relation.child("expressions") {
+            for item in container.children_named("item") {
+                let parent_field = child_text(item, "parentField")
+                    .or_else(|| child_text(item, "sourceField"))
+                    .unwrap_or_default();
+                let child_field = child_text(item, "childField")
+                    .or_else(|| child_text(item, "destinationField"))
+                    .unwrap_or_default();
+                let parent_field = parent_field.trim().to_string();
+                let child_field = child_field.trim().to_string();
+                if !parent_field.is_empty() && !child_field.is_empty() {
+                    expressions.push((parent_field, child_field));
+                }
+            }
+        }
+        for (parent_field, child_field) in expressions {
+            add_schema_relation(
+                &mut schema.relations,
+                name.clone(),
+                source.trim(),
+                destination.trim(),
+                parent_field,
+                child_field,
+                join_kind,
+            );
+        }
     }
     for calc in schema_node.children_named("calculatedField") {
         let data_path = child_text(calc, "dataPath").unwrap_or_default();
@@ -1819,6 +3650,9 @@ pub fn parse_data_composition_schema(xml: &str) -> Result<DcsSchema, DcsError> {
         let default_value = parameter
             .child("value")
             .and_then(parse_typed_value);
+        let expression = child_text(parameter, "expression")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let value_type = parameter.child("valueType").and_then(|value_type| {
             value_type
                 .children_named("Type")
@@ -1833,6 +3667,7 @@ pub fn parse_data_composition_schema(xml: &str) -> Result<DcsSchema, DcsError> {
             name,
             title: title_text(parameter),
             default_value,
+            expression,
             value_type,
             use_restriction,
         });
@@ -1846,17 +3681,205 @@ pub fn parse_data_composition_schema(xml: &str) -> Result<DcsSchema, DcsError> {
     Ok(schema)
 }
 
+fn parse_data_set_node(data_set: &XmlNode) -> DataSetDef {
+    let xsi_type = data_set.attr_local("type").unwrap_or("");
+    let local_type = xsi_type.rsplit(':').next().unwrap_or(xsi_type);
+    let kind = match local_type {
+        "DataSetQuery" => DataSetKind::Query,
+        "DataSetObject" => DataSetKind::Object,
+        "DataSetUnion" => DataSetKind::Union,
+        other => DataSetKind::Other(other.to_string()),
+    };
+    let name = child_text(data_set, "name").unwrap_or_default();
+    let data_source = child_text(data_set, "dataSource").unwrap_or_default();
+    let object_name = child_text(data_set, "objectName").filter(|name| !name.is_empty());
+    let query = child_text(data_set, "query")
+        .map(|query| query.trim().to_string())
+        .filter(|query| !query.is_empty());
+    let mut fields = Vec::new();
+    for field in data_set.children_named("field") {
+        let data_path = child_text(field, "dataPath").unwrap_or_default();
+        let name = child_text(field, "field")
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| data_path.clone());
+        if data_path.is_empty() && name.is_empty() {
+            continue;
+        }
+        let mut dimension = false;
+        let mut resource = false;
+        if let Some(role) = field.child("role") {
+            dimension = child_text(role, "dimension")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            resource = child_text(role, "resource")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        }
+        fields.push(DataSetField {
+            data_path,
+            field: name,
+            title: title_text(field),
+            dimension,
+            resource,
+        });
+    }
+    let mut items = Vec::new();
+    for item in data_set.children_named("item") {
+        let item_type = item.attr_local("type").unwrap_or("");
+        let local = item_type.rsplit(':').next().unwrap_or(item_type);
+        if local.starts_with("DataSet") {
+            items.push(parse_data_set_node(item));
+        }
+    }
+    DataSetDef {
+        name,
+        kind,
+        data_source,
+        object_name,
+        query,
+        fields,
+        items,
+    }
+}
+
+fn parse_join_kind(text: Option<&str>) -> DataSetJoinKind {
+    let value = text.unwrap_or("").trim().to_lowercase();
+    match value.as_str() {
+        "inner" | "внутреннее" | "innerjoin" => DataSetJoinKind::Inner,
+        "right" | "правое" | "rightouter" => DataSetJoinKind::Right,
+        "full" | "полное" | "fullouter" => DataSetJoinKind::Full,
+        _ => DataSetJoinKind::Left,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_schema_relation(
+    relations: &mut Vec<DataSetRelationDef>,
+    name: String,
+    source: &str,
+    destination: &str,
+    source_expression: String,
+    destination_expression: String,
+    join_kind: DataSetJoinKind,
+) {
+    if let Some(existing) = relations.iter_mut().find(|relation| {
+        relation.source_data_set.to_lowercase() == source.to_lowercase()
+            && relation.destination_data_set.to_lowercase() == destination.to_lowercase()
+    }) {
+        existing.source_expressions.push(source_expression);
+        existing
+            .destination_expressions
+            .push(destination_expression);
+        if existing.join_kind == DataSetJoinKind::Left && join_kind != DataSetJoinKind::Left {
+            existing.join_kind = join_kind;
+        }
+        if existing.name.is_empty() && !name.is_empty() {
+            existing.name = name;
+        }
+        return;
+    }
+    relations.push(DataSetRelationDef {
+        name,
+        source_data_set: source.to_string(),
+        destination_data_set: destination.to_string(),
+        source_expressions: vec![source_expression],
+        destination_expressions: vec![destination_expression],
+        join_kind,
+    });
+}
+
+#[derive(Debug, Clone)]
+enum RawFilter {
+    Leaf(String, Comparison, Value),
+    And(Vec<RawFilter>),
+    Or(Vec<RawFilter>),
+}
+
+#[derive(Debug, Clone)]
+struct RawAppearanceRule {
+    fields: Vec<String>,
+    filter: Option<RawFilter>,
+    appearance: Appearance,
+}
+
 #[derive(Debug, Clone, Default)]
 struct RawSettings {
     selection: Vec<String>,
     selection_auto: bool,
-    filter: Vec<(String, Comparison, Value)>,
+    filter: Option<RawFilter>,
     order: Vec<OrderItem>,
     group_levels: Vec<Vec<String>>,
     data_parameters: BTreeMap<String, Value>,
     /// `outputParameters/РасположениеИтогов`: `Some(false)` when totals are
     /// explicitly placed nowhere (`None`), `Some(true)` for other placements.
     show_totals: Option<bool>,
+    appearance: Vec<RawAppearanceRule>,
+    report_appearance: Appearance,
+}
+
+fn parse_appearance_node(node: &XmlNode) -> Appearance {
+    let mut appearance = Appearance::default();
+    for item in node.children_named("item") {
+        if child_text(item, "use")
+            .map(|value| value.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(parameter) = child_text(item, "parameter") else {
+            continue;
+        };
+        let Some(value_node) = item.child("value") else {
+            continue;
+        };
+        let text = value_node.text();
+        let trimmed = text.trim();
+        match parameter.trim().to_lowercase().as_str() {
+            "цветфона" | "backgroundcolor" => {
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                    appearance.background = Some(trimmed.to_string());
+                }
+            }
+            "цветтекста" | "textcolor" => {
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                    appearance.color = Some(trimmed.to_string());
+                }
+            }
+            "текст" | "text" => appearance.text = Some(text.clone()),
+            "формат" | "format" => appearance.format = Some(trimmed.to_string()),
+            "горизонтальноеположение" | "horizontalalign" => {
+                appearance.horizontal_align = Some(trimmed.to_string());
+            }
+            "вертикальноеположение" | "verticalalign" => {
+                appearance.vertical_align = Some(trimmed.to_string());
+            }
+            "видимость" | "visible" => {
+                if trimmed.eq_ignore_ascii_case("false") {
+                    appearance.hidden = Some(true);
+                } else if trimmed.eq_ignore_ascii_case("true") {
+                    appearance.hidden = Some(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    appearance
+}
+
+fn collect_selection_field_names(node: &XmlNode, out: &mut Vec<String>) {
+    let mut fields = Vec::new();
+    collect_descendants(node, "field", &mut fields);
+    for field in fields {
+        let name = field.text();
+        let name = name.trim();
+        if !name.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+        {
+            out.push(name.to_string());
+        }
+    }
 }
 
 fn collect_selection_items(
@@ -1887,77 +3910,94 @@ fn collect_selection_items(
     }
 }
 
-fn parse_filter_items(
-    node: &XmlNode,
-    out: &mut Vec<(String, Comparison, Value)>,
-    depth: usize,
-) {
-    if depth > 16 {
+fn parse_filter_node(item: &XmlNode, depth: usize) -> Option<RawFilter> {
+    if depth > 24 {
+        return None;
+    }
+    if child_text(item, "use")
+        .map(|value| value.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let xsi_type = item.attr_local("type").unwrap_or("");
+    let local_type = xsi_type.rsplit(':').next().unwrap_or(xsi_type);
+    match local_type {
+        "FilterItemComparison" => {
+            let Some(left) = item.child("left") else {
+                return None;
+            };
+            let field = left.text();
+            if field.is_empty() {
+                return None;
+            }
+            let Some(comparison_type) = child_text(item, "comparisonType") else {
+                return None;
+            };
+            let comparison = match comparison_type.trim().to_ascii_lowercase().as_str() {
+                "equal" => Comparison::Eq,
+                "notequal" => Comparison::Ne,
+                "greater" => Comparison::Gt,
+                "greaterorequal" => Comparison::Ge,
+                "less" => Comparison::Lt,
+                "lessorequal" => Comparison::Le,
+                "contains" => Comparison::Contains,
+                _ => return None,
+            };
+            let Some(right) = item.child("right") else {
+                return None;
+            };
+            let Some(value) = parse_typed_value(right) else {
+                return None;
+            };
+            Some(RawFilter::Leaf(field, comparison, value))
+        }
+        "FilterItemGroup" => {
+            let is_or = child_text(item, "groupType")
+                .map(|value| value.trim().eq_ignore_ascii_case("or"))
+                .unwrap_or(false);
+            let container = item.child("items").unwrap_or(item);
+            let mut children = Vec::new();
+            for child in container.children_named("item") {
+                if let Some(node) = parse_filter_node(child, depth + 1) {
+                    children.push(node);
+                }
+            }
+            if children.is_empty() {
+                return None;
+            }
+            if is_or {
+                Some(RawFilter::Or(children))
+            } else {
+                Some(RawFilter::And(children))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_filter_items(node: &XmlNode, out: &mut Option<RawFilter>, depth: usize) {
+    if depth > 24 {
         return;
     }
+    let mut children = Vec::new();
     for item in node.children_named("item") {
-        let xsi_type = item.attr_local("type").unwrap_or("");
-        let local_type = xsi_type.rsplit(':').next().unwrap_or(xsi_type);
-        match local_type {
-            "FilterItemComparison" => {
-                if child_text(item, "use")
-                    .map(|value| value.eq_ignore_ascii_case("false"))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let Some(left) = item.child("left") else {
-                    continue;
-                };
-                let field = left.text();
-                if field.is_empty() {
-                    continue;
-                }
-                let Some(comparison_type) = child_text(item, "comparisonType") else {
-                    continue;
-                };
-                let comparison = match comparison_type.trim().to_ascii_lowercase().as_str() {
-                    "equal" => Comparison::Eq,
-                    "notequal" => Comparison::Ne,
-                    "greater" => Comparison::Gt,
-                    "greaterorequal" => Comparison::Ge,
-                    "less" => Comparison::Lt,
-                    "lessorequal" => Comparison::Le,
-                    "contains" => Comparison::Contains,
-                    _ => continue,
-                };
-                let Some(right) = item.child("right") else {
-                    continue;
-                };
-                let Some(value) = parse_typed_value(right) else {
-                    continue;
-                };
-                out.push((field, comparison, value));
-            }
-            "FilterItemGroup" => {
-                if child_text(item, "use")
-                    .map(|value| value.eq_ignore_ascii_case("false"))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                if child_text(item, "groupType")
-                    .map(|value| value.eq_ignore_ascii_case("or"))
-                    .unwrap_or(false)
-                {
-                    // The engine's filter list is a conjunction; an OR group
-                    // cannot be represented faithfully, so it is skipped.
-                    continue;
-                }
-                if let Some(items) = item.child("items") {
-                    parse_filter_items(items, out, depth + 1);
-                } else {
-                    parse_filter_items(item, out, depth + 1);
-                }
-            }
-            _ => {}
+        if let Some(child) = parse_filter_node(item, depth + 1) {
+            children.push(child);
         }
     }
+    if children.is_empty() {
+        return;
+    }
+    let combined = if children.len() == 1 {
+        children.into_iter().next().expect("one child")
+    } else {
+        RawFilter::And(children)
+    };
+    *out = Some(match out.take() {
+        Some(existing) => RawFilter::And(vec![existing, combined]),
+        None => combined,
+    });
 }
 
 fn parse_order_items(node: &XmlNode, out: &mut Vec<OrderItem>) {
@@ -2119,6 +4159,40 @@ fn parse_raw_settings(settings_node: &XmlNode) -> RawSettings {
     if let Some(output) = settings_node.child("outputParameters") {
         raw.show_totals = parse_totals_placement(output);
     }
+    if let Some(appearance) = settings_node.child("appearance") {
+        raw.report_appearance = parse_appearance_node(appearance);
+    }
+    if let Some(conditional) = settings_node.child("conditionalAppearance") {
+        for item in conditional.children_named("item") {
+            if child_text(item, "use")
+                .map(|value| value.eq_ignore_ascii_case("false"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let appearance = item
+                .child("appearance")
+                .map(parse_appearance_node)
+                .unwrap_or_default();
+            if appearance.is_empty() {
+                continue;
+            }
+            let mut fields = Vec::new();
+            if let Some(selection) = item.child("selection") {
+                collect_selection_field_names(selection, &mut fields);
+            }
+            let filter = item.child("filter").and_then(|filter| {
+                let mut raw_filter = None;
+                parse_filter_items(filter, &mut raw_filter, 0);
+                raw_filter
+            });
+            raw.appearance.push(RawAppearanceRule {
+                fields,
+                filter,
+                appearance,
+            });
+        }
+    }
     for item in settings_node.children_named("item") {
         let xsi_type = item.attr_local("type").unwrap_or("");
         let local_type = xsi_type.rsplit(':').next().unwrap_or(xsi_type);
@@ -2148,45 +4222,10 @@ fn parse_raw_settings(settings_node: &XmlNode) -> RawSettings {
 }
 
 /// Normalizes a field path (`Поле`, `Набор.Поле`, `Поле.Реквизит`) against
-/// the primary data set fields and calculated fields.
+/// the component data set fields and calculated fields. For joined data sets
+/// ambiguous field names are returned qualified as `Набор.Поле`.
 fn resolve_dcs_field_path(schema: &DcsSchema, raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let data_set = schema.primary_data_set()?;
-    let mut candidates: Vec<String> = vec![raw.to_string()];
-    let ds_name = data_set.name.trim();
-    if !ds_name.is_empty() {
-        let prefix = format!("{}.", ds_name.to_lowercase());
-        let lower = raw.to_lowercase();
-        if lower.starts_with(&prefix) {
-            if let Some(rest) = raw.get(ds_name.len() + 1..) {
-                candidates.push(rest.to_string());
-            }
-        }
-    }
-    if let Some(dot) = raw.rfind('.') {
-        candidates.push(raw[dot + 1..].to_string());
-    }
-    for candidate in candidates {
-        let wanted = candidate.to_lowercase();
-        for field in &data_set.fields {
-            if field.field.to_lowercase() == wanted
-                || (!field.data_path.is_empty() && field.data_path.to_lowercase() == wanted)
-            {
-                return Some(field.field.clone());
-            }
-        }
-        for calc in &schema.calculated_fields {
-            if calc.data_path.to_lowercase() == wanted
-                && is_simple_dcs_name(calc.data_path.trim())
-            {
-                return Some(calc.data_path.trim().to_string());
-            }
-        }
-    }
-    None
+    schema.resolve_field_path(raw)
 }
 
 fn is_simple_dcs_name(name: &str) -> bool {
@@ -2200,59 +4239,670 @@ fn is_simple_dcs_name(name: &str) -> bool {
 
 fn aggregate_from_total_field(schema: &DcsSchema, total: &TotalFieldDef) -> Option<Aggregate> {
     let expression = total.expression.trim();
-    let open = expression.find('(')?;
-    let close = expression.rfind(')')?;
-    if close <= open || !expression[close + 1..].trim().is_empty() {
-        return None;
-    }
-    let function = expression[..open].trim().to_lowercase();
-    let mut op = match function.as_str() {
-        "сумма" | "sum" => AggregateOp::Sum,
-        "количество" | "count" => AggregateOp::Count,
-        "максимум" | "max" => AggregateOp::Max,
-        "минимум" | "min" => AggregateOp::Min,
-        "среднее" | "average" | "avg" => AggregateOp::Avg,
-        _ => return None,
-    };
-    let argument = expression[open + 1..close].trim();
-    let numeric_literal = argument.parse::<f64>().is_ok();
-    if numeric_literal && op == AggregateOp::Sum {
-        // In 1C `Сумма(1)` counts rows of the group.
-        op = AggregateOp::Count;
-    }
-    let field = if op == AggregateOp::Count && (numeric_literal || argument == "*") {
-        String::new()
-    } else {
-        if argument.is_empty() {
-            return None;
-        }
-        resolve_dcs_field_path(schema, argument)?
-    };
     let alias = resolve_dcs_field_path(schema, total.data_path.trim())
         .unwrap_or_else(|| total.data_path.trim().to_string());
     if alias.is_empty() {
         return None;
     }
-    Some(Aggregate { field, op, alias })
+    if let Some((op, argument, distinct)) = parse_single_aggregate_call(expression) {
+        let argument = argument.trim();
+        let numeric_literal = argument.parse::<f64>().is_ok();
+        if distinct {
+            if let Some(field) = resolve_dcs_field_path(schema, argument) {
+                return Some(Aggregate {
+                    field,
+                    op: AggregateOp::CountDistinct,
+                    expression: None,
+                    alias,
+                });
+            }
+            return Some(Aggregate {
+                field: String::new(),
+                op: if op == AggregateOp::Count {
+                    AggregateOp::CountDistinct
+                } else {
+                    op
+                },
+                expression: Some(argument.to_string()),
+                alias,
+            });
+        }
+        if let Some(field) = resolve_dcs_field_path(schema, argument) {
+            // In 1C `Сумма(1)` counts rows of the group.
+            let op = if op == AggregateOp::Sum && numeric_literal {
+                AggregateOp::Count
+            } else {
+                op
+            };
+            if op == AggregateOp::Count && numeric_literal {
+                return Some(Aggregate::new("", AggregateOp::Count, alias));
+            }
+            return Some(Aggregate::new(field, op, alias));
+        }
+        if op == AggregateOp::Count && (argument.is_empty() || argument == "*") {
+            return Some(Aggregate::new("", AggregateOp::Count, alias));
+        }
+        if argument.is_empty() {
+            return None;
+        }
+        // Aggregate over a row expression (`Сумма(Цена * Количество)`,
+        // `Сумма(ВЫБОР ...)`, …).
+        return Some(Aggregate {
+            field: String::new(),
+            op,
+            expression: Some(argument.to_string()),
+            alias,
+        });
+    }
+    if extract_total_expression(expression).is_some() {
+        return Some(Aggregate {
+            field: String::new(),
+            op: AggregateOp::Expression,
+            expression: Some(expression.to_string()),
+            alias,
+        });
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+enum QuerySetSource {
+    Query(String),
+    Union(Vec<QuerySetNode>),
+    Object(String),
+    Other(String),
+}
+
+#[derive(Debug, Clone)]
+struct QuerySetNode {
+    name: String,
+    fields: Vec<DataSetField>,
+    source: QuerySetSource,
+}
+
+fn query_set_node_from_def(def: &DataSetDef) -> QuerySetNode {
+    let source = match &def.kind {
+        DataSetKind::Query => QuerySetSource::Query(def.query.clone().unwrap_or_default()),
+        DataSetKind::Union => QuerySetSource::Union(
+            def.items.iter().map(query_set_node_from_def).collect(),
+        ),
+        DataSetKind::Object => QuerySetSource::Object(
+            def.object_name
+                .clone()
+                .unwrap_or_else(|| def.name.clone()),
+        ),
+        DataSetKind::Other(kind) => QuerySetSource::Other(kind.clone()),
+    };
+    QuerySetNode {
+        name: def.name.clone(),
+        fields: def.fields.clone(),
+        source,
+    }
+}
+
+fn join_key(values: &[Value]) -> Option<String> {
+    let mut key = String::new();
+    for value in values {
+        let part = match value {
+            Value::Null | Value::Undefined => return None,
+            Value::Bool(b) => format!("b:{}", b),
+            Value::Number(n) => format!("n:{}", n),
+            Value::String(s) => format!("s:{}", s),
+            Value::Date(d) => format!("d:{}", d),
+            Value::Ref(r) => format!("r:{}:{}", r.object, r.key),
+            other => format!("o:{:?}", other),
+        };
+        key.push_str(&part);
+        key.push('\u{1}');
+    }
+    Some(key)
+}
+
+fn execute_dataset_node_raw(
+    db: &Db,
+    node: &QuerySetNode,
+    params: &BTreeMap<String, Value>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>, Vec<DataSetField>), DcsError> {
+    match &node.source {
+        QuerySetSource::Query(query) => {
+            if query.trim().is_empty() {
+                return Err(DcsError::Unsupported(format!(
+                    "data set «{}» has no query text",
+                    node.name
+                )));
+            }
+            let (prepared_query, augmented) = prepare_dcs_query(query, params);
+            let result = execute(db, &prepared_query, &augmented)?;
+            Ok((result.columns, result.rows, node.fields.clone()))
+        }
+        QuerySetSource::Union(items) => {
+            if items.is_empty() {
+                return Err(DcsError::Unsupported(format!(
+                    "union data set «{}» has no items",
+                    node.name
+                )));
+            }
+            let mut item_results = Vec::new();
+            for item in items {
+                item_results.push(execute_dataset_node_raw(db, item, params)?);
+            }
+            let target_columns: Vec<String> = if !node.fields.is_empty() {
+                node.fields.iter().map(|field| field.field.clone()).collect()
+            } else {
+                item_results[0].0.clone()
+            };
+            let mut rows = Vec::new();
+            for (columns, item_rows, _) in &item_results {
+                let mut indices = Vec::new();
+                for (position, target) in target_columns.iter().enumerate() {
+                    let wanted = target.to_lowercase();
+                    let found = columns.iter().position(|column| {
+                        let col_lower = column.to_lowercase();
+                        col_lower == wanted
+                            || column
+                                .rsplit('.')
+                                .next()
+                                .map(|tail| tail.to_lowercase() == wanted)
+                                .unwrap_or(false)
+                    });
+                    let index = found.or_else(|| {
+                        if position < columns.len() {
+                            let tail = target
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(target)
+                                .to_lowercase();
+                            columns.iter().position(|column| {
+                                column
+                                    .rsplit('.')
+                                    .next()
+                                    .map(|c| c.to_lowercase() == tail)
+                                    .unwrap_or(false)
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    indices.push(index);
+                }
+                for row in item_rows {
+                    let projected: Vec<Value> = indices
+                        .iter()
+                        .map(|index| {
+                            index
+                                .and_then(|index| row.get(index).cloned())
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect();
+                    rows.push(projected);
+                }
+            }
+            Ok((target_columns, rows, node.fields.clone()))
+        }
+        QuerySetSource::Object(object_name) => Err(DcsError::Unsupported(format!(
+            "data set «{}» is DataSetObject («{}»): object data sources are not supported",
+            node.name, object_name
+        ))),
+        QuerySetSource::Other(kind) => Err(DcsError::Unsupported(format!(
+            "data set «{}» has unsupported kind {}",
+            node.name, kind
+        ))),
+    }
+}
+
+struct PreparedDataSet {
+    fields: Vec<DataSetField>,
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+}
+
+fn resolve_relation_field_index(prepared: &PreparedDataSet, expression: &str) -> Option<usize> {
+    let expression = expression.trim();
+    if expression.is_empty() {
+        return None;
+    }
+    let wanted = expression.to_lowercase();
+    if let Some(index) = prepared
+        .columns
+        .iter()
+        .position(|column| column.to_lowercase() == wanted)
+    {
+        return Some(index);
+    }
+    if let Some(tail) = expression.rsplit('.').next() {
+        let tail_lower = tail.to_lowercase();
+        if let Some(index) = prepared
+            .columns
+            .iter()
+            .position(|column| column.to_lowercase() == tail_lower)
+        {
+            return Some(index);
+        }
+        if let Some(field) = prepared.fields.iter().find(|field| {
+            field.field.to_lowercase() == wanted
+                || field.data_path.to_lowercase() == wanted
+                || field
+                    .data_path
+                    .rsplit('.')
+                    .next()
+                    .map(|last| last.to_lowercase() == tail_lower)
+                    .unwrap_or(false)
+        }) {
+            if let Some(index) = prepared
+                .columns
+                .iter()
+                .position(|column| column.to_lowercase() == field.field.to_lowercase())
+            {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn execute_query_set_nodes(
+    db: &Db,
+    nodes: &[QuerySetNode],
+    primary_index: usize,
+    component: &[usize],
+    relations: &[DataSetRelationDef],
+    params: &BTreeMap<String, Value>,
+) -> Result<QueryResult, DcsError> {
+    if component.is_empty() || primary_index >= nodes.len() {
+        return Err(DcsError::Unsupported(
+            "data composition schema has no executable data set".to_string(),
+        ));
+    }
+    let multi = component.len() > 1;
+    let mut field_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if multi {
+        for &index in component {
+            for field in &nodes[index].fields {
+                *field_counts.entry(field.field.to_lowercase()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut raw_results = Vec::new();
+    for &index in component {
+        raw_results.push((index, execute_dataset_node_raw(db, &nodes[index], params)?));
+    }
+    let mut prepared_by_index: BTreeMap<usize, PreparedDataSet> = BTreeMap::new();
+    for (index, (columns, rows, fields)) in raw_results {
+        let renamed: Vec<String> = if !multi {
+            columns
+        } else {
+            columns
+                .iter()
+                .map(|column| {
+                    let column_lower = column.to_lowercase();
+                    let candidate = fields
+                        .iter()
+                        .find(|field| {
+                            field.field.to_lowercase() == column_lower
+                                || field.data_path.to_lowercase() == column_lower
+                        })
+                        .map(|field| field.field.clone())
+                        .unwrap_or_else(|| column.clone());
+                    let collisions = field_counts
+                        .get(&candidate.to_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1;
+                    if collisions {
+                        format!("{}.{}", nodes[index].name, candidate)
+                    } else {
+                        candidate
+                    }
+                })
+                .collect()
+        };
+        prepared_by_index.insert(
+            index,
+            PreparedDataSet {
+                fields,
+                columns: renamed,
+                rows,
+            },
+        );
+    }
+    let component_names: Vec<String> = component
+        .iter()
+        .map(|&index| nodes[index].name.to_lowercase())
+        .collect();
+    let in_component = |name: &str| component_names.iter().any(|n| n == &name.to_lowercase());
+    let mut pending: Vec<&DataSetRelationDef> = Vec::new();
+    for relation in relations {
+        if in_component(&relation.source_data_set) && in_component(&relation.destination_data_set)
+        {
+            if relation.source_data_set.to_lowercase()
+                == relation.destination_data_set.to_lowercase()
+            {
+                return Err(DcsError::Unsupported(format!(
+                    "data set link connects «{}» to itself; hierarchical self links are not supported",
+                    relation.source_data_set
+                )));
+            }
+            pending.push(relation);
+        }
+    }
+    if component.len() == 1 {
+        let prepared = prepared_by_index
+            .remove(&component[0])
+            .ok_or_else(|| DcsError::Unsupported("internal: missing data set".to_string()))?;
+        return Ok(QueryResult {
+            columns: prepared.columns,
+            rows: prepared.rows,
+        });
+    }
+    let find_dataset = |name: &str| -> Option<usize> {
+        let wanted = name.to_lowercase();
+        component.iter().copied().find(|&index| {
+            nodes[index].name.to_lowercase() == wanted
+        })
+    };
+    let primary_dataset = component
+        .iter()
+        .copied()
+        .find(|&index| index == primary_index)
+        .unwrap_or(component[0]);
+    let mut joined_names = vec![nodes[primary_dataset].name.to_lowercase()];
+    let mut offsets: BTreeMap<usize, usize> = BTreeMap::new();
+    let primary_prepared = prepared_by_index
+        .get(&primary_dataset)
+        .ok_or_else(|| DcsError::Unsupported("internal: missing primary data set".to_string()))?;
+    let mut columns = primary_prepared.columns.clone();
+    let mut rows = primary_prepared.rows.clone();
+    offsets.insert(primary_dataset, 0);
+    while joined_names.len() < component.len() {
+        let next_pos = pending.iter().position(|relation| {
+            let source = relation.source_data_set.to_lowercase();
+            let destination = relation.destination_data_set.to_lowercase();
+            joined_names.iter().any(|name| name == &source)
+                && !joined_names.iter().any(|name| name == &destination)
+        });
+        let Some(pos) = next_pos else {
+            let remaining = pending
+                .first()
+                .map(|relation| {
+                    format!(
+                        "{} -> {}",
+                        relation.source_data_set, relation.destination_data_set
+                    )
+                })
+                .unwrap_or_default();
+            return Err(DcsError::Unsupported(format!(
+                "data set links cannot be joined (no source data set in the joined result: {})",
+                remaining
+            )));
+        };
+        let relation = pending.remove(pos);
+        let Some(source_index) = find_dataset(&relation.source_data_set) else {
+            return Err(DcsError::Unsupported(format!(
+                "data set link references unknown data set «{}»",
+                relation.source_data_set
+            )));
+        };
+        let Some(destination_index) = find_dataset(&relation.destination_data_set) else {
+            return Err(DcsError::Unsupported(format!(
+                "data set link references unknown data set «{}»",
+                relation.destination_data_set
+            )));
+        };
+        let source_prepared = prepared_by_index.get(&source_index).ok_or_else(|| {
+            DcsError::Unsupported("internal: missing source data set".to_string())
+        })?;
+        let destination_prepared = prepared_by_index.get(&destination_index).ok_or_else(|| {
+            DcsError::Unsupported("internal: missing destination data set".to_string())
+        })?;
+        if relation.source_expressions.len() != relation.destination_expressions.len()
+            || relation.source_expressions.is_empty()
+        {
+            return Err(DcsError::Unsupported(format!(
+                "data set link {} -> {} has no expressions",
+                relation.source_data_set, relation.destination_data_set
+            )));
+        }
+        let mut source_positions = Vec::new();
+        let mut destination_positions = Vec::new();
+        let source_offset = offsets.get(&source_index).copied().unwrap_or(0);
+        for (source_expr, destination_expr) in relation
+            .source_expressions
+            .iter()
+            .zip(relation.destination_expressions.iter())
+        {
+            let Some(local_source) = resolve_relation_field_index(source_prepared, source_expr)
+            else {
+                return Err(DcsError::Unsupported(format!(
+                    "data set link field «{}» not found in data set «{}»",
+                    source_expr, relation.source_data_set
+                )));
+            };
+            let Some(local_destination) =
+                resolve_relation_field_index(destination_prepared, destination_expr)
+            else {
+                return Err(DcsError::Unsupported(format!(
+                    "data set link field «{}» not found in data set «{}»",
+                    destination_expr, relation.destination_data_set
+                )));
+            };
+            source_positions.push(source_offset + local_source);
+            destination_positions.push(local_destination);
+        }
+        let join_kind = relation.join_kind;
+        if matches!(join_kind, DataSetJoinKind::Right | DataSetJoinKind::Full) {
+            return Err(DcsError::Unsupported(format!(
+                "join kind {:?} of data set link {} -> {} is not supported (inner/left only)",
+                join_kind, relation.source_data_set, relation.destination_data_set
+            )));
+        }
+        let mut destination_map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (row_index, row) in destination_prepared.rows.iter().enumerate() {
+            let values: Vec<Value> = destination_positions
+                .iter()
+                .map(|&index| row[index].clone())
+                .collect();
+            if let Some(key) = join_key(&values) {
+                destination_map.entry(key).or_default().push(row_index);
+            }
+        }
+        let destination_width = destination_prepared.columns.len();
+        let mut new_rows = Vec::new();
+        for row in &rows {
+            let values: Vec<Value> = source_positions
+                .iter()
+                .map(|&index| row[index].clone())
+                .collect();
+            let matches = join_key(&values)
+                .and_then(|key| destination_map.get(&key))
+                .cloned()
+                .unwrap_or_default();
+            if matches.is_empty() {
+                if join_kind == DataSetJoinKind::Left {
+                    let mut combined = row.clone();
+                    combined.extend(std::iter::repeat(Value::Null).take(destination_width));
+                    new_rows.push(combined);
+                }
+            } else {
+                for destination_row_index in matches {
+                    let mut combined = row.clone();
+                    combined.extend(destination_prepared.rows[destination_row_index].iter().cloned());
+                    new_rows.push(combined);
+                }
+            }
+        }
+        let destination_offset = columns.len();
+        columns.extend(destination_prepared.columns.iter().cloned());
+        rows = new_rows;
+        offsets.insert(destination_index, destination_offset);
+        joined_names.push(nodes[destination_index].name.to_lowercase());
+    }
+    Ok(QueryResult { columns, rows })
 }
 
 impl DcsSchema {
-    /// The data set whose query is executed: the first query data set with a
-    /// non-empty query, else the first data set with a query, else the first
-    /// data set at all.
-    pub fn primary_data_set(&self) -> Option<&DataSetDef> {
+    /// Index of the primary data set: the first query data set with a
+    /// non-empty query, else the first union data set with items, else the
+    /// first data set at all.
+    pub fn primary_data_index(&self) -> Option<usize> {
         self.data_sets
             .iter()
-            .find(|set| {
+            .position(|set| {
                 set.kind == DataSetKind::Query
                     && set.query.as_deref().map(|q| !q.trim().is_empty()).unwrap_or(false)
             })
             .or_else(|| {
-                self.data_sets
-                    .iter()
-                    .find(|set| set.query.as_deref().map(|q| !q.trim().is_empty()).unwrap_or(false))
+                self.data_sets.iter().position(|set| {
+                    set.kind == DataSetKind::Union && !set.items.is_empty()
+                })
             })
-            .or_else(|| self.data_sets.first())
+            .or_else(|| (!self.data_sets.is_empty()).then_some(0))
+    }
+
+    /// The data set whose query is executed (see [`Self::primary_data_index`]).
+    pub fn primary_data_set(&self) -> Option<&DataSetDef> {
+        self.primary_data_index()
+            .and_then(|index| self.data_sets.get(index))
+    }
+
+    /// Indices of the data sets connected to the primary data set by
+    /// `dataSetLink`s (primary first).
+    fn execution_component_indices(&self) -> Vec<usize> {
+        let Some(start) = self.primary_data_index() else {
+            return Vec::new();
+        };
+        let mut component = vec![start];
+        let mut cursor = 0usize;
+        while cursor < component.len() {
+            let current = component[cursor];
+            cursor += 1;
+            let name = self.data_sets[current].name.to_lowercase();
+            for relation in &self.relations {
+                let source = relation.source_data_set.to_lowercase();
+                let destination = relation.destination_data_set.to_lowercase();
+                let other = if source == name {
+                    Some(destination)
+                } else if destination == name {
+                    Some(source)
+                } else {
+                    None
+                };
+                if let Some(other) = other {
+                    if let Some(index) = self
+                        .data_sets
+                        .iter()
+                        .position(|set| set.name.to_lowercase() == other)
+                    {
+                        if !component.contains(&index) {
+                            component.push(index);
+                        }
+                    }
+                }
+            }
+        }
+        component
+    }
+
+    /// Output column name of a data set field in the joined result.
+    fn output_field_name(
+        &self,
+        component: &[usize],
+        data_set_index: usize,
+        field: &DataSetField,
+    ) -> String {
+        let count = component
+            .iter()
+            .flat_map(|&index| self.data_sets[index].fields.iter())
+            .filter(|candidate| candidate.field.to_lowercase() == field.field.to_lowercase())
+            .count();
+        if component.len() > 1 && count > 1 {
+            format!(
+                "{}.{}",
+                self.data_sets[data_set_index].name, field.field
+            )
+        } else {
+            field.field.clone()
+        }
+    }
+
+    fn find_field_in_data_set(
+        &self,
+        data_set_index: usize,
+        candidates: &[String],
+    ) -> Option<DataSetField> {
+        let data_set = self.data_sets.get(data_set_index)?;
+        for candidate in candidates {
+            let wanted = candidate.to_lowercase();
+            for field in &data_set.fields {
+                if field.field.to_lowercase() == wanted
+                    || (!field.data_path.is_empty()
+                        && field.data_path.to_lowercase() == wanted)
+                {
+                    return Some(field.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_field_path(&self, raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let component = self.execution_component_indices();
+        let lower = raw.to_lowercase();
+        let mut candidates: Vec<String> = vec![raw.to_string()];
+        if let Some(dot) = raw.rfind('.') {
+            candidates.push(raw[dot + 1..].to_string());
+        }
+        // A dataset-qualified path (`НаборДанных1.Поле`, `Набор.Поле.Реквизит`)
+        // is resolved against that data set first.
+        for &index in &component {
+            let ds = &self.data_sets[index];
+            let ds_lower = ds.name.to_lowercase();
+            if !ds_lower.is_empty() && lower.starts_with(&(ds_lower.clone() + ".")) {
+                let rest: String = raw
+                    .chars()
+                    .skip(ds.name.chars().count() + 1)
+                    .collect();
+                let mut ds_candidates = vec![rest.clone()];
+                if let Some(dot) = rest.rfind('.') {
+                    ds_candidates.push(rest[dot + 1..].to_string());
+                }
+                if let Some(field) = self.find_field_in_data_set(index, &ds_candidates) {
+                    return Some(self.output_field_name(&component, index, &field));
+                }
+            }
+        }
+        for candidate in &candidates {
+            let wanted = candidate.to_lowercase();
+            for &index in &component {
+                let data_set = &self.data_sets[index];
+                for field in &data_set.fields {
+                    if field.field.to_lowercase() == wanted
+                        || (!field.data_path.is_empty()
+                            && field.data_path.to_lowercase() == wanted)
+                    {
+                        return Some(self.output_field_name(&component, index, field));
+                    }
+                }
+            }
+            for calc in &self.calculated_fields {
+                if calc.data_path.to_lowercase() == wanted
+                    && is_simple_dcs_name(calc.data_path.trim())
+                {
+                    return Some(calc.data_path.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn schema_query_set_nodes(&self) -> Vec<QuerySetNode> {
+        self.data_sets
+            .iter()
+            .map(query_set_node_from_def)
+            .collect()
     }
 
     /// Default values of schema parameters (those with a simple scalar value).
@@ -2268,6 +4918,41 @@ impl DcsSchema {
         out
     }
 
+    /// Evaluates parameter `<expression>` chains (`&Период.ДатаНачала`, …)
+    /// into `merged` unless the parameter was supplied by the caller.
+    fn resolve_parameter_expressions(
+        &self,
+        explicit: &BTreeMap<String, Value>,
+        merged: &mut BTreeMap<String, Value>,
+    ) {
+        let is_explicit = |name: &str| {
+            explicit
+                .keys()
+                .any(|key| key.to_lowercase() == name.to_lowercase())
+        };
+        for _ in 0..=self.parameters.len() {
+            let mut changed = false;
+            for parameter in &self.parameters {
+                let Some(expression) = parameter.expression.as_deref() else {
+                    continue;
+                };
+                if is_explicit(&parameter.name) {
+                    continue;
+                }
+                if let Some(value) = eval_parameter_reference(expression, merged) {
+                    let current = lookup_parameter(merged, &parameter.name).cloned();
+                    if current.as_ref() != Some(&value) {
+                        merged.insert(parameter.name.clone(), value);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// Parses a `<Settings>` XML document and links its fields/filters/order/
     /// grouping/aggregates to this schema.
     pub fn parse_settings_xml(&self, xml: &str) -> Result<ParsedSettings, DcsError> {
@@ -2279,6 +4964,39 @@ impl DcsSchema {
                 .ok_or_else(|| DcsError::InvalidXml("no Settings element".to_string()))?
         };
         Ok(self.normalize_settings(parse_raw_settings(settings_node)))
+    }
+
+    fn normalize_filter(&self, raw: &RawFilter) -> Option<FilterTree> {
+        match raw {
+            RawFilter::Leaf(field, comparison, value) => resolve_dcs_field_path(self, field)
+                .map(|field| FilterTree::Leaf(FilterItem::new(field, *comparison, value.clone()))),
+            RawFilter::And(items) => {
+                let children: Vec<FilterTree> = items
+                    .iter()
+                    .filter_map(|item| self.normalize_filter(item))
+                    .collect();
+                match children.len() {
+                    0 => None,
+                    1 => children.into_iter().next(),
+                    _ => Some(FilterTree::And(children)),
+                }
+            }
+            RawFilter::Or(items) => {
+                let children: Vec<FilterTree> = items
+                    .iter()
+                    .filter_map(|item| self.normalize_filter(item))
+                    .collect();
+                if children.is_empty() {
+                    // A group where no comparison could be resolved matches
+                    // nothing (fail-closed) rather than everything.
+                    Some(FilterTree::Or(Vec::new()))
+                } else if children.len() == 1 {
+                    children.into_iter().next()
+                } else {
+                    Some(FilterTree::Or(children))
+                }
+            }
+        }
     }
 
     fn normalize_settings(&self, raw: RawSettings) -> ParsedSettings {
@@ -2294,9 +5012,16 @@ impl DcsSchema {
             }
         }
         let mut filter: Vec<FilterItem> = Vec::new();
-        for (field, comparison, value) in raw.filter {
-            if let Some(field) = resolve_dcs_field_path(self, &field) {
-                filter.push(FilterItem::new(field, comparison, value));
+        let mut filter_tree: Option<FilterTree> = None;
+        if let Some(raw_filter) = &raw.filter {
+            if let Some(tree) = self.normalize_filter(raw_filter) {
+                if tree.has_or() {
+                    filter_tree = Some(tree);
+                } else {
+                    let mut leaves = Vec::new();
+                    tree.flatten_leaves(&mut leaves);
+                    filter = leaves;
+                }
             }
         }
         let mut order: Vec<OrderItem> = Vec::new();
@@ -2355,14 +5080,31 @@ impl DcsSchema {
                 CalculatedField::new(calc.data_path.trim(), calc.expression.trim())
             })
             .collect();
+        let appearance: Vec<AppearanceRule> = raw
+            .appearance
+            .iter()
+            .map(|rule| AppearanceRule {
+                fields: rule
+                    .fields
+                    .iter()
+                    .filter_map(|field| resolve_dcs_field_path(self, field))
+                    .collect(),
+                filter: rule.filter.as_ref().and_then(|filter| self.normalize_filter(filter)),
+                appearance: rule.appearance.clone(),
+            })
+            .collect();
         let settings = Settings {
             fields,
             filter,
+            filter_tree,
             order,
             grouping,
             aggregates,
             include_totals,
             calculated_fields,
+            parameters: BTreeMap::new(),
+            appearance,
+            report_appearance: raw.report_appearance,
         };
         ParsedSettings {
             settings,
@@ -2383,12 +5125,56 @@ impl DcsSchema {
         let data_set = self.primary_data_set().ok_or_else(|| {
             DcsError::Unsupported("data composition schema has no data set".to_string())
         })?;
-        let query = match data_set.query.as_deref() {
-            Some(query) if !query.trim().is_empty() => query.trim(),
-            _ => {
+        let query = match data_set.kind {
+            DataSetKind::Query => match data_set.query.as_deref() {
+                Some(query) if !query.trim().is_empty() => query.trim().to_string(),
+                _ => {
+                    return Err(DcsError::Unsupported(format!(
+                        "data set «{}» has no query text (kind {:?}); only query data sets can be executed",
+                        data_set.name, data_set.kind
+                    )))
+                }
+            },
+            DataSetKind::Union => {
+                fn first_query(items: &[DataSetDef]) -> Option<String> {
+                    for item in items {
+                        if item.kind == DataSetKind::Query {
+                            if let Some(query) = item.query.as_deref() {
+                                if !query.trim().is_empty() {
+                                    return Some(query.trim().to_string());
+                                }
+                            }
+                        }
+                        if item.kind == DataSetKind::Union {
+                            if let Some(query) = first_query(&item.items) {
+                                return Some(query);
+                            }
+                        }
+                    }
+                    None
+                }
+                if data_set.items.is_empty() {
+                    return Err(DcsError::Unsupported(format!(
+                        "union data set «{}» has no items",
+                        data_set.name
+                    )));
+                }
+                first_query(&data_set.items).unwrap_or_default()
+            }
+            DataSetKind::Object => {
+                let object_name = data_set
+                    .object_name
+                    .as_deref()
+                    .unwrap_or(&data_set.name);
                 return Err(DcsError::Unsupported(format!(
-                    "data set «{}» has no query text (kind {:?}); only query data sets can be executed",
-                    data_set.name, data_set.kind
+                    "data set «{}» is DataSetObject («{}»): object data sources are not supported",
+                    data_set.name, object_name
+                )))
+            }
+            DataSetKind::Other(ref kind) => {
+                return Err(DcsError::Unsupported(format!(
+                    "data set «{}» has unsupported kind {}",
+                    data_set.name, kind
                 )))
             }
         };
@@ -2402,7 +5188,9 @@ impl DcsSchema {
             .unwrap_or_else(|| "СКД".to_string());
         let composition = CompositionSchema {
             name,
-            data_set: QueryDataSet::new(data_set.name.clone(), query.to_string()),
+            data_set: QueryDataSet::new(data_set.name.clone(), query),
+            extra_data_sets: Vec::new(),
+            relations: Vec::new(),
             settings: parsed.settings.clone(),
         };
         Ok((composition, parsed))
@@ -2473,19 +5261,31 @@ impl DcsReport {
         for (name, value) in params {
             merged.insert(name.clone(), value.clone());
         }
-        let data = execute(db, &composition.data_set.query, &merged)?;
-        let settings = &composition.settings;
+        self.schema.resolve_parameter_expressions(params, &mut merged);
+        let Some(primary_index) = self.schema.primary_data_index() else {
+            return Err(DcsError::Unsupported(
+                "data composition schema has no data set".to_string(),
+            ));
+        };
+        let nodes = self.schema.schema_query_set_nodes();
+        let component = self.schema.execution_component_indices();
+        let data = execute_query_set_nodes(
+            db,
+            &nodes,
+            primary_index,
+            &component,
+            &self.schema.relations,
+            &merged,
+        )?;
+        let mut settings_owned = composition.settings.clone();
+        settings_owned.parameters = merged.clone();
+        let settings = &settings_owned;
         if parsed.group_levels.len() > 1 {
-            let extended = extend(&data, &settings.calculated_fields);
+            let extended = extend(&data, &settings.calculated_fields, &settings.parameters);
             let rows: Vec<Vec<Value>> = extended
                 .rows
                 .iter()
-                .filter(|row| {
-                    settings
-                        .filter
-                        .iter()
-                        .all(|item| matches_filter(row, &extended.columns, item))
-                })
+                .filter(|row| row_matches_filter(row, &extended.columns, settings))
                 .cloned()
                 .collect();
             let filtered = QueryResult {
@@ -2499,11 +5299,12 @@ impl DcsReport {
                     GroupLevel::new(fields.clone()).with_aggregates(settings.aggregates.clone())
                 })
                 .collect();
-            let hierarchy = compose_hierarchy(
+            let hierarchy = compose_hierarchy_with_params(
                 &filtered,
                 &levels,
                 &settings.order,
                 settings.include_totals,
+                &settings.parameters,
             );
             let columns = hierarchy.columns;
             let rows = hierarchy
@@ -3355,5 +6156,681 @@ mod tests {
             ),
             Err(DcsError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn preprocesses_dcs_query_extensions_and_parameter_dots() {
+        let query = "ВЫБРАТЬ\n    Наименование,\n    Цена\n{ВЫБРАТЬ\n    Наименование.* КАК Товар,\n    Цена.*}\nИЗ\n    Номенклатура\n{ГДЕ\n    (Цена >= 100),\n    Наименование}";
+        let prepared = preprocess_dcs_query(query);
+        assert!(!prepared.contains('{'));
+        assert!(!prepared.contains('}'));
+        assert!(prepared.contains("Наименование КАК Товар"), "{}", prepared);
+        assert!(prepared.contains("ГДЕ (Цена >= 100)"), "{}", prepared);
+        // A bare field name in {ГДЕ} is a filter placeholder, not a condition.
+        assert_eq!(prepared.matches("Наименование").count(), 2, "{}", prepared);
+        // The duplicate Цена alias is not added twice.
+        assert!(!prepared.contains("Цена КАК Цена"), "{}", prepared);
+        assert_eq!(prepared.matches("Цена").count(), 3, "{}", prepared);
+
+        let with_where = "ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Цена > 0 {ГДЕ (Цена <= 150), (Наименование <> \"\")}";
+        let prepared = preprocess_dcs_query(with_where);
+        assert!(
+            prepared.contains("ГДЕ Цена > 0 И (Цена <= 150) И (Наименование <> \"\")"),
+            "{}",
+            prepared
+        );
+
+        let joined = "ВЫБРАТЬ А.П ИЗ А {ЛЕВОЕ СОЕДИНЕНИЕ Б КАК Б ПО (А.П = Б.П)}";
+        let prepared = preprocess_dcs_query(joined);
+        assert_eq!(
+            prepared,
+            "ВЫБРАТЬ А.П ИЗ А ЛЕВОЕ СОЕДИНЕНИЕ Б КАК Б ПО (А.П = Б.П)"
+        );
+
+        let params = "ВЫБРАТЬ * ИЗ Регистр.Остатки({(&Начало)}, {(&Конец)}, Счет В ({(Счет).* КАК Счет}))";
+        let prepared = preprocess_dcs_query(params);
+        assert!(prepared.contains("((&Начало))") || prepared.contains("(&Начало)"), "{}", prepared);
+        assert!(!prepared.contains('{'), "{}", prepared);
+        assert!(!prepared.contains(".*"), "{}", prepared);
+
+        let mut params_map = BTreeMap::new();
+        let mut period = BTreeMap::new();
+        period.insert("ДатаНачала".to_string(), n(100.0));
+        params_map.insert("Период".to_string(), Value::Structure(period));
+        let (rewritten, augmented) =
+            prepare_dcs_query("ВЫБРАТЬ &Период.ДатаНачала КАК Порог", &params_map);
+        assert!(rewritten.contains("&Период__ДатаНачала"), "{}", rewritten);
+        assert_eq!(
+            lookup_parameter(&augmented, "Период__ДатаНачала"),
+            Some(&n(100.0))
+        );
+    }
+
+    const MULTI_DATASET_SCHEMA: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>Набор1</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Товар</dataPath><field>Товар</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <query>ВЫБРАТЬ Наименование КАК Товар, Цена ИЗ Номенклатура</query>
+    </dataSet>
+    <dataSet xsi:type="DataSetQuery">
+      <name>Набор2</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Товар2</dataPath><field>Товар2</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Удвоенная</dataPath><field>Удвоенная</field></field>
+      <query>ВЫБРАТЬ Наименование КАК Товар2, Цена * 2 КАК Удвоенная ИЗ Номенклатура ГДЕ Цена &lt; 150</query>
+    </dataSet>
+    <dataSetLink>
+      <sourceDataSet>Набор1</sourceDataSet>
+      <destinationDataSet>Набор2</destinationDataSet>
+      <sourceExpression>Товар</sourceExpression>
+      <destinationExpression>Товар2</destinationExpression>
+    </dataSetLink>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+
+    const MULTI_SETTINGS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Товар</field></item>
+    <item xsi:type="SelectedItemField"><field>Набор1.Цена</field></item>
+    <item xsi:type="SelectedItemField"><field>Удвоенная</field></item>
+  </selection>
+  <order>
+    <item xsi:type="OrderItemField"><field>Товар</field><orderType>Asc</orderType></item>
+  </order>
+</Settings>"#;
+
+    #[test]
+    fn multi_query_datasets_join_left_inner_and_schema_links() {
+        let mut db = Db::new(demo_configuration());
+        for (name, price) in [("Альфа", 100.0), ("Бета", 200.0)] {
+            let item = db
+                .create_catalog_item("Номенклатура", "", name)
+                .unwrap();
+            db.catalog_item_mut("Номенклатура", &item.key)
+                .unwrap()
+                .attrs
+                .insert("Цена".into(), n(price));
+        }
+        let template = DcsTemplateDef {
+            guid: "eeeeeeee-0000-0000-0000-000000000050".into(),
+            name: "СвязиНаборов".into(),
+            synonym: "Связи наборов".into(),
+            schema_xml: Some(MULTI_DATASET_SCHEMA.to_string()),
+            settings_xml: vec![MULTI_SETTINGS.to_string()],
+        };
+        let report = DcsReport::from_template(&template).expect("parse multi dataset schema");
+        assert_eq!(report.schema.data_sets.len(), 2);
+        assert_eq!(report.schema.relations.len(), 1);
+        let relation = &report.schema.relations[0];
+        assert_eq!(relation.source_data_set, "Набор1");
+        assert_eq!(relation.destination_data_set, "Набор2");
+        assert_eq!(relation.source_expressions, vec!["Товар"]);
+        assert_eq!(relation.destination_expressions, vec!["Товар2"]);
+        assert_eq!(relation.join_kind, DataSetJoinKind::Left);
+        assert_eq!(report.variant_count(), 1);
+
+        // Default 1C dataSetLink is a left join: unmatched destination fields
+        // are NULL.
+        let result = report.execute(&db, &BTreeMap::new(), None).expect("left join");
+        assert_eq!(result.columns, vec!["Товар", "Цена", "Удвоенная"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![s("Альфа"), n(100.0), n(200.0)],
+                vec![s("Бета"), n(200.0), Value::Null],
+            ]
+        );
+
+        // Inner join drops the unmatched row.
+        let inner_schema = MULTI_DATASET_SCHEMA.replace(
+            "<sourceExpression>Товар</sourceExpression>",
+            "<joinType>Inner</joinType><sourceExpression>Товар</sourceExpression>",
+        );
+        let mut inner_template = template.clone();
+        inner_template.schema_xml = Some(inner_schema);
+        let inner_report = DcsReport::from_template(&inner_template).unwrap();
+        assert_eq!(inner_report.schema.relations[0].join_kind, DataSetJoinKind::Inner);
+        let result = inner_report
+            .execute(&db, &BTreeMap::new(), None)
+            .expect("inner join");
+        assert_eq!(result.rows, vec![vec![s("Альфа"), n(100.0), n(200.0)]]);
+
+        // Multiple dataSetLink elements between the same pair of data sets are
+        // grouped into one relation with several field pairs.
+        let composite = MULTI_DATASET_SCHEMA.replace(
+            "</dataSetLink>",
+            "</dataSetLink><dataSetLink><sourceDataSet>Набор1</sourceDataSet><destinationDataSet>Набор2</destinationDataSet><sourceExpression>Цена</sourceExpression><destinationExpression>Удвоенная</destinationExpression></dataSetLink>",
+        );
+        let mut composite_template = template.clone();
+        composite_template.schema_xml = Some(composite);
+        let composite_report = DcsReport::from_template(&composite_template).unwrap();
+        assert_eq!(composite_report.schema.relations.len(), 1);
+        assert_eq!(composite_report.schema.relations[0].source_expressions.len(), 2);
+
+        // Programmatic CompositionSchema can join additional query data sets too.
+        let mut composition = CompositionSchema::new(
+            "Программное соединение",
+            "ВЫБРАТЬ Наименование КАК Товар, Цена ИЗ Номенклатура",
+        );
+        composition.extra_data_sets.push(QueryDataSet::new(
+            "Доп",
+            "ВЫБРАТЬ Наименование КАК Товар2, Цена * 2 КАК Удвоенная ИЗ Номенклатура ГДЕ Цена < 150",
+        ));
+        composition.relations.push(DataSetRelationDef {
+            name: "Связь".into(),
+            source_data_set: "Набор данных".into(),
+            destination_data_set: "Доп".into(),
+            source_expressions: vec!["Товар".into()],
+            destination_expressions: vec!["Товар2".into()],
+            join_kind: DataSetJoinKind::Inner,
+        });
+        composition.settings.fields = vec!["Товар".into(), "Удвоенная".into()];
+        composition.settings.order = vec![OrderItem::asc("Товар")];
+        let result = composition.execute(&db, &BTreeMap::new()).expect("programmatic join");
+        assert_eq!(result.columns, vec!["Товар", "Удвоенная"]);
+        assert_eq!(result.rows, vec![vec![s("Альфа"), n(200.0)]]);
+    }
+
+    #[test]
+    fn union_dataset_parses_and_executes_nested_query_items() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetUnion">
+      <name>Объединение</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Товар</dataPath><field>Товар</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <item xsi:type="DataSetQuery">
+        <name>Часть1</name>
+        <query>ВЫБРАТЬ Наименование КАК Товар, Цена ИЗ Номенклатура ГДЕ Цена &lt; 150</query>
+      </item>
+      <item xsi:type="DataSetQuery">
+        <name>Часть2</name>
+        <query>ВЫБРАТЬ Наименование КАК Товар, Цена ИЗ Номенклатура ГДЕ Цена &gt;= 150</query>
+      </item>
+    </dataSet>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let settings_xml = r#"<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Товар</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+  <order><item xsi:type="OrderItemField"><field>Товар</field><orderType>Asc</orderType></item></order>
+</Settings>"#;
+        let mut db = Db::new(demo_configuration());
+        for (name, price) in [("Альфа", 100.0), ("Бета", 200.0)] {
+            let item = db
+                .create_catalog_item("Номенклатура", "", name)
+                .unwrap();
+            db.catalog_item_mut("Номенклатура", &item.key)
+                .unwrap()
+                .attrs
+                .insert("Цена".into(), n(price));
+        }
+        let schema = parse_data_composition_schema(schema_xml).unwrap();
+        assert_eq!(schema.data_sets[0].kind, DataSetKind::Union);
+        assert_eq!(schema.data_sets[0].items.len(), 2);
+        assert_eq!(schema.data_sets[0].items[0].name, "Часть1");
+        assert_eq!(schema.data_sets[0].items[0].kind, DataSetKind::Query);
+        let template = DcsTemplateDef {
+            guid: "eeeeeeee-0000-0000-0000-000000000051".into(),
+            name: "Объединение".into(),
+            synonym: "Объединение".into(),
+            schema_xml: Some(schema_xml.into()),
+            settings_xml: vec![settings_xml.into()],
+        };
+        let report = DcsReport::from_template(&template).unwrap();
+        let result = report.execute(&db, &BTreeMap::new(), None).expect("union execute");
+        assert_eq!(result.columns, vec!["Товар", "Цена"]);
+        assert_eq!(
+            result.rows,
+            vec![vec![s("Альфа"), n(100.0)], vec![s("Бета"), n(200.0)]]
+        );
+    }
+
+    #[test]
+    fn object_dataset_is_parsed_and_reports_clear_unsupported_error() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetObject">
+      <name>Объекты</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <dataSource>ИсточникДанных1</dataSource>
+      <objectName>Справочник.Номенклатура</objectName>
+    </dataSet>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let schema = parse_data_composition_schema(schema_xml).unwrap();
+        assert_eq!(schema.data_sets[0].kind, DataSetKind::Object);
+        assert_eq!(
+            schema.data_sets[0].object_name.as_deref(),
+            Some("Справочник.Номенклатура")
+        );
+        let template = DcsTemplateDef {
+            guid: "eeeeeeee-0000-0000-0000-000000000052".into(),
+            name: "Объектный".into(),
+            synonym: "Объектный".into(),
+            schema_xml: Some(schema_xml.into()),
+            settings_xml: Vec::new(),
+        };
+        let report = DcsReport::from_template(&template).unwrap();
+        let db = Db::new(demo_configuration());
+        let error = report.execute(&db, &BTreeMap::new(), None).unwrap_err();
+        assert!(matches!(error, DcsError::Unsupported(_)), "{:?}", error);
+        let text = error.to_string();
+        assert!(text.contains("DataSetObject"), "{}", text);
+        assert!(text.contains("Справочник.Номенклатура"), "{}", text);
+    }
+
+    #[test]
+    fn or_filter_groups_in_dcs_settings_are_evaluated() {
+        let mut db = Db::new(demo_configuration());
+        for (name, price) in [("Альфа", 100.0), ("Бета", 200.0), ("Гамма", 150.0)] {
+            let item = db
+                .create_catalog_item("Номенклатура", "", name)
+                .unwrap();
+            db.catalog_item_mut("Номенклатура", &item.key)
+                .unwrap()
+                .attrs
+                .insert("Цена".into(), n(price));
+        }
+        let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+  <filter>
+    <item xsi:type="FilterItemComparison">
+      <left xsi:type="dcscor:Field">Цена</left>
+      <comparisonType>LessOrEqual</comparisonType>
+      <right xsi:type="xs:decimal">200</right>
+    </item>
+    <item xsi:type="FilterItemGroup">
+      <groupType>Or</groupType>
+      <items>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Наименование</left>
+          <comparisonType>Equal</comparisonType>
+          <right xsi:type="xs:string">Альфа</right>
+        </item>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Цена</left>
+          <comparisonType>GreaterOrEqual</comparisonType>
+          <right xsi:type="xs:decimal">200</right>
+        </item>
+      </items>
+    </item>
+  </filter>
+  <order>
+    <item xsi:type="OrderItemField"><field>Наименование</field><orderType>Asc</orderType></item>
+  </order>
+</Settings>"#;
+        let mut template = dcs_report_template();
+        template.settings_xml = vec![settings_xml.into()];
+        let report = DcsReport::from_template(&template).unwrap();
+        let (_, parsed) = report.composition(None).unwrap();
+        assert!(parsed.settings.filter.is_empty());
+        assert!(matches!(
+            parsed.settings.filter_tree,
+            Some(FilterTree::And(_))
+        ));
+        let result = report.execute(&db, &BTreeMap::new(), None).expect("OR filter");
+        assert_eq!(result.columns, vec!["Наименование", "Цена"]);
+        assert_eq!(
+            result.rows,
+            vec![vec![s("Альфа"), n(100.0)], vec![s("Бета"), n(200.0)]]
+        );
+
+        // Nested OR groups with an empty/disabled outer group.
+        let data = data(&["Поле"], &[&[n(1.0)], &[n(2.0)], &[n(3.0)]]);
+        let settings = Settings {
+            filter_tree: Some(FilterTree::Or(vec![
+                FilterTree::Leaf(FilterItem::new("Поле", Comparison::Eq, n(1.0))),
+                FilterTree::And(vec![
+                    FilterTree::Leaf(FilterItem::new("Поле", Comparison::Ge, n(2.0))),
+                    FilterTree::Leaf(FilterItem::new("Поле", Comparison::Le, n(2.0))),
+                ]),
+            ])),
+            ..Default::default()
+        };
+        let result = compose(&data, &settings);
+        assert_eq!(result.rows, vec![vec![n(1.0)], vec![n(2.0)]]);
+    }
+
+    fn dcs_report_template() -> DcsTemplateDef {
+        DcsTemplateDef {
+            guid: "eeeeeeee-0000-0000-0000-000000000053".into(),
+            name: "ОсновнаяСхемаКомпоновкиДанных".into(),
+            synonym: "Основная схема компоновки данных".into(),
+            schema_xml: Some(DCS_SCHEMA_FIXTURE.to_string()),
+            settings_xml: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn complex_total_fields_parse_and_evaluate() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>Набор</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Товар</dataPath><field>Товар</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Количество</dataPath><field>Количество</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Скидка</dataPath><field>Скидка</field></field>
+      <query>ВЫБРАТЬ Товар, Цена, Количество, Скидка ИЗ Заказы.Товары</query>
+    </dataSet>
+    <totalField><dataPath>СуммаСтрок</dataPath><expression>Сумма(Цена * Количество)</expression></totalField>
+    <totalField><dataPath>РазныхТоваров</dataPath><expression>Количество(Различные Товар)</expression></totalField>
+    <totalField><dataPath>ЧистыйИтог</dataPath><expression>Сумма(Цена) - Сумма(Скидка)</expression></totalField>
+    <totalField><dataPath>КоличествоСтрок</dataPath><expression>Количество(*)</expression></totalField>
+    <totalField><dataPath>УсловныйИтог</dataPath><expression>ВЫБОР КОГДА СУММА(Цена) &gt; 100 ТОГДА СУММА(Цена) ИНАЧЕ 0 КОНЕЦ</expression></totalField>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let schema = parse_data_composition_schema(schema_xml).unwrap();
+        let (_, parsed) = schema.build_composition(None, None).unwrap();
+        let aggregates = &parsed.settings.aggregates;
+        assert_eq!(aggregates.len(), 5, "{:?}", aggregates);
+        assert_eq!(
+            aggregates[0],
+            Aggregate {
+                field: String::new(),
+                op: AggregateOp::Sum,
+                expression: Some("Цена * Количество".into()),
+                alias: "СуммаСтрок".into(),
+            }
+        );
+        assert_eq!(
+            aggregates[1],
+            Aggregate {
+                field: "Товар".into(),
+                op: AggregateOp::CountDistinct,
+                expression: None,
+                alias: "РазныхТоваров".into(),
+            }
+        );
+        assert_eq!(aggregates[2].op, AggregateOp::Expression);
+        assert_eq!(
+            aggregates[2].expression.as_deref(),
+            Some("Сумма(Цена) - Сумма(Скидка)")
+        );
+        assert_eq!(aggregates[3], Aggregate::new("", AggregateOp::Count, "КоличествоСтрок"));
+        assert_eq!(aggregates[4].op, AggregateOp::Expression);
+
+        let data = data(
+            &["Товар", "Цена", "Количество", "Скидка"],
+            &[
+                &[s("X"), n(100.0), n(2.0), n(10.0)],
+                &[s("Y"), n(50.0), n(4.0), n(5.0)],
+                &[s("X"), n(10.0), n(1.0), n(0.0)],
+            ],
+        );
+        let settings = Settings {
+            grouping: vec!["Товар".into()],
+            aggregates: vec![
+                Aggregate::over_expression(
+                    AggregateOp::Sum,
+                    "Цена * Количество",
+                    "СуммаСтрок",
+                ),
+                Aggregate::new("Цена", AggregateOp::CountDistinct, "РазныхЦен"),
+                Aggregate::over_expression(
+                    AggregateOp::Expression,
+                    "Сумма(Цена) - Сумма(Скидка)",
+                    "Чистый",
+                ),
+                Aggregate::over_expression(
+                    AggregateOp::Expression,
+                    "ВЫБОР КОГДА СУММА(Цена) > 100 ТОГДА СУММА(Цена) ИНАЧЕ 0 КОНЕЦ",
+                    "Усл",
+                ),
+                Aggregate::new("Товар", AggregateOp::CountDistinct, "Строк"),
+            ],
+            include_totals: true,
+            order: vec![OrderItem::asc("Товар")],
+            ..Default::default()
+        };
+        let result = compose(&data, &settings);
+        assert_eq!(
+            result.columns,
+            vec!["Товар", "СуммаСтрок", "РазныхЦен", "Чистый", "Усл", "Строк"]
+        );
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![s("X"), n(210.0), n(2.0), n(100.0), n(110.0), n(1.0)],
+                vec![s("Y"), n(200.0), n(1.0), n(45.0), n(0.0), n(1.0)],
+                vec![
+                    s(""),
+                    n(410.0),
+                    n(3.0),
+                    n(145.0),
+                    n(160.0),
+                    n(2.0)
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn parameters_expressions_standard_periods_and_calculated_fields() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>Набор</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Дата</dataPath><field>Дата</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена, &amp;Начало КАК Дата ИЗ Номенклатура ГДЕ Цена &gt;= &amp;МинЦена</query>
+    </dataSet>
+    <parameter>
+      <name>Базовый</name>
+      <value xsi:type="d5p1:StandardPeriod">
+        <d5p1:variant>Custom</d5p1:variant>
+        <d5p1:startDate>2020-01-01T00:00:00</d5p1:startDate>
+        <d5p1:endDate>2020-12-31T23:59:59</d5p1:endDate>
+      </value>
+    </parameter>
+    <parameter>
+      <name>Начало</name>
+      <valueType>
+        <Type>xs:dateTime</Type>
+      </valueType>
+      <expression>&amp;Базовый.ДатаНачала</expression>
+    </parameter>
+    <parameter>
+      <name>Порог</name>
+      <value xsi:type="xs:decimal">50</value>
+    </parameter>
+    <parameter>
+      <name>МинЦена</name>
+      <expression>&amp;Порог</expression>
+    </parameter>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let schema = parse_data_composition_schema(schema_xml).unwrap();
+        assert_eq!(schema.parameters.len(), 4);
+        assert_eq!(
+            schema.parameters[1].expression.as_deref(),
+            Some("&Базовый.ДатаНачала")
+        );
+        assert!(matches!(
+            schema.parameters[0].default_value,
+            Some(Value::Structure(_))
+        ));
+        let settings_xml = r#"<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+    <item xsi:type="SelectedItemField"><field>Дата</field></item>
+  </selection>
+  <order><item xsi:type="OrderItemField"><field>Наименование</field><orderType>Asc</orderType></item></order>
+</Settings>"#;
+        let mut template = dcs_report_template();
+        template.schema_xml = Some(schema_xml.into());
+        template.settings_xml = vec![settings_xml.into()];
+        let report = DcsReport::from_template(&template).unwrap();
+        let mut db = Db::new(demo_configuration());
+        for (name, price) in [("Альфа", 100.0), ("Бета", 30.0), ("Гамма", 60.0)] {
+            let item = db
+                .create_catalog_item("Номенклатура", "", name)
+                .unwrap();
+            db.catalog_item_mut("Номенклатура", &item.key)
+                .unwrap()
+                .attrs
+                .insert("Цена".into(), n(price));
+        }
+        let result = report.execute(&db, &BTreeMap::new(), None).expect("computed params");
+        assert_eq!(result.columns, vec!["Наименование", "Цена", "Дата"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![
+                    s("Альфа"),
+                    n(100.0),
+                    Value::Date("01.01.2020 0:00:00".into())
+                ],
+                vec![
+                    s("Гамма"),
+                    n(60.0),
+                    Value::Date("01.01.2020 0:00:00".into())
+                ],
+            ]
+        );
+        let override_params = BTreeMap::from([("Порог".to_string(), n(90.0))]);
+        let result = report
+            .execute(&db, &override_params, None)
+            .expect("override threshold");
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                s("Альфа"),
+                n(100.0),
+                Value::Date("01.01.2020 0:00:00".into())
+            ]]
+        );
+        let mut base = BTreeMap::new();
+        base.insert(
+            "ДатаНачала".to_string(),
+            Value::Date("02.02.2022 00:00:00".into()),
+        );
+        let override_base = BTreeMap::from([("Базовый".to_string(), Value::Structure(base))]);
+        let result = report
+            .execute(&db, &override_base, None)
+            .expect("override base period");
+        assert_eq!(result.rows[0][2], Value::Date("02.02.2022 00:00:00".into()));
+
+        // Parameter UI coercion helpers.
+        let threshold = &report.schema.parameters[2];
+        assert_eq!(dcs_parameter_default_text(threshold), "50");
+        assert_eq!(coerce_dcs_parameter_value(threshold, "120"), n(120.0));
+        let начало = &report.schema.parameters[1];
+        assert_eq!(
+            coerce_dcs_parameter_value(начало, "01.02.2022"),
+            Value::Date("01.02.2022 00:00:00".into())
+        );
+
+        // Calculated fields can reference parameters and qualified dataset paths.
+        let data = data(
+            &["Набор.Цена", "Количество"],
+            &[&[n(10.0), n(1.0)], &[n(5.0), n(2.0)]],
+        );
+        let settings = Settings {
+            calculated_fields: vec![CalculatedField::new(
+                "Сумма",
+                "&Коэф * Набор.Цена + Количество",
+            )],
+            parameters: BTreeMap::from([("Коэф".to_string(), n(2.0))]),
+            fields: vec!["Сумма".into()],
+            ..Default::default()
+        };
+        let result = compose(&data, &settings);
+        assert_eq!(result.columns, vec!["Сумма"]);
+        assert_eq!(result.rows, vec![vec![n(21.0)], vec![n(12.0)]]);
+    }
+
+    #[test]
+    fn parses_settings_unconditional_and_conditional_appearance() {
+        let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <appearance>
+    <dcscor:item xsi:type="SettingsParameterValue">
+      <dcscor:parameter>ЦветФона</dcscor:parameter>
+      <dcscor:value xsi:type="xs:string">#F0F0F0</dcscor:value>
+    </dcscor:item>
+  </appearance>
+  <conditionalAppearance>
+    <item>
+      <use>true</use>
+      <selection>
+        <item><field>Цена</field></item>
+      </selection>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Цена</left>
+          <comparisonType>Less</comparisonType>
+          <right xsi:type="xs:decimal">100</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ЦветТекста</dcscor:parameter>
+          <dcscor:value xsi:type="v8ui:Color">#FF0000</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Текст</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">дешево</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ГоризонтальноеПоложение</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">Right</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>false</use>
+      <selection><item><field>Наименование</field></item></selection>
+      <filter/>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ЦветФона</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">#000000</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+  </conditionalAppearance>
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+</Settings>"#;
+        let mut template = dcs_report_template();
+        template.settings_xml = vec![settings_xml.into()];
+        let report = DcsReport::from_template(&template).unwrap();
+        let (_, parsed) = report.composition(None).unwrap();
+        assert_eq!(
+            parsed.settings.report_appearance.background.as_deref(),
+            Some("#F0F0F0")
+        );
+        assert_eq!(parsed.settings.appearance.len(), 1);
+        let rule = &parsed.settings.appearance[0];
+        assert_eq!(rule.fields, vec!["Цена"]);
+        assert_eq!(rule.appearance.color.as_deref(), Some("#FF0000"));
+        assert_eq!(rule.appearance.text.as_deref(), Some("дешево"));
+        assert_eq!(rule.appearance.horizontal_align.as_deref(), Some("Right"));
+        let Some(FilterTree::Leaf(filter)) = &rule.filter else {
+            panic!("expected comparison filter, got {:?}", rule.filter);
+        };
+        assert_eq!(
+            filter,
+            &FilterItem::new("Цена", Comparison::Lt, n(100.0))
+        );
     }
 }

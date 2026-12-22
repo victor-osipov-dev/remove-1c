@@ -4564,6 +4564,69 @@ struct ReportFormWindowOutcome {
     preview: Option<(String, remove_1c::report::ReportTable)>,
 }
 
+/// Parsed GUI metadata of one DCS template (variants and parameters).
+struct DcsFormMeta {
+    name: String,
+    variants: Vec<String>,
+    parameters: Vec<remove_1c::query::dcs::ParameterDef>,
+}
+
+fn dcs_form_meta(
+    form: &remove_1c::forms::ObjectForm,
+    db: &Db,
+) -> Vec<DcsFormMeta> {
+    form.data_composition_templates(db)
+        .into_iter()
+        .map(|name| match form.data_composition_report(db, Some(&name)) {
+            Ok(report) => {
+                let variants = if report.variant_names().is_empty() {
+                    (1..=report.variant_count())
+                        .map(|index| format!("Вариант {}", index))
+                        .collect()
+                } else {
+                    report.variant_names().to_vec()
+                };
+                DcsFormMeta {
+                    name,
+                    variants,
+                    parameters: report.schema.parameters.clone(),
+                }
+            }
+            Err(_) => DcsFormMeta {
+                name,
+                variants: Vec::new(),
+                parameters: Vec::new(),
+            },
+        })
+        .collect()
+}
+
+fn dcs_form_params(
+    form: &remove_1c::forms::ObjectForm,
+    meta: &DcsFormMeta,
+) -> std::collections::BTreeMap<String, Value> {
+    let mut params = std::collections::BTreeMap::new();
+    for parameter in &meta.parameters {
+        let key = format!("{}::{}", meta.name, parameter.name);
+        let Some(input) = form.dcs_parameter_inputs.get(&key) else {
+            continue;
+        };
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let default_text = remove_1c::query::dcs::dcs_parameter_default_text(parameter);
+        if trimmed == default_text.trim() {
+            continue;
+        }
+        params.insert(
+            parameter.name.clone(),
+            remove_1c::query::dcs::coerce_dcs_parameter_value(parameter, input),
+        );
+    }
+    params
+}
+
 /// Number of columns of a [`ReportTable`](remove_1c::report::ReportTable):
 /// named columns when present, otherwise the widest row.
 fn report_table_cols(table: &remove_1c::report::ReportTable) -> usize {
@@ -4656,12 +4719,27 @@ fn draw_report_form_window(
     enum Pending {
         Command(String),
         Procedure(String),
-        Dcs(String),
+        Dcs {
+            template: String,
+            variant: Option<usize>,
+            params: std::collections::BTreeMap<String, Value>,
+        },
     }
     let mut outcome = ReportFormWindowOutcome::default();
     let mut keep_open = true;
     let mut close_clicked = false;
-    let dcs_templates = form.data_composition_templates(db);
+    let dcs_templates = dcs_form_meta(form, db);
+    for meta in &dcs_templates {
+        form.dcs_selected_variants
+            .entry(meta.name.clone())
+            .or_insert(0);
+        for parameter in &meta.parameters {
+            let key = format!("{}::{}", meta.name, parameter.name);
+            form.dcs_parameter_inputs.entry(key).or_insert_with(|| {
+                remove_1c::query::dcs::dcs_parameter_default_text(parameter)
+            });
+        }
+    }
     let title = form.window_title();
     egui::Window::new(format!("Форма — {}", title))
         .id(egui::Id::unique("ent_report_form_window"))
@@ -4694,6 +4772,73 @@ fn draw_report_form_window(
                 ui.colored_label(ERROR_COLOR, format!("Модуль формы: {}", err));
             }
             ui.separator();
+            let has_dcs_settings = dcs_templates
+                .iter()
+                .any(|meta| meta.variants.len() > 1 || !meta.parameters.is_empty());
+            if has_dcs_settings {
+                ui.label(
+                    egui::RichText::new("Настройки СКД").strong(),
+                );
+                for meta in &dcs_templates {
+                    if meta.variants.len() <= 1 && meta.parameters.is_empty() {
+                        continue;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if dcs_templates.len() > 1 || meta.variants.len() > 1 || !meta.parameters.is_empty() {
+                            ui.label(format!("{}:", meta.name));
+                        }
+                        if meta.variants.len() > 1 {
+                            let current = form
+                                .dcs_selected_variants
+                                .get(&meta.name)
+                                .copied()
+                                .unwrap_or(0)
+                                .min(meta.variants.len() - 1);
+                            let selected = meta
+                                .variants
+                                .get(current)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Вариант {}", current + 1));
+                            egui::ComboBox::from_id_salt(format!(
+                                "ent_dcs_variant_{}",
+                                meta.name
+                            ))
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (index, variant_name) in meta.variants.iter().enumerate()
+                                {
+                                    if ui
+                                        .selectable_label(index == current, variant_name)
+                                        .clicked()
+                                    {
+                                        form.dcs_selected_variants
+                                            .insert(meta.name.clone(), index);
+                                    }
+                                }
+                            });
+                        }
+                        for parameter in &meta.parameters {
+                            let key = format!("{}::{}", meta.name, parameter.name);
+                            let label = parameter
+                                .title
+                                .clone()
+                                .filter(|title| !title.trim().is_empty())
+                                .unwrap_or_else(|| parameter.name.clone());
+                            ui.label(label);
+                            let input = form
+                                .dcs_parameter_inputs
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    remove_1c::query::dcs::dcs_parameter_default_text(
+                                        parameter,
+                                    )
+                                });
+                            ui.add(egui::TextEdit::singleline(input).desired_width(110.0));
+                        }
+                    });
+                }
+                ui.separator();
+            }
             let commands = form.executable_commands();
             ui.horizontal_wrapped(|ui| {
                 if commands.is_empty() {
@@ -4709,14 +4854,29 @@ fn draw_report_form_window(
                         pending = Some(Pending::Command(cmd.action.clone()));
                     }
                 }
-                for name in &dcs_templates {
+                for meta in &dcs_templates {
                     let label = if dcs_templates.len() == 1 {
                         "Сформировать".to_string()
                     } else {
-                        format!("Сформировать «{}»", name)
+                        format!("Сформировать «{}»", meta.name)
                     };
                     if ui.button(label).clicked() {
-                        pending = Some(Pending::Dcs(name.clone()));
+                        let variant_index = form
+                            .dcs_selected_variants
+                            .get(&meta.name)
+                            .copied()
+                            .unwrap_or(0)
+                            .min(meta.variants.len().saturating_sub(1));
+                        let params = dcs_form_params(form, meta);
+                        pending = Some(Pending::Dcs {
+                            template: meta.name.clone(),
+                            variant: if meta.variants.len() > 1 {
+                                Some(variant_index)
+                            } else {
+                                None
+                            },
+                            params,
+                        });
                     }
                 }
                 if ui.button("Закрыть форму").clicked() {
@@ -4762,8 +4922,17 @@ fn draw_report_form_window(
                             Pending::Procedure(name) => {
                                 let _ = form.run_procedure(db, &name);
                             }
-                            Pending::Dcs(name) => {
-                                let _ = form.run_data_composition_variant(db, Some(&name), None);
+                            Pending::Dcs {
+                                template,
+                                variant,
+                                params,
+                            } => {
+                                let _ = form.run_data_composition_with(
+                                    db,
+                                    Some(&template),
+                                    variant,
+                                    &params,
+                                );
                             }
                         }
                         outcome.persist = true;
@@ -4980,4 +5149,148 @@ fn draw_report_form_window(
         outcome.close = true;
     }
     outcome
+}
+
+#[cfg(test)]
+mod dcs_ui_tests {
+    use super::*;
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn dcs_form_window_paints_variant_and_parameter_controls() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>Набор</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена ИЗ Номенклатура ГДЕ Цена &gt;= &amp;МинЦена</query>
+    </dataSet>
+    <parameter>
+      <name>МинЦена</name>
+      <title xmlns:d4p1="http://v8.1c.ru/8.1/data/core" xsi:type="d4p1:LocalStringType">
+        <d4p1:item><d4p1:lang>ru</d4p1:lang><d4p1:content>Минимальная цена</d4p1:content></d4p1:item>
+      </title>
+      <value xsi:type="xs:decimal">50</value>
+    </parameter>
+    <settingsVariant><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">Основной</name></settingsVariant>
+    <settingsVariant><name xmlns="http://v8.1c.ru/8.1/data-composition-system/settings">Дорогие</name></settingsVariant>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let settings = r#"<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+  </selection>
+</Settings>"#;
+        let mut config = remove_1c::meta::demo::demo_configuration();
+        config.objects.push(remove_1c::meta::MetadataObject {
+            name: "ОтчетГуиСКД".into(),
+            synonym: "Отчёт ГУИ СКД".into(),
+            kind: remove_1c::meta::ObjectKind::Report,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        });
+        config.object_extras.insert(
+            "ОтчетГуиСКД".into(),
+            remove_1c::meta::ObjectExtras {
+                dcs_templates: vec![remove_1c::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000099".into(),
+                    name: "СхемаГуи".into(),
+                    synonym: "Схема ГУИ".into(),
+                    schema_xml: Some(schema_xml.into()),
+                    settings_xml: vec![settings.into(), settings.into()],
+                }],
+                ..Default::default()
+            },
+        );
+        let mut db = Db::new(config);
+        let item = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        db.catalog_item_mut("Номенклатура", &item.key)
+            .unwrap()
+            .attrs
+            .insert("Цена".into(), Value::Number(200.0));
+        let mut form =
+            remove_1c::forms::ObjectForm::open(&mut db, "ОтчетГуиСКД", None).unwrap();
+        let meta = dcs_form_meta(&form, &db);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].variants, vec!["Основной", "Дорогие"]);
+        assert_eq!(meta[0].parameters.len(), 1);
+        assert_eq!(
+            remove_1c::query::dcs::dcs_parameter_default_text(&meta[0].parameters[0]),
+            "50"
+        );
+        for parameter in &meta[0].parameters {
+            form.dcs_parameter_inputs.insert(
+                format!("{}::{}", meta[0].name, parameter.name),
+                "150".into(),
+            );
+        }
+        let params = dcs_form_params(&form, &meta[0]);
+        assert_eq!(params.get("МинЦена"), Some(&Value::Number(150.0)));
+        form.dcs_selected_variants
+            .insert(meta[0].name.clone(), 1);
+
+        let page = EntObjectPage {
+            name: "ОтчетГуиСКД".into(),
+            title: "Отчёт ГУИ СКД".into(),
+            kind: EntItemKind::Report,
+            section_title: "Отчёты".into(),
+            selected_form: None,
+        };
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = draw_report_form_window(ctx, &page, &mut form, &mut db);
+                },
+            );
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+        }
+        assert!(texts.iter().any(|t| t.contains("Дорогие")), "{:?}", texts);
+        assert!(texts.iter().any(|t| t.contains("Минимальная цена")), "{:?}", texts);
+        assert!(texts.iter().any(|t| t == "Сформировать"), "{:?}", texts);
+        assert!(texts.iter().any(|t| t.contains("Настройки СКД")), "{:?}", texts);
+
+        form.run_data_composition_with(
+            &mut db,
+            Some(&meta[0].name),
+            Some(1),
+            &params,
+        )
+        .expect("run DCS with selected variant and parameter");
+        let table = form.result_table.as_ref().expect("result table");
+        assert_eq!(table.columns, vec!["Наименование", "Цена"]);
+        assert_eq!(table.rows, vec![vec!["Товар".to_string(), "200".to_string()]]);
+    }
 }
