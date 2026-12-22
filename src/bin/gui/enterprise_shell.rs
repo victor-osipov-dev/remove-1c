@@ -413,6 +413,68 @@ pub(super) fn ent_form_infos(obj: &remove_1c::meta::MetadataObject) -> Vec<EntFo
         .collect()
 }
 
+/// Cached object information page data: attribute/tabular counts, form
+/// summaries (parsed modules/layouts) and object module procedures. Building
+/// this per frame cloned the whole metadata object and re-parsed all form
+/// modules; the shell caches it per object name now.
+pub(super) struct EntPageCache {
+    pub attr_count: usize,
+    pub ts_count: usize,
+    pub forms: Vec<EntFormInfo>,
+    pub module: String,
+    pub procedures: Vec<String>,
+}
+
+pub(super) fn build_ent_page_cache(db: &Db, name: &str) -> EntPageCache {
+    let obj = db.config.object(name);
+    let forms = obj.map(ent_form_infos).unwrap_or_default();
+    let module = obj.map(|o| o.module.clone()).unwrap_or_default();
+    let procedures = ent_module_procedures(&module);
+    EntPageCache {
+        attr_count: obj.map(|o| o.attributes.len()).unwrap_or(0),
+        ts_count: obj.map(|o| o.tabular_sections.len()).unwrap_or(0),
+        forms,
+        module,
+        procedures,
+    }
+}
+
+/// Cheap signature of everything `home_blocks` depends on: object counts and
+/// row counts of every data map. Data changes (writes/deletes) change the
+/// counts and invalidate the cached start-page blocks.
+pub(super) fn home_blocks_signature(db: &Db, sections: &[EntSection]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(db.config.objects.len() as u64);
+    mix(sections.len() as u64);
+    for sec in sections {
+        mix(sec.groups.len() as u64);
+        for group in &sec.groups {
+            mix(group.items.len() as u64);
+        }
+    }
+    mix(db.documents.len() as u64);
+    for rows in db.documents.values() {
+        mix(rows.len() as u64);
+    }
+    mix(db.catalogs.len() as u64);
+    for rows in db.catalogs.values() {
+        mix(rows.len() as u64);
+    }
+    mix(db.registers.len() as u64);
+    for rows in db.registers.values() {
+        mix(rows.len() as u64);
+    }
+    mix(db.information_registers.len() as u64);
+    for rows in db.information_registers.values() {
+        mix(rows.len() as u64);
+    }
+    hash
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct EntShell {
     pub sections: Vec<EntSection>,
@@ -2685,6 +2747,10 @@ impl App {
     /// leave it absent for configurations without subsystem metadata.
     pub(super) fn reset_enterprise_shell(&mut self) {
         self.enterprise_shell = None;
+        self.ent_home_cache.invalidate();
+        self.ent_page_cache.invalidate();
+        self.ent_search_cache.invalidate();
+        self.ent_sections_epoch = self.ent_sections_epoch.wrapping_add(1);
         if self.mode_designer {
             return;
         }
@@ -2779,6 +2845,31 @@ impl App {
     }
 
     /// Current search dropdown rows (empty when search is closed/empty).
+    /// Cached per shell/section epoch + query so repaints while the dropdown
+    /// is open do not rescan all configuration objects.
+    pub(super) fn ent_search_results_cached(&mut self) -> Vec<EntSearchResult> {
+        let (epoch, sections_len, query, shell_ref_ok) = match self.enterprise_shell.as_ref() {
+            Some(shell) if shell.search_open => (
+                self.ent_sections_epoch,
+                shell.sections.len(),
+                shell.search_query.clone(),
+                true,
+            ),
+            _ => (0, 0, String::new(), false),
+        };
+        if !shell_ref_ok {
+            return Vec::new();
+        }
+        let key = (epoch, sections_len, query);
+        let shell = self.enterprise_shell.as_ref().expect("checked above");
+        let config = &self.session.db.config;
+        let cached = self.ent_search_cache.get_or_build(key, || {
+            ent_search(shell, config, &shell.search_query, SEARCH_LIMIT)
+        });
+        (*cached).clone()
+    }
+
+    #[allow(dead_code)]
     pub(super) fn ent_search_results(&self) -> Vec<EntSearchResult> {
         match self.enterprise_shell.as_ref() {
             Some(shell) if shell.search_open => {
@@ -2791,7 +2882,7 @@ impl App {
     /// Activate the highlighted search result (Enter). Returns false when
     /// there is no result to open (search stays open).
     pub(super) fn ent_submit_search(&mut self) -> bool {
-        let results = self.ent_search_results();
+        let results = self.ent_search_results_cached();
         let sel = self
             .enterprise_shell
             .as_ref()
@@ -2935,7 +3026,7 @@ impl App {
                 });
             });
         }
-        let results = self.ent_search_results();
+        let results = self.ent_search_results_cached();
         match nav {
             Some(egui::Key::Escape) => self.close_ent_search(),
             Some(egui::Key::ArrowDown) => {
@@ -3193,7 +3284,17 @@ impl App {
                 .map(|pt| content_rect.contains(pt))
                 .unwrap_or(false);
         let search_results = if shell.search_open && !modal_login {
-            ent_search(&shell, &self.session.db.config, &shell.search_query, SEARCH_LIMIT)
+            let key = (
+                self.ent_sections_epoch,
+                shell.sections.len(),
+                shell.search_query.clone(),
+            );
+            let config = &self.session.db.config;
+            let shell_for_search = &shell;
+            let cached = self.ent_search_cache.get_or_build(key, || {
+                ent_search(shell_for_search, config, &shell.search_query, SEARCH_LIMIT)
+            });
+            (*cached).clone()
         } else {
             Vec::new()
         };
@@ -3288,7 +3389,12 @@ impl App {
                     egui::pos2(content_rect.left(), content_rect.top() + 118.0),
                     egui::pos2(content_rect.right(), bottom),
                 );
-                let blocks = home_blocks(&self.session.db, &shell.sections);
+                let db = &self.session.db;
+                let sig = home_blocks_signature(db, &shell.sections);
+                let blocks_rc = self
+                    .ent_home_cache
+                    .get_or_build(sig, || home_blocks(db, &shell.sections));
+                let blocks = &*blocks_rc;
                 if blocks.is_empty() {
                     text(
                         p,
@@ -3327,10 +3433,15 @@ impl App {
                     }
                 }
             } else if let Some(page) = shell.page.clone() {
-                let obj = self.session.db.config.object(&page.name).cloned();
-                let page_forms = obj.as_ref().map(ent_form_infos).unwrap_or_default();
-                let obj_module = obj.as_ref().map(|o| o.module.clone()).unwrap_or_default();
-                let obj_procedures = ent_module_procedures(&obj_module);
+                let page_name = page.name.clone();
+                let page_cache = {
+                    let db = &self.session.db;
+                    self.ent_page_cache
+                        .get_or_build(page_name, || build_ent_page_cache(db, &page.name))
+                };
+                let page_forms = &page_cache.forms;
+                let obj_module = page_cache.module.as_str();
+                let obj_procedures = &page_cache.procedures;
                 text(
                     p,
                     content_rect.left() + SIDE_PAD,
@@ -3440,11 +3551,8 @@ impl App {
                     HEAD_COLOR,
                 );
                 ly += 26.0;
-                let attr_count = obj.as_ref().map(|o| o.attributes.len()).unwrap_or(0);
-                let ts_count = obj
-                    .as_ref()
-                    .map(|o| o.tabular_sections.len())
-                    .unwrap_or(0);
+                let attr_count = page_cache.attr_count;
+                let ts_count = page_cache.ts_count;
                 let info_rows: Vec<(&str, String)> = vec![
                     ("Тип объекта", page.kind.label().to_string()),
                     ("Имя", page.name.clone()),
@@ -3560,7 +3668,7 @@ impl App {
                     ));
                     y += 32.0;
                 } else {
-                    for info in &page_forms {
+                    for info in page_forms {
                         let desc = format!(
                             "{} «{}» — {}, элементов: {}, команд: {}, {}",
                             if info.kind_label.is_empty() { "Форма" } else { "Форма" },
@@ -3841,7 +3949,7 @@ impl App {
                 let mut run_object: Option<egui::Rect> = None;
                 let mut run_object_proc: Option<String> = None;
                 if matches!(page.kind, EntItemKind::Report | EntItemKind::DataProcessor) {
-                    if let Some(proc_name) = ent_first_no_arg_procedure(&obj_module) {
+                    if let Some(proc_name) = ent_first_no_arg_procedure(obj_module) {
                         let r = egui::Rect::from_min_size(
                             egui::pos2(body.left(), y),
                             egui::vec2(210.0, 26.0),
@@ -3892,7 +4000,7 @@ impl App {
                         if let Some(r) = run_object {
                             if r.contains(pos) {
                                 if let Some(proc) = run_object_proc.clone() {
-                                    clicked_run = Some((obj_module.as_str(), proc));
+                                    clicked_run = Some((obj_module, proc));
                                 }
                             }
                         }

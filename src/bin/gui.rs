@@ -80,15 +80,38 @@ mod enterprise_shell;
 mod enterprise_state;
 #[path = "gui/report_ui.rs"]
 mod report_ui;
+#[path = "gui/view_cache.rs"]
+mod view_cache;
 
 #[cfg(test)]
 #[path = "gui/tests.rs"]
 mod tests;
 
+/// Prepared startup state of a loaded session (project applied, data snapshot
+/// overlaid, form extensions loaded, command list built). Computed on the
+/// loader thread so the UI thread only installs the result.
+pub(crate) struct PreparedSession {
+    pub enterprise_commands: Vec<EnterpriseCommand>,
+    pub enterprise_commands_sig: u64,
+    pub save_notice: Option<(String, String)>,
+    pub snapshot_path: Option<PathBuf>,
+    pub enterprise_state_path: Option<PathBuf>,
+    pub env_project: Option<String>,
+    pub work_project: Option<PathBuf>,
+}
+
+/// Result of the background loader: an opened session plus everything that
+/// used to run synchronously on the UI thread in `initialize`.
+pub(crate) struct LoadedBase {
+    pub session: Session,
+    pub design_model: Option<ConfigModel>,
+    pub prepared: PreparedSession,
+}
+
 /// A session being loaded on a background thread: the UI stays responsive and
 /// paints a loading screen until the loader thread sends the session back.
 struct AppLoad {
-    rx: std::sync::mpsc::Receiver<Result<(Session, Option<ConfigModel>), String>>,
+    rx: std::sync::mpsc::Receiver<Result<LoadedBase, String>>,
     started: std::time::Instant,
     label: String,
     path: String,
@@ -360,6 +383,27 @@ fn enterprise_commands(config: &Configuration) -> Vec<EnterpriseCommand> {
         }
     }
     out
+}
+
+/// Cheap signature of the configuration objects that define the enterprise
+/// command list (name, synonym, command kind). Used to cache
+/// `enterprise_commands` per configuration revision.
+fn enterprise_commands_signature(config: &Configuration) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    config.objects.len().hash(&mut h);
+    for obj in &config.objects {
+        obj.name.hash(&mut h);
+        obj.synonym.hash(&mut h);
+        let kind = match object_command_kind(&obj.kind) {
+            Some(EnterpriseObjectKind::Document) => 1u8,
+            Some(EnterpriseObjectKind::Catalog) => 2u8,
+            Some(EnterpriseObjectKind::Register) => 3u8,
+            None => 0u8,
+        };
+        kind.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Horizontal positions of the command links in the band: measured start x=18
@@ -3222,6 +3266,31 @@ struct App {
     /// Undo/redo history of the project model.
     undo_stack: Vec<ConfigModel>,
     redo_stack: Vec<ConfigModel>,
+    /// Bumped whenever `enterprise_commands` is rebuilt (invalidates the
+    /// cached command-band layout).
+    enterprise_commands_rev: u64,
+    /// Configuration signature the cached `enterprise_commands` was built for.
+    enterprise_commands_sig: u64,
+    /// Cached visible links of the enterprise command band.
+    command_band_cache: view_cache::CommandBandCache,
+    /// Cached columns/widths/table names of the open list screen.
+    list_layout_cache: view_cache::ListLayoutCache,
+    /// Cached «только помеченные» index filter of the catalog list.
+    marked_filter_cache: view_cache::MarkedFilterCache,
+    /// Cached display data of the open generic item form.
+    item_view_cache: Option<std::rc::Rc<enterprise::ItemViewCache>>,
+    /// Cached start-page blocks of the enterprise shell.
+    ent_home_cache: view_cache::KeyedCache<u64, Vec<enterprise_shell::EntPageBlock>>,
+    /// Cached object information page of the enterprise shell.
+    ent_page_cache: view_cache::KeyedCache<String, enterprise_shell::EntPageCache>,
+    /// Cached title-bar search results of the enterprise shell.
+    ent_search_cache: view_cache::KeyedCache<(u64, usize, String), Vec<enterprise_shell::EntSearchResult>>,
+    /// Incremented when the shell (sections) is rebuilt; part of search cache key.
+    ent_sections_epoch: u64,
+    /// Cached `TabContent` of the open designer object editor tab.
+    editor_tab_cache: view_cache::KeyedCache<designer_object_editor::TabCacheKey, obj_editor::TabContent>,
+    /// Bumped after project edits/undo/redo; part of the editor tab cache key.
+    project_revision: u64,
 }
 
 impl Default for App {

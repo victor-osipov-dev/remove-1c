@@ -142,12 +142,27 @@ impl App {
             designer_about: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            enterprise_commands_rev: 0,
+            enterprise_commands_sig: 0,
+            command_band_cache: view_cache::CommandBandCache::default(),
+            list_layout_cache: view_cache::ListLayoutCache::default(),
+            marked_filter_cache: view_cache::MarkedFilterCache::default(),
+            item_view_cache: None,
+            ent_home_cache: view_cache::KeyedCache::default(),
+            ent_page_cache: view_cache::KeyedCache::default(),
+            ent_search_cache: view_cache::KeyedCache::default(),
+            ent_sections_epoch: 0,
+            editor_tab_cache: view_cache::KeyedCache::default(),
+            project_revision: 0,
         }
     }
 
 
     /// Begin loading a real base on a background thread. The window opens
-    /// immediately and shows a loading screen; the UI stays responsive.
+    /// immediately and shows a loading screen; the UI stays responsive. All
+    /// heavy startup work (opening the base, applying a startup project,
+    /// overlaying the data snapshot, loading form extensions, building the
+    /// command list / save-copy notice) runs on the loader thread.
     pub(super) fn start_loading(&mut self, raw_path: String, designer_mode: bool) {
         let trimmed = raw_path.trim().to_string();
         self.source_path = Some(trimmed.clone());
@@ -157,12 +172,12 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let path_for_thread = trimmed.clone();
         std::thread::spawn(move || {
-            let result = (|| -> Result<(Session, Option<ConfigModel>), String> {
+            let result = (|| -> Result<LoadedBase, String> {
                 let raw = PathBuf::from(&path_for_thread);
                 let resolved = remove_1c::startup::resolve_base_source(&raw).unwrap_or(raw);
                 let is_dt = remove_1c::startup::is_dt_file(&resolved);
                 let is_cf = remove_1c::startup::is_cf_file(&resolved);
-                let session = if is_dt {
+                let mut session = if is_dt {
                     if designer_mode {
                         Session::open_dt_config(&resolved)
                     } else {
@@ -183,7 +198,12 @@ impl App {
                 } else {
                     None
                 };
-                Ok((session, design_model))
+                let prepared = prepare_session(&mut session, Some(&path_for_thread), designer_mode);
+                Ok(LoadedBase {
+                    session,
+                    design_model,
+                    prepared,
+                })
             })();
             let _ = tx.send(result);
         });
@@ -208,9 +228,8 @@ impl App {
         let p = ui.painter().clone();
         if let Some(load) = &self.loading {
             match load.rx.try_recv() {
-                Ok(Ok((session, design_model))) => {
-                    let designer = self.mode_designer;
-                    self.initialize(session, designer, design_model);
+                Ok(Ok(loaded)) => {
+                    self.initialize_loaded(loaded);
                     ctx.request_repaint();
                     return;
                 }
@@ -336,93 +355,55 @@ impl App {
     /// Initialize the application once a session is available: apply the
     /// startup project / work-dir project, overlay the saved data snapshot,
     /// load form extensions and reset startup navigation.
-    pub(super) fn initialize(&mut self, mut session: Session, designer_mode: bool, design_model: Option<ConfigModel>) {
+    ///
+    /// This direct entry point is used by `App::default` (demo session) and
+    /// tests; real base loading runs [`prepare_session`] on the loader thread
+    /// and calls [`Self::initialize_loaded`] so none of the heavy work blocks
+    /// the UI thread.
+    pub(super) fn initialize(
+        &mut self,
+        mut session: Session,
+        designer_mode: bool,
+        design_model: Option<ConfigModel>,
+    ) {
+        let prepared = prepare_session(&mut session, self.source_path.as_deref(), designer_mode);
+        self.finish_initialize(session, designer_mode, design_model, prepared);
+    }
+
+    /// Install a session prepared on the background loader thread.
+    pub(super) fn initialize_loaded(&mut self, loaded: LoadedBase) {
+        let designer_mode = self.mode_designer;
+        self.finish_initialize(
+            loaded.session,
+            designer_mode,
+            loaded.design_model,
+            loaded.prepared,
+        );
+    }
+
+    fn finish_initialize(
+        &mut self,
+        session: Session,
+        designer_mode: bool,
+        design_model: Option<ConfigModel>,
+        prepared: PreparedSession,
+    ) {
         self.mode_designer = designer_mode;
         self.loading = None;
         self.load_error = None;
-        let base_loaded = self.source_path.is_some();
-        // Work dir for this base (project + enterprise data snapshot), if any.
-        let work_dir = self.source_path.as_deref().and_then(|raw| {
-            let raw_path = Path::new(raw);
-            let resolved = remove_1c::startup::resolve_base_source(raw_path)
-                .unwrap_or_else(|_| raw_path.to_path_buf());
-            Some(remove_1c::startup::work_dir_for(&resolved))
-        });
-        // Enterprise shell favorites/history are kept per base and per user
-        // in the same work directory as the data snapshot.
-        self.enterprise_state_path = work_dir
-            .as_ref()
-            .map(|d| enterprise_state::enterprise_state_file(d));
-        let env_project = std::env::var("REMOVE1C_PROJECT")
-            .ok()
-            .filter(|p| !p.trim().is_empty());
-        let work_project = work_dir
-            .as_ref()
-            .map(|d| d.join("project.txt"))
-            .filter(|p| p.exists());
-        // Enterprise mode: apply the saved project's configuration to the
-        // loaded base (explicit REMOVE1C_PROJECT wins over the work-dir project).
-        let mut applied_project = false;
+        // Work dir for this base: enterprise shell favorites/history live next
+        // to the data snapshot prepared by the loader.
+        self.enterprise_state_path = prepared.enterprise_state_path;
         if !designer_mode {
-            let project_to_apply = env_project
-                .clone()
-                .or_else(|| work_project.as_ref().map(|p| p.to_string_lossy().into_owned()));
-            if let Some(p) = project_to_apply {
-                match ConfigModel::load_from_file(Path::new(p.trim())) {
-                    Ok(model) => match remove_1c::apply_config::apply_to_db(
-                        &model,
-                        &mut session.db,
-                    ) {
-                        Ok(_) => applied_project = true,
-                        Err(e) => eprintln!(
-                            "warning: failed to apply REMOVE1C_PROJECT={}: {}; keeping current base",
-                            p, e
-                        ),
-                    },
-                    Err(e) => eprintln!(
-                        "warning: failed to load REMOVE1C_PROJECT={}: {}; keeping current base",
-                        p, e
-                    ),
-                }
-            }
-            // Overlay the enterprise data snapshot saved by earlier sessions.
-            if let Some(dir) = &work_dir {
-                let snap = dir.join("data.snapshot");
-                match session.load_data_snapshot_file(&snap) {
-                    Ok(true) => eprintln!("loaded data snapshot {}", snap.display()),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("warning: failed to load data snapshot: {}", e),
-                }
-                self.data_snapshot_path = Some(snap);
+            if prepared.snapshot_path.is_some() {
+                self.data_snapshot_path = prepared.snapshot_path;
             }
         }
-        if !base_loaded && !applied_project && std::env::var("REMOVE1C_SEED").is_ok() {
-            session.seed_gui_demo();
-        }
-        // Optional managed form extensions: REMOVE1C_FORM_EXTENSIONS=<file.fext|dir>
-        // loads V8 form-extension files applied when matching forms are built.
-        if let Some(p) = std::env::var("REMOVE1C_FORM_EXTENSIONS")
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-        {
-            match session.db.load_form_extensions(Path::new(p.trim())) {
-                Ok(n) => eprintln!("loaded {} form extension(s) from {}", n, p.trim()),
-                Err(e) => eprintln!(
-                    "warning: failed to load REMOVE1C_FORM_EXTENSIONS={}: {}",
-                    p.trim(),
-                    e
-                ),
-            }
-        }
-        // Optional write-back on startup: REMOVE1C_SAVE_TO=<copy path> saves the
-        // loaded base into a copy (never the source) and shows a toast.
-        let save_requested = std::env::var("REMOVE1C_SAVE_TO")
-            .map(|p| !p.trim().is_empty())
-            .unwrap_or(false);
-        let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
-        self.enterprise_commands = enterprise_commands(&session.db.config);
+        self.enterprise_commands = prepared.enterprise_commands;
+        self.enterprise_commands_sig = prepared.enterprise_commands_sig;
+        self.enterprise_commands_rev = self.enterprise_commands_rev.wrapping_add(1);
         self.session = session;
-        self.save_notice = save_notice;
+        self.save_notice = prepared.save_notice;
         // Optional startup project: REMOVE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only); otherwise the work-dir
         // project of this base is reopened so edits survive restarts.
@@ -432,8 +413,9 @@ impl App {
                     self.project = Some(Project::new(model));
                 }
             }
-            if let Some(p) = env_project.or_else(|| {
-                work_project
+            if let Some(p) = prepared.env_project.or_else(|| {
+                prepared
+                    .work_project
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
             }) {
@@ -463,5 +445,107 @@ impl App {
         if let Err(e) = self.session.save_data_snapshot(path) {
             eprintln!("warning: failed to save data snapshot {}: {}", path.display(), e);
         }
+    }
+}
+
+/// Heavy startup preparation that does not need the UI. It used to run on
+/// the UI thread inside `initialize` right after the loading spinner
+/// disappeared (project apply, data snapshot overlay, form extensions,
+/// startup save-copy notice and building the command list); it now runs on
+/// the background loader thread. The direct `initialize` path still calls it
+/// synchronously so tests/demo startup keep the same behaviour.
+pub(super) fn prepare_session(
+    session: &mut Session,
+    source_path: Option<&str>,
+    designer_mode: bool,
+) -> PreparedSession {
+    let base_loaded = source_path.is_some();
+    // Work dir for this base (project + enterprise data snapshot), if any.
+    let work_dir = source_path.and_then(|raw| {
+        let raw_path = Path::new(raw);
+        let resolved = remove_1c::startup::resolve_base_source(raw_path)
+            .unwrap_or_else(|_| raw_path.to_path_buf());
+        Some(remove_1c::startup::work_dir_for(&resolved))
+    });
+    // Enterprise shell favorites/history are kept per base and per user
+    // in the same work directory as the data snapshot.
+    let enterprise_state_path = work_dir
+        .as_ref()
+        .map(|d| enterprise_state::enterprise_state_file(d));
+    let env_project = std::env::var("REMOVE1C_PROJECT")
+        .ok()
+        .filter(|p| !p.trim().is_empty());
+    let work_project = work_dir
+        .as_ref()
+        .map(|d| d.join("project.txt"))
+        .filter(|p| p.exists());
+    // Enterprise mode: apply the saved project's configuration to the
+    // loaded base (explicit REMOVE1C_PROJECT wins over the work-dir project).
+    let mut applied_project = false;
+    let mut snapshot_path = None;
+    if !designer_mode {
+        let project_to_apply = env_project
+            .clone()
+            .or_else(|| work_project.as_ref().map(|p| p.to_string_lossy().into_owned()));
+        if let Some(p) = project_to_apply {
+            match ConfigModel::load_from_file(Path::new(p.trim())) {
+                Ok(model) => match remove_1c::apply_config::apply_to_db(&model, &mut session.db) {
+                    Ok(_) => applied_project = true,
+                    Err(e) => eprintln!(
+                        "warning: failed to apply REMOVE1C_PROJECT={}: {}; keeping current base",
+                        p, e
+                    ),
+                },
+                Err(e) => eprintln!(
+                    "warning: failed to load REMOVE1C_PROJECT={}: {}; keeping current base",
+                    p, e
+                ),
+            }
+        }
+        // Overlay the enterprise data snapshot saved by earlier sessions.
+        if let Some(dir) = &work_dir {
+            let snap = dir.join("data.snapshot");
+            match session.load_data_snapshot_file(&snap) {
+                Ok(true) => eprintln!("loaded data snapshot {}", snap.display()),
+                Ok(false) => {}
+                Err(e) => eprintln!("warning: failed to load data snapshot: {}", e),
+            }
+            snapshot_path = Some(snap);
+        }
+    }
+    if !base_loaded && !applied_project && std::env::var("REMOVE1C_SEED").is_ok() {
+        session.seed_gui_demo();
+    }
+    // Optional managed form extensions: REMOVE1C_FORM_EXTENSIONS=<file.fext|dir>
+    // loads V8 form-extension files applied when matching forms are built.
+    if let Some(p) = std::env::var("REMOVE1C_FORM_EXTENSIONS")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+    {
+        match session.db.load_form_extensions(Path::new(p.trim())) {
+            Ok(n) => eprintln!("loaded {} form extension(s) from {}", n, p.trim()),
+            Err(e) => eprintln!(
+                "warning: failed to load REMOVE1C_FORM_EXTENSIONS={}: {}",
+                p.trim(),
+                e
+            ),
+        }
+    }
+    // Optional write-back on startup: REMOVE1C_SAVE_TO=<copy path> saves the
+    // loaded base into a copy (never the source) and shows a toast.
+    let save_requested = std::env::var("REMOVE1C_SAVE_TO")
+        .map(|p| !p.trim().is_empty())
+        .unwrap_or(false);
+    let save_notice = save_requested.then(|| save_copy_notice(session, &save_copy_target()));
+    let enterprise_commands_sig = enterprise_commands_signature(&session.db.config);
+    let enterprise_commands = enterprise_commands(&session.db.config);
+    PreparedSession {
+        enterprise_commands,
+        enterprise_commands_sig,
+        save_notice,
+        snapshot_path,
+        enterprise_state_path,
+        env_project,
+        work_project,
     }
 }

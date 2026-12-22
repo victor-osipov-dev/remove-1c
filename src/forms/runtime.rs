@@ -561,6 +561,83 @@ impl ItemForm {
         Ok(())
     }
 
+    /// Cheap content fingerprint of everything the generic item screen
+    /// displays from the form: field values, tabular section shape and the
+    /// form model (elements, groups/pages, commands, conditional appearance).
+    /// The GUI caches its prepared display data (converted field strings,
+    /// appearance colours, button metadata, group panel layouts) behind this
+    /// fingerprint and only rebuilds it when the item changes.
+    pub fn view_fingerprint(&self) -> u64 {
+        let mut hash = HASH_SEED;
+        hash_bytes(&mut hash, self.object.as_bytes());
+        hash_u64(&mut hash, self.is_new as u64);
+        hash_bytes(&mut hash, self.number.as_bytes());
+        hash_bytes(&mut hash, self.date.as_bytes());
+        hash_u64(&mut hash, self.posted as u64);
+
+        hash_u64(&mut hash, self.fields.len() as u64);
+        for (name, value) in &self.fields {
+            hash_bytes(&mut hash, name.as_bytes());
+            hash_value(&mut hash, value);
+        }
+        hash_u64(&mut hash, self.tables.len() as u64);
+        for (section, rows) in &self.tables {
+            hash_bytes(&mut hash, section.as_bytes());
+            hash_u64(&mut hash, rows.len() as u64);
+            if let Some(first) = rows.first() {
+                hash_u64(&mut hash, first.len() as u64);
+                for name in first.keys() {
+                    hash_bytes(&mut hash, name.as_bytes());
+                }
+            }
+        }
+
+        let model = &self.model;
+        hash_bytes(&mut hash, model.title.as_bytes());
+        hash_bytes(&mut hash, model.object.as_bytes());
+        hash_component_list(&mut hash, &model.elements);
+        hash_u64(&mut hash, model.groups.len() as u64);
+        for group in &model.groups {
+            hash_bytes(&mut hash, group.name.as_bytes());
+            hash_bytes(&mut hash, group.title.as_bytes());
+            hash_u64(&mut hash, group.visible as u64);
+            hash_u64(&mut hash, group.current_page as u64);
+            hash_u64(&mut hash, group.children.len() as u64);
+            hash_component_list(&mut hash, &group.children);
+            hash_u64(&mut hash, group.pages.len() as u64);
+            for page in &group.pages {
+                hash_bytes(&mut hash, page.name.as_bytes());
+                hash_bytes(&mut hash, page.title.as_bytes());
+                hash_u64(&mut hash, page.children.len() as u64);
+                hash_component_list(&mut hash, &page.children);
+            }
+        }
+        hash_u64(&mut hash, model.commands.len() as u64);
+        for command in &model.commands {
+            hash_bytes(&mut hash, command.name.as_bytes());
+            hash_bytes(&mut hash, command.title.as_bytes());
+            hash_bytes(&mut hash, command.action.as_bytes());
+        }
+        for item in model.appearance.items() {
+            hash_bytes(&mut hash, item.name.as_bytes());
+            hash_bytes(&mut hash, item.presentation.as_bytes());
+            hash_u64(&mut hash, item.enabled as u64);
+            hash_u64(&mut hash, item.targets.len() as u64);
+            for target in &item.targets {
+                hash_bytes(&mut hash, target.as_bytes());
+            }
+            hash_u64(&mut hash, item.conditions.len() as u64);
+            for condition in &item.conditions {
+                hash_condition(&mut hash, condition);
+            }
+            if let Some(filter) = &item.filter {
+                hash_filter(&mut hash, filter);
+            }
+            hash_format(&mut hash, &item.format);
+        }
+        hash
+    }
+
     /// Build the module input from the current form state: owner object
     /// (document/catalog) plus form attributes and special variables.
     fn event_input(&self) -> FormEventInput {
@@ -1543,8 +1620,11 @@ struct FilterKey {
     sort: Option<ListSort>,
     sorts: Vec<ListSort>,
     rows_len: usize,
-    /// Content fingerprint of all rows (only used when a filter/search/sort is
-    /// active; the unfiltered, unsorted view depends only on `rows_len`).
+    rows_rev: u64,
+    columns_rev: u64,
+    /// Content fingerprint of all relevant row fields (only used when a
+    /// filter/search/sort is active; the unfiltered, unsorted view depends
+    /// only on `rows_len`).
     rows_hash: u64,
     /// Fingerprint of the displayed columns (only used when search is active).
     columns_hash: u64,
@@ -1566,6 +1646,8 @@ impl Clone for ListForm {
             cache: Mutex::new(FilterCache::default()),
             instance_id: self.instance_id,
             base_columns: self.base_columns.clone(),
+            layout_rev: self.layout_rev,
+            row_rev: self.row_rev,
         }
     }
 }
@@ -1612,6 +1694,13 @@ pub struct ListForm {
     /// Original list columns captured before the first [`Self::apply_settings`],
     /// so hidden/reordered columns can always be restored.
     base_columns: Option<Vec<super::ListColumn>>,
+    /// Revision of the display geometry (visible columns/order). Incremented
+    /// whenever the column layout changes so the GUI can cache column widths.
+    layout_rev: u64,
+    /// Revision of the row data rebuilt by `refresh`/mutating operations. The
+    /// GUI rendering path trusts this revision instead of re-hashing every
+    /// row on each frame; `filtered_indices()` keeps the full content check.
+    row_rev: u64,
 }
 
 impl ListForm {
@@ -1641,10 +1730,28 @@ impl ListForm {
             cache: Mutex::new(FilterCache::default()),
             instance_id: next_list_instance(),
             base_columns: None,
+            layout_rev: 0,
+            row_rev: 0,
         };
         form.run_initial_events(db)?;
         form.refresh(db);
         Ok(form)
+    }
+
+    /// Revision of the list's column layout (bumped by settings changes).
+    pub fn layout_revision(&self) -> u64 {
+        self.layout_rev
+    }
+
+    /// Revision of the list's row data (bumped by `refresh`).
+    pub fn data_revision(&self) -> u64 {
+        self.row_rev
+    }
+
+    /// Marks the cached column layout as stale (e.g. after the model was
+    /// replaced).
+    pub fn invalidate_layout(&mut self) {
+        self.layout_rev = self.layout_rev.wrapping_add(1);
     }
 
     /// Unique identifier of this opened list instance.
@@ -1704,6 +1811,7 @@ impl ListForm {
         self.set_sorts(settings.sorts.clone());
         self.search = settings.search.clone();
         self.filter = settings.quick_filter.clone();
+        self.layout_rev = self.layout_rev.wrapping_add(1);
 
         let base = self
             .base_columns
@@ -1915,9 +2023,12 @@ impl ListForm {
 
     pub fn refresh(&mut self, db: &Db) {
         self.rows.clear();
+        self.row_rev = self.row_rev.wrapping_add(1);
         match self.object_kind {
             ObjectKind::Catalog => {
-                for item in db.catalog_items(&self.object) {
+                let items = db.catalog_items(&self.object);
+                self.rows.reserve(items.len());
+                for item in items {
                     let mut values = item.attrs.clone();
                     values.insert("Код".into(), Value::String(item.code.clone()));
                     values.insert(
@@ -1936,7 +2047,9 @@ impl ListForm {
                 }
             }
             ObjectKind::Document => {
-                for doc in db.documents(&self.object) {
+                let docs = db.documents(&self.object);
+                self.rows.reserve(docs.len());
+                for doc in docs {
                     let description = doc
                         .attrs
                         .get("Комментарий")
@@ -2130,8 +2243,13 @@ impl ListForm {
     /// Sort direction of a column in the current sort list (`None` when not
     /// sorted by it).
     pub fn sort_direction(&self, field: &str) -> Option<bool> {
-        self.sort_keys()
-            .into_iter()
+        if let Some(primary) = &self.sort {
+            if primary.field.eq_ignore_ascii_case(field) {
+                return Some(primary.ascending);
+            }
+        }
+        self.sorts
+            .iter()
             .find(|s| s.field.eq_ignore_ascii_case(field))
             .map(|s| s.ascending)
     }
@@ -2169,7 +2287,7 @@ impl ListForm {
         hash
     }
 
-    fn rows_fingerprint(&self) -> u64 {
+    fn rows_fingerprint(&self, fields: &[String]) -> u64 {
         let mut hash = HASH_SEED;
         hash_u64(&mut hash, self.rows.len() as u64);
         for row in &self.rows {
@@ -2178,13 +2296,57 @@ impl ListForm {
             hash_bytes(&mut hash, row.description.as_bytes());
             hash_u64(&mut hash, row.posted as u64);
             hash_u64(&mut hash, row.marked as u64);
-            hash_u64(&mut hash, row.values.len() as u64);
-            for (name, value) in &row.values {
-                hash_bytes(&mut hash, name.as_bytes());
-                hash_value(&mut hash, value);
+            // Hash only the attribute values the current view depends on
+            // (filters, sort keys, searched display columns). The previous
+            // full-map hash scanned every attribute of every row on each
+            // call, which is expensive for 30k-100k row lists with an active
+            // search/filter even when the cached result is reused.
+            for field in fields {
+                if let Some(value) = row.values.get(field) {
+                    hash_bytes(&mut hash, field.as_bytes());
+                    hash_value(&mut hash, value);
+                } else if let Some((name, value)) = row
+                    .values
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(field))
+                {
+                    hash_bytes(&mut hash, name.as_bytes());
+                    hash_value(&mut hash, value);
+                } else {
+                    hash_u64(&mut hash, 0x9E37_79B9_7F4A_7C15);
+                }
             }
         }
         hash
+    }
+
+    /// Attribute names that influence the filtered/sorted view: every filter
+    /// field, every sort key and (for a non-empty search) the displayed
+    /// columns. Kept in original spelling with case-insensitive de-duplication
+    /// so `BTreeMap::get` hits the common exact-name case.
+    fn relevant_value_fields(&self) -> Vec<String> {
+        let mut fields: Vec<String> = Vec::new();
+        let mut push = |name: &str| {
+            let name = name.trim();
+            if name.is_empty() {
+                return;
+            }
+            if !fields.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                fields.push(name.to_string());
+            }
+        };
+        for filter in &self.filters {
+            push(&filter.field);
+        }
+        for sort in self.sort_keys() {
+            push(&sort.field);
+        }
+        if !self.search.trim().is_empty() {
+            for column in self.display_columns() {
+                push(&column);
+            }
+        }
+        fields
     }
 
     /// Row indices in display order: filters first, then search, then sort.
@@ -2204,6 +2366,21 @@ impl ListForm {
     pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
         let identity = self.is_identity_view();
         let rows_len = self.rows.len();
+        // Non-identity views cache their result behind input + relevant row
+        // content fingerprints; compute those once per call (not once in the
+        // fast path and again for the key).
+        let (rows_hash, columns_hash) = if identity {
+            (0u64, 0u64)
+        } else {
+            let fields = self.relevant_value_fields();
+            let rows_hash = self.rows_fingerprint(&fields);
+            let columns_hash = if self.search.trim().is_empty() {
+                0
+            } else {
+                self.columns_fingerprint()
+            };
+            (rows_hash, columns_hash)
+        };
 
         // Fast path: parameters match the cached entry and row content is
         // unchanged (or irrelevant for the identity view).
@@ -2220,12 +2397,6 @@ impl ListForm {
                     if identity {
                         return Arc::clone(&cache.indices);
                     }
-                    let rows_hash = self.rows_fingerprint();
-                    let columns_hash = if self.search.trim().is_empty() {
-                        0
-                    } else {
-                        self.columns_fingerprint()
-                    };
                     if key.rows_hash == rows_hash && key.columns_hash == columns_hash {
                         return Arc::clone(&cache.indices);
                     }
@@ -2240,12 +2411,70 @@ impl ListForm {
             sort: self.sort.clone(),
             sorts: self.sorts.clone(),
             rows_len,
-            rows_hash: if identity { 0 } else { self.rows_fingerprint() },
-            columns_hash: if identity || self.search.trim().is_empty() {
-                0
-            } else {
-                self.columns_fingerprint()
-            },
+            rows_rev: self.row_rev,
+            columns_rev: self.layout_rev,
+            rows_hash,
+            columns_hash,
+        };
+        let indices = Arc::new(if identity {
+            (0..rows_len).collect::<Vec<usize>>()
+        } else {
+            self.compute_filtered_indices()
+        });
+        let mut cache = self.lock_cache();
+        cache.key = Some(key);
+        cache.indices = Arc::clone(&indices);
+        indices
+    }
+
+    /// Fast rendering path used by the GUI each frame: like
+    /// [`Self::filtered_indices`] but reuses the cached result whenever the
+    /// visible inputs (search/filters/sort, row count, data revision, column
+    /// layout revision) are unchanged, without re-hashing every row's content.
+    /// Any data change goes through `refresh` which bumps `row_rev`; direct
+    /// external mutations in tests keep using `filtered_indices()` with its
+    /// full content fingerprint.
+    pub fn filtered_indices_view(&self) -> Arc<Vec<usize>> {
+        let identity = self.is_identity_view();
+        let rows_len = self.rows.len();
+        {
+            let cache = self.lock_cache();
+            if let Some(key) = &cache.key {
+                if key.rows_len == rows_len
+                    && key.rows_rev == self.row_rev
+                    && key.columns_rev == self.layout_rev
+                    && key.search == self.search
+                    && key.filter == self.filter
+                    && key.filters == self.filters
+                    && key.sort == self.sort
+                    && key.sorts == self.sorts
+                {
+                    return Arc::clone(&cache.indices);
+                }
+            }
+        }
+        let rows_hash = if identity {
+            0
+        } else {
+            let fields = self.relevant_value_fields();
+            self.rows_fingerprint(&fields)
+        };
+        let columns_hash = if identity || self.search.trim().is_empty() {
+            0
+        } else {
+            self.columns_fingerprint()
+        };
+        let key = FilterKey {
+            search: self.search.clone(),
+            filter: self.filter.clone(),
+            filters: self.filters.clone(),
+            sort: self.sort.clone(),
+            sorts: self.sorts.clone(),
+            rows_len,
+            rows_rev: self.row_rev,
+            columns_rev: self.layout_rev,
+            rows_hash,
+            columns_hash,
         };
         let indices = Arc::new(if identity {
             (0..rows_len).collect::<Vec<usize>>()
@@ -2499,6 +2728,8 @@ impl RegisterListForm {
                 cache: Mutex::new(FilterCache::default()),
                 instance_id: next_list_instance(),
                 base_columns: None,
+                layout_rev: 0,
+                row_rev: 0,
             },
         };
         form.refresh(db);
@@ -2578,10 +2809,12 @@ impl RegisterListForm {
     /// and resources.
     pub fn refresh(&mut self, db: &Db) {
         self.list.rows.clear();
+        self.list.row_rev = self.list.row_rev.wrapping_add(1);
         match self.list.object_kind {
             ObjectKind::AccumulationRegister => {
-                for (idx, movement) in db.register_movements(&self.list.object).iter().enumerate()
-                {
+                let movements = db.register_movements(&self.list.object);
+                self.list.rows.reserve(movements.len());
+                for (idx, movement) in movements.iter().enumerate() {
                     let period = db
                         .document(&movement.registrar.object, &movement.registrar.key)
                         .map(|doc| doc.date.clone())
@@ -2614,7 +2847,9 @@ impl RegisterListForm {
                     .object(&self.list.object)
                     .map(|obj| obj.periodic)
                     .unwrap_or(false);
-                for (idx, record) in db.information_records(&self.list.object).iter().enumerate() {
+                let records = db.information_records(&self.list.object);
+                self.list.rows.reserve(records.len());
+                for (idx, record) in records.iter().enumerate() {
                     let period = record.period.clone().unwrap_or_default();
                     let mut values = BTreeMap::new();
                     if periodic {
@@ -2696,6 +2931,12 @@ impl RegisterListForm {
     /// Shared cached row indices (see [`ListForm::filtered_indices`]).
     pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
         self.list.filtered_indices()
+    }
+
+    /// Shared cached row indices for per-frame GUI rendering (see
+    /// [`ListForm::filtered_indices_view`]).
+    pub fn filtered_indices_view(&self) -> Arc<Vec<usize>> {
+        self.list.filtered_indices_view()
     }
 
     pub fn visible_rows(&self) -> Vec<&ListRow> {
@@ -3182,6 +3423,111 @@ fn compare_options(a: Option<&Value>, b: Option<&Value>) -> Ordering {
     }
 }
 
+fn hash_component_list(hash: &mut u64, elements: &[super::FormElement]) {
+    for element in elements {
+        hash_bytes(hash, element.name.as_bytes());
+        hash_bytes(hash, element.title.as_bytes());
+        hash_bytes(hash, element.data_path.as_bytes());
+        hash_u64(hash, element.visible as u64);
+        hash_u64(hash, element.children.len() as u64);
+        hash_component_list(hash, &element.children);
+    }
+}
+
+fn hash_comparison(hash: &mut u64, comparison: super::managed::Comparison) {
+    use super::managed::Comparison::*;
+    let code = match comparison {
+        Eq => 1u64,
+        Ne => 2,
+        Lt => 3,
+        Le => 4,
+        Gt => 5,
+        Ge => 6,
+        Contains => 7,
+        IsNull => 8,
+        IsFilled => 9,
+        IsNotFilled => 10,
+        InList => 11,
+        NotInList => 12,
+    };
+    hash_u64(hash, code);
+}
+
+fn hash_condition(hash: &mut u64, condition: &super::managed::AppearanceCondition) {
+    hash_bytes(hash, condition.field.as_bytes());
+    hash_comparison(hash, condition.comparison);
+    hash_value(hash, &condition.value);
+    match &condition.right_field {
+        Some(field) => {
+            hash_u64(hash, 1);
+            hash_bytes(hash, field.as_bytes());
+        }
+        None => hash_u64(hash, 0),
+    }
+}
+
+fn hash_filter(hash: &mut u64, filter: &super::managed::FilterExpr) {
+    use super::managed::FilterExpr;
+    match filter {
+        FilterExpr::Condition(condition) => {
+            hash_u64(hash, 1);
+            hash_condition(hash, condition);
+        }
+        FilterExpr::And(items) => {
+            hash_u64(hash, 2);
+            hash_u64(hash, items.len() as u64);
+            for item in items {
+                hash_filter(hash, item);
+            }
+        }
+        FilterExpr::Or(items) => {
+            hash_u64(hash, 3);
+            hash_u64(hash, items.len() as u64);
+            for item in items {
+                hash_filter(hash, item);
+            }
+        }
+        FilterExpr::Not(item) => {
+            hash_u64(hash, 4);
+            hash_filter(hash, item);
+        }
+    }
+}
+
+fn hash_opt_str(hash: &mut u64, value: &Option<String>) {
+    match value {
+        Some(value) => {
+            hash_u64(hash, 1);
+            hash_bytes(hash, value.as_bytes());
+        }
+        None => hash_u64(hash, 0),
+    }
+}
+
+fn hash_opt_bool(hash: &mut u64, value: Option<bool>) {
+    hash_u64(hash, 2 + value.map(|v| v as u64 + 1).unwrap_or(0));
+}
+
+fn hash_format(hash: &mut u64, format: &super::managed::AppearanceFormat) {
+    hash_opt_str(hash, &format.text_color);
+    hash_opt_str(hash, &format.back_color);
+    hash_opt_bool(hash, format.bold);
+    hash_opt_bool(hash, format.italic);
+    hash_opt_bool(hash, format.underline);
+    hash_opt_bool(hash, format.strikeout);
+    hash_opt_str(hash, &format.font_ref);
+    hash_opt_bool(hash, format.visible);
+    hash_opt_bool(hash, format.available);
+    hash_opt_str(hash, &format.title);
+    hash_opt_str(hash, &format.text);
+    hash_opt_str(hash, &format.text_field);
+    hash_opt_str(hash, &format.format);
+    hash_opt_bool(hash, format.read_only);
+    hash_opt_bool(hash, format.show);
+    hash_opt_bool(hash, format.mark_unfilled);
+    hash_opt_str(hash, &format.horizontal_align);
+}
+
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[inline]
@@ -3342,6 +3688,7 @@ impl ChoiceForm {
         let mut model = default_forms::choice_form(obj);
         let _ = db.apply_form_extensions(&mut model);
         list.model = model;
+        list.invalidate_layout();
         Ok(ChoiceForm { list })
     }
 
@@ -3387,6 +3734,12 @@ impl ChoiceForm {
 
     pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
         self.list.filtered_indices()
+    }
+
+    /// Shared cached row indices for per-frame GUI rendering (see
+    /// [`ListForm::filtered_indices_view`]).
+    pub fn filtered_indices_view(&self) -> Arc<Vec<usize>> {
+        self.list.filtered_indices_view()
     }
 
     pub fn field_value(&self, row_index: usize, field: &str) -> Option<Value> {
