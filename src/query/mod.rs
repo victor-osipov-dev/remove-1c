@@ -23,6 +23,12 @@
 //! period and exposes a `Период` column with the bucket start;
 //! `Регистратор` groups by registrar and exposes a `Регистратор` column.
 //! `Авто` is modeled as `Регистратор` (no register periodicity metadata yet).
+//! `ОстаткиИОбороты(Начало, Конец[, Периодичность[, МетодДополнения]][, Условие])`
+//! also supports calendar periodicity: each bucket (Секунда..Год) produces a
+//! row with `Период` = bucket start, its own opening/closing balance and
+//! receipt/expense/net turnover; buckets without movements are not emitted.
+//! For balances-and-turnovers `Авто` is a modeled no-op (no `Период` column)
+//! and `Регистратор` periodicity is an explicit `Unsupported` limitation.
 //! The trailing condition argument (`Остатки(, Условие)`,
 //! `Обороты(Начало, Конец, Периодичность, Условие)`) filters the result
 //! rows by any expression over the virtual table columns. The same condition
@@ -62,7 +68,10 @@
 //! NULL, `НЕ NULL`/`NULL И ИСТИНА`/`NULL ИЛИ ЛОЖЬ` yield NULL while
 //! `NULL И ЛОЖЬ` is false and `NULL ИЛИ ИСТИНА` is true). WHERE/HAVING/JOIN ON
 //! accept only definite true; `ПРЕДСТАВЛЕНИЕ(NULL)` returns NULL;
-//! `ЕСТЬ NULL` is true only for SQL NULL (not `Неопределено`).
+//! `ЕСТЬ NULL` is true only for SQL NULL (not `Неопределено`). String
+//! functions (`ДЛИНАСТРОКИ`, `ВРЕГ`/`НРЕГ`, `СОКР*`, `СТРНАЙТИ`,
+//! `СТРЗАМЕНИТЬ`, `ПОДСТРОКА`) propagate a NULL argument as NULL;
+//! `СТРОКА(NULL)` is an empty string.
 //!
 //! ## Raw `.dt` tables
 //!
@@ -259,3 +268,5 @@ pub fn check_syntax(query: &str) -> Result<(), QueryError> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_w26;

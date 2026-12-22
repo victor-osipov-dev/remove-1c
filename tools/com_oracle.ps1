@@ -15,6 +15,9 @@
 # 1C registers V83.COMConnector only in the 32-bit (WOW6432Node) registry on
 # Windows when the 32-bit client is installed, so a 64-bit PowerShell first
 # relaunches this script under SysWOW64 PowerShell.
+# Note: some installs (e.g. the training `1cv8t` package) register only the
+# V83.COMConnector ProgID without a CLSID (or ship no COM connector DLL); the
+# script reports that explicitly before trying to create the COM object.
 if ([Environment]::Is64BitProcess) {
     $tempQuery = $null
     if (-not $QueryFile) {
@@ -66,6 +69,16 @@ try {
         $tempQuery = $null
     }
     $queryText = [IO.File]::ReadAllText($QueryFile, [Text.Encoding]::UTF8)
+    # Give a clear diagnostic when the COM connector is not registered (for
+    # example a training-only 1cv8t install has the ProgID but no CLSID).
+    $progIdKey = 'Registry::HKEY_CLASSES_ROOT\V83.COMConnector\CLSID'
+    $clsid = $null
+    if (Test-Path -LiteralPath $progIdKey) {
+        $clsid = [string](Get-ItemProperty -LiteralPath $progIdKey).'(default)'
+    }
+    if (-not $clsid -or -not (Test-Path -LiteralPath "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid")) {
+        throw "V83.COMConnector is not registered (missing CLSID mapping under HKCR\V83.COMConnector or missing CLSID entry); use a 1C install with the COM connector"
+    }
     $connector = New-Object -ComObject V83.COMConnector
     $connect = 'File="' + $Base.Replace('"', '""') + '";'
     if ($User) { $connect += 'Usr="' + $User.Replace('"', '""') + '";' }
