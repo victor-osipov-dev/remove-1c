@@ -6453,3 +6453,448 @@ fn conditional_appearance_highlights_catalog_list_rows() {
         _ => false,
     }));
 }
+
+// ---- W22-A: persisted list settings & register/choice appearance -----------
+
+fn w22_temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "remove1c-gui-w22-{}-{}-{}",
+        tag,
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Opens the panel of the current document list, adds a filter, closes it.
+fn w22_add_doc_filter(app: &mut App, ctx: &egui::Context, field: &str, value: &str) {
+    w20_draw_doc(app, ctx, Some(w20_filter_btn_center()), true);
+    assert!(app.doc_filter_menu, "filter button opens the panel");
+    let cols = app.session.list.as_ref().unwrap().all_columns();
+    let idx = cols
+        .iter()
+        .position(|c| c.key.eq_ignore_ascii_case(field))
+        .unwrap_or_else(|| panic!("no column {}", field));
+    set_filter_panel_draft(idx, 0, value);
+    let layout = w20_draw_panel(app, ctx, None, false).expect("panel layout");
+    w20_draw_panel(app, ctx, Some(layout.add.center()), true);
+    let layout = w20_draw_panel(app, ctx, None, false).expect("panel layout");
+    w20_draw_panel(app, ctx, Some(layout.close.center()), true);
+    assert!(!app.doc_filter_menu);
+}
+
+fn w22_open_doc_list(app: &mut App, ctx: &egui::Context, user: &str) {
+    app.session.logout();
+    app.session.login(user).unwrap();
+    app.session.list = None;
+    let (ok, detail) = app.session.apply_op("enterprise.openSection", "", "Заказы");
+    assert!(ok, "openSection failed: {}", detail);
+    app.doc_search.clear();
+    w20_draw_doc(app, ctx, None, false);
+}
+
+#[test]
+fn w22_list_settings_persist_to_disk_restore_isolate_and_reset() {
+    reset_list_view_store();
+    report_ui::close();
+    let dir = w22_temp_dir("persist");
+    let path = dir.join("list-settings.txt");
+    set_list_settings_path(Some(path.clone()));
+    let ctx = egui::Context::default();
+
+    // Anna filters Заказы by Проведен = Да -> saved to the temp file.
+    let mut app = demo_app_with_list("Заказы");
+    app.session.login("w22_anna").unwrap();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    w22_add_doc_filter(&mut app, &ctx, "Проведен", "Да");
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.filters()[0].value, Value::Bool(true));
+        assert_eq!(list.filtered_rows(), vec![0]);
+    }
+    drop(app);
+    assert!(path.exists(), "list-settings file must be written");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("remove1c-list-settings 1"), "{}", text);
+    assert!(text.contains("w22_anna"));
+    assert!(!text.contains("w22_boris"));
+
+    // Simulated restart (memory cleared, same path): Anna's filter returns.
+    clear_list_view_memory();
+    let mut app = demo_app_with_list("Заказы");
+    app.session.login("w22_anna").unwrap();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    {
+        let list = app.session.list.as_ref().unwrap();
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.filters()[0].value, Value::Bool(true));
+        assert_eq!(list.filtered_rows(), vec![0]);
+    }
+    assert_eq!(
+        stored_list_settings("w22_anna", "Заказы")
+            .expect("anna loaded from disk")
+            .filters
+            .len(),
+        1
+    );
+
+    // Boris starts from defaults (isolation) and saves his own filter.
+    w22_open_doc_list(&mut app, &ctx, "w22_boris");
+    assert!(app.session.list.as_ref().unwrap().filters().is_empty());
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filtered_rows(),
+        vec![0, 1]
+    );
+    assert!(stored_list_settings("w22_boris", "Заказы").is_none());
+    w22_add_doc_filter(&mut app, &ctx, "Проведен", "Нет");
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filters()[0].value,
+        Value::Bool(false)
+    );
+    drop(app);
+
+    // Second restart: both users keep their own filters.
+    clear_list_view_memory();
+    let mut app = demo_app_with_list("Заказы");
+    app.session.login("w22_anna").unwrap();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filters()[0].value,
+        Value::Bool(true)
+    );
+    w22_open_doc_list(&mut app, &ctx, "w22_boris");
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filters()[0].value,
+        Value::Bool(false)
+    );
+
+    // «Сбросить всё» for Anna removes only her persisted entry.
+    w22_open_doc_list(&mut app, &ctx, "w22_anna");
+    w20_draw_doc(&mut app, &ctx, Some(w20_filter_btn_center()), true);
+    let layout = w20_draw_panel(&mut app, &ctx, None, false).expect("panel layout");
+    w20_draw_panel(&mut app, &ctx, Some(layout.reset_all.center()), true);
+    assert!(app.session.list.as_ref().unwrap().filters().is_empty());
+    assert!(stored_list_settings("w22_anna", "Заказы").is_none());
+    assert_eq!(
+        stored_list_settings("w22_boris", "Заказы")
+            .expect("boris still saved")
+            .filters
+            .len(),
+        1
+    );
+    drop(app);
+
+    // Third restart: the reset survives; Boris's settings are intact.
+    clear_list_view_memory();
+    let mut app = demo_app_with_list("Заказы");
+    app.session.login("w22_anna").unwrap();
+    w20_draw_doc(&mut app, &ctx, None, false);
+    assert!(app.session.list.as_ref().unwrap().filters().is_empty());
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filtered_rows(),
+        vec![0, 1]
+    );
+    w22_open_doc_list(&mut app, &ctx, "w22_boris");
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filters()[0].value,
+        Value::Bool(false)
+    );
+
+    reset_list_view_store();
+    report_ui::close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w22_corrupt_list_settings_file_falls_back_to_defaults_and_recovers() {
+    reset_list_view_store();
+    report_ui::close();
+    let dir = w22_temp_dir("corrupt");
+    let path = dir.join("list-settings.txt");
+    std::fs::write(&path, b"garbage\n\xff\xfeentry\n").unwrap();
+    set_list_settings_path(Some(path.clone()));
+    let ctx = egui::Context::default();
+    let mut app = demo_app_with_list("Заказы");
+    w20_draw_doc(&mut app, &ctx, None, false);
+    assert!(app.session.list.as_ref().unwrap().filters().is_empty());
+    assert_eq!(
+        app.session.list.as_ref().unwrap().filtered_rows(),
+        vec![0, 1]
+    );
+    // A later change rewrites a valid file.
+    w22_add_doc_filter(&mut app, &ctx, "Проведен", "Да");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("remove1c-list-settings 1"), "{}", text);
+    reset_list_view_store();
+    report_ui::close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn w22_register_app() -> App {
+    let mut app = App::blank();
+    app.session = Session::new();
+    app.session.seed_gui_demo();
+    let nom = app
+        .session
+        .db
+        .create_catalog_item("Номенклатура", "", "Товар для регистра")
+        .unwrap();
+    for (date, qty) in [("10.01.2026 10:00:00", 1.0), ("11.01.2026 10:00:00", 3.0)] {
+        let mut form = ItemForm::new_document(&app.session.db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String(date.into())).unwrap();
+        let row = form.add_table_row("Товары").unwrap();
+        form.set_cell("Товары", row, "Номенклатура", Value::Ref(nom.clone()))
+            .unwrap();
+        form.set_cell("Товары", row, "Количество", Value::Number(qty))
+            .unwrap();
+        form.write(&mut app.session.db).unwrap();
+        form.post(&mut app.session.db).unwrap();
+    }
+    app.register_list = Some(RegisterListForm::open(&app.session.db, "ОстаткиТоваров").unwrap());
+    app
+}
+
+#[test]
+fn w22_register_list_applies_conditional_appearance_to_rows_and_cells() {
+    use remove_1c::forms::managed::{
+        AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+    };
+    reset_list_view_store();
+    report_ui::close();
+    let mut app = w22_register_app();
+    let (big, small, small_period, big_period) = {
+        let reg = app.register_list.as_mut().unwrap();
+        let qty = |r: &ListRow| match r.values.get("Количество") {
+            Some(Value::Number(n)) => *n,
+            _ => -1.0,
+        };
+        let big = reg
+            .list
+            .rows
+            .iter()
+            .position(|r| (qty(r) - 3.0).abs() < 1e-9)
+            .expect("row with quantity 3");
+        let small = reg
+            .list
+            .rows
+            .iter()
+            .position(|r| (qty(r) - 1.0).abs() < 1e-9)
+            .expect("row with quantity 1");
+        let small_period = reg.list.rows[small].values["Период"].to_1c_string();
+        let big_period = reg.list.rows[big].values["Период"].to_1c_string();
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Строка", "Большое количество")
+                .with_target("Список")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(2.0),
+                ))
+                .with_format(AppearanceFormat {
+                    back_color: Some("#FFF8CB".into()),
+                    ..Default::default()
+                }),
+        );
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Количество", "Красное количество")
+                .with_target("Количество")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(2.0),
+                ))
+                .with_format(AppearanceFormat {
+                    text_color: Some("web:Red".into()),
+                    text: Some("Много".into()),
+                    ..Default::default()
+                }),
+        );
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Скрыть период", "Скрыть период")
+                .with_target("Период")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(2.0),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        (big, small, small_period, big_period)
+    };
+    let cols = app.register_list.as_ref().unwrap().all_columns();
+    let period_col = cols
+        .iter()
+        .find(|c| c.key.eq_ignore_ascii_case("Период"))
+        .expect("register has Период column");
+    {
+        let reg = app.register_list.as_ref().unwrap();
+        assert!(!reg.cell_visible(big, period_col));
+        assert!(reg.cell_visible(small, period_col));
+    }
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_pass(w20_screen_input(), |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_register_list(&p, w20_base(), 800.0, 650.0, None, false, 1.0);
+    });
+    out.textures_delta.clear();
+    let bg = egui::Color32::from_rgb(0xFF, 0xF8, 0xCB);
+    let red = egui::Color32::from_rgb(0xFF, 0x00, 0x00);
+    let has_bg = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Rect(rect) => rect.fill == bg,
+        _ => false,
+    });
+    let has_red_text = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.fallback_color == red || t.override_text_color == Some(red),
+        _ => false,
+    });
+    let has_override = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.galley.text().contains("Много"),
+        _ => false,
+    });
+    let hides_big_period = !out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.galley.text().contains(&big_period),
+        _ => false,
+    });
+    let shows_small_period = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.galley.text().contains(&small_period),
+        _ => false,
+    });
+    assert!(has_bg, "conditional register row background must be painted");
+    assert!(has_red_text, "conditional register cell text color must be painted");
+    assert!(has_override, "conditional Текст override must be painted");
+    assert!(hides_big_period, "hidden register cell must not be painted");
+    assert!(shows_small_period, "non-hidden register cell must be painted");
+    reset_list_view_store();
+    report_ui::close();
+}
+
+#[test]
+fn w22_choice_form_applies_conditional_appearance_in_painter() {
+    use remove_1c::forms::managed::{
+        AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+    };
+    reset_list_view_store();
+    report_ui::close();
+    let mut app = App::blank();
+    app.session = Session::new();
+    app.session.seed_gui_demo();
+    for (name, price) in [("Дешёвый", 3.0), ("Дорогой", 30.0)] {
+        let mut form = ItemForm::new_catalog(&app.session.db, "Номенклатура").unwrap();
+        form.set_field("Наименование", Value::String(name.into()))
+            .unwrap();
+        form.set_field("Цена", Value::Number(price)).unwrap();
+        form.write(&mut app.session.db).unwrap();
+    }
+    let mut choice = ChoiceForm::open(&app.session.db, "Номенклатура").unwrap();
+    choice.refresh(&app.session.db);
+    let expensive = choice
+        .list
+        .rows
+        .iter()
+        .position(|r| r.description == "Дорогой")
+        .expect("Дорогой row");
+    let cheap = choice
+        .list
+        .rows
+        .iter()
+        .position(|r| r.description == "Дешёвый")
+        .expect("Дешёвый row");
+    let expensive_code = choice.list.rows[expensive].key.clone();
+    let cheap_code = choice.list.rows[cheap].key.clone();
+    choice.list.model.add_appearance(
+        AppearanceItem::new("Строка", "Дорогие товары")
+            .with_target("Список")
+            .with_condition(AppearanceCondition::new(
+                "Цена",
+                Comparison::Gt,
+                Value::Number(10.0),
+            ))
+            .with_format(AppearanceFormat {
+                back_color: Some("#E0FFE0".into()),
+                ..Default::default()
+            }),
+    );
+    choice.list.model.add_appearance(
+        AppearanceItem::new("Наименование", "Особое наименование")
+            .with_target("Наименование")
+            .with_condition(AppearanceCondition::new(
+                "Цена",
+                Comparison::Gt,
+                Value::Number(10.0),
+            ))
+            .with_format(AppearanceFormat {
+                text_color: Some("web:DarkGreen".into()),
+                text: Some("ОСОБЫЙ ТОВАР".into()),
+                ..Default::default()
+            }),
+    );
+    choice.list.model.add_appearance(
+        AppearanceItem::new("Скрыть код", "Скрыть код")
+            .with_target("Код")
+            .with_condition(AppearanceCondition::new(
+                "Цена",
+                Comparison::Gt,
+                Value::Number(10.0),
+            ))
+            .with_format(AppearanceFormat {
+                visible: Some(false),
+                ..Default::default()
+            }),
+    );
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_pass(w20_screen_input(), |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        let clicked = App::draw_choice_form_view(
+            &choice,
+            None,
+            &p,
+            w20_base(),
+            800.0,
+            650.0,
+            None,
+            false,
+        );
+        assert!(clicked.is_none());
+    });
+    out.textures_delta.clear();
+    let bg = egui::Color32::from_rgb(0xE0, 0xFF, 0xE0);
+    let green = egui::Color32::from_rgb(0x00, 0x64, 0x00);
+    let has_bg = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Rect(rect) => rect.fill == bg,
+        _ => false,
+    });
+    let has_green_text = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => {
+            t.fallback_color == green || t.override_text_color == Some(green)
+        }
+        _ => false,
+    });
+    let has_override = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.galley.text().contains("ОСОБЫЙ ТОВАР"),
+        _ => false,
+    });
+    let hides_expensive_code = !out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.galley.text().contains(&expensive_code),
+        _ => false,
+    });
+    let shows_cheap_code = out.shapes.iter().any(|cs| match &cs.shape {
+        egui::Shape::Text(t) => t.galley.text().contains(&cheap_code),
+        _ => false,
+    });
+    assert!(has_bg, "conditional choice row background must be painted");
+    assert!(has_green_text, "conditional choice cell text color must be painted");
+    assert!(has_override, "conditional choice Текст override must be painted");
+    assert!(hides_expensive_code, "hidden choice cell must not be painted");
+    assert!(shows_cheap_code, "non-hidden choice cell must be painted");
+    reset_list_view_store();
+    report_ui::close();
+}

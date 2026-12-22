@@ -346,6 +346,202 @@ fn is_marker(v: &Value, kind: &str) -> bool {
     marker_kind(v).map(|k| names_eq(k, kind)).unwrap_or(false)
 }
 
+/// Text presentation of values that behave like strings (currently
+/// `ФорматированнаяСтрока`); `None` for ordinary values.
+fn formatted_text_of(v: &Value) -> Option<String> {
+    let Value::Structure(s) = v else {
+        return None;
+    };
+    let kind = s.get(MARKER_KEY).and_then(|k| k.as_str())?;
+    if !names_eq(kind, "ФорматированнаяСтрока") {
+        return None;
+    }
+    if let Some(Value::Array(parts)) = s.get("Части") {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                Value::Structure(fields) => {
+                    if let Some(Value::String(text)) = fields.get("Текст") {
+                        out.push_str(text);
+                    } else if let Some(text) = formatted_text_of(part) {
+                        out.push_str(&text);
+                    } else {
+                        out.push_str(&part.to_1c_string());
+                    }
+                }
+                other => out.push_str(&other.to_1c_string()),
+            }
+        }
+        return Some(out);
+    }
+    s.get("Текст")
+        .map(|v| v.to_1c_string())
+        .or_else(|| Some(String::new()))
+}
+
+fn formatted_part_text(part: &Value) -> String {
+    match part {
+        Value::Structure(fields) => fields
+            .get("Текст")
+            .map(|v| v.to_1c_string())
+            .or_else(|| formatted_text_of(part))
+            .unwrap_or_default(),
+        other => formatted_text_of(other).unwrap_or_else(|| other.to_1c_string()),
+    }
+}
+
+/// Converts a value into a fragment structure of `ФорматированнаяСтрока`.
+fn make_formatted_part(args: &[Value]) -> BTreeMap<String, Value> {
+    let mut s = BTreeMap::new();
+    let text = args
+        .first()
+        .map(|v| formatted_text_of(v).unwrap_or_else(|| v.to_1c_string()))
+        .unwrap_or_default();
+    s.insert("Текст".to_string(), Value::String(text));
+    let field_names = ["Формат", "ЦветТекста", "ЦветФона", "Гиперссылка", "Ссылка"];
+    for (i, name) in field_names.iter().enumerate() {
+        if let Some(v) = args.get(i + 1) {
+            if !matches!(v, Value::Undefined | Value::Null) {
+                s.insert((*name).to_string(), v.clone());
+            }
+        }
+    }
+    if args.len() > 1 {
+        s.insert("Аргументы".to_string(), Value::Array(args.to_vec()));
+    }
+    s
+}
+
+fn formatted_part_fields(v: &Value) -> BTreeMap<String, Value> {
+    match v {
+        Value::Structure(fields)
+            if fields.contains_key("Текст")
+                && !fields
+                    .get(MARKER_KEY)
+                    .and_then(|k| k.as_str())
+                    .map(|k| names_eq(k, "ФорматированнаяСтрока"))
+                    .unwrap_or(false) =>
+        {
+            fields.clone()
+        }
+        other => make_formatted_part(&[other.clone()]),
+    }
+}
+
+fn formatted_string_parts(v: &Value) -> Option<Vec<Value>> {
+    let Value::Structure(s) = v else {
+        return None;
+    };
+    if !marker_kind(v)
+        .map(|k| names_eq(k, "ФорматированнаяСтрока"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    match s.get("Части") {
+        Some(Value::Array(parts)) => Some(parts.clone()),
+        _ => Some(Vec::new()),
+    }
+}
+
+fn build_formatted_string_marker(parts: Vec<Value>) -> Value {
+    let normalized: Vec<Value> = parts
+        .into_iter()
+        .map(|p| Value::Structure(formatted_part_fields(&p)))
+        .collect();
+    let mut s = BTreeMap::new();
+    s.insert(
+        MARKER_KEY.to_string(),
+        Value::String("ФорматированнаяСтрока".into()),
+    );
+    let mut text = String::new();
+    for part in &normalized {
+        text.push_str(&formatted_part_text(part));
+    }
+    s.insert("Части".to_string(), Value::Array(normalized));
+    s.insert("Текст".to_string(), Value::String(text));
+    Value::Structure(s)
+}
+
+fn recompute_formatted_string(s: &mut BTreeMap<String, Value>) {
+    let mut text = String::new();
+    if let Some(Value::Array(parts)) = s.get("Части") {
+        for part in parts {
+            text.push_str(&formatted_part_text(part));
+        }
+    }
+    s.insert("Текст".to_string(), Value::String(text));
+}
+
+fn streaming_marker(kind: &str, id: usize) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+    s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+    Value::Structure(s)
+}
+
+fn streaming_id(v: &Value) -> Option<usize> {
+    let Value::Structure(s) = v else {
+        return None;
+    };
+    s.get(ID_KEY)
+        .and_then(|v| v.as_number())
+        .filter(|n| *n >= 0.0)
+        .map(|n| n as usize)
+}
+
+fn value_text_plain(v: &Value) -> String {
+    formatted_text_of(v).unwrap_or_else(|| v.to_1c_string())
+}
+
+fn attr_value_text(v: &Value) -> String {
+    match v {
+        Value::Undefined | Value::Null => String::new(),
+        Value::String(_) => value_text_plain(v),
+        Value::Date(_) | Value::Bool(_) | Value::Number(_) => xml_string(v),
+        other => value_text_plain(other),
+    }
+}
+
+fn binary_data_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Structure(s) => {
+            let kind = s.get(MARKER_KEY).and_then(|v| v.as_str()).unwrap_or("");
+            if names_eq(kind, "Файл") {
+                let path = s
+                    .get(PATH_KEY)
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                return std::fs::read_to_string(path).ok();
+            }
+            if names_eq(kind, "ХранилищеЗначения") {
+                return s.get("Значение").and_then(binary_data_text);
+            }
+            for key in ["Данные", "Текст", "Значение", "Содержимое"] {
+                if let Some(inner) = s.get(key) {
+                    if let Some(text) = binary_data_text(inner) {
+                        return Some(text);
+                    }
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            let mut bytes = Vec::new();
+            for item in items {
+                match item {
+                    Value::Number(n) => bytes.push(*n as u8),
+                    Value::String(s) => bytes.extend_from_slice(s.as_bytes()),
+                    _ => {}
+                }
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Canonical spelling for well-known platform type names; unknown names are
 /// returned trimmed as-is so user types like `СправочникСсылка.X` keep their
 /// original casing.
@@ -381,6 +577,15 @@ fn canonical_type_name(raw: &str) -> String {
         "форма" | "form" => "Форма".into(),
         "макет" | "layout" => "Макет".into(),
         "типданныхxml" | "xmldatatype" => "ТипДанныхXML".into(),
+        "записьjson" | "jsonwriter" => "ЗаписьJSON".into(),
+        "чтениеjson" | "jsonreader" => "ЧтениеJSON".into(),
+        "записьxml" | "xmlwriter" => "ЗаписьXML".into(),
+        "чтениеxml" | "xmlreader" => "ЧтениеXML".into(),
+        "форматированнаястрока" | "formattedstring" => "ФорматированнаяСтрока".into(),
+        "конструкторформатнойстроки" => "КонструкторФорматнойСтроки".into(),
+        "генераторслучайныхчисел" => "ГенераторСлучайныхЧисел".into(),
+        "хранилищезначения" | "valuestorage" => "ХранилищеЗначения".into(),
+        "двоичныеданные" | "binarydata" => "ДвоичныеДанные".into(),
         "сеансинформационнойбазы" => "СеансИнформационнойБазы".into(),
         "сообщениепользователю" | "usermessage" => "СообщениеПользователю".into(),
         "пользовательинформационнойбазы" => "ПользовательИнформационнойБазы".into(),
@@ -494,6 +699,59 @@ struct DataBlockState {
     acquired: Vec<LockKey>,
 }
 
+/// Modeled `ЧтениеJSON`: source text (file/string/stream) for the reader.
+#[derive(Debug, Clone, Default)]
+struct JsonReaderState {
+    text: String,
+    open: bool,
+}
+
+/// Frame of a low-level `ЗаписьJSON` object stream (`{` or `[`).
+#[derive(Debug, Clone)]
+struct JsonWriterFrame {
+    is_object: bool,
+    first: bool,
+}
+
+/// Modeled `ЗаписьJSON`: output buffer or target file and open containers.
+#[derive(Debug, Clone, Default)]
+struct JsonWriterState {
+    buffer: String,
+    file_path: Option<String>,
+    open: bool,
+    frames: Vec<JsonWriterFrame>,
+    pending_name: Option<String>,
+}
+
+/// XML node returned by the modeled `ЧтениеXML` event stream.
+#[derive(Debug, Clone)]
+struct XmlEvent {
+    kind: &'static str,
+    name: String,
+    value: String,
+    attrs: Vec<(String, String)>,
+}
+
+/// Modeled `ЧтениеXML`: parsed event list and current cursor (`-1` before
+/// the first node).
+#[derive(Debug, Clone, Default)]
+struct XmlReaderState {
+    source_text: String,
+    events: Vec<XmlEvent>,
+    current: isize,
+    open: bool,
+}
+
+/// Modeled `ЗаписьXML`: output buffer or target file and open elements.
+#[derive(Debug, Clone, Default)]
+struct XmlWriterState {
+    buffer: String,
+    file_path: Option<String>,
+    open: bool,
+    stack: Vec<String>,
+    tag_open: bool,
+}
+
 /// Parsed common module (общий модуль) cached for the interpreter session.
 struct CommonModuleProgram {
     funcs: HashMap<String, FunctionDef>,
@@ -576,6 +834,12 @@ pub struct Interp {
     common_settings: BTreeMap<String, Value>,
     /// Modeled `ХранилищеСистемныхНастроек` storage.
     system_settings: BTreeMap<String, Value>,
+    json_readers: Vec<JsonReaderState>,
+    json_writers: Vec<JsonWriterState>,
+    xml_readers: Vec<XmlReaderState>,
+    xml_writers: Vec<XmlWriterState>,
+    /// States of modeled `ГенераторСлучайныхЧисел` objects (xorshift64).
+    rng_states: Vec<u64>,
 }
 
 impl Default for Interp {
@@ -622,6 +886,11 @@ impl Interp {
             data_blocks: Vec::new(),
             common_settings: BTreeMap::new(),
             system_settings: BTreeMap::new(),
+            json_readers: Vec::new(),
+            json_writers: Vec::new(),
+            xml_readers: Vec::new(),
+            xml_writers: Vec::new(),
+            rng_states: Vec::new(),
         }
     }
 
@@ -1674,6 +1943,24 @@ impl Interp {
                     "видграницы" | "bordertype" => {
                         Ok(named_marker("Перечисление", "ВидГраницы"))
                     }
+                    "типузлаxml" | "xmlnodetype" => {
+                        Ok(named_marker("Перечисление", "ТипУзлаXML"))
+                    }
+                    "типузлаdom" | "domnodetype" => {
+                        Ok(named_marker("Перечисление", "ТипУзлаDOM"))
+                    }
+                    "форматдатыjson" | "jsondateformat" => {
+                        Ok(named_marker("Перечисление", "ФорматДатыJSON"))
+                    }
+                    "переносстрокjson" | "jsonlineterminator" => {
+                        Ok(named_marker("Перечисление", "ПереносСтрокJSON"))
+                    }
+                    "способзаписиjson" | "jsonwritemethod" => {
+                        Ok(named_marker("Перечисление", "СпособЗаписиJSON"))
+                    }
+                    "настройкисериализацииjson" | "jsonserializationsettings" => {
+                        Ok(named_marker("Объект", "НастройкиСериализацииJSON"))
+                    }
                     "пользователиинформационнойбазы" | "infobaseusers" => Ok(named_marker(
                         "ПользователиИнформационнойБазы",
                         "ПользователиИнформационнойБазы",
@@ -2115,7 +2402,11 @@ impl Interp {
                 (Value::Date(d), Value::Number(n)) => Ok(add_days_to_date(d, *n)),
                 (Value::String(a), Value::String(b)) => Ok(Value::String(format!("{}{}", a, b))),
                 (Value::String(_), _) | (_, Value::String(_)) => {
-                    Ok(Value::String(format!("{}{}", l.to_1c_string(), r.to_1c_string())))
+                    Ok(Value::String(format!(
+                        "{}{}",
+                        value_text_plain(&l),
+                        value_text_plain(&r)
+                    )))
                 }
                 _ => Err(LangError::Runtime(format!("сложение {} и {}", l, r))),
             },
@@ -2657,7 +2948,7 @@ impl Interp {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
         match key.as_str() {
             "сообщить" | "message" => {
-                let text = arg(0).to_1c_string();
+                let text = value_text_plain(&arg(0));
                 self.output.push(text.clone());
                 self.user_messages.push(Self::make_user_message(&text));
                 Ok(Value::Undefined)
@@ -2671,7 +2962,7 @@ impl Interp {
                         }
                     }
                 }
-                Ok(Value::String(value.to_1c_string()))
+                Ok(Value::String(value_text_plain(&value)))
             }
             "число" | "number" => match arg(0) {
                 Value::Number(n) => Ok(Value::Number(n)),
@@ -2975,7 +3266,7 @@ impl Interp {
                 )))
             }
             "прочитатьxml" | "readxml" => {
-                let source = arg(0);
+                let source = self.xml_source_value(&arg(0));
                 if is_marker(&source, "XMLЭлемент") {
                     return Ok(source);
                 }
@@ -2991,22 +3282,30 @@ impl Interp {
                 }
             }
             "записатьдатуjson" | "writedatejson" => {
-                // Modeled: accepts (Дата) or (ЗаписьJSON, Дата) and returns the
-                // ISO-8601 date text (also usable as a string result).
-                let date = match args.get(1) {
-                    Some(Value::Date(_)) => arg(1),
-                    _ if matches!(arg(0), Value::Date(_)) => arg(0),
-                    _ => arg(args.len().saturating_sub(1)),
+                let (date, writer_id) = if let Some(id) = streaming_id(&arg(0)) {
+                    if self.json_writers.get(id).is_some() {
+                        (args.get(1).cloned().unwrap_or(Value::Undefined), Some(id))
+                    } else {
+                        (arg(0), None)
+                    }
+                } else {
+                    let date = if matches!(arg(0), Value::Date(_)) {
+                        arg(0)
+                    } else {
+                        args.last().cloned().unwrap_or(Value::Undefined)
+                    };
+                    (date, None)
                 };
-                let text = match &date {
-                    Value::Date(s) => match parse_date_parts(s) {
-                        Some((y, mo, d, h, mi, se)) => {
-                            format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, mo, d, h, mi, se)
-                        }
-                        None => s.clone(),
-                    },
-                    other => other.to_1c_string(),
-                };
+                let text = xml_string(&date);
+                if let Some(id) = writer_id {
+                    let state = self.json_writers.get_mut(id).ok_or_else(|| {
+                        LangError::Runtime("объект ЗаписьJSON не найден".into())
+                    })?;
+                    state
+                        .write_value_text(&json_quote(&text))
+                        .map_err(|e| LangError::Runtime(format!("ЗаписатьДатуJSON: {}", e)))?;
+                    return Ok(Value::Undefined);
+                }
                 Ok(Value::String(text))
             }
             "данныеформывзначение" | "formdatatovalue" => {
@@ -3053,6 +3352,37 @@ impl Interp {
                 Ok(Value::Undefined)
             }
             "получитьокна" | "getwindows" => Ok(Value::Array(Vec::new())),
+            "реквизитформывзначение" | "formattributetovalue" => {
+                let name = arg(0).to_1c_string();
+                let key = norm(name.trim());
+                if let Some(v) = self.get_var(&key) {
+                    return Ok(v);
+                }
+                // Form attribute names are also accessible as form fields on
+                // `Объект`/`Объект.<attribute>` in real configurations; keep
+                // missing attributes as Undefined so modeled form code keeps
+                // running, but never panic on a wrong argument type.
+                Ok(Value::Undefined)
+            }
+            "значениевреквизитформы" | "valuetoformattribute" => {
+                let value = arg(0);
+                let name = arg(1).to_1c_string();
+                let key = norm(name.trim());
+                let target_idx = self
+                    .frames
+                    .iter()
+                    .rposition(|f| f.contains_key(&key))
+                    .unwrap_or(0);
+                if let Some(frame) = self.frames.get_mut(target_idx) {
+                    frame.insert(key.clone(), value.clone());
+                    if matches!(key.as_str(), "объект" | "object") {
+                        for alias in ["объект", "object", "этотобъект", "thisobject"] {
+                            frame.insert(alias.to_string(), value.clone());
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             "заполнитьсвойствохдто" | "заполнитьсвойствоxdto"
             | "fillxdtoproperty" => {
                 let object = arg(0);
@@ -3546,13 +3876,57 @@ impl Interp {
                 self.eval(&expr)
             }
             "прочитатьjson" | "readjson" => {
-                let text = arg(0).to_1c_string();
+                let source = arg(0);
+                let (text, read_as_map) = if let Some(text) = self.json_reader_text_of(&source) {
+                    // `ПрочитатьJSON(ЧтениеJSON, ПрочитатьВСоответствие, ...)`:
+                    // the second argument chooses Соответствие instead of
+                    // Структура for JSON objects.
+                    let as_map = args
+                        .get(1)
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                    (text, as_map)
+                } else {
+                    let as_map = args.get(1).map(|v| v.truthy()).unwrap_or(false);
+                    (source.to_1c_string(), as_map)
+                };
                 match json_parse(text.trim()) {
-                    Some(value) => Ok(value),
+                    Some(value) => {
+                        if read_as_map {
+                            Ok(json_value_to_map(value))
+                        } else {
+                            Ok(value)
+                        }
+                    }
                     None => Err(LangError::Runtime("ПрочитатьJSON: некорректный JSON".into())),
                 }
             }
-            "записатьjson" | "writejson" => Ok(Value::String(json_write(&arg(0)))),
+            "записатьjson" | "writejson" => {
+                let first = arg(0);
+                if is_marker(&first, "ЗаписьJSON") {
+                    if let Some(id) = streaming_id(&first) {
+                        let value = if args.len() >= 2 {
+                            arg(1)
+                        } else {
+                            Value::Undefined
+                        };
+                        let state = self.json_writers.get_mut(id).ok_or_else(|| {
+                            LangError::Runtime("объект ЗаписьJSON не найден".into())
+                        })?;
+                        if !state.open {
+                            return Err(LangError::Runtime(
+                                "ЗаписьJSON не открыт (вызовите УстановитьСтроку или ОткрытьФайл)"
+                                    .into(),
+                            ));
+                        }
+                        state
+                            .write_value(&value)
+                            .map_err(|e| LangError::Runtime(format!("ЗаписатьJSON: {}", e)))?;
+                        return Ok(Value::Undefined);
+                    }
+                }
+                Ok(Value::String(json_write(&first)))
+            }
             "прочитатьдатуjson" | "readdatejson" => {
                 let text = arg(0).to_1c_string();
                 Ok(match xml_date_to_display(&text) {
@@ -3583,7 +3957,61 @@ impl Interp {
                 ))
             }
             "кодироватьстроку" | "encodestring" | "раскодироватьстроку" | "decodestring" => {
-                Ok(Value::String(arg(0).to_1c_string()))
+                let text = arg(0).to_1c_string();
+                let encode = matches!(key.as_str(), "кодироватьстроку" | "encodestring");
+                let method = enum_choice_key(&arg(1)).unwrap_or_default();
+                let out = match method.as_str() {
+                    "base64" => {
+                        if encode {
+                            base64_encode(text.as_bytes())
+                        } else {
+                            match base64_decode(&text) {
+                                Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                                None => {
+                                    return Err(LangError::Runtime(
+                                        "РаскодироватьСтроку: некорректные данные Base64"
+                                            .into(),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    "hex" => {
+                        if encode {
+                            hex_encode(text.as_bytes())
+                        } else {
+                            hex_decode_bytes(&text)
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .map_err(|e| {
+                                    LangError::Runtime(format!("РаскодироватьСтроку: {}", e))
+                                })?
+                        }
+                    }
+                    "url" | "percent" => {
+                        if encode {
+                            url_encode(&text)
+                        } else {
+                            url_decode(&text).ok_or_else(|| {
+                                LangError::Runtime(
+                                    "РаскодироватьСтроку: некорректная URL-строка".into(),
+                                )
+                            })?
+                        }
+                    }
+                    "" => {
+                        return Err(LangError::Runtime(
+                            "КодироватьСтроку/РаскодироватьСтроку: не указан способ кодирования"
+                                .into(),
+                        ))
+                    }
+                    other => {
+                        return Err(LangError::Runtime(format!(
+                            "КодироватьСтроку/РаскодироватьСтроку: неизвестный способ кодирования '{}'",
+                            other
+                        )))
+                    }
+                };
+                Ok(Value::String(out))
             }
             "трег" => Ok(Value::String(title_case(&arg(0).to_1c_string()))),
             "текущийязык" | "currentlanguage" => {
@@ -5184,6 +5612,10 @@ impl Interp {
         Value::Structure(s)
     }
 
+    fn streaming_object_marker(kind: &str, id: usize) -> Value {
+        streaming_marker(kind, id)
+    }
+
     fn make_data_block_handle(&self, id: usize) -> Value {
         let mut s = BTreeMap::new();
         s.insert(MARKER_KEY.to_string(), Value::String("БлокировкаДанных".into()));
@@ -5608,11 +6040,121 @@ impl Interp {
                 _ => Ok(Value::Undefined),
             },
             "xmlэлемент" => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
-            "чтениеxml" | "xmlreader" | "записьxml" | "xmlwriter" => match norm(name).as_str() {
-                "текст" | "text" => Ok(s
-                    .get("Текст")
+            "чтениеxml" | "xmlreader" => {
+                let id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize);
+                let Some(state) = id.and_then(|id| self.xml_readers.get(id)) else {
+                    return Ok(s.get(name).cloned().unwrap_or(Value::Undefined));
+                };
+                let current = if state.current >= 0 {
+                    state.events.get(state.current as usize)
+                } else {
+                    None
+                };
+                match norm(name).as_str() {
+                    "типузла" | "nodetype" => Ok(current
+                        .map(|e| xml_node_type_ref(e.kind))
+                        .unwrap_or(Value::Undefined)),
+                    "имя" | "name" => Ok(Value::String(
+                        current.map(|e| e.name.clone()).unwrap_or_default(),
+                    )),
+                    "значение" | "value" => Ok(Value::String(
+                        current.map(|e| e.value.clone()).unwrap_or_default(),
+                    )),
+                    "локальноеимя" | "localname" => Ok(Value::String(
+                        current
+                            .map(|e| xml_local_name(&e.name))
+                            .unwrap_or_default(),
+                    )),
+                    "префикс" | "prefix" => Ok(Value::String(
+                        current.map(|e| xml_prefix(&e.name)).unwrap_or_default(),
+                    )),
+                    "пространствоимен" | "namespace" => {
+                        Ok(Value::String(String::new()))
+                    }
+                    "количествоатрибутов" | "attributescount" => Ok(Value::Number(
+                        current.map(|e| e.attrs.len() as f64).unwrap_or(0.0),
+                    )),
+                    "атрибуты" | "attributes" => {
+                        let mut attrs = BTreeMap::new();
+                        if let Some(e) = current {
+                            for (k, v) in &e.attrs {
+                                attrs.insert(k.clone(), Value::String(v.clone()));
+                            }
+                        }
+                        Ok(Value::Structure(attrs))
+                    }
+                    "текст" | "text" => Ok(Value::String(state.source_text.clone())),
+                    "открыт" | "isopen" => Ok(Value::Bool(state.open)),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+                }
+            }
+            "записьxml" | "xmlwriter" => {
+                let id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize);
+                let Some(state) = id.and_then(|id| self.xml_writers.get(id)) else {
+                    return Ok(s.get(name).cloned().unwrap_or(Value::Undefined));
+                };
+                match norm(name).as_str() {
+                    "текст" | "text" => Ok(Value::String(state.buffer.clone())),
+                    "открыт" | "isopen" => Ok(Value::Bool(state.open)),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+                }
+            }
+            "чтениеjson" | "jsonreader" => {
+                let id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize);
+                let Some(state) = id.and_then(|id| self.json_readers.get(id)) else {
+                    return Ok(s.get(name).cloned().unwrap_or(Value::Undefined));
+                };
+                match norm(name).as_str() {
+                    "текст" | "text" => Ok(Value::String(state.text.clone())),
+                    "открыт" | "isopen" => Ok(Value::Bool(state.open)),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+                }
+            }
+            "записьjson" | "jsonwriter" => {
+                let id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize);
+                let Some(state) = id.and_then(|id| self.json_writers.get(id)) else {
+                    return Ok(s.get(name).cloned().unwrap_or(Value::Undefined));
+                };
+                match norm(name).as_str() {
+                    "текст" | "text" => Ok(Value::String(state.buffer.clone())),
+                    "открыт" | "isopen" => Ok(Value::Bool(state.open)),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+                }
+            }
+            "форматированнаястрока" | "formattedstring" => match norm(name).as_str() {
+                "текст" | "text" => Ok(Value::String(
+                    formatted_text_of(&Value::Structure(s.clone())).unwrap_or_default(),
+                )),
+                "количество" | "count" => {
+                    if let Some(Value::Array(parts)) = s.get("Части") {
+                        Ok(Value::Number(parts.len() as f64))
+                    } else {
+                        Ok(Value::Number(1.0))
+                    }
+                }
+                "части" | "parts" => Ok(s
+                    .get("Части")
                     .cloned()
-                    .unwrap_or(Value::String(String::new()))),
+                    .unwrap_or(Value::Array(Vec::new()))),
+                _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+            },
+            "хранилищезначения" | "valuestorage" => match norm(name).as_str() {
+                "значение" | "value" => Ok(s
+                    .get("Значение")
+                    .cloned()
+                    .unwrap_or(Value::Undefined)),
                 _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             },
             "метаданные" | "metadata" => {
@@ -6094,6 +6636,105 @@ impl Interp {
                 self.temp_counter += 1;
                 Ok(Value::String(new_uuid_like(self.temp_counter)))
             }
+            "записьjson" | "jsonwriter" => {
+                let id = self.json_writers.len();
+                self.json_writers.push(JsonWriterState::default());
+                Ok(Self::streaming_object_marker("ЗаписьJSON", id))
+            }
+            "чтениеjson" | "jsonreader" => {
+                let id = self.json_readers.len();
+                self.json_readers.push(JsonReaderState::default());
+                Ok(Self::streaming_object_marker("ЧтениеJSON", id))
+            }
+            "записьxml" | "xmlwriter" => {
+                let id = self.xml_writers.len();
+                self.xml_writers.push(XmlWriterState::default());
+                Ok(Self::streaming_object_marker("ЗаписьXML", id))
+            }
+            "чтениеxml" | "xmlreader" => {
+                let id = self.xml_readers.len();
+                self.xml_readers.push(XmlReaderState::default());
+                Ok(Self::streaming_object_marker("ЧтениеXML", id))
+            }
+            "форматированнаястрока" | "formattedstring" => {
+                let mut parts: Vec<Value> = Vec::new();
+                if vals.len() == 1 {
+                    if let Value::Array(items) = &vals[0] {
+                        for item in items {
+                            parts.push(Value::Structure(formatted_part_fields(item)));
+                        }
+                    } else if let Some(existing) = formatted_string_parts(&vals[0]) {
+                        parts = existing;
+                    } else {
+                        parts.push(Value::Structure(make_formatted_part(&vals)));
+                    }
+                } else if let Some(existing) = vals.first().and_then(formatted_string_parts) {
+                    parts = existing;
+                    if vals.len() > 1 {
+                        parts.push(Value::Structure(make_formatted_part(&vals[1..])));
+                    }
+                } else if !vals.is_empty() {
+                    parts.push(Value::Structure(make_formatted_part(&vals)));
+                }
+                Ok(build_formatted_string_marker(parts))
+            }
+            "конструкторформатнойстроки" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("КонструкторФорматнойСтроки".into()),
+                );
+                if let Some(first) = vals.first() {
+                    s.insert("Текст".to_string(), first.clone());
+                    s.insert("Формат".to_string(), first.clone());
+                } else {
+                    s.insert("Текст".to_string(), Value::String(String::new()));
+                }
+                Ok(Value::Structure(s))
+            }
+            "генераторслучайныхчисел" => {
+                let seed = vals
+                    .first()
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as i64 as u64)
+                    .unwrap_or_else(|| current_universal_ms() as u64 ^ (self.temp_counter << 17));
+                // xorshift64 must never stay at zero.
+                let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+                if state == 0 {
+                    state = 0x2545_F491_4F6C_DD1D;
+                }
+                let id = self.rng_states.len();
+                self.rng_states.push(state);
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ГенераторСлучайныхЧисел".into()),
+                );
+                s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+                Ok(Value::Structure(s))
+            }
+            "хранилищезначения" | "valuestorage" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ХранилищеЗначения".into()),
+                );
+                s.insert(
+                    "Значение".to_string(),
+                    vals.first().cloned().unwrap_or(Value::Undefined),
+                );
+                Ok(Value::Structure(s))
+            }
+            "двоичныеданные" | "binarydata" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ДвоичныеДанные".into()),
+                );
+                let data = vals.first().cloned().unwrap_or(Value::String(String::new()));
+                s.insert("Данные".to_string(), data);
+                Ok(Value::Structure(s))
+            }
             "фиксированныймассив" | "fixedarray" => Ok(Value::Array(vals)),
             "фиксированнаяструктура" | "fixedstructure" | "структура" | "structure" => {
                 let mut s = BTreeMap::new();
@@ -6157,29 +6798,29 @@ impl Interp {
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
-            "полекомпоновкиданных" | "datacompositionfield" | "форматированнаястрока"
-            | "formattedstring" | "менеджервременныхтаблиц"
-            | "tempfilemanager" | "параметрвыбора" | "choiceparameter" | "хранилищезначения"
-            | "valuestorage" | "квалификаторыстроки" | "stringqualifiers" | "квалификаторычисла"
+            "полекомпоновкиданных" | "datacompositionfield"
+            | "менеджервременныхтаблиц"
+            | "tempfilemanager" | "параметрвыбора" | "choiceparameter"
+            | "квалификаторыстроки" | "stringqualifiers" | "квалификаторычисла"
             | "numberqualifiers" | "квалификаторыдаты" | "datequalifiers" | "текстовыйдокумент"
-            | "textdocument" | "двоичныеданные"
-            | "binarydata" | "связьпараметравыбора" | "choiceparameterlink" | "сжатиеданных"
-            | "datacompression" | "чтениеxml" | "xmlreader" | "записьxml"
-            | "xmlwriter" | "картинка" | "picture" | "диалогвыборафайла" | "filedialog"
+            | "textdocument"
+            | "связьпараметравыбора" | "choiceparameterlink" | "сжатиеданных"
+            | "datacompression"
+            | "картинка" | "picture" | "диалогвыборафайла" | "filedialog"
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
             | "datahashing" | "параметркомпоновкиданных" | "схемазапроса" | "queryschema"
             | "чтениетекста" | "textreader" | "записьтекста" | "textwriter" | "сочетаниеклавиш"
             | "keycombination" | "моментвремени" | "pointintime" | "расписаниерегламентногозадания"
-            | "процессоркомпоновкиданных" | "записьdom" | "domwriter" | "записьjson" | "jsonwriter"
+            | "процессоркомпоновкиданных" | "записьdom" | "domwriter"
             | "построительdom" | "dombuilder" | "выражениесхемызапроса" | "деревозначений"
             | "значениетодерева" | "диапазон" | "range" | "настройкикомпоновкиданных"
             | "потоквпамяти" | "memorystream" | "рамка" | "frame" | "чтениеданных"
             | "dataareader" | "wsопределения" | "wsdefinition" | "отборкомпоновкиданных"
             | "пользовательскиенастройкикомпоновкиданных" | "построительзапроса"
-            | "querybuilder" | "форматированныйдокумент" | "генераторслучайныхчисел"
+            | "querybuilder" | "форматированныйдокумент"
             | "записьданных" | "datawriter" | "интернетпочтовыйпрофиль"
-            | "конструкторформатнойстроки" | "построительотчета" | "чтениеhtml" | "htmlreader"
-            | "чтениеjson" | "jsonreader" | "записьhtml" | "htmlwriter" | "квалификаторыдаты2"
+            | "построительотчета" | "чтениеhtml" | "htmlreader"
+            | "записьhtml" | "htmlwriter" | "квалификаторыдаты2"
             | "описаниеисточникаданных" | "параметрызаписиjson" | "параметрызаписиxml"
             | "параметрычтенияxml" | "табличныйдокументтаблицы" => {
                 let display = canonical_type_name(type_key);
@@ -6193,6 +6834,46 @@ impl Interp {
                 Ok(marker_with_args(&display, &vals))
             }
         }
+    }
+
+    /// Resolves a `ЧтениеXML` marker to its source text so XDTO readers can
+    /// parse the current stream contents.
+    fn xml_source_value(&self, v: &Value) -> Value {
+        if let Some(Value::Structure(s)) = Some(v) {
+            if s.get(MARKER_KEY)
+                .and_then(|k| k.as_str())
+                .map(|k| names_eq(k, "ЧтениеXML"))
+                .unwrap_or(false)
+            {
+                if let Some(id) = streaming_id(v) {
+                    if let Some(state) = self.xml_readers.get(id) {
+                        return Value::String(state.source_text.clone());
+                    }
+                }
+            }
+        }
+        v.clone()
+    }
+
+    fn json_reader_text_of(&self, v: &Value) -> Option<String> {
+        if is_marker(v, "ЧтениеJSON") {
+            if let Some(id) = streaming_id(v) {
+                if let Some(state) = self.json_readers.get(id) {
+                    if state.open {
+                        return Some(state.text.clone());
+                    }
+                }
+            }
+            // Backward-compatible marker produced as a plain structure with
+            // a `Текст` field.
+            if let Value::Structure(s) = v {
+                if let Some(Value::String(text)) = s.get("Текст") {
+                    return Some(text.clone());
+                }
+            }
+            return None;
+        }
+        xml_source_text(v)
     }
 
     fn require_db(&self) -> Result<(), LangError> {
@@ -8057,6 +8738,61 @@ impl Interp {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    if names_eq(&kind, "ФорматированнаяСтрока") {
+                        let mut parts = match s.get("Части") {
+                            Some(Value::Array(items)) => items.clone(),
+                            _ => Vec::new(),
+                        };
+                        match m.as_str() {
+                            "добавить" | "add" => {
+                                parts.push(Value::Structure(make_formatted_part(&args)));
+                                s.insert("Части".to_string(), Value::Array(parts));
+                                recompute_formatted_string(s);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "вставить" | "insert" => {
+                                let idx = args
+                                    .first()
+                                    .and_then(|v| v.as_number())
+                                    .unwrap_or(0.0) as isize;
+                                if idx < 0 || idx as usize > parts.len() {
+                                    return Err(LangError::Runtime(
+                                        "индекс вставки вне диапазона форматированной строки"
+                                            .into(),
+                                    ));
+                                }
+                                let part = make_formatted_part(
+                                    if args.len() > 1 { &args[1..] } else { &[] },
+                                );
+                                parts.insert(idx as usize, Value::Structure(part));
+                                s.insert("Части".to_string(), Value::Array(parts));
+                                recompute_formatted_string(s);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "удалить" | "delete" => {
+                                let idx = args
+                                    .first()
+                                    .and_then(|v| v.as_number())
+                                    .unwrap_or(-1.0) as isize;
+                                if idx < 0 || idx as usize >= parts.len() {
+                                    return Err(LangError::Runtime(
+                                        "индекс удаления вне диапазона форматированной строки"
+                                            .into(),
+                                    ));
+                                }
+                                parts.remove(idx as usize);
+                                s.insert("Части".to_string(), Value::Array(parts));
+                                recompute_formatted_string(s);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "очистить" | "clear" => {
+                                s.insert("Части".to_string(), Value::Array(Vec::new()));
+                                recompute_formatted_string(s);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            _ => {}
+                        }
+                    }
                     if names_eq(&kind, "ТабличныйДокумент")
                         || names_eq(&kind, "SpreadsheetDocument")
                     {
@@ -8141,32 +8877,9 @@ impl Interp {
                             _ => {}
                         }
                     } else if names_eq(&kind, "ЧтениеXML") || names_eq(&kind, "ЧтениеJSON") {
-                        match m.as_str() {
-                            "открытьфайл" | "openfile" => {
-                                let path = args
-                                    .first()
-                                    .and_then(Self::file_path_text)
-                                    .unwrap_or_default();
-                                let text = std::fs::read_to_string(&path).map_err(|e| {
-                                    LangError::Runtime(format!(
-                                        "ЧтениеXML.ОткрытьФайл {}: {}",
-                                        path, e
-                                    ))
-                                })?;
-                                s.insert("Текст".to_string(), Value::String(text));
-                                return Ok(Some(Value::Undefined));
-                            }
-                            "открытьстроку" | "openstring" => {
-                                let text = args
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or(Value::Undefined)
-                                    .to_1c_string();
-                                s.insert("Текст".to_string(), Value::String(text));
-                                return Ok(Some(Value::Undefined));
-                            }
-                            _ => {}
-                        }
+                        // Streaming JSON/XML readers keep their state in the
+                        // interpreter maps and are handled in `call_method`.
+                        return Ok(None);
                     }
                     // Platform markers have their own method dispatch in
                     // `call_method`; do not treat them as plain structures.
@@ -8626,7 +9339,9 @@ impl Interp {
                                 let type_name = arg(1).to_1c_string();
                                 Ok(make_xdto_object(&uri, &type_name, args.get(2).cloned()))
                             }
-                            "прочитатьxml" | "readxml" => xdto_read_xml(&arg(0)),
+                            "прочитатьxml" | "readxml" => {
+                                xdto_read_xml(&self.xml_source_value(&arg(0)))
+                            }
                             "записатьxml" | "writexml" => {
                                 let value = arg(1);
                                 let root = args.get(2).map(|v| v.to_1c_string());
@@ -8694,7 +9409,9 @@ impl Interp {
                                     }
                                     Ok(value)
                                 }
-                                "прочитатьxml" | "readxml" => xdto_read_xml(&arg(0)),
+                                "прочитатьxml" | "readxml" => {
+                                xdto_read_xml(&self.xml_source_value(&arg(0)))
+                            }
                                 "записатьxml" | "writexml" => {
                                     let value = arg(1);
                                     let root = args.get(2).map(|v| v.to_1c_string());
@@ -8711,7 +9428,8 @@ impl Interp {
                                     Ok(Value::String(json_write(&value)))
                                 }
                                 "прочитатьjson" | "readjson" => {
-                                    let text = xml_source_text(&arg(0))
+                                    let text = self
+                                        .json_reader_text_of(&arg(0))
                                         .unwrap_or_else(|| arg(0).to_1c_string());
                                     match json_parse(text.trim()) {
                                         Some(value) => Ok(value),
@@ -9350,6 +10068,546 @@ impl Interp {
                             "скопировать" | "copy" => Ok(target.clone()),
                             _ => Ok(Value::Undefined),
                         },
+                        "чтениеjson" | "jsonreader" => {
+                            let id = streaming_id(target).ok_or_else(|| {
+                                LangError::Runtime("объект ЧтениеJSON не найден".into())
+                            })?;
+                            let state = self.json_readers.get_mut(id).ok_or_else(|| {
+                                LangError::Runtime("объект ЧтениеJSON не найден".into())
+                            })?;
+                            match m.as_str() {
+                                "установитьстроку" | "openstring" | "setstring" => {
+                                    state.text = arg(0).to_1c_string();
+                                    state.open = true;
+                                    Ok(Value::Undefined)
+                                }
+                                "открытьфайл" | "openfile" => {
+                                    let path = Self::file_path_text(&arg(0))
+                                        .unwrap_or_else(|| arg(0).to_1c_string());
+                                    let text = std::fs::read_to_string(&path).map_err(|e| {
+                                        LangError::Runtime(format!(
+                                            "ЧтениеJSON.ОткрытьФайл {}: {}",
+                                            path, e
+                                        ))
+                                    })?;
+                                    state.text = text;
+                                    state.open = true;
+                                    Ok(Value::Undefined)
+                                }
+                                "открытьпоток" | "openstream" => {
+                                    let text = binary_data_text(&arg(0)).ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "ЧтениеJSON.ОткрытьПоток: поток не поддерживается"
+                                                .into(),
+                                        )
+                                    })?;
+                                    state.text = text;
+                                    state.open = true;
+                                    Ok(Value::Undefined)
+                                }
+                                "прочитать" | "read" | "прочитатьjson" | "readjson" => {
+                                    let text = state.text.trim();
+                                    if text.is_empty() {
+                                        return Err(LangError::Runtime(
+                                            "ЧтениеJSON: источник данных не открыт или пуст"
+                                                .into(),
+                                        ));
+                                    }
+                                    json_parse(text).ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "ЧтениеJSON.Прочитать: некорректный JSON".into(),
+                                        )
+                                    })
+                                }
+                                "закрыть" | "close" => {
+                                    state.open = false;
+                                    Ok(Value::Undefined)
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ЧтениеJSON.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "записьjson" | "jsonwriter" => {
+                            let id = streaming_id(target).ok_or_else(|| {
+                                LangError::Runtime("объект ЗаписьJSON не найден".into())
+                            })?;
+                            let state = self.json_writers.get_mut(id).ok_or_else(|| {
+                                LangError::Runtime("объект ЗаписьJSON не найден".into())
+                            })?;
+                            match m.as_str() {
+                                "установитьстроку" | "setstring" => {
+                                    *state = JsonWriterState {
+                                        open: true,
+                                        ..Default::default()
+                                    };
+                                    Ok(Value::Undefined)
+                                }
+                                "открытьфайл" | "openfile" => {
+                                    let path = Self::file_path_text(&arg(0))
+                                        .unwrap_or_else(|| arg(0).to_1c_string());
+                                    if path.trim().is_empty() {
+                                        return Err(LangError::Runtime(
+                                            "ЗаписьJSON.ОткрытьФайл: не указан путь".into(),
+                                        ));
+                                    }
+                                    *state = JsonWriterState {
+                                        open: true,
+                                        file_path: Some(path),
+                                        ..Default::default()
+                                    };
+                                    Ok(Value::Undefined)
+                                }
+                                "записатьначалообъекта" | "writeobjectstart" => state
+                                    .begin_container(true)
+                                    .map(|_| Value::Undefined)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьJSON: {}", e))
+                                    }),
+                                "записатьконецобъекта" | "writeobjectend" => state
+                                    .end_container()
+                                    .map(|_| Value::Undefined)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьJSON: {}", e))
+                                    }),
+                                "записатьначаломассива" | "writearraystart" => state
+                                    .begin_container(false)
+                                    .map(|_| Value::Undefined)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьJSON: {}", e))
+                                    }),
+                                "записатьконецмассива" | "writearrayend" => state
+                                    .end_container()
+                                    .map(|_| Value::Undefined)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьJSON: {}", e))
+                                    }),
+                                "записатьимясвойства" | "writepropertyname" => {
+                                    let prop = arg(0).to_1c_string();
+                                    state.write_name(&prop).map(|_| Value::Undefined).map_err(
+                                        |e| LangError::Runtime(format!("ЗаписьJSON: {}", e)),
+                                    )
+                                }
+                                "записатьзначение" | "writevalue" => state
+                                    .write_value(&arg(0))
+                                    .map(|_| Value::Undefined)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьJSON: {}", e))
+                                    }),
+                                "записатьсвойство" | "writeproperty" => {
+                                    let prop = arg(0).to_1c_string();
+                                    state
+                                        .write_name(&prop)
+                                        .and_then(|_| state.write_value(&arg(1)))
+                                        .map(|_| Value::Undefined)
+                                        .map_err(|e| {
+                                            LangError::Runtime(format!("ЗаписьJSON: {}", e))
+                                        })
+                                }
+                                "закрыть" | "close" => state
+                                    .finish()
+                                    .map(|text| {
+                                        text.map(Value::String).unwrap_or(Value::Undefined)
+                                    })
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьJSON.Закрыть: {}", e))
+                                    }),
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ЗаписьJSON.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "чтениеxml" | "xmlreader" => {
+                            let id = streaming_id(target).ok_or_else(|| {
+                                LangError::Runtime("объект ЧтениеXML не найден".into())
+                            })?;
+                            let state = self.xml_readers.get_mut(id).ok_or_else(|| {
+                                LangError::Runtime("объект ЧтениеXML не найден".into())
+                            })?;
+                            let load_text = |state: &mut XmlReaderState, text: String| {
+                                let events = parse_xml_events(&text)
+                                    .map_err(|e| LangError::Runtime(format!("ЧтениеXML: {}", e)))?;
+                                state.source_text = text;
+                                state.events = events;
+                                state.current = -1;
+                                state.open = true;
+                                Ok::<(), LangError>(())
+                            };
+                            match m.as_str() {
+                                "установитьстроку" | "setstring" => {
+                                    load_text(state, arg(0).to_1c_string())?;
+                                    Ok(Value::Undefined)
+                                }
+                                "открытьфайл" | "openfile" => {
+                                    let path = Self::file_path_text(&arg(0))
+                                        .unwrap_or_else(|| arg(0).to_1c_string());
+                                    let text = std::fs::read_to_string(&path).map_err(|e| {
+                                        LangError::Runtime(format!(
+                                            "ЧтениеXML.ОткрытьФайл {}: {}",
+                                            path, e
+                                        ))
+                                    })?;
+                                    load_text(state, text)?;
+                                    Ok(Value::Undefined)
+                                }
+                                "открытьпоток" | "openstream" => {
+                                    let text = binary_data_text(&arg(0)).ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "ЧтениеXML.ОткрытьПоток: поток не поддерживается"
+                                                .into(),
+                                        )
+                                    })?;
+                                    load_text(state, text)?;
+                                    Ok(Value::Undefined)
+                                }
+                                "прочитать" | "read" | "next" => {
+                                    let next = state.current + 1;
+                                    if next >= 0 && (next as usize) < state.events.len() {
+                                        state.current = next;
+                                        Ok(Value::Bool(true))
+                                    } else if !state.events.is_empty() {
+                                        state.current = state.events.len() as isize - 1;
+                                        Ok(Value::Bool(false))
+                                    } else {
+                                        Ok(Value::Bool(false))
+                                    }
+                                }
+                                "перейтиксодержимому" | "movetocontent" => {
+                                    if state.current <= 0 {
+                                        if let Some(idx) = state
+                                            .events
+                                            .iter()
+                                            .position(|e| e.kind == "НачалоЭлемента")
+                                        {
+                                            state.current = idx as isize;
+                                        }
+                                    } else if let Some(e) = state
+                                        .events
+                                        .get(state.current as usize)
+                                    {
+                                        if e.kind == "НачалоЭлемента"
+                                            && state.current + 1 < state.events.len() as isize
+                                        {
+                                            state.current += 1;
+                                        }
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                "получитьатрибут" | "getattr" | "найтиатрибут"
+                                | "findattr" => {
+                                    let wanted = arg(0).to_1c_string();
+                                    let value = if state.current >= 0 {
+                                        state
+                                            .events
+                                            .get(state.current as usize)
+                                            .and_then(|e| {
+                                                e.attrs
+                                                    .iter()
+                                                    .find(|(k, _)| names_eq(k, &wanted))
+                                                    .map(|(_, v)| v.clone())
+                                            })
+                                    } else {
+                                        None
+                                    };
+                                    Ok(value
+                                        .map(Value::String)
+                                        .unwrap_or(Value::Undefined))
+                                }
+                                "закрыть" | "close" => {
+                                    state.open = false;
+                                    Ok(Value::Undefined)
+                                }
+                                "сбросить" | "reset" => {
+                                    state.current = -1;
+                                    Ok(Value::Undefined)
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ЧтениеXML.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "записьxml" | "xmlwriter" => {
+                            let id = streaming_id(target).ok_or_else(|| {
+                                LangError::Runtime("объект ЗаписьXML не найден".into())
+                            })?;
+                            let state = self.xml_writers.get_mut(id).ok_or_else(|| {
+                                LangError::Runtime("объект ЗаписьXML не найден".into())
+                            })?;
+                            match m.as_str() {
+                                "установитьстроку" | "setstring" => {
+                                    *state = XmlWriterState {
+                                        open: true,
+                                        ..Default::default()
+                                    };
+                                    Ok(Value::Undefined)
+                                }
+                                "открытьфайл" | "openfile" => {
+                                    let path = Self::file_path_text(&arg(0))
+                                        .unwrap_or_else(|| arg(0).to_1c_string());
+                                    if path.trim().is_empty() {
+                                        return Err(LangError::Runtime(
+                                            "ЗаписьXML.ОткрытьФайл: не указан путь".into(),
+                                        ));
+                                    }
+                                    *state = XmlWriterState {
+                                        open: true,
+                                        file_path: Some(path),
+                                        ..Default::default()
+                                    };
+                                    Ok(Value::Undefined)
+                                }
+                                "установитьдвоичныеданные" | "setbinarydata" => {
+                                    let data = if args.is_empty() {
+                                        String::new()
+                                    } else {
+                                        binary_data_text(&arg(0)).unwrap_or_default()
+                                    };
+                                    *state = XmlWriterState {
+                                        buffer: data,
+                                        open: true,
+                                        ..Default::default()
+                                    };
+                                    Ok(Value::Undefined)
+                                }
+                                "записатьобъявлениеxml" | "writexmldeclaration" => {
+                                    state.buffer.push_str(
+                                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                                    );
+                                    Ok(Value::Undefined)
+                                }
+                                "записатьначалоэлемента" | "writeelementstart" => {
+                                    let elem = arg(0).to_1c_string();
+                                    state.start_element(&elem).map(|_| Value::Undefined).map_err(
+                                        |e| LangError::Runtime(format!("ЗаписьXML: {}", e)),
+                                    )
+                                }
+                                "записатьконецэлемента" | "writeelementend" => state
+                                    .end_element()
+                                    .map(|_| Value::Undefined)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьXML: {}", e))
+                                    }),
+                                "записатьатрибут" | "writeattribute" => {
+                                    let attr = arg(0).to_1c_string();
+                                    let value = attr_value_text(&arg(1));
+                                    state
+                                        .write_attribute(&attr, &value)
+                                        .map(|_| Value::Undefined)
+                                        .map_err(|e| {
+                                            LangError::Runtime(format!("ЗаписьXML: {}", e))
+                                        })
+                                }
+                                "записатьсоответствиепространстваимен"
+                                | "writenamespacemapping" => {
+                                    let prefix = arg(0).to_1c_string();
+                                    let uri = arg(1).to_1c_string();
+                                    let attr = if prefix.trim().is_empty() {
+                                        "xmlns".to_string()
+                                    } else {
+                                        format!("xmlns:{}", prefix.trim())
+                                    };
+                                    state
+                                        .write_attribute(&attr, &uri)
+                                        .map(|_| Value::Undefined)
+                                        .map_err(|e| {
+                                            LangError::Runtime(format!("ЗаписьXML: {}", e))
+                                        })
+                                }
+                                "записатьтекст" | "writetext" | "записатьтекстовыйузел"
+                                | "writetextnode" => {
+                                    let text = value_text_plain(&arg(0));
+                                    state.write_text(&text);
+                                    Ok(Value::Undefined)
+                                }
+                                "записатьзначение" | "writevalue" => {
+                                    let text = xml_string(&arg(0));
+                                    state.write_text(&text);
+                                    Ok(Value::Undefined)
+                                }
+                                "записатькомментарий" | "writecomment" => {
+                                    state.close_start_tag();
+                                    state.buffer.push_str("<!--");
+                                    state.buffer.push_str(&arg(0).to_1c_string());
+                                    state.buffer.push_str("-->");
+                                    Ok(Value::Undefined)
+                                }
+                                "записатьсекциюcdata" | "writecdatasection" => {
+                                    state.close_start_tag();
+                                    state.buffer.push_str("<![CDATA[");
+                                    state.buffer.push_str(&arg(0).to_1c_string());
+                                    state.buffer.push_str("]]>");
+                                    Ok(Value::Undefined)
+                                }
+                                "закрыть" | "close" => state
+                                    .finish()
+                                    .map(|text| {
+                                        text.map(Value::String).unwrap_or(Value::Undefined)
+                                    })
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!("ЗаписьXML.Закрыть: {}", e))
+                                    }),
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ЗаписьXML.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "генераторслучайныхчисел" => {
+                            let id = streaming_id(target).ok_or_else(|| {
+                                LangError::Runtime(
+                                    "объект ГенераторСлучайныхЧисел не найден".into(),
+                                )
+                            })?;
+                            match m.as_str() {
+                                "случайноечисло" | "randomnumber" => {
+                                    let seed = self.rng_states.get_mut(id).ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "объект ГенераторСлучайныхЧисел не найден".into(),
+                                        )
+                                    })?;
+                                    let (min, max) = match args.len() {
+                                        0 => (0i64, 4294967295i64),
+                                        1 => {
+                                            let max = arg(0).as_number().unwrap_or(0.0).trunc();
+                                            (0i64, max as i64)
+                                        }
+                                        _ => {
+                                            let min = arg(0).as_number().unwrap_or(0.0).trunc();
+                                            let max = arg(1).as_number().unwrap_or(0.0).trunc();
+                                            (min as i64, max as i64)
+                                        }
+                                    };
+                                    if max < min {
+                                        return Err(LangError::Runtime(format!(
+                                            "ГенераторСлучайныхЧисел.СлучайноеЧисло: максимум {} меньше минимума {}",
+                                            max, min
+                                        )));
+                                    }
+                                    // xorshift64
+                                    let mut x = *seed;
+                                    x ^= x << 13;
+                                    x ^= x >> 7;
+                                    x ^= x << 17;
+                                    *seed = x;
+                                    let range = (max as i128 - min as i128 + 1) as u128;
+                                    let value = min as i128 + (x as u128 % range) as i128;
+                                    Ok(Value::Number(value as f64))
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ГенераторСлучайныхЧисел.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "форматированнаястрока" | "formattedstring" => match m.as_str() {
+                            "количество" | "count" => {
+                                let count = match s.get("Части") {
+                                    Some(Value::Array(parts)) => parts.len(),
+                                    _ => 0,
+                                };
+                                Ok(Value::Number(count as f64))
+                            }
+                            "получить" | "get" => {
+                                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                                if let Some(Value::Array(parts)) = s.get("Части") {
+                                    if idx >= 0 && (idx as usize) < parts.len() {
+                                        return Ok(parts[idx as usize].clone());
+                                    }
+                                }
+                                Ok(Value::Undefined)
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            "добавить" | "add" | "вставить" | "insert" | "удалить"
+                            | "delete" | "очистить" | "clear" => Err(LangError::Runtime(
+                                "изменение ФорматированнойСтроки возможно только через переменную"
+                                    .into(),
+                            )),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ФорматированнаяСтрока.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "конструкторформатнойстроки" => match m.as_str() {
+                            "показать" | "show" | "закрыть" | "close" => Ok(Value::Undefined),
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод КонструкторФорматнойСтроки.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "хранилищезначения" | "valuestorage" => match m.as_str() {
+                            "получить" | "get" => Ok(s
+                                .get("Значение")
+                                .cloned()
+                                .unwrap_or(Value::Undefined)),
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ХранилищеЗначения.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "двоичныеданные" | "binarydata" => {
+                            let data = s
+                                .get("Данные")
+                                .map(|v| value_text_plain(v))
+                                .unwrap_or_default()
+                                .into_bytes();
+                            match m.as_str() {
+                                "размер" | "size" => Ok(Value::Number(data.len() as f64)),
+                                "получить" | "get" => {
+                                    if args.is_empty() {
+                                        return Ok(Value::String(String::from_utf8_lossy(
+                                            &data,
+                                        )
+                                        .into_owned()));
+                                    }
+                                    let start = arg(0).as_number().unwrap_or(0.0) as isize;
+                                    let count = args
+                                        .get(1)
+                                        .and_then(|v| v.as_number())
+                                        .map(|n| n as isize)
+                                        .unwrap_or(data.len() as isize - start);
+                                    if start < 0 || count < 0 {
+                                        return Err(LangError::Runtime(
+                                            "ДвоичныеДанные.Получить: некорректный диапазон"
+                                                .into(),
+                                        ));
+                                    }
+                                    let from = (start as usize).min(data.len());
+                                    let to = (from + count as usize).min(data.len());
+                                    Ok(Value::String(
+                                        String::from_utf8_lossy(&data[from..to]).into_owned(),
+                                    ))
+                                }
+                                "открытьпотокдлячтения" | "openreadstream" => {
+                                    let mut stream = BTreeMap::new();
+                                    stream.insert(
+                                        MARKER_KEY.to_string(),
+                                        Value::String("ПотокВПамяти".into()),
+                                    );
+                                    stream.insert(
+                                        "Данные".to_string(),
+                                        Value::String(
+                                            String::from_utf8_lossy(&data).into_owned(),
+                                        ),
+                                    );
+                                    Ok(Value::Structure(stream))
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ДвоичныеДанные.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
                         _ => match m.as_str() {
                             "скопировать" | "copy" => Ok(target.clone()),
                             _ => Err(LangError::Runtime(format!(
@@ -11230,6 +12488,9 @@ fn str_template(template: &str, args: &[Value]) -> String {
 /// XML text presentation of a value (`XMLСтрока`): dates as ISO 8601,
 /// booleans as `true`/`false`, empty string for `Неопределено`/`NULL`.
 fn xml_string(value: &Value) -> String {
+    if let Some(text) = formatted_text_of(value) {
+        return text;
+    }
     match value {
         Value::Undefined | Value::Null => String::new(),
         Value::Bool(b) => if *b { "true".into() } else { "false".into() },
@@ -11857,6 +13118,470 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn enum_choice_key(v: &Value) -> Option<String> {
+    match v {
+        Value::Ref(r) => Some(r.key.to_lowercase()),
+        Value::Structure(s) => {
+            if let Some(name) = s.get(NAME_KEY).and_then(|v| v.as_str()) {
+                return Some(name.to_lowercase());
+            }
+            match s.get("Значение") {
+                Some(inner) => enum_choice_key(inner),
+                None => None,
+            }
+        }
+        Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(
+                    text.rsplit('.')
+                        .next()
+                        .unwrap_or(text)
+                        .trim()
+                        .to_lowercase(),
+                )
+            }
+        }
+        _ => None,
+    }
+}
+
+fn hex_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = text
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() % 2 != 0 {
+        return Err("нечётное число шестнадцатеричных символов".into());
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for pair in cleaned.chunks(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("некорректный шестнадцатеричный символ '{}'", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("некорректный шестнадцатеричный символ '{}'", pair[1] as char))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn url_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                // 1C URL encoding uses %20 for spaces; '+' is left verbatim.
+                out.push(b'+');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn json_value_to_map(value: Value) -> Value {
+    match value {
+        Value::Structure(s) => Value::Map(
+            s.into_iter()
+                .filter(|(k, _)| !k.starts_with('\u{1}'))
+                .map(|(k, v)| (Value::String(k), json_value_to_map(v)))
+                .collect(),
+        ),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(json_value_to_map).collect())
+        }
+        other => other,
+    }
+}
+
+impl JsonWriterState {
+    fn write_prefix(&mut self) -> Result<(), String> {
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.is_object {
+                let Some(name) = self.pending_name.take() else {
+                    return Err("не указано имя свойства объекта JSON".into());
+                };
+                if !frame.first {
+                    self.buffer.push(',');
+                }
+                frame.first = false;
+                self.buffer.push_str(&json_quote(&name));
+                self.buffer.push(':');
+            } else {
+                if !frame.first {
+                    self.buffer.push(',');
+                }
+                frame.first = false;
+            }
+        } else if !self.buffer.trim().is_empty() {
+            return Err("в записи JSON уже содержится значение".into());
+        }
+        Ok(())
+    }
+
+    fn write_value(&mut self, value: &Value) -> Result<(), String> {
+        self.write_prefix()?;
+        self.buffer.push_str(&json_write(value));
+        Ok(())
+    }
+
+    fn write_value_text(&mut self, text: &str) -> Result<(), String> {
+        self.write_prefix()?;
+        self.buffer.push_str(text);
+        Ok(())
+    }
+
+    fn begin_container(&mut self, is_object: bool) -> Result<(), String> {
+        self.write_prefix()?;
+        self.buffer.push(if is_object { '{' } else { '[' });
+        self.frames.push(JsonWriterFrame {
+            is_object,
+            first: true,
+        });
+        Ok(())
+    }
+
+    fn end_container(&mut self) -> Result<(), String> {
+        if self.pending_name.is_some() {
+            return Err("после имени свойства не записано значение".into());
+        }
+        let Some(frame) = self.frames.pop() else {
+            return Err("нет открытого объекта или массива JSON".into());
+        };
+        self.buffer.push(if frame.is_object { '}' } else { ']' });
+        Ok(())
+    }
+
+    fn write_name(&mut self, name: &str) -> Result<(), String> {
+        let Some(frame) = self.frames.last() else {
+            return Err("имя свойства можно записать только внутри объекта JSON".into());
+        };
+        if !frame.is_object {
+            return Err("имя свойства нельзя записать внутри массива JSON".into());
+        }
+        if self.pending_name.is_some() {
+            return Err("предыдущее имя свойства ещё не получило значение".into());
+        }
+        self.pending_name = Some(name.to_string());
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Option<String>, String> {
+        if self.pending_name.is_some() {
+            return Err("после имени свойства не записано значение".into());
+        }
+        while let Some(frame) = self.frames.pop() {
+            self.buffer.push(if frame.is_object { '}' } else { ']' });
+        }
+        self.open = false;
+        if let Some(path) = self.file_path.take() {
+            std::fs::write(&path, self.buffer.as_bytes())
+                .map_err(|e| format!("{}: {}", path, e))?;
+            Ok(None)
+        } else {
+            Ok(Some(self.buffer.clone()))
+        }
+    }
+}
+
+impl XmlWriterState {
+    fn close_start_tag(&mut self) {
+        if self.tag_open {
+            self.buffer.push('>');
+            self.tag_open = false;
+        }
+    }
+
+    fn start_element(&mut self, name: &str) -> Result<(), String> {
+        if name.trim().is_empty() {
+            return Err("не указано имя элемента XML".into());
+        }
+        self.close_start_tag();
+        self.buffer.push('<');
+        self.buffer.push_str(name.trim());
+        self.stack.push(name.trim().to_string());
+        self.tag_open = true;
+        Ok(())
+    }
+
+    fn write_attribute(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if !self.tag_open {
+            return Err("атрибут можно записать только после начала элемента".into());
+        }
+        self.buffer.push(' ');
+        self.buffer.push_str(name.trim());
+        self.buffer.push_str("=\"");
+        self.buffer.push_str(&xml_escape(value));
+        self.buffer.push('"');
+        Ok(())
+    }
+
+    fn write_text(&mut self, text: &str) {
+        self.close_start_tag();
+        self.buffer.push_str(&xml_escape(text));
+    }
+
+    fn end_element(&mut self) -> Result<(), String> {
+        let Some(name) = self.stack.pop() else {
+            return Err("нет открытого элемента XML".into());
+        };
+        if self.tag_open {
+            self.buffer.push_str("/>");
+            self.tag_open = false;
+        } else {
+            self.buffer.push_str("</");
+            self.buffer.push_str(&name);
+            self.buffer.push('>');
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Option<String>, String> {
+        while !self.stack.is_empty() {
+            self.end_element()?;
+        }
+        self.close_start_tag();
+        self.open = false;
+        if let Some(path) = self.file_path.take() {
+            std::fs::write(&path, self.buffer.as_bytes())
+                .map_err(|e| format!("{}: {}", path, e))?;
+            Ok(None)
+        } else {
+            Ok(Some(self.buffer.clone()))
+        }
+    }
+}
+
+fn xml_node_type_ref(kind: &str) -> Value {
+    Value::Ref(Ref::new("Перечисление.ТипУзлаXML", kind))
+}
+
+fn xml_local_name(name: &str) -> String {
+    name.rsplit(':').next().unwrap_or(name).to_string()
+}
+
+fn xml_prefix(name: &str) -> String {
+    match name.rfind(':') {
+        Some(pos) => name[..pos].to_string(),
+        None => String::new(),
+    }
+}
+
+fn parse_xml_attrs(text: &str) -> Result<Vec<(String, String)>, String> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut attrs = Vec::new();
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let name_start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+        {
+            pos += 1;
+        }
+        let name = text[name_start..pos].to_string();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if name.is_empty() || pos >= bytes.len() || bytes[pos] != b'=' {
+            return Err(format!("некорректный атрибут XML: {}", text.trim()));
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let quote = match bytes.get(pos).copied() {
+            Some(q @ (b'"' | b'\'')) => q,
+            _ => return Err(format!("некорректный атрибут XML: {}", name)),
+        };
+        pos += 1;
+        let value_start = pos;
+        while pos < bytes.len() && bytes[pos] != quote {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err(format!("незакрытый атрибут XML: {}", name));
+        }
+        let value = xml_unescape(&text[value_start..pos]);
+        attrs.push((name, value));
+        pos += 1;
+    }
+    Ok(attrs)
+}
+
+fn parse_xml_events(text: &str) -> Result<Vec<XmlEvent>, String> {
+    let text = text.trim_start_matches('\u{feff}');
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut events: Vec<XmlEvent> = Vec::new();
+    events.push(XmlEvent {
+        kind: "НачалоДокумента",
+        name: String::new(),
+        value: String::new(),
+        attrs: Vec::new(),
+    });
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'<' {
+                pos += 1;
+            }
+            let raw = &text[start..pos];
+            if !raw.trim().is_empty() {
+                let value = xml_unescape(raw.trim());
+                events.push(XmlEvent {
+                    kind: "Текст",
+                    name: String::new(),
+                    value,
+                    attrs: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let rest = &text[pos..];
+        if rest.starts_with("<!--") {
+            let Some(end) = rest[4..].find("-->") else {
+                return Err("незакрытый комментарий XML".into());
+            };
+            let value = rest[4..4 + end].to_string();
+            events.push(XmlEvent {
+                kind: "Комментарий",
+                name: String::new(),
+                value,
+                attrs: Vec::new(),
+            });
+            pos += 4 + end + 3;
+        } else if rest.starts_with("<![CDATA[") {
+            let Some(end) = rest[9..].find("]]>") else {
+                return Err("незакрытая секция CDATA".into());
+            };
+            let value = rest[9..9 + end].to_string();
+            events.push(XmlEvent {
+                kind: "СекцияCDATA",
+                name: String::new(),
+                value,
+                attrs: Vec::new(),
+            });
+            pos += 9 + end + 3;
+        } else if rest.starts_with("<?") {
+            let Some(end) = rest[2..].find("?>") else {
+                return Err("незакрытая инструкция обработки XML".into());
+            };
+            let inner = &rest[2..2 + end];
+            let trimmed = inner.trim();
+            if !trimmed.to_lowercase().starts_with("xml") {
+                events.push(XmlEvent {
+                    kind: "ИнструкцияОбработки",
+                    name: trimmed.split_whitespace().next().unwrap_or("").to_string(),
+                    value: trimmed.to_string(),
+                    attrs: Vec::new(),
+                });
+            }
+            pos += 2 + end + 2;
+        } else if rest.starts_with("<!") {
+            let Some(end) = rest.find('>') else {
+                return Err("незакрытая декларация XML".into());
+            };
+            pos += end + 1;
+        } else if rest.starts_with("</") {
+            let Some(end) = rest.find('>') else {
+                return Err("незакрытый закрывающий тег XML".into());
+            };
+            let name = rest[2..end].trim().to_string();
+            if name.is_empty() {
+                return Err("пустое имя закрывающего тега XML".into());
+            }
+            events.push(XmlEvent {
+                kind: "КонецЭлемента",
+                name,
+                value: String::new(),
+                attrs: Vec::new(),
+            });
+            pos += end + 1;
+        } else {
+            let start = pos + 1;
+            let mut j = start;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return Err("незакрытый начальный тег XML".into());
+            }
+            let mut inner = text[start..j].trim_end();
+            let self_closing = inner.ends_with('/');
+            if self_closing {
+                inner = inner[..inner.len() - 1].trim_end();
+            }
+            let name_end = inner
+                .find(|c: char| c.is_whitespace())
+                .unwrap_or(inner.len());
+            let name = inner[..name_end].to_string();
+            if name.is_empty() {
+                return Err("пустое имя элемента XML".into());
+            }
+            let attrs = parse_xml_attrs(&inner[name_end..])?;
+            events.push(XmlEvent {
+                kind: "НачалоЭлемента",
+                name: name.clone(),
+                value: String::new(),
+                attrs: attrs.clone(),
+            });
+            if self_closing {
+                events.push(XmlEvent {
+                    kind: "КонецЭлемента",
+                    name,
+                    value: String::new(),
+                    attrs: Vec::new(),
+                });
+            }
+            pos = j + 1;
+        }
+    }
+    events.push(XmlEvent {
+        kind: "КонецДокумента",
+        name: String::new(),
+        value: String::new(),
+        attrs: Vec::new(),
+    });
+    Ok(events)
+}
+
 fn json_parse(text: &str) -> Option<Value> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
@@ -11893,6 +13618,9 @@ fn json_quote(text: &str) -> String {
 }
 
 fn json_write(value: &Value) -> String {
+    if let Some(text) = formatted_text_of(value) {
+        return json_quote(&text);
+    }
     match value {
         Value::Undefined | Value::Null => "null".to_string(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
@@ -11905,7 +13633,7 @@ fn json_write(value: &Value) -> String {
             }
         }
         Value::String(s) => json_quote(s),
-        Value::Date(s) => json_quote(s),
+        Value::Date(_) => json_quote(&xml_string(value)),
         Value::Ref(r) => json_quote(&r.to_string()),
         Value::Array(items) => {
             let parts: Vec<String> = items.iter().map(json_write).collect();

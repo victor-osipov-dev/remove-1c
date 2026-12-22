@@ -40,6 +40,10 @@ struct ListViewStore {
     settings: std::collections::HashMap<(String, String), ListSettings>,
     applied: std::collections::HashMap<(String, String), u64>,
     panel: FilterPanelUi,
+    /// Whether `settings` has been loaded from the configured file.
+    loaded: bool,
+    /// Path from which `settings` was last loaded (None = memory only).
+    loaded_path: Option<PathBuf>,
 }
 
 thread_local! {
@@ -47,6 +51,94 @@ thread_local! {
         std::cell::RefCell::new(ListViewStore::default());
     static LAST_FILTER_PANEL_LAYOUT: std::cell::RefCell<Option<FilterPanelLayout>> =
         const { std::cell::RefCell::new(None) };
+    /// Explicit file path override for tests / portable use.
+    static LIST_SETTINGS_PATH_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Resolve the file used to persist list settings.
+///
+/// Precedence: explicit thread-local override (tests), environment variable
+/// `REMOVE1C_LIST_SETTINGS_PATH`, then the default `%APPDATA%\remove-1c\
+/// list-settings.txt`. In unit-test builds the default profile path is never
+/// used: tests must inject a temporary path (or set the environment variable).
+fn configured_list_settings_path() -> Option<PathBuf> {
+    if let Some(path) = LIST_SETTINGS_PATH_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return Some(path);
+    }
+    if let Ok(value) = std::env::var(remove_1c::forms::runtime::LIST_SETTINGS_ENV) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    #[cfg(not(test))]
+    {
+        remove_1c::forms::runtime::default_list_settings_path()
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+}
+
+/// Explicitly set (or clear, with `None`) the list-settings persistence file.
+/// Used by tests to point persistence at a temporary directory; clears the
+/// load marker so the next access reloads from the new path.
+#[allow(dead_code)]
+pub(super) fn set_list_settings_path(path: Option<PathBuf>) {
+    LIST_SETTINGS_PATH_OVERRIDE.with(|cell| {
+        *cell.borrow_mut() = path;
+    });
+    LIST_VIEW_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        store.loaded = false;
+        store.loaded_path = None;
+    });
+}
+
+/// Load persisted settings once per configured path (fail-safe: missing or
+/// corrupt files behave like an empty store).
+fn ensure_list_settings_loaded() {
+    let path = configured_list_settings_path();
+    let need = LIST_VIEW_STORE.with(|cell| {
+        let store = cell.borrow();
+        !store.loaded || store.loaded_path != path
+    });
+    if !need {
+        return;
+    }
+    let disk = match &path {
+        Some(path) => remove_1c::forms::ListSettingsStore::load(path),
+        None => remove_1c::forms::ListSettingsStore::new(),
+    };
+    let mut map = std::collections::HashMap::new();
+    for ((user, object), settings) in disk.iter() {
+        map.insert((user.clone(), object.clone()), settings.clone());
+    }
+    LIST_VIEW_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        store.settings = map;
+        store.loaded = true;
+        store.loaded_path = path;
+    });
+}
+
+/// Persist the whole in-memory settings map to the configured file
+/// atomically. Write failures are non-fatal (the session keeps working).
+fn persist_list_settings() {
+    let Some(path) = configured_list_settings_path() else {
+        return;
+    };
+    let snapshot = LIST_VIEW_STORE.with(|cell| {
+        let store = cell.borrow();
+        let mut out = remove_1c::forms::ListSettingsStore::new();
+        for ((user, object), settings) in &store.settings {
+            out.insert(user.clone(), object.clone(), settings.clone());
+        }
+        out
+    });
+    let _ = snapshot.save(path);
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +329,7 @@ pub(super) fn set_filter_panel_draft(field_idx: usize, op_idx: usize, value: &st
 /// Stored settings for a `(user, object)` pair (tests / inspection).
 #[allow(dead_code)]
 pub(super) fn stored_list_settings(user: &str, object: &str) -> Option<ListSettings> {
+    ensure_list_settings_loaded();
     LIST_VIEW_STORE.with(|cell| {
         cell.borrow()
             .settings
@@ -245,18 +338,31 @@ pub(super) fn stored_list_settings(user: &str, object: &str) -> Option<ListSetti
     })
 }
 
-/// Clear all in-memory settings and panel state (test isolation helper).
+/// Clear all in-memory settings and panel state but keep the configured file
+/// path (simulates an application restart in persistence tests).
 #[allow(dead_code)]
-pub(super) fn reset_list_view_store() {
+pub(super) fn clear_list_view_memory() {
     LIST_VIEW_STORE.with(|cell| {
         let mut store = cell.borrow_mut();
         store.settings.clear();
         store.applied.clear();
         store.panel = FilterPanelUi::default();
+        store.loaded = false;
+        store.loaded_path = None;
     });
     LAST_FILTER_PANEL_LAYOUT.with(|cell| {
         *cell.borrow_mut() = None;
     });
+}
+
+/// Clear all in-memory settings, panel state and the path override
+/// (test isolation helper).
+#[allow(dead_code)]
+pub(super) fn reset_list_view_store() {
+    LIST_SETTINGS_PATH_OVERRIDE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    clear_list_view_memory();
 }
 
 fn name_eq_ci(a: &str, b: &str) -> bool {
@@ -4668,6 +4774,7 @@ impl App {
             egui::Color32::from_gray(110),
         );
         let columns = list_column_specs(&reg.list.model);
+        let table_names: Vec<String> = reg.list.model.list_table_names();
         let indices = reg.list.filtered_indices();
         let ty = top + 82.0;
         let table_w = (w - 16.0).max(80.0);
@@ -4728,27 +4835,81 @@ impl App {
             let ry = rows_top + (vi as f32) * 28.0 - self.list_scroll;
             hit_rows.push((ry, ri));
             let rr = egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 28.0));
+            let (row_appearance, cell_appearances) = match reg.list.rows.get(ri) {
+                Some(row) => (
+                    list_row_appearance(&reg.list.model, &table_names, &row.values),
+                    columns
+                        .iter()
+                        .map(|column| {
+                            list_cell_appearance(
+                                &reg.list.model,
+                                &table_names,
+                                column,
+                                &row.values,
+                            )
+                        })
+                        .collect::<Vec<AppearanceFormat>>(),
+                ),
+                None => (AppearanceFormat::default(), Vec::new()),
+            };
+            let row_hidden = appearance_hidden(&row_appearance);
             if reg.list.selected == Some(ri) {
                 tp.rect_filled(rr, 0.0, SEL_FILL);
-            } else if vi % 2 == 1 {
-                tp.rect_filled(rr, 0.0, egui::Color32::from_rgb(0xFA, 0xFA, 0xFA));
+            } else {
+                let zebra = if vi % 2 == 1 {
+                    egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+                } else {
+                    egui::Color32::WHITE
+                };
+                tp.rect_filled(rr, 0.0, appearance_back_color(&row_appearance).unwrap_or(zebra));
             }
             let Some(row) = reg.list.rows.get(ri) else {
                 continue;
             };
-            for (ci, column) in columns.iter().enumerate() {
-                let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
-                let cw = widths.get(ci).copied().unwrap_or(0.0);
-                let value = list_row_cell(row, column);
-                if value.is_empty() || cw <= 12.0 {
-                    continue;
+            if !row_hidden {
+                for (ci, column) in columns.iter().enumerate() {
+                    let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
+                    let cw = widths.get(ci).copied().unwrap_or(0.0);
+                    let cell_appearance = cell_appearances.get(ci);
+                    if cell_appearance.map(appearance_hidden).unwrap_or(false) {
+                        continue;
+                    }
+                    let cell_text = list_row_cell(row, column);
+                    if cell_text.is_empty() || cw <= 12.0 {
+                        continue;
+                    }
+                    if reg.list.selected != Some(ri) {
+                        if let Some(back) = cell_appearance.and_then(appearance_back_color) {
+                            tp.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(cx, ry),
+                                    egui::vec2(cw, 28.0),
+                                ),
+                                0.0,
+                                back,
+                            );
+                        }
+                    }
+                    let shown_text = cell_appearance
+                        .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                        .unwrap_or_else(|| cell_text.clone());
+                    if shown_text.is_empty() {
+                        continue;
+                    }
+                    let text_color = cell_appearance
+                        .and_then(appearance_text_color)
+                        .unwrap_or(egui::Color32::BLACK);
+                    let clip = tp.with_clip_rect(egui::Rect::from_min_max(
+                        egui::pos2(cx, ry),
+                        egui::pos2(cx + cw - 2.0, ry + 28.0),
+                    ));
+                    let label = super::fit_text_ellipsis(
+                        &clip,
+                        &shown_text,
+                        (cw - 12.0).max(8.0),
+                    );
+                    text(&clip, cx + 8.0, ry + 5.0, &label, 13.0, text_color);
                 }
-                let clip = tp.with_clip_rect(egui::Rect::from_min_max(
-                    egui::pos2(cx, ry),
-                    egui::pos2(cx + cw - 2.0, ry + 28.0),
-                ));
-                let label = super::fit_text_ellipsis(&clip, &value, (cw - 12.0).max(8.0));
-                text(&clip, cx + 8.0, ry + 5.0, &label, 13.0, egui::Color32::BLACK);
             }
             tp.line_segment(
                 [egui::pos2(x + 1.0, ry + 27.0), egui::pos2(x + w - 1.0, ry + 27.0)],
@@ -4802,6 +4963,160 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Render a [`ChoiceForm`] (list picker) using the form model's columns
+    /// and conditional appearance. Returns the row index clicked in this
+    /// frame (hidden rows cannot be clicked).
+    #[allow(dead_code)]
+    pub(super) fn draw_choice_form_view(
+        choice: &ChoiceForm,
+        selected: Option<usize>,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        bottom: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+    ) -> Option<usize> {
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        form_header(p, x, top, w, &choice.list.model.title);
+        let columns = list_column_specs(&choice.list.model);
+        let table_names = choice.list.model.list_table_names();
+        let indices = choice.list.filtered_indices();
+        let ty = top + 52.0;
+        let table_w = (w - 16.0).max(80.0);
+        let widths = list_column_widths(&columns, table_w);
+        let offsets: Vec<f32> = widths
+            .iter()
+            .scan(0.0f32, |acc, width| {
+                let at = *acc;
+                *acc += *width;
+                Some(at)
+            })
+            .collect();
+        let sort_dirs: Vec<(String, Option<bool>)> = columns
+            .iter()
+            .map(|c| (c.key.clone(), choice.list.sort_direction(&c.key)))
+            .collect();
+        paint_list_header(
+            p,
+            x,
+            ty,
+            table_w,
+            &columns,
+            &widths,
+            |key| {
+                sort_dirs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .and_then(|(_, dir)| *dir)
+            },
+        );
+        let rows_top = ty + 28.0;
+        let view_bottom = (bottom - 6.0).max(rows_top + 28.0);
+        let row_h = 28.0;
+        let view_h = view_bottom - rows_top;
+        let content_h = indices.len() as f32 * row_h;
+        let max_scroll = (content_h - view_h).max(0.0);
+        let scroll = if let Some(pt) = pointer {
+            if pt.x >= x && pt.x < x + w && pt.y >= rows_top && pt.y < view_bottom {
+                (-p.ctx().input(|i| i.smooth_scroll_delta.y)).clamp(0.0, max_scroll)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let first = (scroll / row_h).floor().max(0.0) as usize;
+        let shown_count = (view_h / row_h).ceil() as usize + 1;
+        let last = (first + shown_count).min(indices.len());
+        let table_clip = egui::Rect::from_min_max(
+            egui::pos2(x, rows_top),
+            egui::pos2(x + w - 16.0, view_bottom),
+        );
+        let tp = p.with_clip_rect(table_clip);
+        let mut clicked_row = None;
+        for vi in first..last {
+            let ri = indices[vi];
+            let ry = rows_top + (vi as f32) * row_h - scroll;
+            let rr = egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, row_h));
+            let Some(row) = choice.list.rows.get(ri) else {
+                continue;
+            };
+            let row_appearance = list_row_appearance(&choice.list.model, &table_names, &row.values);
+            let cell_appearances: Vec<AppearanceFormat> = columns
+                .iter()
+                .map(|column| {
+                    list_cell_appearance(&choice.list.model, &table_names, column, &row.values)
+                })
+                .collect();
+            let row_hidden = appearance_hidden(&row_appearance);
+            if selected == Some(ri) {
+                tp.rect_filled(rr, 0.0, SEL_FILL);
+            } else {
+                let zebra = if vi % 2 == 1 {
+                    egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+                } else {
+                    egui::Color32::WHITE
+                };
+                tp.rect_filled(rr, 0.0, appearance_back_color(&row_appearance).unwrap_or(zebra));
+            }
+            if !row_hidden {
+                for (ci, column) in columns.iter().enumerate() {
+                    let cx = x + offsets.get(ci).copied().unwrap_or(0.0);
+                    let cw = widths.get(ci).copied().unwrap_or(0.0);
+                    let cell_appearance = cell_appearances.get(ci);
+                    if cell_appearance.map(appearance_hidden).unwrap_or(false) {
+                        continue;
+                    }
+                    let cell_text = list_row_cell(row, column);
+                    if cell_text.is_empty() || cw <= 12.0 {
+                        continue;
+                    }
+                    if selected != Some(ri) {
+                        if let Some(back) = cell_appearance.and_then(appearance_back_color) {
+                            tp.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(cx, ry),
+                                    egui::vec2(cw, row_h),
+                                ),
+                                0.0,
+                                back,
+                            );
+                        }
+                    }
+                    let shown_text = cell_appearance
+                        .map(|fmt| appearance_display_text(fmt, &row.values, &cell_text))
+                        .unwrap_or_else(|| cell_text.clone());
+                    if shown_text.is_empty() {
+                        continue;
+                    }
+                    let text_color = cell_appearance
+                        .and_then(appearance_text_color)
+                        .unwrap_or(egui::Color32::BLACK);
+                    let clip = tp.with_clip_rect(egui::Rect::from_min_max(
+                        egui::pos2(cx, ry),
+                        egui::pos2(cx + cw - 2.0, ry + row_h),
+                    ));
+                    let label = super::fit_text_ellipsis(
+                        &clip,
+                        &shown_text,
+                        (cw - 12.0).max(8.0),
+                    );
+                    text(&clip, cx + 8.0, ry + 5.0, &label, 13.0, text_color);
+                }
+                if clicked && pointer.map(|pt| rr.contains(pt)).unwrap_or(false) {
+                    clicked_row = Some(ri);
+                }
+            }
+            tp.line_segment(
+                [egui::pos2(x + 1.0, ry + row_h - 1.0), egui::pos2(x + w - 1.0, ry + row_h - 1.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+            );
+        }
+        clicked_row
     }
 
     pub(super) fn debug_send(&mut self, command: DebugCommand) {
@@ -6290,6 +6605,7 @@ impl App {
     /// freshly opened list screen (once per opened list instance). Changes
     /// made later by the user are never overwritten on subsequent frames.
     pub(super) fn sync_current_list_settings(&mut self) {
+        ensure_list_settings_loaded();
         let Some(object) = self.current_list_settings_object() else {
             return;
         };
@@ -6321,8 +6637,11 @@ impl App {
         });
     }
 
-    /// Store the current list view under `(current user, object)`.
+    /// Store the current list view under `(current user, object)` and persist
+    /// it to disk. Empty settings are not kept as an entry (the default view is
+    /// the absence of a record).
     pub(super) fn save_current_list_settings(&mut self) {
+        ensure_list_settings_loaded();
         let Some(object) = self.current_list_settings_object() else {
             return;
         };
@@ -6337,11 +6656,32 @@ impl App {
             Some(list) => list.settings(),
             None => return,
         };
+        let key = (user, object);
+        LIST_VIEW_STORE.with(|cell| {
+            let mut store = cell.borrow_mut();
+            if settings.is_empty() {
+                store.settings.remove(&key);
+            } else {
+                store.settings.insert(key, settings);
+            }
+        });
+        persist_list_settings();
+    }
+
+    /// Delete the saved view of `(current user, object)` and persist the
+    /// deletion, so a reset survives an application restart.
+    fn remove_current_list_settings(&mut self) {
+        ensure_list_settings_loaded();
+        let Some(object) = self.current_list_settings_object() else {
+            return;
+        };
+        let user = self.current_user_key();
         LIST_VIEW_STORE.with(|cell| {
             cell.borrow_mut()
                 .settings
-                .insert((user, object), settings);
+                .remove(&(user, object));
         });
+        persist_list_settings();
     }
 
     pub(super) fn open_filter_panel(&mut self) {
@@ -6598,7 +6938,7 @@ impl App {
             store.panel.filter_scroll = 0;
             store.panel.col_scroll = 0;
         });
-        self.save_current_list_settings();
+        self.remove_current_list_settings();
     }
 
     pub(super) fn draw_filter_menu(
@@ -6619,6 +6959,8 @@ impl App {
         let sorts = list.sort_keys();
         let user = self.current_user_key();
         let obj_title = self.list_display_title(&list.model.title);
+        let object_key = list.object.clone();
+        let current_empty = list.settings().is_empty();
         let columns: Vec<ListColumn> = if all_columns.is_empty() {
             standard_list_column_specs()
         } else {
@@ -6934,6 +7276,25 @@ impl App {
             egui::Color32::WHITE,
             BTN_BORDER_A0,
             false,
+        );
+        let persisted = stored_list_settings(&user, &object_key).is_some();
+        let saved_note = if persisted || !current_empty {
+            "✓ Сохранено автоматически"
+        } else {
+            "Изменения сохраняются автоматически"
+        };
+        let saved_color = if persisted || !current_empty {
+            egui::Color32::from_rgb(0x20, 0x80, 0x20)
+        } else {
+            gray
+        };
+        text(
+            p,
+            inner_l,
+            top + 397.0,
+            &fit_text_ellipsis(p, saved_note, inner_w),
+            11.0,
+            saved_color,
         );
 
         if clicked {

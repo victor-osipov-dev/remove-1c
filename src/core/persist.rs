@@ -861,6 +861,32 @@ fn build_ref_ids(
     Ok(out)
 }
 
+/// Encodes a text code/number into the physical 1CD column type: real bases
+/// may store `_NUMBER`/`_CODE` in a numeric column (e.g. an integer document
+/// number), while text columns expect `Text`.
+fn text_or_number_cd1(table: &Cd1Table, column: &str, text: &str) -> Result<Cd1Value, DbError> {
+    let numeric = table
+        .field(column)
+        .map(|f| {
+            matches!(
+                f.ftype,
+                FieldType::Numeric | FieldType::Number64 | FieldType::Integer64
+            )
+        })
+        .unwrap_or(false);
+    if numeric {
+        let value: f64 = text.trim().parse().map_err(|_| {
+            DbError::Storage(format!(
+                "{}: expected number for numeric column, got {:?}",
+                column, text
+            ))
+        })?;
+        Ok(Cd1Value::Number(value))
+    } else {
+        Ok(Cd1Value::Text(text.to_string()))
+    }
+}
+
 fn save_catalog(
     file: &Cd1File,
     writer: &mut Cd1Writer,
@@ -903,13 +929,9 @@ fn save_catalog(
                 i
             }
         };
+        let code_value = text_or_number_cd1(table, &map.code_column, &item.code)?;
         writer
-            .set_row_value(
-                table,
-                &mut rows[idx],
-                &map.code_column,
-                &Cd1Value::Text(item.code.clone()),
-            )
+            .set_row_value(table, &mut rows[idx], &map.code_column, &code_value)
             .map_err(|e| storage_err(&format!("table {} code", table.name), e))?;
         writer
             .set_row_value(
@@ -949,6 +971,170 @@ fn save_catalog(
     writer
         .write_table_rows(table, &rows)
         .map_err(|e| storage_err(&format!("table {}", table.name), e))
+}
+
+/// Rewrites one catalog tabular section table (`Reference36_VT38`). Catalog
+/// VT rows use the same owner-id + line-number layout as document tabular
+/// sections; the physical table/columns come from `Configuration.object_tables`
+/// (derived from `.si`/`DBNames`/DBSCHEMA by the 1CD loader).
+fn save_catalog_tabular(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    config: &Configuration,
+    object_mapping: &ObjectTableMapping,
+    items: &[CatalogItem],
+    ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
+) -> Result<(), DbError> {
+    let Some(object) = config.object(&object_mapping.object) else {
+        return Ok(());
+    };
+    let owner_ids = ref_ids
+        .get(&object_mapping.object.to_lowercase())
+        .cloned()
+        .unwrap_or_default();
+    for tm in &object_mapping.tabular {
+        let Some(table) = resolve_file_table(file, &tm.table) else {
+            continue;
+        };
+        let parent_col = table
+            .fields
+            .iter()
+            .find(|f| f.name.to_ascii_uppercase().ends_with("IDRREF"))
+            .map(|f| f.name.clone());
+        let line_col = table
+            .fields
+            .iter()
+            .find(|f| f.name.to_ascii_uppercase().starts_with("_LINENO"))
+            .map(|f| f.name.clone())
+            .or_else(|| {
+                tm.line_no_field
+                    .as_deref()
+                    .and_then(|f| resolve_raw_column(table, f))
+            });
+        let (Some(parent_col), Some(line_col)) = (parent_col, line_col) else {
+            continue;
+        };
+        let Some(section) = object.tabular_section(&tm.section) else {
+            continue;
+        };
+        let mut rows = writer
+            .table_rows(table)
+            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+        let mut by_owner: HashMap<Vec<u8>, Vec<(i64, usize)>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.is_empty() {
+                continue;
+            }
+            let owner = expect_binary(
+                &read_field(file, table, row, &parent_col)?,
+                &parent_col,
+            )?;
+            let line = expect_number(
+                &read_field(file, table, row, &line_col)?,
+                &line_col,
+            )? as i64;
+            by_owner.entry(owner).or_default().push((line, i));
+        }
+        for lines in by_owner.values_mut() {
+            lines.sort_by_key(|(line, _)| *line);
+        }
+        for item in items {
+            let Some(owner) = owner_ids.get(&item.code) else {
+                continue;
+            };
+            let db_lines: &[TabularRow] = item
+                .tabular
+                .get(&tm.section)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let source = by_owner.get(owner).cloned().unwrap_or_default();
+            let total = db_lines.len().max(source.len());
+            for j in 0..total {
+                if j < db_lines.len() {
+                    let idx = if j < source.len() {
+                        source[j].1
+                    } else {
+                        let i = alloc_row(&mut rows, table.row_length);
+                        writer
+                            .set_row_value(
+                                table,
+                                &mut rows[i],
+                                &parent_col,
+                                &Cd1Value::Binary(owner.clone()),
+                            )
+                            .map_err(|e| {
+                                storage_err(&format!("table {} owner", table.name), e)
+                            })?;
+                        i
+                    };
+                    writer
+                        .set_row_value(
+                            table,
+                            &mut rows[idx],
+                            &line_col,
+                            &Cd1Value::Number((j + 1) as f64),
+                        )
+                        .map_err(|e| storage_err(&format!("table {} line no", table.name), e))?;
+                    if let Some(key_col) = table
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case("_KEYFIELD"))
+                        .map(|f| f.name.clone())
+                    {
+                        writer
+                            .set_row_value(
+                                table,
+                                &mut rows[idx],
+                                &key_col,
+                                &Cd1Value::Binary((j as u32).to_le_bytes().to_vec()),
+                            )
+                            .map_err(|e| {
+                                storage_err(&format!("table {} key field", table.name), e)
+                            })?;
+                    }
+                    let line = &db_lines[j];
+                    for attr in &section.attributes {
+                        let key_or_name = line_key_match(line, &attr.name);
+                        let Some(value) = line.get(key_or_name.as_ref()) else {
+                            continue;
+                        };
+                        let Some(column) = tm
+                            .fields
+                            .get(&attr.name)
+                            .and_then(|raw| resolve_raw_column(table, raw))
+                        else {
+                            continue;
+                        };
+                        set_typed(
+                            writer,
+                            table,
+                            &mut rows[idx],
+                            &column,
+                            value,
+                            &attr.ty,
+                            ref_ids,
+                        )?;
+                    }
+                } else {
+                    mark_empty(&mut rows[source[j].1]);
+                }
+            }
+        }
+        writer
+            .write_table_rows(table, &rows)
+            .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    }
+    Ok(())
+}
+
+fn line_key_match<'a>(line: &'a TabularRow, name: &str) -> std::borrow::Cow<'a, str> {
+    if let Some((key, _)) = line.get_key_value(name) {
+        return std::borrow::Cow::Borrowed(key.as_str());
+    }
+    match line.keys().find(|k| k.eq_ignore_ascii_case(name)) {
+        Some(key) => std::borrow::Cow::Borrowed(key.as_str()),
+        None => std::borrow::Cow::Owned(name.to_string()),
+    }
 }
 
 /// Rewrite document headers; returns the stored `_IDRREF` per Db document
@@ -991,13 +1177,10 @@ fn save_document_headers(
                 })?;
             (i, id)
         };
+        let number_value =
+            text_or_number_cd1(table, &map.number_column, &doc.number)?;
         writer
-            .set_row_value(
-                table,
-                &mut rows[idx],
-                &map.number_column,
-                &Cd1Value::Text(doc.number.clone()),
-            )
+            .set_row_value(table, &mut rows[idx], &map.number_column, &number_value)
             .map_err(|e| storage_err(&format!("table {} number", table.name), e))?;
         let date = match parse_date_text(&doc.date)? {
             Some(dt) => Cd1Value::DateTime(dt),
@@ -1204,6 +1387,18 @@ fn save_with_mapping(
             db.catalog_items(&cat.object_name),
             &mut ref_ids,
         )?;
+    }
+    for object_mapping in &db.config.object_tables {
+        if object_mapping.kind == ObjectKind::Catalog && !object_mapping.tabular.is_empty() {
+            save_catalog_tabular(
+                file,
+                writer,
+                &db.config,
+                object_mapping,
+                db.catalog_items(&object_mapping.object),
+                &ref_ids,
+            )?;
+        }
     }
     for doc_map in &mapping.documents {
         let docs = db.documents(&doc_map.object_name);
@@ -4817,6 +5012,27 @@ mod tests {
         let store = raw_tables_from_cd1(&file, &raw_cd1_schema());
         assert!(store.is_empty());
         assert_eq!(store.total_rows(), 0);
+    }
+
+    #[test]
+    fn writes_text_and_numeric_code_columns_by_physical_type() {
+        let table = Cd1Table::from_schema(
+            "_Document57",
+            &[
+                FieldSpec::new("_NUMBER", FieldType::Numeric, 5, 0),
+                FieldSpec::new("_CODE", FieldType::TextFixed, 9, 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            text_or_number_cd1(&table, "_NUMBER", "2").unwrap(),
+            Cd1Value::Number(2.0)
+        );
+        assert!(text_or_number_cd1(&table, "_NUMBER", "abc").is_err());
+        assert_eq!(
+            text_or_number_cd1(&table, "_CODE", "0007").unwrap(),
+            Cd1Value::Text("0007".into())
+        );
     }
 
     #[test]

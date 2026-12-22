@@ -32,8 +32,8 @@ use remove_1c::designer::project::{default_recent_path, Project, RecentProjects}
 use remove_1c::forms::managed::{AppearanceFormat, GroupKind};
 use remove_1c::forms::managed::resolve_condition_value;
 use remove_1c::forms::{
-    CompareOp, ElementKind, FormModel, ItemForm, ListColumn, ListFilter, ListForm, ListRow,
-    ListSettings, RegisterListForm,
+    ChoiceForm, CompareOp, ElementKind, FormModel, ItemForm, ListColumn, ListFilter, ListForm,
+    ListRow, ListSettings, RegisterListForm,
 };
 use remove_1c::lang::debug_session::{DebugEvent, DebugSession};
 use remove_1c::lang::DebugCommand;

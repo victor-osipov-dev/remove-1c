@@ -4,6 +4,9 @@
 use super::lexer::{tokenize, Tok};
 use super::QueryError;
 
+/// Synthetic source name used for `ВЫБРАТЬ` without an `ИЗ` clause.
+pub const SELECT_WITHOUT_FROM: &str = "__select_without_from__";
+
 #[derive(Debug, Clone)]
 pub struct Query {
     pub distinct: bool,
@@ -279,11 +282,35 @@ fn aggregate_func(word: &str) -> Option<AggFunc> {
     match word {
         "сумма" | "sum" => Some(AggFunc::Sum),
         "количество" | "count" => Some(AggFunc::Count),
-        "максимум" | "max" => Some(AggFunc::Max),
-        "минимум" | "min" => Some(AggFunc::Min),
+        "максимум" | "max" | "макс" => Some(AggFunc::Max),
+        "минимум" | "min" | "мин" => Some(AggFunc::Min),
         "среднее" | "avg" => Some(AggFunc::Avg),
         _ => None,
     }
+}
+
+/// True when the call starting at `lparen_pos` has a comma at the top level
+/// of its argument list (`МИН(1, 5, 3)` is the scalar form, while `МИН(Цена)`
+/// is the 1C aggregate alias).
+fn call_has_top_level_comma(tokens: &[Tok], lparen_pos: usize) -> bool {
+    let mut depth = 0usize;
+    for tok in tokens.iter().skip(lparen_pos) {
+        match tok {
+            Tok::LParen => depth += 1,
+            Tok::RParen => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Tok::Comma if depth == 1 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 impl Parser {
@@ -540,8 +567,20 @@ impl Parser {
             None
         };
 
-        self.expect_word(&["из", "from"], "ИЗ/FROM")?;
-        let source = self.parse_source_ref()?;
+        let source = if self.eat_word(&["из", "from"]) {
+            self.parse_source_ref()?
+        } else {
+            // 1C allows a SELECT without a source (`ВЫБРАТЬ 1 КАК Х`) which
+            // yields a single row. A synthetic source name is resolved by the
+            // executor to that single empty row.
+            SourceRef {
+                path: vec![SELECT_WITHOUT_FROM.to_string()],
+                args: Vec::new(),
+                alias: None,
+                subquery: None,
+                param: None,
+            }
+        };
 
         let mut joins = Vec::new();
         loop {
@@ -1026,6 +1065,11 @@ impl Parser {
                                 return self.parse_value_ref();
                             }
                             if let Some(func) = aggregate_func(&lower) {
+                                let alias_scalar = matches!(
+                                    lower.as_str(),
+                                    "мин" | "min" | "макс" | "max"
+                                ) && call_has_top_level_comma(&self.tokens, self.pos + 1);
+                                if !alias_scalar {
                                 self.advance();
                                 self.advance(); // '('
                                 if self.eat_tok(&Tok::RParen) {
@@ -1061,6 +1105,7 @@ impl Parser {
                                     arg: Some(Box::new(arg)),
                                     distinct,
                                 });
+                                }
                             }
                             return self.parse_function_call(lower);
                         }

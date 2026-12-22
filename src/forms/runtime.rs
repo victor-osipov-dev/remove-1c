@@ -19,6 +19,9 @@ use crate::meta::ObjectKind;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1157,6 +1160,369 @@ impl ListSettings {
     }
 }
 
+/// Name of the list-settings file under `%APPDATA%\remove-1c` (or the
+/// platform config directory).
+pub const LIST_SETTINGS_FILE_NAME: &str = "list-settings.txt";
+/// Environment variable overriding the list-settings file location (useful
+/// for portable runs and tests).
+pub const LIST_SETTINGS_ENV: &str = "REMOVE1C_LIST_SETTINGS_PATH";
+/// First line of a persisted list-settings file.
+pub const LIST_SETTINGS_HEADER: &str = "remove1c-list-settings 1";
+
+/// Default location of the persisted list-settings file:
+/// `%APPDATA%\remove-1c\list-settings.txt` on Windows (falls back to
+/// `$XDG_CONFIG_HOME` / `$HOME` elsewhere). `None` only when no base directory
+/// is known.
+pub fn default_list_settings_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    Some(base.join("remove-1c").join(LIST_SETTINGS_FILE_NAME))
+}
+
+/// Persisted map of list view settings keyed by `(user, metadata object)`.
+///
+/// The on-disk format is a small line-oriented UTF-8 text (no external
+/// dependencies): a header line plus one `entry` block per key with `filter`,
+/// `sort`, `hidden`, `order`, `search`, `quick` and `end` lines. Fields are
+/// backslash-escaped so tabs/newlines in user data are safe. Parsing is
+/// fail-safe: a missing, unreadable, truncated or corrupt file yields an empty
+/// (or partially recovered) store and never panics.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListSettingsStore {
+    entries: BTreeMap<(String, String), ListSettings>,
+}
+
+fn escape_list_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_list_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn encode_list_value(value: &Value) -> (&'static str, String) {
+    match value {
+        Value::Bool(b) => ("bool", if *b { "true" } else { "false" }.to_string()),
+        Value::Number(n) => ("number", n.to_string()),
+        Value::String(s) => ("string", s.clone()),
+        Value::Date(s) => ("date", s.clone()),
+        Value::Ref(r) => ("ref", format!("{}\u{1f}{}", r.object, r.key)),
+        Value::Null => ("null", String::new()),
+        _ => ("undef", String::new()),
+    }
+}
+
+fn decode_list_value(kind: &str, text: &str) -> Option<Value> {
+    match kind {
+        "bool" => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "да" => Some(Value::Bool(true)),
+            "false" | "0" | "нет" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        "number" => {
+            let n = text.trim().parse::<f64>().ok()?;
+            if n.is_finite() {
+                Some(Value::Number(n))
+            } else {
+                None
+            }
+        }
+        "string" => Some(Value::String(text.to_string())),
+        "date" => Some(Value::Date(text.to_string())),
+        "ref" => {
+            let (object, key) = text.split_once('\u{1f}')?;
+            if object.trim().is_empty() {
+                return None;
+            }
+            Some(Value::Ref(Ref::new(object, key)))
+        }
+        "null" => Some(Value::Null),
+        "undef" => Some(Value::Undefined),
+        _ => None,
+    }
+}
+
+impl ListSettingsStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, user: &str, object: &str) -> Option<&ListSettings> {
+        self.entries
+            .get(&(user.to_string(), object.to_string()))
+    }
+
+    pub fn insert(
+        &mut self,
+        user: impl Into<String>,
+        object: impl Into<String>,
+        settings: ListSettings,
+    ) -> Option<ListSettings> {
+        self.entries.insert((user.into(), object.into()), settings)
+    }
+
+    pub fn remove(&mut self, user: &str, object: &str) -> Option<ListSettings> {
+        self.entries.remove(&(user.to_string(), object.to_string()))
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(String, String), &ListSettings)> {
+        self.entries.iter()
+    }
+
+    /// Serialize the whole store to the line-oriented text format.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(LIST_SETTINGS_HEADER);
+        out.push('\n');
+        for ((user, object), settings) in &self.entries {
+            out.push_str("entry\t");
+            out.push_str(&escape_list_field(user));
+            out.push('\t');
+            out.push_str(&escape_list_field(object));
+            out.push('\n');
+            for filter in &settings.filters {
+                let (kind, value) = encode_list_value(&filter.value);
+                out.push_str("filter\t");
+                out.push_str(&escape_list_field(&filter.field));
+                out.push('\t');
+                out.push_str(filter.cmp.key());
+                out.push('\t');
+                out.push_str(kind);
+                out.push('\t');
+                out.push_str(&escape_list_field(&value));
+                out.push('\n');
+            }
+            for sort in &settings.sorts {
+                out.push_str("sort\t");
+                out.push_str(&escape_list_field(&sort.field));
+                out.push('\t');
+                out.push_str(if sort.ascending { "asc" } else { "desc" });
+                out.push('\n');
+            }
+            for column in &settings.hidden_columns {
+                out.push_str("hidden\t");
+                out.push_str(&escape_list_field(column));
+                out.push('\n');
+            }
+            for column in &settings.column_order {
+                out.push_str("order\t");
+                out.push_str(&escape_list_field(column));
+                out.push('\n');
+            }
+            out.push_str("search\t");
+            out.push_str(&escape_list_field(&settings.search));
+            out.push('\n');
+            out.push_str("quick\t");
+            out.push_str(&escape_list_field(&settings.quick_filter));
+            out.push('\n');
+            out.push_str("end\n");
+        }
+        out
+    }
+
+    /// Parse the text format. A file without the expected header (or with
+    /// unreadable structure) yields an empty store; malformed individual lines
+    /// inside a valid file are skipped without aborting valid entries.
+    pub fn from_text(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut lines = text.lines();
+        let mut header_ok = false;
+        for line in lines.by_ref() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            header_ok = trimmed == LIST_SETTINGS_HEADER;
+            break;
+        }
+        let mut store = ListSettingsStore::default();
+        if !header_ok {
+            return store;
+        }
+        let mut current: Option<(String, String, ListSettings)> = None;
+        fn flush(
+            store: &mut ListSettingsStore,
+            current: &mut Option<(String, String, ListSettings)>,
+        ) {
+            if let Some((user, object, settings)) = current.take() {
+                store.entries.insert((user, object), settings);
+            }
+        }
+        for raw in lines {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            let tag = parts[0];
+            match tag {
+                "entry" => {
+                    flush(&mut store, &mut current);
+                    if parts.len() >= 3 {
+                        let user = unescape_list_field(parts[1]);
+                        let object = unescape_list_field(parts[2]);
+                        if !user.is_empty() && !object.is_empty() {
+                            current = Some((user, object, ListSettings::default()));
+                        }
+                    }
+                }
+                "end" => flush(&mut store, &mut current),
+                _ => {
+                    let Some((_, _, settings)) = current.as_mut() else {
+                        continue;
+                    };
+                    match tag {
+                        "filter" if parts.len() >= 5 => {
+                            let Some(op) = CompareOp::from_key(parts[2]) else {
+                                continue;
+                            };
+                            let value_text = unescape_list_field(parts[4]);
+                            let Some(value) = decode_list_value(parts[3], &value_text) else {
+                                continue;
+                            };
+                            let field = unescape_list_field(parts[1]);
+                            if !field.is_empty() {
+                                settings.filters.push(ListFilter {
+                                    field,
+                                    value,
+                                    cmp: op,
+                                });
+                            }
+                        }
+                        "sort" if parts.len() >= 3 => {
+                            let ascending = match parts[2].trim().to_ascii_lowercase().as_str() {
+                                "asc" | "true" | "1" | "да" => true,
+                                "desc" | "false" | "0" | "нет" => false,
+                                _ => continue,
+                            };
+                            let field = unescape_list_field(parts[1]);
+                            if !field.is_empty() {
+                                settings.sorts.push(ListSort { field, ascending });
+                            }
+                        }
+                        "hidden" if parts.len() >= 2 => {
+                            let column = unescape_list_field(parts[1]);
+                            if !column.is_empty() {
+                                settings.hidden_columns.push(column);
+                            }
+                        }
+                        "order" if parts.len() >= 2 => {
+                            let column = unescape_list_field(parts[1]);
+                            if !column.is_empty() {
+                                settings.column_order.push(column);
+                            }
+                        }
+                        "search" if parts.len() >= 2 => {
+                            settings.search = unescape_list_field(parts[1]);
+                        }
+                        "quick" if parts.len() >= 2 => {
+                            settings.quick_filter = unescape_list_field(parts[1]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        flush(&mut store, &mut current);
+        store
+    }
+
+    /// Load settings from `path`. A missing, unreadable or corrupt file yields
+    /// an empty store (never an error or panic).
+    pub fn load(path: impl AsRef<Path>) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::from_text(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Atomically persist the store: write a temporary sibling file and rename
+    /// it over `path` (creating the parent directory when needed). On failure
+    /// the previous file is left intact and the temporary file is removed.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| LIST_SETTINGS_FILE_NAME.to_string());
+        let tmp = path.with_file_name(format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let text = self.to_text();
+        if let Err(err) = fs::write(&tmp, text) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        match fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                // Windows may refuse to replace an existing file; retry once
+                // after removing it. If that fails, keep the original error.
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                    if fs::rename(&tmp, path).is_ok() {
+                        return Ok(());
+                    }
+                }
+                let _ = fs::remove_file(&tmp);
+                Err(first)
+            }
+        }
+    }
+}
+
 /// Memoized result of [`ListForm::filtered_rows`] / [`ListForm::filtered_indices`].
 ///
 /// `ListForm` keeps its inputs in public fields (`search`, `filter`, `filters`,
@@ -1400,6 +1766,65 @@ impl ListForm {
     pub fn field_value(&self, row_index: usize, field: &str) -> Option<Value> {
         let row = self.rows.get(row_index)?;
         column_value_lower(row, &field.to_lowercase())
+    }
+
+    /// Conditional appearance of a whole row: matches rules selecting the
+    /// list/table element (`Список`, dynamic-list attribute, form-wide rules).
+    pub fn row_appearance(&self, row_index: usize) -> super::managed::AppearanceFormat {
+        let Some(row) = self.rows.get(row_index) else {
+            return super::managed::AppearanceFormat::default();
+        };
+        let names = list_row_names(&self.model);
+        self.model.appearance_format_for_names(&names, &row.values)
+    }
+
+    /// Conditional appearance of one cell: matches rules selecting the column
+    /// (key/name/title/data path), its table/list element or form-wide rules.
+    pub fn cell_appearance(
+        &self,
+        row_index: usize,
+        column: &super::ListColumn,
+    ) -> super::managed::AppearanceFormat {
+        let Some(row) = self.rows.get(row_index) else {
+            return super::managed::AppearanceFormat::default();
+        };
+        let names = list_cell_names(&self.model, column);
+        self.model.appearance_format_for_names(&names, &row.values)
+    }
+
+    /// Whether a row is hidden by conditional appearance (`Видимость` /
+    /// `Отображать = Ложь`).
+    pub fn row_visible(&self, row_index: usize) -> bool {
+        let Some(row) = self.rows.get(row_index) else {
+            return false;
+        };
+        let names = list_row_names(&self.model);
+        let format = self.model.appearance_format_for_names(&names, &row.values);
+        !appearance_format_hidden(&format)
+    }
+
+    /// Whether a cell is visible under conditional appearance.
+    pub fn cell_visible(&self, row_index: usize, column: &super::ListColumn) -> bool {
+        !appearance_format_hidden(&self.cell_appearance(row_index, column))
+    }
+
+    /// Cell text after `Текст` conditional appearance (literal or bound field).
+    pub fn cell_display_text(&self, row_index: usize, column: &super::ListColumn) -> String {
+        let Some(row) = self.rows.get(row_index) else {
+            return String::new();
+        };
+        let original = list_row_cell_text(row, column);
+        let format = self.cell_appearance(row_index, column);
+        appearance_format_display_text(&format, &row.values, &original)
+    }
+
+    /// Visibility of a named form element for the values of row `row_index`
+    /// (element visibility + conditional appearance).
+    pub fn element_visible(&self, element: &str, row_index: usize) -> bool {
+        let Some(row) = self.rows.get(row_index) else {
+            return false;
+        };
+        self.model.element_visible(element, &row.values)
     }
 
     fn module_input(&self) -> FormEventInput {
@@ -2078,6 +2503,39 @@ impl RegisterListForm {
         self.list.field_value(row_index, field)
     }
 
+    /// Conditional appearance of a register row (table/list targets).
+    pub fn row_appearance(
+        &self,
+        row_index: usize,
+    ) -> super::managed::AppearanceFormat {
+        self.list.row_appearance(row_index)
+    }
+
+    /// Conditional appearance of a register cell (column/table targets).
+    pub fn cell_appearance(
+        &self,
+        row_index: usize,
+        column: &super::ListColumn,
+    ) -> super::managed::AppearanceFormat {
+        self.list.cell_appearance(row_index, column)
+    }
+
+    pub fn row_visible(&self, row_index: usize) -> bool {
+        self.list.row_visible(row_index)
+    }
+
+    pub fn cell_visible(&self, row_index: usize, column: &super::ListColumn) -> bool {
+        self.list.cell_visible(row_index, column)
+    }
+
+    pub fn cell_display_text(&self, row_index: usize, column: &super::ListColumn) -> String {
+        self.list.cell_display_text(row_index, column)
+    }
+
+    pub fn element_visible(&self, element: &str, row_index: usize) -> bool {
+        self.list.element_visible(element, row_index)
+    }
+
     pub fn title(&self) -> &str {
         &self.list.model.title
     }
@@ -2217,6 +2675,80 @@ impl RegisterListForm {
     pub fn selected_key(&self) -> Option<&str> {
         self.list.selected_key()
     }
+}
+
+/// Row-level conditional-appearance candidate names: the list table element
+/// and its data path, falling back to the conventional `Список`.
+fn list_row_names(model: &FormModel) -> Vec<String> {
+    let mut names = model.list_table_names();
+    if names.is_empty() {
+        names.push("Список".to_string());
+    }
+    names
+}
+
+/// Cell-level conditional-appearance candidate names: column key/name/title/
+/// data path (with path tails) plus the list/table element names.
+fn list_cell_names(model: &FormModel, column: &super::ListColumn) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|n| names_eq_ci(n, name)) {
+            names.push(name.to_string());
+        }
+    };
+    for name in [
+        column.key.as_str(),
+        column.name.as_str(),
+        column.title.as_str(),
+        column.data_path.as_str(),
+    ] {
+        push(name);
+        if let Some((_, tail)) = name.split_once('.') {
+            push(tail);
+        }
+    }
+    for table in list_row_names(model) {
+        push(&table);
+    }
+    names
+}
+
+fn appearance_format_hidden(format: &super::managed::AppearanceFormat) -> bool {
+    format.visible == Some(false) || format.show == Some(false)
+}
+
+fn appearance_format_display_text(
+    format: &super::managed::AppearanceFormat,
+    values: &BTreeMap<String, Value>,
+    original: &str,
+) -> String {
+    if let Some(field) = format.text_field.as_deref() {
+        if let Some(value) = super::managed::resolve_condition_value(values, field) {
+            return value.to_1c_string();
+        }
+    }
+    if let Some(text) = format.text.as_deref() {
+        return text.to_string();
+    }
+    original.to_string()
+}
+
+/// Cell text of a list row by column key, data path and layout name.
+fn list_row_cell_text(row: &ListRow, column: &super::ListColumn) -> String {
+    let text_of = |name: &str| {
+        column_value_lower(row, &name.to_lowercase())
+            .map(|v| v.to_1c_string())
+            .unwrap_or_default()
+    };
+    let mut text = text_of(&column.key);
+    if text.is_empty() && !column.data_path.eq_ignore_ascii_case(&column.key) {
+        text = text_of(&column.data_path);
+    }
+    if text.is_empty() && !column.name.eq_ignore_ascii_case(&column.key) {
+        text = text_of(&column.name);
+    }
+    text
 }
 
 /// Value of a list column by metadata name (case-insensitive), with the field
@@ -2703,6 +3235,39 @@ impl ChoiceForm {
 
     pub fn field_value(&self, row_index: usize, field: &str) -> Option<Value> {
         self.list.field_value(row_index, field)
+    }
+
+    /// Conditional appearance of a choice-form row (table/list targets).
+    pub fn row_appearance(
+        &self,
+        row_index: usize,
+    ) -> super::managed::AppearanceFormat {
+        self.list.row_appearance(row_index)
+    }
+
+    /// Conditional appearance of a choice-form cell (column/table targets).
+    pub fn cell_appearance(
+        &self,
+        row_index: usize,
+        column: &super::ListColumn,
+    ) -> super::managed::AppearanceFormat {
+        self.list.cell_appearance(row_index, column)
+    }
+
+    pub fn row_visible(&self, row_index: usize) -> bool {
+        self.list.row_visible(row_index)
+    }
+
+    pub fn cell_visible(&self, row_index: usize, column: &super::ListColumn) -> bool {
+        self.list.cell_visible(row_index, column)
+    }
+
+    pub fn cell_display_text(&self, row_index: usize, column: &super::ListColumn) -> String {
+        self.list.cell_display_text(row_index, column)
+    }
+
+    pub fn element_visible(&self, element: &str, row_index: usize) -> bool {
+        self.list.element_visible(element, row_index)
     }
 
     pub fn set_sort(&mut self, field: &str, ascending: bool) {
@@ -5079,5 +5644,384 @@ mod tests {
             ..Default::default()
         });
         assert!(restored.columns().iter().all(|c| c.key != "Наименование"));
+    }
+
+    struct SettingsTempDir(PathBuf);
+
+    impl SettingsTempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "remove1c-list-settings-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            SettingsTempDir(dir)
+        }
+
+        fn dir(&self) -> &Path {
+            &self.0
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for SettingsTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn list_settings_store_text_roundtrip_escapes_and_users() {
+        let anna = ListSettings {
+            filters: vec![
+                ListFilter {
+                    field: "Проведен".into(),
+                    value: Value::Bool(true),
+                    cmp: CompareOp::Eq,
+                },
+                ListFilter {
+                    field: "Количество".into(),
+                    value: Value::Number(2.5),
+                    cmp: CompareOp::MoreEq,
+                },
+                ListFilter {
+                    field: "Дата".into(),
+                    value: Value::Date("15.12.2026 13:20:00".into()),
+                    cmp: CompareOp::LessEq,
+                },
+                ListFilter {
+                    field: "Комментарий\tс\nпереносом\\и".into(),
+                    value: Value::String("строка\tс\nпереносом\\и =".into()),
+                    cmp: CompareOp::Contains,
+                },
+            ],
+            sorts: vec![
+                ListSort {
+                    field: "Дата".into(),
+                    ascending: false,
+                },
+                ListSort {
+                    field: "Номер".into(),
+                    ascending: true,
+                },
+            ],
+            hidden_columns: vec!["Комментарий".into(), "Поле\tСтолбец".into()],
+            column_order: vec!["Номер".into(), "Дата".into()],
+            search: "поиск\nв две строки".into(),
+            quick_filter: "быстрый\tфильтр".into(),
+        };
+        let boris = ListSettings {
+            filters: vec![ListFilter {
+                field: "Цена".into(),
+                value: Value::Number(-10.0),
+                cmp: CompareOp::Less,
+            }],
+            ..Default::default()
+        };
+        let mut store = ListSettingsStore::new();
+        store.insert("w22_anna", "Заказы", anna.clone());
+        store.insert("w22_boris", "Заказы", boris.clone());
+        assert_eq!(store.len(), 2);
+
+        let text = store.to_text();
+        assert!(text.starts_with(LIST_SETTINGS_HEADER));
+        assert!(
+            !text.contains("поиск\nв две строки"),
+            "newlines inside fields must be escaped"
+        );
+        let parsed = ListSettingsStore::from_text(&text);
+        assert_eq!(parsed, store);
+        assert_eq!(parsed.get("w22_anna", "Заказы"), Some(&anna));
+        assert_eq!(parsed.get("w22_boris", "Заказы"), Some(&boris));
+        assert!(parsed.get("w22_anna", "Номенклатура").is_none());
+
+        // Empty store and BOM-prefixed files round-trip too.
+        let empty_text = ListSettingsStore::new().to_text();
+        assert!(ListSettingsStore::from_text(&empty_text).is_empty());
+        let bom = format!("\u{feff}{}", text);
+        assert_eq!(ListSettingsStore::from_text(&bom), store);
+    }
+
+    #[test]
+    fn list_settings_store_persists_atomically_isolates_users_and_tolerates_corruption() {
+        let dir = SettingsTempDir::new("persist");
+        let path = dir.path("list-settings.txt");
+        // Missing file yields an empty store.
+        assert!(ListSettingsStore::load(&path).is_empty());
+
+        let anna = ListSettings {
+            search: "Анна".into(),
+            sorts: vec![ListSort {
+                field: "Дата".into(),
+                ascending: true,
+            }],
+            ..Default::default()
+        };
+        let boris = ListSettings {
+            search: "Борис".into(),
+            ..Default::default()
+        };
+        let mut store = ListSettingsStore::new();
+        store.insert("anna", "Заказы", anna.clone());
+        store.insert("boris", "Заказы", boris.clone());
+        store.save(&path).unwrap();
+        assert!(path.exists());
+        let leftovers: Vec<String> = fs::read_dir(dir.dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {:?}", leftovers);
+
+        let loaded = ListSettingsStore::load(&path);
+        assert_eq!(loaded, store);
+        assert_eq!(loaded.get("anna", "Заказы"), Some(&anna));
+        assert_eq!(loaded.get("boris", "Заказы"), Some(&boris));
+        assert!(loaded.get("anna", "Номенклатура").is_none());
+        assert!(loaded.get("carol", "Заказы").is_none());
+
+        // Overwrite an existing file atomically (rename replaces on Windows).
+        let mut updated = loaded.clone();
+        updated.remove("anna", "Заказы");
+        updated.insert(
+            "anna",
+            "Номенклатура",
+            ListSettings {
+                search: "Товар".into(),
+                ..Default::default()
+            },
+        );
+        updated.save(&path).unwrap();
+        let reloaded = ListSettingsStore::load(&path);
+        assert!(reloaded.get("anna", "Заказы").is_none());
+        assert_eq!(
+            reloaded.get("anna", "Номенклатура").unwrap().search,
+            "Товар"
+        );
+        assert_eq!(reloaded.get("boris", "Заказы"), Some(&boris));
+        assert_eq!(reloaded.len(), 2);
+
+        // Corrupt / invalid UTF-8 files fail safe to an empty store.
+        fs::write(&path, "not a settings file\nentry\tbroken").unwrap();
+        assert!(ListSettingsStore::load(&path).is_empty());
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        assert!(ListSettingsStore::load(&path).is_empty());
+
+        // A valid header with malformed lines keeps the recoverable records.
+        let partial = format!(
+            "{}\nentry\tanna\tЗаказы\nfilter\tПроведен\t???\tbool\ttrue\nfilter\tНомер\teq\tstring\t0001\nsort\tДата\tsideways\nsearch\tignored\nend\nentry\tbroken\n",
+            LIST_SETTINGS_HEADER
+        );
+        fs::write(&path, partial).unwrap();
+        let recovered = ListSettingsStore::load(&path);
+        let got = recovered
+            .get("anna", "Заказы")
+            .expect("valid entry survives malformed lines");
+        assert_eq!(got.filters.len(), 1);
+        assert_eq!(got.filters[0].field, "Номер");
+        assert_eq!(got.filters[0].value, Value::String("0001".into()));
+        assert_eq!(got.sorts.len(), 0);
+        assert_eq!(got.search, "ignored");
+        assert!(recovered.get("broken", "").is_none());
+
+        // An impossible target path returns an error instead of panicking.
+        fs::write(dir.path("blocker"), b"x").unwrap();
+        assert!(store
+            .save(dir.path("blocker").join("nested.txt"))
+            .is_err());
+    }
+
+    #[test]
+    fn register_and_choice_forms_expose_conditional_appearance() {
+        use crate::forms::managed::{
+            AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+        };
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &nom, 3.0);
+
+        let mut reg = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        let big = reg
+            .list
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(r.values.get("Количество"), Some(Value::Number(n)) if (*n - 3.0).abs() < 1e-9)
+            })
+            .expect("row with quantity 3");
+        let small = reg
+            .list
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(r.values.get("Количество"), Some(Value::Number(n)) if (*n - 1.0).abs() < 1e-9)
+            })
+            .expect("row with quantity 1");
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Строка", "Большое количество")
+                .with_target("Список")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(2.0),
+                ))
+                .with_format(AppearanceFormat {
+                    back_color: Some("#FFF8CB".into()),
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Количество", "Подмена количества")
+                .with_target("Количество")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(2.0),
+                ))
+                .with_format(AppearanceFormat {
+                    text_color: Some("web:Red".into()),
+                    text: Some("Много".into()),
+                    ..Default::default()
+                }),
+        );
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Скрыть регистратор", "Скрыть регистратор")
+                .with_target("Регистратор")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(2.0),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        let columns = reg.all_columns();
+        let qty_col = columns
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case("Количество"))
+            .expect("register has Количество column");
+        let reg_col = columns
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case("Регистратор"))
+            .expect("register has Регистратор column");
+        assert_eq!(
+            reg.row_appearance(big).back_color.as_deref(),
+            Some("#FFF8CB")
+        );
+        assert_eq!(
+            reg.cell_appearance(big, qty_col).text_color.as_deref(),
+            Some("web:Red")
+        );
+        assert_eq!(reg.cell_display_text(big, qty_col), "Много");
+        assert!(!reg.row_visible(big));
+        assert!(!reg.cell_visible(big, reg_col));
+        assert_eq!(reg.cell_display_text(small, qty_col), "1");
+        assert!(reg.row_visible(small));
+        assert!(reg.cell_visible(small, reg_col));
+
+        // Choice form: same appearance helpers over its configured model.
+        for (name, price) in [("Дешёвый", 3.0), ("Дорогой", 30.0)] {
+            let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String(name.into()))
+                .unwrap();
+            form.set_field("Цена", Value::Number(price)).unwrap();
+            form.write(&mut db).unwrap();
+        }
+        let mut choice = ChoiceForm::open(&db, "Номенклатура").unwrap();
+        choice.refresh(&db);
+        choice.list.model.add_appearance(
+            AppearanceItem::new("Строка", "Дорогие товары")
+                .with_target("Список")
+                .with_condition(AppearanceCondition::new(
+                    "Цена",
+                    Comparison::Gt,
+                    Value::Number(10.0),
+                ))
+                .with_format(AppearanceFormat {
+                    back_color: Some("#E0FFE0".into()),
+                    ..Default::default()
+                }),
+        );
+        choice.list.model.add_appearance(
+            AppearanceItem::new("Наименование", "Пометка наименования")
+                .with_target("Наименование")
+                .with_condition(AppearanceCondition::new(
+                    "Цена",
+                    Comparison::Gt,
+                    Value::Number(10.0),
+                ))
+                .with_format(AppearanceFormat {
+                    text_color: Some("web:DarkGreen".into()),
+                    text_field: Some("Наименование".into()),
+                    ..Default::default()
+                }),
+        );
+        choice.list.model.add_appearance(
+            AppearanceItem::new("Скрыть код", "Скрыть код")
+                .with_target("Код")
+                .with_condition(AppearanceCondition::new(
+                    "Цена",
+                    Comparison::Gt,
+                    Value::Number(10.0),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        let expensive = choice
+            .list
+            .rows
+            .iter()
+            .position(|r| r.description == "Дорогой")
+            .expect("Дорогой row");
+        let cheap = choice
+            .list
+            .rows
+            .iter()
+            .position(|r| r.description == "Дешёвый")
+            .expect("Дешёвый row");
+        let name_col = choice
+            .all_columns()
+            .into_iter()
+            .find(|c| c.key.eq_ignore_ascii_case("Наименование"))
+            .expect("choice has Наименование column");
+        assert_eq!(
+            choice.row_appearance(expensive).back_color.as_deref(),
+            Some("#E0FFE0")
+        );
+        assert_eq!(
+            choice
+                .cell_appearance(expensive, &name_col)
+                .text_color
+                .as_deref(),
+            Some("web:DarkGreen")
+        );
+        assert_eq!(
+            choice.cell_display_text(expensive, &name_col),
+            "Дорогой"
+        );
+        assert!(!choice.element_visible("Код", expensive));
+        assert!(choice.element_visible("Код", cheap));
+        assert!(choice.row_appearance(cheap).back_color.is_none());
+        assert!(choice.cell_appearance(cheap, &name_col).text_color.is_none());
+        assert!(choice.row_visible(expensive));
+        assert!(choice.cell_visible(cheap, &name_col));
     }
 }

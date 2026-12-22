@@ -11,7 +11,7 @@ pub mod managed;
 
 pub use runtime::{
     ChoiceForm, CloseDecision, CompareOp, FormError, ItemForm, ListFilter, ListForm, ListRow,
-    ListSettings, ListSort, RegisterListForm,
+    ListSettings, ListSettingsStore, ListSort, RegisterListForm,
 };
 
 use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};

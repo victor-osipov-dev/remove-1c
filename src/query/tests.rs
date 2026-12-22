@@ -467,6 +467,7 @@ fn null_equality_and_undefined_sorts_last() {
         item.attrs.insert("Доп".into(), Value::Number(5.0));
     }
 
+    // 1C sorts NULL/Undefined first ascending and last descending.
     for direction in ["ВОЗР", "УБЫВ"] {
         let res = execute(
             &db,
@@ -477,8 +478,13 @@ fn null_equality_and_undefined_sorts_last() {
             &params(&[]),
         )
         .unwrap();
-        assert_eq!(res.rows[0][0], Value::String("000000002".into()));
-        assert_eq!(res.rows[1][0], Value::String("000000001".into()));
+        if direction == "ВОЗР" {
+            assert_eq!(res.rows[0][0], Value::String("000000001".into()));
+            assert_eq!(res.rows[1][0], Value::String("000000002".into()));
+        } else {
+            assert_eq!(res.rows[0][0], Value::String("000000002".into()));
+            assert_eq!(res.rows[1][0], Value::String("000000001".into()));
+        }
     }
 
     let null_eq = execute(
@@ -487,7 +493,7 @@ fn null_equality_and_undefined_sorts_last() {
         &params(&[]),
     )
     .unwrap();
-    assert_eq!(null_eq.rows.len(), 2);
+    assert!(null_eq.rows.is_empty());
 
     let null_cmp = execute(
         &db,
@@ -630,21 +636,27 @@ fn like_predicate_percent_and_underscore_case_sensitive() {
         vec![vec![Value::String("ДТест-товар".into())]]
     );
 
-    // Modeled slice-1 restriction: LIKE is case-sensitive.
+    // 1C LIKE/ПОДОБНО is case-insensitive.
     let lower = execute(
         &db,
-        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование LIKE "д%""#,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование LIKE "д%" УПОРЯДОЧИТЬ ПО Наименование"#,
         &params(&[]),
     )
     .unwrap();
-    assert!(lower.rows.is_empty());
+    assert_eq!(
+        lower.rows,
+        vec![
+            vec![Value::String("ДТест-товар".into())],
+            vec![Value::String("Демо-товар".into())],
+        ]
+    );
 }
 
 #[test]
 fn is_null_and_is_not_null_predicates() {
     let mut db = demo_db();
     if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
-        item.attrs.insert("Доп".into(), Value::Undefined);
+        item.attrs.insert("Доп".into(), Value::Null);
     }
     if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
         item.attrs.insert("Доп".into(), Value::Number(5.0));
@@ -736,8 +748,8 @@ fn left_join_emits_unmatched_rows_with_undefined_right_fields() {
             ],
             vec![
                 Value::String("000000003".into()),
-                Value::Undefined,
-                Value::Undefined,
+                Value::Null,
+                Value::Null,
             ],
         ]
     );
@@ -893,7 +905,7 @@ fn aggregate_skips_non_numeric_and_null_and_handles_empty_input() {
     assert_eq!(
         res.rows,
         vec![vec![
-            Value::Number(1.0),
+            Value::Number(2.0),
             Value::Number(5.0),
             Value::Number(5.0),
             Value::Number(5.0),
@@ -919,9 +931,9 @@ fn aggregate_skips_non_numeric_and_null_and_handles_empty_input() {
         empty.rows,
         vec![vec![
             Value::Number(0.0),
-            Value::Number(0.0),
-            Value::Undefined,
-            Value::Undefined,
+            Value::Null,
+            Value::Null,
+            Value::Null,
         ]]
     );
 }
@@ -1330,7 +1342,7 @@ fn right_join_matched_and_unmatched_rows() {
     assert_eq!(
         res.rows,
         vec![
-            vec![Value::String("00000001".into()), Value::Undefined],
+            vec![Value::String("00000001".into()), Value::Null],
             vec![
                 Value::String("00000002".into()),
                 Value::String("000000002".into()),
@@ -1356,8 +1368,8 @@ fn right_join_english_all_unmatched_rows() {
     assert_eq!(
         res.rows,
         vec![
-            vec![Value::String("00000001".into()), Value::Undefined],
-            vec![Value::String("00000002".into()), Value::Undefined],
+            vec![Value::String("00000001".into()), Value::Null],
+            vec![Value::String("00000002".into()), Value::Null],
         ]
     );
 }
@@ -1381,15 +1393,15 @@ fn full_join_emits_unmatched_rows_on_both_sides() {
     assert_eq!(
         res.rows,
         vec![
+            // unmatched right row (Заказы.00000002, Н.Код = NULL sorts first)
+            vec![Value::String("00000002".into()), Value::Null],
             // matched pair
             vec![
                 Value::String("00000001".into()),
                 Value::String("000000001".into()),
             ],
             // unmatched left row (Номенклатура.000000002)
-            vec![Value::Undefined, Value::String("000000002".into())],
-            // unmatched right row (Заказы.00000002)
-            vec![Value::String("00000002".into()), Value::Undefined],
+            vec![Value::Null, Value::String("000000002".into())],
         ]
     );
 
@@ -1576,7 +1588,7 @@ fn subquery_as_join_source_with_parameter() {
     assert_eq!(
         res.rows,
         vec![
-            vec![Value::String("00000001".into()), Value::Undefined],
+            vec![Value::String("00000001".into()), Value::Null],
             vec![
                 Value::String("00000002".into()),
                 Value::Number(250.0)
@@ -2756,7 +2768,7 @@ fn raw_table_select_where_order_limit_types_and_nulls() {
         &params(&[]),
     )
     .unwrap();
-    assert_eq!(zero_ref.rows, vec![vec![Value::String("001".into())]]);
+    assert!(zero_ref.rows.is_empty());
 
     // ORDER BY + TOP, aliases and explicit raw prefixes.
     let top = execute(
@@ -3608,10 +3620,10 @@ fn accounting_register_virtual_tables_and_direct_query() {
     assert_eq!(
         turn60.rows,
         vec![vec![
-            Value::Number(130.0),
+            Value::Number(-70.0),
             Value::Number(30.0),
             Value::Number(100.0),
-            Value::Number(100.0),
+            Value::Number(-100.0),
             Value::Number(0.0),
             Value::Number(100.0),
         ]]
@@ -3635,12 +3647,12 @@ fn accounting_register_virtual_tables_and_direct_query() {
             Value::Number(0.0),
             Value::Number(-70.0),
             Value::Number(-70.0),
-            Value::Number(130.0),
+            Value::Number(-70.0),
             Value::Number(30.0),
             Value::Number(100.0),
             Value::Number(0.0),
             Value::Number(-100.0),
-            Value::Number(100.0),
+            Value::Number(-100.0),
         ]]
     );
     let feb = execute(
@@ -4191,7 +4203,7 @@ fn query_functions_isnull_case_cast_value_and_string_helpers() {
             Value::String("Справочник.Номенклатура".into()),
             Value::String("Строка".into()),
             Value::String("123".into()),
-            Value::Undefined,
+            Value::Ref(Ref::new("Номенклатура", "")),
             Value::Number(2.35),
             Value::Number(2.0),
             Value::Number(5.0),
@@ -4323,8 +4335,10 @@ fn query_package_temp_tables_destroy_union_and_indexing() {
         &params(&[]),
     )
     .unwrap();
-    assert_eq!(extras.rows.len(), 2);
+    // 2 detail rows + overall total + 2 group subtotals.
+    assert_eq!(extras.rows.len(), 5);
     assert_eq!(extras.columns, vec!["Наименование", "Цена"]);
+    assert_eq!(extras.rows[0], vec![Value::Null, Value::Number(350.0)]);
     assert!(super::check_syntax(
         "ВЫБРАТЬ Наименование ПОМЕСТИТЬ ВТ ИЗ Номенклатура; ВЫБРАТЬ * ИЗ ВТ; УНИЧТОЖИТЬ ВТ"
     )
@@ -4466,7 +4480,7 @@ fn virtual_table_condition_arguments_and_accounting_subconto() {
     .unwrap();
     assert_eq!(
         turn_cond.rows,
-        vec![vec![acc60.clone(), Value::Number(130.0)]]
+        vec![vec![acc60.clone(), Value::Number(-70.0)]]
     );
     let both_cond = execute(
         &adb,
@@ -4480,7 +4494,7 @@ fn virtual_table_condition_arguments_and_accounting_subconto() {
         vec![vec![
             acc60.clone(),
             Value::Number(-70.0),
-            Value::Number(130.0)
+            Value::Number(-70.0)
         ]]
     );
     // All virtual-table arguments omitted/spaces: parser and executor accept.
@@ -4792,4 +4806,378 @@ fn mapped_register_standard_names_and_dotted_raw_references() {
             Value::Number(20000.0),
         ]]
     );
+}
+
+#[test]
+fn like_is_case_insensitive_for_cyrillic() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование ПОДОБНО "ДЕМО-ТОВАР""#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![Value::String("Демо-товар".into())]]
+    );
+    let reverse = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование LIKE "дтест%""#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(reverse.rows.len(), 1);
+}
+
+#[test]
+fn presentation_resolves_catalog_document_enum_and_null() {
+    let db = demo_db();
+    let catalog = execute(
+        &db,
+        r#"ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(Ссылка) КАК П ИЗ Справочник.Номенклатура ГДЕ Код = "000000001""#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(catalog.rows, vec![vec![Value::String("Демо-товар".into())]]);
+
+    let doc = execute(
+        &db,
+        "ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(Ссылка) КАК П ИЗ Документ.Заказы ГДЕ Номер = \"00000001\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        doc.rows,
+        vec![vec![Value::String(
+            "Заказы 00000001 от 31.12.2026 23:00:00".into()
+        )]]
+    );
+
+    let literals = execute(
+        &db,
+        "ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(NULL) КАК Н, ПРЕДСТАВЛЕНИЕ(Неопределено) КАК У, \
+         ПРЕДСТАВЛЕНИЕ(ЗНАЧЕНИЕ(Справочник.Номенклатура.ПустаяСсылка)) КАК П",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        literals.rows,
+        vec![vec![
+            Value::String("NULL".into()),
+            Value::String(String::new()),
+            Value::String(String::new())
+        ]]
+    );
+}
+
+#[test]
+fn select_without_from_and_sql_null_semantics() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ 1 КАК Х, Неопределено = Неопределено КАК У, NULL = NULL КАК Н, \
+         NULL <> NULL КАК НН, ЕСТЬNULL(Неопределено, 5) = Неопределено КАК Е",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Number(1.0),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+        ]]
+    );
+    let cond = execute(
+        &db,
+        "ВЫБРАТЬ 1 КАК Х ГДЕ NULL ЕСТЬ NULL И НЕ (Неопределено ЕСТЬ NULL)",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(cond.rows, vec![vec![Value::Number(1.0)]]);
+    let undef = execute(
+        &db,
+        "ВЫБРАТЬ 1 КАК Х ГДЕ Неопределено ЕСТЬ NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(undef.rows.is_empty());
+    let coalesce = execute(
+        &db,
+        "ВЫБРАТЬ ЕСТЬNULL(NULL, 5) КАК А, ЕСТЬNULL(Неопределено, 5) КАК Б",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        coalesce.rows,
+        vec![vec![Value::Number(5.0), Value::Undefined]]
+    );
+
+    // COUNT counts Undefined as a value but ignores SQL NULL.
+    let counts = execute(
+        &db,
+        "ВЫБРАТЬ КОЛИЧЕСТВО(Неопределено) КАК КУ, КОЛИЧЕСТВО(NULL) КАК КН ИЗ Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        counts.rows,
+        vec![vec![Value::Number(2.0), Value::Number(0.0)]]
+    );
+}
+
+#[test]
+fn date_part_functions_and_add_date_with_period_keyword() {
+    let db = demo_db();
+    let parts = execute(
+        &db,
+        "ВЫБРАТЬ ГОД(Дата) КАК Г, МЕСЯЦ(Дата) КАК М, ДЕНЬ(Дата) КАК Д, \
+         ЧАС(Дата) КАК Ч, МИНУТА(Дата) КАК МИ, СЕКУНДА(Дата) КАК С, \
+         ДЕНЬГОДА(Дата) КАК ДГ, КВАРТАЛ(Дата) КАК КВ \
+         ИЗ Документ.Заказы ГДЕ Номер = \"00000001\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        parts.rows,
+        vec![vec![
+            Value::Number(2026.0),
+            Value::Number(12.0),
+            Value::Number(31.0),
+            Value::Number(23.0),
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::Number(365.0),
+            Value::Number(4.0),
+        ]]
+    );
+    let add = execute(
+        &db,
+        "ВЫБРАТЬ ДОБАВИТЬКДАТЕ(Дата, ДЕНЬ, 10) КАК Д10, \
+         ДОБАВИТЬКДАТЕ(Дата, МЕСЯЦ, 1) КАК М1, \
+         ДОБАВИТЬКДАТЕ(Дата, ГОД, 1) КАК Г1, \
+         ДОБАВИТЬКДАТЕ(Дата, ЧАС, 2) КАК Ч2 \
+         ИЗ Документ.Заказы ГДЕ Номер = \"00000001\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        add.rows,
+        vec![vec![
+            Value::Date("10.01.2027 23:00:00".into()),
+            Value::Date("31.01.2027 23:00:00".into()),
+            Value::Date("31.12.2027 23:00:00".into()),
+            Value::Date("01.01.2027 01:00:00".into()),
+        ]]
+    );
+    let clamp = execute(
+        &db,
+        "ВЫБРАТЬ ДОБАВИТЬКДАТЕ('20240131', МЕСЯЦ, 1) КАК Д",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        clamp.rows,
+        vec![vec![Value::Date("29.02.2024 00:00:00".into())]]
+    );
+}
+
+#[test]
+fn empty_aggregates_return_null_and_min_max_aliases_are_aggregates() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ СУММА(Цена) КАК С, СРЕДНЕЕ(Цена) КАК СР, МИН(Цена) КАК МН, \
+         МАКС(Цена) КАК МКС, КОЛИЧЕСТВО(Цена) КАК К, КОЛИЧЕСТВО(*) КАК ВСЕГО \
+         ИЗ Номенклатура ГДЕ Ложь",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Number(0.0),
+            Value::Number(0.0),
+        ]]
+    );
+    // One-argument МИН/МАКС are aggregate aliases; multi-argument forms stay
+    // scalar functions.
+    let scalar = execute(
+        &db,
+        "ВЫБРАТЬ МИН(1, 5, 3) КАК МН, МАКС(1, 5, 3) КАК МКС",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        scalar.rows,
+        vec![vec![Value::Number(1.0), Value::Number(5.0)]]
+    );
+}
+
+#[test]
+fn enumeration_table_has_reference_and_order_columns() {
+    let mut cfg = demo_configuration();
+    cfg.objects.push(meta_object(
+        "ВидыТуров",
+        ObjectKind::Enumeration,
+        &[],
+    ));
+    let mut db = Db::new(cfg);
+    db.enumerations.insert(
+        "ВидыТуров".into(),
+        vec![
+            Value::Ref(Ref::new("ВидыТуров", "Чужие")),
+            Value::Ref(Ref::new("ВидыТуров", "Собственные")),
+        ],
+    );
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(Ссылка) КАК П, Порядок ИЗ Перечисление.ВидыТуров УПОРЯДОЧИТЬ ПО Порядок",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::String("Чужие".into()), Value::Number(0.0)],
+            vec![Value::String("Собственные".into()), Value::Number(1.0)],
+        ]
+    );
+    let value = execute(
+        &db,
+        "ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(ЗНАЧЕНИЕ(Перечисление.ВидыТуров.Чужие)) КАК П, \
+         ЗНАЧЕНИЕ(Перечисление.ВидыТуров.Чужие) = Ссылка КАК Р \
+         ИЗ Перечисление.ВидыТуров ГДЕ Порядок = 0",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        value.rows,
+        vec![vec![Value::String("Чужие".into()), Value::Bool(true)]]
+    );
+}
+
+#[test]
+fn document_tabular_section_exposes_row_number() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ НомерСтроки, Номенклатура.Код КАК Код \
+         ИЗ Документ.Заказы.Товары УПОРЯДОЧИТЬ ПО НомерСтроки, Код",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["НомерСтроки", "Код"]);
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::Number(1.0), Value::String("000000001".into())],
+            vec![Value::Number(1.0), Value::String("000000001".into())],
+            vec![Value::Number(2.0), Value::String("000000002".into())],
+        ]
+    );
+}
+
+#[test]
+fn totals_emit_overall_group_and_detail_rows_like_linear_selection() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Проведен, Номер ИЗ Заказы \
+         ИТОГИ КОЛИЧЕСТВО(Номер) ПО ОБЩИЕ, Проведен",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::Null, Value::Number(2.0)],
+            vec![Value::Bool(true), Value::Number(1.0)],
+            vec![
+                Value::Bool(true),
+                Value::String("00000001".into())
+            ],
+            vec![Value::Bool(false), Value::Number(1.0)],
+            vec![
+                Value::Bool(false),
+                Value::String("00000002".into())
+            ],
+        ]
+    );
+}
+
+#[test]
+fn accounting_virtual_tables_real_field_names_and_net_turnover() {
+    let db = accounting_db();
+    let acc60 = Value::Ref(Ref::new("Acc43", &"60".repeat(16)));
+    let bal = execute(
+        &db,
+        "ВЫБРАТЬ Т.Счет, Т.СуммаОстаток, Т.СуммаОстатокДт, Т.СуммаОстатокКт \
+         ИЗ РегистрБухгалтерии.БухУчет.Остатки('20260131') КАК Т \
+         ГДЕ Т.Счет = &Сч",
+        &params(&[("Сч", acc60.clone())]),
+    )
+    .unwrap();
+    assert_eq!(
+        bal.rows,
+        vec![vec![
+            acc60.clone(),
+            Value::Number(-100.0),
+            Value::Number(0.0),
+            Value::Number(100.0)
+        ]]
+    );
+    let both = execute(
+        &db,
+        "ВЫБРАТЬ Т.Счет, Т.СуммаНачальныйОстаток, Т.СуммаКонечныйОстаток, \
+         Т.СуммаКонечныйОстатокДт, Т.СуммаКонечныйОстатокКт, Т.СуммаОборот, \
+         Т.СуммаОборотДт, Т.СуммаОборотКт \
+         ИЗ РегистрБухгалтерии.БухУчет.ОстаткиИОбороты('20260101', '20260228', Авто, , ) КАК Т \
+         ГДЕ Т.Счет = &Сч",
+        &params(&[("Сч", acc60.clone())]),
+    )
+    .unwrap();
+    assert_eq!(
+        both.rows,
+        vec![vec![
+            acc60.clone(),
+            Value::Number(0.0),
+            Value::Number(-70.0),
+            Value::Number(0.0),
+            Value::Number(70.0),
+            Value::Number(-70.0),
+            Value::Number(30.0),
+            Value::Number(100.0),
+        ]]
+    );
+}
+
+#[test]
+fn accounting_virtual_table_rolls_up_unselected_subconto() {
+    let db = accounting_db();
+    // Selecting no dimensions totals all rows into a single balance row.
+    let total = execute(
+        &db,
+        "ВЫБРАТЬ Т.СуммаКонечныйОстаток \
+         ИЗ РегистрБухгалтерии.БухУчет.ОстаткиИОбороты('20260101', '20260228') КАК Т",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(total.rows, vec![vec![Value::Number(0.0)]]);
+    // Selecting dimensions keeps the detail rows.
+    let detail = execute(
+        &db,
+        "ВЫБРАТЬ Т.Счет, Т.Субконто1, Т.СуммаКонечныйОстаток \
+         ИЗ РегистрБухгалтерии.БухУчет.ОстаткиИОбороты('20260101', '20260228') КАК Т",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(detail.rows.len(), 4);
 }
