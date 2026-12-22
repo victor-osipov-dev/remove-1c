@@ -1082,14 +1082,34 @@ fn build_virtual_source(
                         .into(),
                 ));
             }
-            if let Some(Some(expr)) = args.get(2) {
-                // Validate the argument, then report the modeled restriction.
-                let _ = periodicity_from_expr(expr, env)?;
-                return Err(QueryError::Unsupported(
-                    "accumulation register balances-and-turnovers: periodicity is not supported (modeled limitation)"
-                        .into(),
-                ));
-            }
+            let periodicity = match args.get(2) {
+                Some(Some(expr)) => {
+                    let is_plain_auto = match expr {
+                        Expr::Field(path) if path.len() == 1 => {
+                            matches!(path[0].to_lowercase().as_str(), "авто" | "auto")
+                        }
+                        Expr::Str(s) => {
+                            matches!(s.trim().to_lowercase().as_str(), "авто" | "auto")
+                        }
+                        _ => false,
+                    };
+                    if is_plain_auto {
+                        // `Авто` is accepted as a modeled no-op (the model
+                        // has no register periodicity metadata).
+                        None
+                    } else {
+                        let parsed = periodicity_from_expr(expr, env)?;
+                        if parsed == Periodicity::Registrar {
+                            return Err(QueryError::Unsupported(
+                                "accumulation register balances-and-turnovers: periodicity Регистратор is not supported (modeled limitation)"
+                                    .into(),
+                            ));
+                        }
+                        Some(parsed)
+                    }
+                }
+                _ => None,
+            };
             let condition = if args.len() >= 5 {
                 args.get(4).and_then(|a| a.as_ref())
             } else {
@@ -1099,7 +1119,7 @@ fn build_virtual_source(
                 None,
                 optional_period_arg(args, 0, env)?,
                 optional_period_arg(args, 1, env)?,
-                None,
+                periodicity,
                 condition,
             )
         }
@@ -1159,6 +1179,9 @@ fn build_virtual_source(
     // composition). Groups preserve first-seen movement order.
     struct VirtualGroup {
         period: Option<Value>,
+        /// Start key (seconds) of the periodicity bucket for periodic
+        /// balances-and-turnovers rows.
+        bucket_start: Option<i64>,
         registrar: Option<Value>,
         dims: Vec<Value>,
         /// Net signed sum: приход (`record_kind = 0`) adds, расход
@@ -1174,6 +1197,112 @@ fn build_virtual_source(
         end: Vec<f64>,
     }
     let mut groups: Vec<VirtualGroup> = Vec::new();
+    let balance_turnover_periodicity = if matches!(kind, VirtualTableKind::BalanceAndTurnover) {
+        match periodicity {
+            Some(Periodicity::Registrar) => None,
+            other => other,
+        }
+    } else {
+        None
+    };
+    if let (VirtualTableKind::BalanceAndTurnover, Some(p)) =
+        (kind, balance_turnover_periodicity)
+    {
+        // Periodic `ОстаткиИОбороты`: one row per (bucket, dimensions) with
+        // the balance at the bucket start, its receipt/expense turnover and
+        // the balance at the bucket end. The initial balance of the first
+        // bucket includes every movement before the bucket/range start, even
+        // though movements before the range start do not create rows.
+        let range_start = start_key.unwrap_or(i64::MIN / 2);
+        let range_end = end_key.unwrap_or(i64::MAX / 2);
+        let mut mvs: Vec<(&Movement, i64, Vec<Value>)> = Vec::new();
+        for movement in db.register_movements(&register.name) {
+            let Some(doc_key) = movement_period_key(db, movement) else {
+                continue;
+            };
+            if doc_key > range_end {
+                continue;
+            }
+            let dim_values: Vec<Value> = dim_names
+                .iter()
+                .map(|d| {
+                    movement
+                        .dims
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(d))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Undefined)
+                })
+                .collect();
+            mvs.push((movement, doc_key, dim_values));
+        }
+        for (movement, doc_key, dims) in &mvs {
+            if *doc_key < range_start || *doc_key > range_end {
+                continue;
+            }
+            let bucket = period_bucket_start(*doc_key, p);
+            let period_value = Value::Date(format_date_key(bucket));
+            let exists = groups.iter().any(|g| {
+                g.period.as_ref() == Some(&period_value) && g.dims == *dims
+            });
+            if !exists {
+                let len = resource_names.len();
+                groups.push(VirtualGroup {
+                    period: Some(period_value),
+                    bucket_start: Some(bucket),
+                    registrar: None,
+                    dims: dims.clone(),
+                    sums: vec![0.0; len],
+                    incomes: vec![0.0; len],
+                    expenses: vec![0.0; len],
+                    start: vec![0.0; len],
+                    end: vec![0.0; len],
+                });
+            }
+            let _ = movement;
+        }
+        for (movement, doc_key, dims) in &mvs {
+            let sign = movement.sign();
+            let is_expense = movement.is_expense();
+            for group in groups.iter_mut() {
+                if group.dims != *dims {
+                    continue;
+                }
+                let bucket = group.bucket_start.expect("periodic group has bucket");
+                let bucket_end = next_period_bucket_start(bucket, p) - 1;
+                let threshold = range_start.max(bucket);
+                let in_turnover =
+                    *doc_key >= threshold && *doc_key <= bucket_end.min(range_end);
+                if *doc_key >= threshold && !in_turnover {
+                    continue;
+                }
+                for (i, rname) in resource_names.iter().enumerate() {
+                    let Some((_, value)) = movement
+                        .resources
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(rname))
+                    else {
+                        continue;
+                    };
+                    let value = *value;
+                    let signed = value * sign;
+                    if !in_turnover {
+                        // Movement before the bucket/range start.
+                        group.start[i] += signed;
+                        group.end[i] += signed;
+                    } else {
+                        group.sums[i] += signed;
+                        if is_expense {
+                            group.expenses[i] += value;
+                        } else {
+                            group.incomes[i] += value;
+                        }
+                        group.end[i] += signed;
+                    }
+                }
+            }
+        }
+    } else {
     for movement in db.register_movements(&register.name) {
         match kind {
             VirtualTableKind::Balance => {
@@ -1251,6 +1380,7 @@ fn build_virtual_source(
                 let len = resource_names.len();
                 groups.push(VirtualGroup {
                     period: period_value,
+                    bucket_start: None,
                     registrar: registrar_value,
                     dims: dim_values,
                     sums: vec![0.0; len],
@@ -1308,6 +1438,7 @@ fn build_virtual_source(
                 }
             }
         }
+    }
     }
 
     for group in groups {
@@ -5819,7 +5950,11 @@ fn eval_function_with(
                 return Ok(Value::Null);
             }
             let text = first.to_1c_string();
-            let start = value_as_number(&eval_arg(&args[1])?).unwrap_or(1.0);
+            let start_arg = eval_arg(&args[1])?;
+            if is_null_value(&start_arg) {
+                return Ok(Value::Null);
+            }
+            let start = value_as_number(&start_arg).unwrap_or(1.0);
             let chars: Vec<char> = text.chars().collect();
             let start_idx = if start < 1.0 {
                 0usize
@@ -5827,7 +5962,11 @@ fn eval_function_with(
                 (start as usize).saturating_sub(1)
             };
             let result: String = if let Some(len_expr) = args.get(2) {
-                let len = value_as_number(&eval_arg(len_expr)?).unwrap_or(0.0);
+                let len_arg = eval_arg(len_expr)?;
+                if is_null_value(&len_arg) {
+                    return Ok(Value::Null);
+                }
+                let len = value_as_number(&len_arg).unwrap_or(0.0);
                 if len <= 0.0 || start_idx >= chars.len() {
                     String::new()
                 } else {
@@ -5845,36 +5984,55 @@ fn eval_function_with(
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("ДЛИНАСТРОКИ requires an argument".into())
             })?)?;
+            // 1C: a NULL argument yields NULL for string functions.
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::Number(v.to_1c_string().chars().count() as f64))
         }
         "врег" | "upper" | "uppercase" => {
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("ВРЕГ requires an argument".into())
             })?)?;
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::String(v.to_1c_string().to_uppercase()))
         }
         "нрег" | "lower" | "lowercase" => {
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("НРЕГ requires an argument".into())
             })?)?;
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::String(v.to_1c_string().to_lowercase()))
         }
         "сокрл" | "ltrim" => {
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("СОКРЛ requires an argument".into())
             })?)?;
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::String(v.to_1c_string().trim_start().to_string()))
         }
         "сокрп" | "rtrim" => {
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("СОКРП requires an argument".into())
             })?)?;
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::String(v.to_1c_string().trim_end().to_string()))
         }
         "сокр" | "trim" => {
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("СОКР requires an argument".into())
             })?)?;
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::String(v.to_1c_string().trim().to_string()))
         }
         "стрнайти" | "strfind" => {
@@ -5883,8 +6041,13 @@ fn eval_function_with(
                     "СТРНАЙТИ requires a string and a search value".into(),
                 ));
             }
-            let text = eval_arg(&args[0])?.to_1c_string();
-            let needle = eval_arg(&args[1])?.to_1c_string();
+            let text_arg = eval_arg(&args[0])?;
+            let needle_arg = eval_arg(&args[1])?;
+            if is_null_value(&text_arg) || is_null_value(&needle_arg) {
+                return Ok(Value::Null);
+            }
+            let text = text_arg.to_1c_string();
+            let needle = needle_arg.to_1c_string();
             if let Some(pos) = text.find(&needle) {
                 let chars = text[..pos].chars().count() as f64 + 1.0;
                 Ok(Value::Number(chars))
@@ -5898,9 +6061,15 @@ fn eval_function_with(
                     "СТРЗАМЕНИТЬ requires a string, search and replacement".into(),
                 ));
             }
-            let text = eval_arg(&args[0])?.to_1c_string();
-            let from = eval_arg(&args[1])?.to_1c_string();
-            let to = eval_arg(&args[2])?.to_1c_string();
+            let text_arg = eval_arg(&args[0])?;
+            let from_arg = eval_arg(&args[1])?;
+            let to_arg = eval_arg(&args[2])?;
+            if is_null_value(&text_arg) || is_null_value(&from_arg) || is_null_value(&to_arg) {
+                return Ok(Value::Null);
+            }
+            let text = text_arg.to_1c_string();
+            let from = from_arg.to_1c_string();
+            let to = to_arg.to_1c_string();
             Ok(Value::String(text.replace(&from, &to)))
         }
         "строка" | "string" => {
@@ -6722,6 +6891,23 @@ fn periodicity_from_expr(expr: &Expr, env: &EvalEnv) -> Result<Periodicity, Quer
     parse_periodicity(&name)
 }
 
+/// Start (in date-key seconds) of the bucket following the one that starts at
+/// `bucket_start`. Used to compute the inclusive end of a bucket.
+fn next_period_bucket_start(bucket_start: i64, p: Periodicity) -> i64 {
+    match p {
+        Periodicity::Second | Periodicity::Registrar => bucket_start + 1,
+        Periodicity::Minute => bucket_start + 60,
+        Periodicity::Hour => bucket_start + 3600,
+        Periodicity::Day => bucket_start + 86400,
+        Periodicity::Week => bucket_start + 7 * 86400,
+        Periodicity::Decade => period_bucket_start(bucket_start + 11 * 86400, p),
+        Periodicity::Month => period_bucket_start(bucket_start + 32 * 86400, p),
+        Periodicity::Quarter => period_bucket_start(bucket_start + 100 * 86400, p),
+        Periodicity::HalfYear => period_bucket_start(bucket_start + 200 * 86400, p),
+        Periodicity::Year => period_bucket_start(bucket_start + 400 * 86400, p),
+    }
+}
+
 /// Start (in date-key seconds) of the calendar bucket containing `key`.
 /// Weeks start on Monday; decades split a month into 1-10, 11-20, 21-end.
 fn period_bucket_start(key: i64, p: Periodicity) -> i64 {
@@ -7498,11 +7684,13 @@ fn execute_query_single(
 }
 
 fn totals_column_index(columns: &[String], name: &str) -> Option<usize> {
+    // Unicode-aware lowercase: Cyrillic identifiers are case-insensitive too.
     let lower = name.to_lowercase();
     let last = lower.rsplit('.').next().unwrap_or(&lower);
-    columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(name) || c.eq_ignore_ascii_case(last))
+    columns.iter().position(|c| {
+        let col = c.to_lowercase();
+        col == lower || col == last
+    })
 }
 
 fn totals_aggregate_target(
@@ -7517,14 +7705,14 @@ fn totals_aggregate_target(
     let Expr::Field(path) = arg else {
         return None;
     };
-    let last = path.last()?;
-    if let Some(i) = columns.iter().position(|c| c.eq_ignore_ascii_case(last)) {
+    let last = path.last()?.to_lowercase();
+    if let Some(i) = columns.iter().position(|c| c.to_lowercase() == last) {
         return Some(i);
     }
     projections.iter().position(|p| match &p.expr {
         Expr::Field(fp) => fp
             .last()
-            .map(|n| n.eq_ignore_ascii_case(last))
+            .map(|n| n.to_lowercase() == last)
             .unwrap_or(false),
         _ => false,
     })

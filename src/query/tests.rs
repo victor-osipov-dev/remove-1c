@@ -11,14 +11,14 @@ use crate::meta::{
 };
 use std::collections::BTreeMap;
 
-fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+pub(super) fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
     pairs
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect()
 }
 
-fn demo_db() -> Db {
+pub(super) fn demo_db() -> Db {
     let mut db = Db::new(demo_configuration());
     db.add_posting_rule(PostingRule {
         document: "Заказы".into(),
@@ -2195,7 +2195,7 @@ fn order_by_grouped_aggregate_aliases_in_expressions() {
     );
 }
 
-fn db_with_currency_register(periodic: bool) -> Db {
+pub(super) fn db_with_currency_register(periodic: bool) -> Db {
     let mut config = demo_configuration();
     let mut reg = demo_information_register();
     reg.periodic = periodic;
@@ -2203,7 +2203,7 @@ fn db_with_currency_register(periodic: bool) -> Db {
     Db::new(config)
 }
 
-fn add_rate(
+pub(super) fn add_rate(
     db: &mut Db,
     period: Option<&str>,
     currency: &str,
@@ -2599,7 +2599,7 @@ fn non_periodic_information_register() {
     assert!(matches!(direct_args, Err(QueryError::Unsupported(_))));
 }
 
-fn raw_tbl(
+pub(super) fn raw_tbl(
     name: &str,
     schema: &str,
     owner: &str,
@@ -2618,14 +2618,14 @@ fn raw_tbl(
     }
 }
 
-fn raw_ref(table: &str, id: [u8; 16]) -> RawValue {
+pub(super) fn raw_ref(table: &str, id: [u8; 16]) -> RawValue {
     RawValue::Ref(Box::new(RawRef {
         table: table.into(),
         id: id.to_vec(),
     }))
 }
 
-fn raw_db() -> Db {
+pub(super) fn raw_db() -> Db {
     let mut db = Db::new(demo_configuration());
     let mut store = RawTableStore::new();
     let nested: Box<[RawValue]> = vec![RawValue::Number(7.0), RawValue::Guid([0xaa; 16])]
@@ -3002,7 +3002,7 @@ fn raw_table_empty_missing_and_subtable_prefixes() {
 
 // ---- W16-D: metadata object -> raw table mapping and new virtual tables --
 
-fn meta_object(name: &str, kind: ObjectKind, attrs: &[&str]) -> MetadataObject {
+pub(super) fn meta_object(name: &str, kind: ObjectKind, attrs: &[&str]) -> MetadataObject {
     MetadataObject {
         name: name.into(),
         synonym: name.into(),
@@ -3027,7 +3027,7 @@ fn meta_object(name: &str, kind: ObjectKind, attrs: &[&str]) -> MetadataObject {
     }
 }
 
-fn object_mapping(object: &str, kind: ObjectKind, table: &str) -> ObjectTableMapping {
+pub(super) fn object_mapping(object: &str, kind: ObjectKind, table: &str) -> ObjectTableMapping {
     ObjectTableMapping {
         object: object.into(),
         kind,
@@ -3048,7 +3048,7 @@ fn object_mapping(object: &str, kind: ObjectKind, table: &str) -> ObjectTableMap
     }
 }
 
-fn raw_tbl_typed(
+pub(super) fn raw_tbl_typed(
     name: &str,
     schema: &str,
     owner: &str,
@@ -3451,7 +3451,7 @@ fn document_mapped_tabular_section_fallback_when_typed_storage_is_empty() {
     );
 }
 
-fn accounting_db() -> Db {
+pub(super) fn accounting_db() -> Db {
     let mut cfg = demo_configuration();
     cfg.objects.push(meta_object(
         "БухУчет",
@@ -3875,7 +3875,7 @@ fn typed_accounting_register_direct_query_prefers_typed_rows() {
     assert_eq!(aliased.rows, vec![vec![Value::Number(150.0), acc60]]);
 }
 
-fn calculation_db() -> Db {
+pub(super) fn calculation_db() -> Db {
     let mut cfg = demo_configuration();
     cfg.objects.push(meta_object(
         "Расчет",
