@@ -473,6 +473,8 @@ fn is_known_root_name(key: &str) -> bool {
             | "parameters"
             | "библиотекакартинок"
             | "picturelibrary"
+            | "картинки"
+            | "pictures"
             | "обработкаобъект"
             | "dataprocessorobject"
             | "отчетобъект"
@@ -989,6 +991,9 @@ fn canonical_type_name(raw: &str) -> String {
         "генераторслучайныхчисел" => "ГенераторСлучайныхЧисел".into(),
         "хранилищезначения" | "valuestorage" => "ХранилищеЗначения".into(),
         "двоичныеданные" | "binarydata" => "ДвоичныеДанные".into(),
+        "картинка" | "picture" | "image" => "Картинка".into(),
+        "библиотекакартинок" | "picturelibrary" => "БиблиотекаКартинок".into(),
+        "сжатиеданных" | "datacompression" => "СжатиеДанных".into(),
         "сеансинформационнойбазы" => "СеансИнформационнойБазы".into(),
         "сообщениепользователю" | "usermessage" => "СообщениеПользователю".into(),
         "пользовательинформационнойбазы" => "ПользовательИнформационнойБазы".into(),
@@ -1024,10 +1029,22 @@ struct QueryObject {
 }
 
 /// Modeled `МенеджерВременныхТаблиц`: replayable history of the statements
-/// that create/destroy temporary tables in this manager.
+/// that create/destroy temporary tables in this manager. Each statement keeps
+/// its own parameters (renamed with a unique prefix on replay) so temporary
+/// tables created with one query's parameters keep their values in later
+/// queries that use the same manager.
 #[derive(Debug, Clone, Default)]
 struct TempTableManagerState {
-    history: Vec<String>,
+    history: Vec<TempTableHistoryEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TempTableHistoryEntry {
+    /// Statement text with `&Параметр` references renamed to manager-local
+    /// names so they cannot collide with a later query's parameters.
+    text: String,
+    /// Values for the renamed parameters of this statement.
+    params: BTreeMap<String, Value>,
 }
 
 /// Element of a modeled `СписокЗначений` with a stable id.
@@ -1067,26 +1084,63 @@ struct ValueTreeState {
     top: Vec<usize>,
 }
 
-/// Modeled `ЧтениеТекста`: source text, current character position and open
-/// flag.
-#[derive(Debug, Clone, Default)]
+/// Modeled `ЧтениеТекста`: source text, current character position, open flag,
+/// encoding and line-reading options.
+#[derive(Debug, Clone)]
 struct TextReaderState {
     text: String,
     pos: usize,
     open: bool,
+    /// Canonical encoding key (`utf-8`, `windows-1251`, `utf-16le`, ...) used
+    /// to decode binary/file sources when opening and reported by `Кодировка`.
+    encoding: String,
+    /// Line separator reported by `РазделительСтрок`; modeled (reading treats
+    /// CRLF, CR and LF as line boundaries as 1C does).
+    line_sep: String,
+    /// `ПропускатьПустыеСтроки`: when true `ПрочитатьСтроку` skips empty lines.
+    skip_empty: bool,
+}
+
+impl Default for TextReaderState {
+    fn default() -> Self {
+        TextReaderState {
+            text: String::new(),
+            pos: 0,
+            open: false,
+            encoding: "utf-8".to_string(),
+            line_sep: default_line_separator(),
+            skip_empty: false,
+        }
+    }
 }
 
 /// Modeled `ЗаписьТекста`: buffered output, optional target file, line
-/// separator and open flag.
-#[derive(Debug, Clone, Default)]
+/// separator, encoding and open flag.
+#[derive(Debug, Clone)]
 struct TextWriterState {
     buffer: String,
     file_path: Option<String>,
     append: bool,
     line_sep: String,
+    /// Canonical encoding key used when writing to a stream/file.
+    encoding: String,
     open: bool,
     /// Target `ПотокВПамяти` id when the writer wraps a memory stream.
     target_stream: Option<usize>,
+}
+
+impl Default for TextWriterState {
+    fn default() -> Self {
+        TextWriterState {
+            buffer: String::new(),
+            file_path: None,
+            append: false,
+            line_sep: default_line_separator(),
+            encoding: "utf-8".to_string(),
+            open: false,
+            target_stream: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4254,7 +4308,7 @@ impl Interp {
                         Ok(self.form_collection_marker("РеквизитыФормы"))
                     }
                     "параметры" | "parameters" => Ok(self.form_parameters_marker()),
-                    "библиотекакартинок" | "picturelibrary" => {
+                    "библиотекакартинок" | "picturelibrary" | "картинки" | "pictures" => {
                         Ok(marker_object("БиблиотекаКартинок"))
                     }
                     "обработкаобъект" | "dataprocessorobject"
@@ -6968,7 +7022,17 @@ impl Interp {
 
     fn vt_row_get(&self, handle: usize, name: &str) -> Result<Value, LangError> {
         let (table_id, row_idx) = self.vt_row_parts(handle)?;
-        let column = self.vt_column(table_id, name)?;
+        let column = match self.vt_column(table_id, name) {
+            Ok(column) => column,
+            Err(err) => {
+                // Modeled row properties that are not table columns.
+                return match norm(name).as_str() {
+                    "индекс" | "index" => Ok(Value::Number(row_idx as f64)),
+                    "владелец" | "owner" => Ok(Value::ValueTable(table_id)),
+                    _ => Err(err),
+                };
+            }
+        };
         let table = self.vt_table(table_id)?;
         let row = table.rows.get(row_idx).ok_or_else(|| {
             LangError::Runtime("строка таблицы значений не найдена".into())
@@ -8784,18 +8848,29 @@ impl Interp {
                 _ => Ok(Value::Undefined),
             },
             "библиотекакартинок" | "picturelibrary" => {
-                let mut s = BTreeMap::new();
-                s.insert(MARKER_KEY.to_string(), Value::String("Картинка".into()));
-                s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
-                s.insert("Имя".to_string(), Value::String(name.to_string()));
-                Ok(Value::Structure(s))
+                // Common pictures (`БиблиотекаКартинок.<Имя>`) are modeled as
+                // named `Картинка` objects without embedded image bytes; their
+                // dimensions fall back to the modeled 16x16 value.
+                Ok(make_picture_marker(name, &[]))
             }
-            "картинка" | "picture" | "image" => match norm(name).as_str() {
-                "имя" | "name" => Ok(Value::String(own_name.to_string())),
-                "высота" | "height" | "ширина" | "width" => Ok(Value::Number(16.0)),
-                "пусто" | "isempty" => Ok(Value::Bool(own_name.is_empty())),
-                _ => Ok(Value::Undefined),
-            },
+            "картинка" | "picture" | "image" => {
+                let bytes = bytes_from_value_simple(&Value::Structure(s.clone()))
+                    .unwrap_or_default();
+                let (width, height) = picture_dimensions_or_modeled(&bytes);
+                match norm(name).as_str() {
+                    "имя" | "name" => Ok(Value::String(
+                        s.get("Имя")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| s.get(NAME_KEY).and_then(|v| v.as_str()))
+                            .unwrap_or(own_name)
+                            .to_string(),
+                    )),
+                    "высота" | "height" => Ok(Value::Number(height)),
+                    "ширина" | "width" => Ok(Value::Number(width)),
+                    "пусто" | "isempty" => Ok(Value::Bool(own_name.is_empty() && bytes.is_empty())),
+                    _ => Ok(Value::Undefined),
+                }
+            }
             "панельформы" | "formpanel" => match norm(name).as_str() {
                 "страницы" | "pages" => Ok(named_marker("СтраницыФормы", "")),
                 "текущаястраница" | "currentpage" => Ok(Value::Undefined),
@@ -9515,32 +9590,51 @@ impl Interp {
                     Err(LangError::Runtime(format!("поле не найдено: {}", name)))
                 }
             }
-            "чтениетекста" | "textreader" => match norm(name).as_str() {
-                "открыт" | "isopen" => {
-                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
-                    Ok(Value::Bool(
-                        self.text_readers.get(id).map(|r| r.open).unwrap_or(false),
-                    ))
+            "чтениетекста" | "textreader" => {
+                let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
+                let state = self.text_readers.get(id);
+                match norm(name).as_str() {
+                    "открыт" | "isopen" => Ok(Value::Bool(
+                        state.map(|r| r.open).unwrap_or(false),
+                    )),
+                    "кодировка" | "encoding" => Ok(Value::String(
+                        state
+                            .map(|r| r.encoding.clone())
+                            .unwrap_or_else(|| "utf-8".to_string()),
+                    )),
+                    "разделительстрок" | "lineseparator" => Ok(Value::String(
+                        state
+                            .map(|r| r.line_sep.clone())
+                            .unwrap_or_else(default_line_separator),
+                    )),
+                    "пропускатьпустыестроки" | "skipemptylines" => Ok(Value::Bool(
+                        state.map(|r| r.skip_empty).unwrap_or(false),
+                    )),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
                 }
-                _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             },
-            "записьтекста" | "textwriter" => match norm(name).as_str() {
-                "открыт" | "isopen" => {
-                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
-                    Ok(Value::Bool(
-                        self.text_writers.get(id).map(|w| w.open).unwrap_or(false),
-                    ))
+            "записьтекста" | "textwriter" => {
+                let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
+                let state = self.text_writers.get(id);
+                match norm(name).as_str() {
+                    "открыт" | "isopen" => Ok(Value::Bool(
+                        state.map(|w| w.open).unwrap_or(false),
+                    )),
+                    "текст" | "text" => Ok(Value::String(
+                        state.map(|w| w.buffer.clone()).unwrap_or_default(),
+                    )),
+                    "кодировка" | "encoding" => Ok(Value::String(
+                        state
+                            .map(|w| w.encoding.clone())
+                            .unwrap_or_else(|| "utf-8".to_string()),
+                    )),
+                    "разделительстрок" | "lineseparator" => Ok(Value::String(
+                        state
+                            .map(|w| w.line_sep.clone())
+                            .unwrap_or_else(default_line_separator),
+                    )),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
                 }
-                "текст" | "text" => {
-                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
-                    Ok(Value::String(
-                        self.text_writers
-                            .get(id)
-                            .map(|w| w.buffer.clone())
-                            .unwrap_or_default(),
-                    ))
-                }
-                _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             },
             "потоквпамяти" | "memorystream" => {
                 let id = streaming_id(&Value::Structure(s.clone()))
@@ -9601,6 +9695,14 @@ impl Interp {
                     }
                     "открыт" | "isopen" => Ok(Value::Bool(st.open)),
                     "кодировка" | "encoding" => Ok(Value::String(st.encoding.clone())),
+                    "порядокбайтов" | "byteorder" => Ok(Value::Ref(Ref::new(
+                        "Перечисление.ПорядокБайтов",
+                        if st.big_endian {
+                            "BigEndian"
+                        } else {
+                            "LittleEndian"
+                        },
+                    ))),
                     _ => Err(LangError::Runtime(format!(
                         "у ЧтениеДанных нет свойства {}",
                         name
@@ -9615,6 +9717,17 @@ impl Interp {
                     })?;
                 match norm(name).as_str() {
                     "открыт" | "isopen" => Ok(Value::Bool(self.data_writers[id].open)),
+                    "кодировка" | "encoding" => {
+                        Ok(Value::String(self.data_writers[id].encoding.clone()))
+                    }
+                    "порядокбайтов" | "byteorder" => Ok(Value::Ref(Ref::new(
+                        "Перечисление.ПорядокБайтов",
+                        if self.data_writers[id].big_endian {
+                            "BigEndian"
+                        } else {
+                            "LittleEndian"
+                        },
+                    ))),
                     _ => Err(LangError::Runtime(format!(
                         "у ЗаписьДанных нет свойства {}",
                         name
@@ -10396,6 +10509,86 @@ impl Interp {
                 };
                 Ok(self.make_binary_data(&bytes))
             }
+            "сжатиеданных" | "datacompression" => {
+                // Modeled `СжатиеДанных`: `Сжать`/`Распаковать` operate on raw
+                // DEFLATE (RFC 1951) via `storage::deflate`.
+                Ok(marker_object("СжатиеДанных"))
+            }
+            "картинка" | "picture" | "image" => {
+                let mut name = String::new();
+                let mut bytes = Vec::new();
+                match vals.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => {}
+                    Some(Value::String(text)) => {
+                        let trimmed = text.trim();
+                        let lower = trimmed.to_ascii_lowercase();
+                        let base64_payload = if let Some(idx) = lower.find(";base64,") {
+                            // `data:image/png;base64,...`
+                            Some(&trimmed[idx + ";base64,".len()..])
+                        } else if let Some(rest) = trimmed.strip_prefix("base64:") {
+                            Some(rest)
+                        } else if let Some(rest) = trimmed.strip_prefix("BASE64:") {
+                            Some(rest)
+                        } else {
+                            None
+                        };
+                        if let Some(payload) = base64_payload {
+                            bytes = base64_decode(payload).ok_or_else(|| {
+                                LangError::Runtime(
+                                    "Картинка: некорректные данные Base64".into(),
+                                )
+                            })?;
+                        } else {
+                            let path = trimmed.to_string();
+                            if path.is_empty() {
+                                return Err(LangError::Runtime(
+                                    "Картинка: не указан путь к файлу".into(),
+                                ));
+                            }
+                            bytes = std::fs::read(&path).map_err(|e| {
+                                LangError::Runtime(format!(
+                                    "Картинка: не удалось прочитать файл {}: {}",
+                                    path, e
+                                ))
+                            })?;
+                            name = std::path::Path::new(&path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                        }
+                    }
+                    Some(Value::Structure(_))
+                        if marker_kind(&vals[0])
+                            .map(|k| names_eq(k, "Файл"))
+                            .unwrap_or(false) =>
+                    {
+                        let path = Self::file_path_text(&vals[0]).unwrap_or_default();
+                        bytes = std::fs::read(&path).map_err(|e| {
+                            LangError::Runtime(format!(
+                                "Картинка: не удалось прочитать файл {}: {}",
+                                path, e
+                            ))
+                        })?;
+                        name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                    }
+                    Some(other) => {
+                        bytes = self.value_bytes(other).ok_or_else(|| {
+                            LangError::Runtime(
+                                "Картинка: неподдерживаемый источник данных".into(),
+                            )
+                        })?;
+                    }
+                }
+                if let Some(second) = vals.get(1) {
+                    if !matches!(second, Value::Undefined | Value::Null) {
+                        name = second.to_1c_string();
+                    }
+                }
+                Ok(make_picture_marker(&name, &bytes))
+            }
             "фиксированныймассив" | "fixedarray" => Ok(Value::Array(vals)),
             "фиксированнаяструктура" | "fixedstructure" => {
                 let mut fields: BTreeMap<String, Value> = BTreeMap::new();
@@ -10518,27 +10711,50 @@ impl Interp {
             }
             "чтениетекста" | "textreader" => {
                 let id = self.text_readers.len();
-                self.text_readers.push(TextReaderState::default());
+                let mut state = TextReaderState::default();
+                if let Some(v) = vals.get(1) {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        state.encoding = encoding_key_from_value(v, false)
+                            .map_err(|e| {
+                                LangError::Runtime(format!("ЧтениеТекста: {}", e))
+                            })?
+                            .unwrap_or_else(|| "utf-8".into());
+                    }
+                }
+                if let Some(sep) = vals.get(2) {
+                    if !matches!(sep, Value::Undefined | Value::Null) {
+                        let text = sep.to_1c_string();
+                        if !text.is_empty() {
+                            state.line_sep = text;
+                        }
+                    }
+                }
+                state.skip_empty = vals.get(3).map(|v| v.truthy()).unwrap_or(false);
                 if let Some(first) = vals.first() {
                     let has_source = !matches!(first, Value::Undefined | Value::Null)
                         && !(matches!(first, Value::String(s) if s.trim().is_empty()));
                     if has_source {
-                        let text = self.text_reader_source_text(first)?;
-                        if let Some(state) = self.text_readers.get_mut(id) {
-                            state.text = text;
-                            state.pos = 0;
-                            state.open = true;
-                        }
+                        let text = self.text_reader_source_text(first, &state.encoding)?;
+                        state.text = text;
+                        state.pos = 0;
+                        state.open = true;
                     }
                 }
+                self.text_readers.push(state);
                 Ok(self.text_reader_marker(id))
             }
             "записьтекста" | "textwriter" => {
                 let id = self.text_writers.len();
-                let mut state = TextWriterState {
-                    line_sep: default_line_separator(),
-                    ..Default::default()
-                };
+                let mut state = TextWriterState::default();
+                if let Some(v) = vals.get(1) {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        state.encoding = encoding_key_from_value(v, false)
+                            .map_err(|e| {
+                                LangError::Runtime(format!("ЗаписьТекста: {}", e))
+                            })?
+                            .unwrap_or_else(|| "utf-8".into());
+                    }
+                }
                 if let Some(sep) = vals.get(2) {
                     if !matches!(sep, Value::Undefined | Value::Null) {
                         let text = sep.to_1c_string();
@@ -10592,9 +10808,8 @@ impl Interp {
             | "квалификаторыстроки" | "stringqualifiers" | "квалификаторычисла"
             | "numberqualifiers" | "квалификаторыдаты" | "datequalifiers" | "текстовыйдокумент"
             | "textdocument"
-            | "связьпараметравыбора" | "choiceparameterlink" | "сжатиеданных"
-            | "datacompression"
-            | "картинка" | "picture" | "диалогвыборафайла" | "filedialog"
+            | "связьпараметравыбора" | "choiceparameterlink"
+            | "диалогвыборафайла" | "filedialog"
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
             | "datahashing" | "схемазапроса" | "queryschema"
             | "сочетаниеклавиш"
@@ -12502,6 +12717,87 @@ impl Interp {
                         let target = Value::Structure(s.clone());
                         self.tree_row_set_by_marker(&target, name, value)
                     }
+                    "чтениетекста" | "textreader" => {
+                        let id = streaming_id(&Value::Structure(s.clone()))
+                            .filter(|id| *id < self.text_readers.len())
+                            .ok_or_else(|| {
+                                LangError::Runtime("объект ЧтениеТекста не найден".into())
+                            })?;
+                        let prop = norm(name);
+                        match prop.as_str() {
+                            "кодировка" | "encoding" => {
+                                let enc = encoding_key_from_value(&value, false)
+                                    .map_err(LangError::Runtime)?
+                                    .unwrap_or_else(|| "utf-8".into());
+                                self.text_readers[id].encoding = enc;
+                            }
+                            "разделительстрок" | "lineseparator" => {
+                                self.text_readers[id].line_sep = value.to_1c_string();
+                            }
+                            "пропускатьпустыестроки" | "skipemptylines" => {
+                                self.text_readers[id].skip_empty = value.truthy();
+                            }
+                            _ => {
+                                return Err(LangError::Runtime(format!(
+                                    "у ЧтениеТекста нет свойства {}",
+                                    name
+                                )))
+                            }
+                        }
+                        Ok(())
+                    }
+                    "записьтекста" | "textwriter" => {
+                        let id = streaming_id(&Value::Structure(s.clone()))
+                            .filter(|id| *id < self.text_writers.len())
+                            .ok_or_else(|| {
+                                LangError::Runtime("объект ЗаписьТекста не найден".into())
+                            })?;
+                        let prop = norm(name);
+                        match prop.as_str() {
+                            "кодировка" | "encoding" => {
+                                let enc = encoding_key_from_value(&value, false)
+                                    .map_err(LangError::Runtime)?
+                                    .unwrap_or_else(|| "utf-8".into());
+                                self.text_writers[id].encoding = enc;
+                            }
+                            "разделительстрок" | "lineseparator" => {
+                                self.text_writers[id].line_sep = value.to_1c_string();
+                            }
+                            _ => {
+                                return Err(LangError::Runtime(format!(
+                                    "у ЗаписьТекста нет свойства {}",
+                                    name
+                                )))
+                            }
+                        }
+                        Ok(())
+                    }
+                    "чтениеданных" | "datareader" => {
+                        let id = streaming_id(&Value::Structure(s.clone()))
+                            .filter(|id| *id < self.data_readers.len())
+                            .ok_or_else(|| {
+                                LangError::Runtime("объект ЧтениеДанных не найден".into())
+                            })?;
+                        let prop = norm(name);
+                        match prop.as_str() {
+                            "кодировка" | "encoding" => {
+                                let enc = encoding_key_from_value(&value, false)
+                                    .map_err(LangError::Runtime)?
+                                    .unwrap_or_else(|| "utf-8".into());
+                                self.data_readers[id].encoding = enc;
+                            }
+                            "разделительстрок" | "lineseparator" => {
+                                self.data_readers[id].line_sep = value.to_1c_string();
+                            }
+                            _ => {
+                                return Err(LangError::Runtime(format!(
+                                    "у ЧтениеДанных нет свойства {}",
+                                    name
+                                )))
+                            }
+                        }
+                        Ok(())
+                    }
                     "фиксированнаяструктура" | "fixedstructure" => Err(LangError::Runtime(
                         "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
                     )),
@@ -14168,6 +14464,53 @@ impl Interp {
                 }
                 Ok(Value::Array(out))
             }
+            "загрузитьколонку" | "loadcolumn" => {
+                let values = match args.first() {
+                    Some(Value::Array(items)) => items.clone(),
+                    Some(other) => {
+                        return Err(LangError::Runtime(format!(
+                            "ДеревоЗначений.ЗагрузитьКолонку: ожидался массив, получено {}",
+                            other
+                        )))
+                    }
+                    None => {
+                        return Err(LangError::Runtime(
+                            "ДеревоЗначений.ЗагрузитьКолонку: не указан массив значений"
+                                .into(),
+                        ))
+                    }
+                };
+                let col_name = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                    .to_1c_string();
+                let col = self.tree_column(tree_id, &col_name)?;
+                let mut order = Vec::new();
+                {
+                    let tree = self.tree_state(tree_id)?;
+                    let mut stack: Vec<usize> = tree.top.iter().rev().cloned().collect();
+                    while let Some(rid) = stack.pop() {
+                        let Some(row) = tree.rows.get(rid) else {
+                            continue;
+                        };
+                        if !row.alive {
+                            continue;
+                        }
+                        order.push(rid);
+                        for child in row.children.iter().rev() {
+                            stack.push(*child);
+                        }
+                    }
+                }
+                let tree = self.tree_state_mut(tree_id)?;
+                for (rid, value) in order.into_iter().zip(values.into_iter()) {
+                    if let Some(row) = tree.rows.get_mut(rid) {
+                        row.values.insert(col.clone(), value);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             _ => Err(LangError::Runtime(format!(
                 "метод ДеревоЗначений.{} не поддерживается",
                 m
@@ -14370,6 +14713,34 @@ impl Interp {
                 }
                 Ok(Value::Undefined)
             }
+            "вставить" | "insert" => {
+                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                let name = arg(1).to_1c_string();
+                if name.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "КолонкиДереваЗначений.Вставить: не указано имя колонки".into(),
+                    ));
+                }
+                let tree = self.tree_state_mut(tree_id)?;
+                if idx < 0 || idx as usize > tree.columns.len() {
+                    return Err(LangError::Runtime(format!(
+                        "КолонкиДереваЗначений.Вставить: индекс {} вне границ (размер {})",
+                        idx,
+                        tree.columns.len()
+                    )));
+                }
+                if tree.columns.iter().any(|c| names_eq(c, &name)) {
+                    return Err(LangError::Runtime(format!(
+                        "колонка {} уже существует в дереве значений",
+                        name
+                    )));
+                }
+                tree.columns.insert(idx as usize, name.clone());
+                for row in &mut tree.rows {
+                    row.values.insert(name.clone(), Value::Undefined);
+                }
+                Ok(Value::Undefined)
+            }
             "количество" | "count" => Ok(Value::Number(
                 self.tree_state(tree_id)?.columns.len() as f64,
             )),
@@ -14469,20 +14840,31 @@ impl Interp {
                 .ok_or_else(|| LangError::Runtime("объект Запрос не найден".into()))?;
             (q.text.clone(), q.params.clone(), q.temp_manager)
         };
-        let exec_params = effective_query_params(&text, &params);
-        let combined = match manager {
+        let (combined, mut merged_params) = match manager {
             Some(mid) => {
                 let state = self.temp_table_managers.get(mid).ok_or_else(|| {
                     LangError::Runtime("менеджер временных таблиц не найден".into())
                 })?;
                 if state.history.is_empty() {
-                    text.clone()
+                    (text.clone(), BTreeMap::new())
                 } else {
-                    format!("{};\n{}", state.history.join(";\n"), text)
+                    let mut texts = Vec::with_capacity(state.history.len());
+                    let mut history_params = BTreeMap::new();
+                    for entry in &state.history {
+                        texts.push(entry.text.clone());
+                        for (k, v) in &entry.params {
+                            history_params.insert(k.clone(), v.clone());
+                        }
+                    }
+                    (format!("{};\n{}", texts.join(";\n"), text), history_params)
                 }
             }
-            None => text.clone(),
+            None => (text.clone(), BTreeMap::new()),
         };
+        for (k, v) in &params {
+            merged_params.insert(k.clone(), v.clone());
+        }
+        let exec_params = effective_query_params(&combined, &merged_params);
         let result = {
             let db = self.db.as_ref().ok_or_else(|| {
                 LangError::Runtime("выполнение запроса без контекста базы данных".into())
@@ -14491,12 +14873,33 @@ impl Interp {
                 .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?
         };
         if let Some(mid) = manager {
+            let start_idx = self
+                .temp_table_managers
+                .get(mid)
+                .map(|state| state.history.len())
+                .unwrap_or(0);
             let new_stmts: Vec<String> = split_query_statements(&text)
                 .into_iter()
                 .filter(|st| query_temp_effect(st).is_some())
                 .collect();
+            let mut entries = Vec::with_capacity(new_stmts.len());
+            for (offset, stmt) in new_stmts.into_iter().enumerate() {
+                // Rename parameters per history entry so a later query using
+                // the same parameter names cannot alter already-created
+                // temporary tables when the history is replayed.
+                let prefix = format!("__mvt{}_{}_", mid, start_idx + offset);
+                let renamed = rename_query_parameters(&stmt, &prefix);
+                let mut entry_params = BTreeMap::new();
+                for (k, v) in &params {
+                    entry_params.insert(format!("{}{}", prefix, k), v.clone());
+                }
+                entries.push(TempTableHistoryEntry {
+                    text: renamed,
+                    params: entry_params,
+                });
+            }
             if let Some(state) = self.temp_table_managers.get_mut(mid) {
-                state.history.extend(new_stmts);
+                state.history.extend(entries);
             }
         }
         let result_id = self.query_results.len();
@@ -14524,25 +14927,29 @@ impl Interp {
         Value::Structure(s)
     }
 
-    fn text_reader_source_text(&self, v: &Value) -> Result<String, LangError> {
+    fn text_reader_source_text(&self, v: &Value, encoding: &str) -> Result<String, LangError> {
         if let Some(kind) = marker_kind(v) {
             match norm(kind).as_str() {
                 "файл" | "file" => {
                     let path = Self::file_path_text(v).unwrap_or_default();
-                    return std::fs::read_to_string(&path).map_err(|e| {
+                    let bytes = std::fs::read(&path).map_err(|e| {
                         LangError::Runtime(format!("ЧтениеТекста.Открыть {}: {}", path, e))
-                    });
+                    })?;
+                    return Ok(decode_text_bytes(&bytes, encoding));
                 }
-                "двоичныеданные" | "потоквпамяти" | "хранилищезначения" => {
-                    return self.binary_text_of(v).ok_or_else(|| {
+                "двоичныеданные" | "binarydata" | "потоквпамяти" | "memorystream"
+                | "хранилищезначения" | "valuestorage" | "буфердвоичныхданных"
+                | "binarybuffer" | "binarydatabuffer" => {
+                    let bytes = self.value_bytes(v).ok_or_else(|| {
                         LangError::Runtime(
                             "ЧтениеТекста: неподдерживаемый источник данных".into(),
                         )
-                    });
+                    })?;
+                    return Ok(decode_text_bytes(&bytes, encoding));
                 }
                 _ => {
-                    if let Some(text) = self.binary_text_of(v) {
-                        return Ok(text);
+                    if let Some(bytes) = self.value_bytes(v) {
+                        return Ok(decode_text_bytes(&bytes, encoding));
                     }
                     return Err(LangError::Runtime(format!(
                         "ЧтениеТекста: неподдерживаемый источник типа {}",
@@ -14552,8 +14959,10 @@ impl Interp {
             }
         }
         let path = v.to_1c_string();
-        std::fs::read_to_string(&path)
-            .map_err(|e| LangError::Runtime(format!("ЧтениеТекста.Открыть {}: {}", path, e)))
+        let bytes = std::fs::read(&path).map_err(|e| {
+            LangError::Runtime(format!("ЧтениеТекста.Открыть {}: {}", path, e))
+        })?;
+        Ok(decode_text_bytes(&bytes, encoding))
     }
 
     fn call_text_reader_method(
@@ -14569,7 +14978,30 @@ impl Interp {
         match m {
             "открыть" | "open" => {
                 let source = arg(0);
-                let text = self.text_reader_source_text(&source)?;
+                let mut encoding = self.text_readers[id].encoding.clone();
+                if let Some(v) = args.get(1) {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        encoding = encoding_key_from_value(v, false)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into());
+                    }
+                }
+                let text = self.text_reader_source_text(&source, &encoding)?;
+                let sep = match args.get(2) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let text = v.to_1c_string();
+                        if text.is_empty() {
+                            default_line_separator()
+                        } else {
+                            text
+                        }
+                    }
+                    _ => self.text_readers[id].line_sep.clone(),
+                };
+                let skip_empty = match args.get(3) {
+                    Some(Value::Undefined) | None => self.text_readers[id].skip_empty,
+                    Some(v) => v.truthy(),
+                };
                 let state = self
                     .text_readers
                     .get_mut(id)
@@ -14577,6 +15009,9 @@ impl Interp {
                 state.text = text;
                 state.pos = 0;
                 state.open = true;
+                state.encoding = encoding;
+                state.line_sep = sep;
+                state.skip_empty = skip_empty;
                 Ok(Value::Undefined)
             }
             "установитьстроку" | "setstring" => {
@@ -14635,23 +15070,33 @@ impl Interp {
                     return Err(LangError::Runtime("ЧтениеТекста не открыт".into()));
                 }
                 let chars: Vec<char> = state.text.chars().collect();
-                if state.pos >= chars.len() {
-                    return Ok(Value::Undefined);
-                }
-                let start = state.pos;
-                let mut nl = chars.len();
-                for (i, ch) in chars.iter().enumerate().skip(start) {
-                    if *ch == '\n' {
-                        nl = i;
-                        break;
+                loop {
+                    if state.pos >= chars.len() {
+                        return Ok(Value::Undefined);
                     }
+                    let start = state.pos;
+                    let mut idx = start;
+                    while idx < chars.len() && chars[idx] != '\n' && chars[idx] != '\r' {
+                        idx += 1;
+                    }
+                    let line: String = chars[start..idx].iter().collect();
+                    let next_pos = if idx >= chars.len() {
+                        idx
+                    } else if chars[idx] == '\r' {
+                        if idx + 1 < chars.len() && chars[idx + 1] == '\n' {
+                            idx + 2
+                        } else {
+                            idx + 1
+                        }
+                    } else {
+                        idx + 1
+                    };
+                    state.pos = next_pos;
+                    if state.skip_empty && line.is_empty() {
+                        continue;
+                    }
+                    return Ok(Value::String(line));
                 }
-                let mut line: String = chars[start..nl].iter().collect();
-                if line.ends_with('\r') {
-                    line.pop();
-                }
-                state.pos = if nl < chars.len() { nl + 1 } else { nl };
-                Ok(Value::String(line))
             }
             "закрыть" | "close" => {
                 if let Some(state) = self.text_readers.get_mut(id) {
@@ -14680,23 +15125,31 @@ impl Interp {
             .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
         match m {
             "открыть" | "open" => {
+                let mut encoding = self.text_writers[id].encoding.clone();
+                if let Some(v) = args.get(1) {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        encoding = encoding_key_from_value(v, false)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into());
+                    }
+                }
+                let sep = match args.get(2) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let text = v.to_1c_string();
+                        if text.is_empty() {
+                            default_line_separator()
+                        } else {
+                            text
+                        }
+                    }
+                    _ => self.text_writers[id].line_sep.clone(),
+                };
                 if let Some(first) = args.first() {
                     if marker_kind(first)
                         .map(|k| names_eq(k, "ПотокВПамяти"))
                         .unwrap_or(false)
                     {
                         let sid = self.stream_id_of(first)?;
-                        let sep = match args.get(2) {
-                            Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
-                                let text = v.to_1c_string();
-                                if text.is_empty() {
-                                    default_line_separator()
-                                } else {
-                                    text
-                                }
-                            }
-                            _ => default_line_separator(),
-                        };
                         let state = self.text_writers.get_mut(id).ok_or_else(|| {
                             LangError::Runtime("объект ЗаписьТекста не найден".into())
                         })?;
@@ -14704,6 +15157,7 @@ impl Interp {
                         state.file_path = None;
                         state.append = false;
                         state.line_sep = sep;
+                        state.encoding = encoding;
                         state.open = true;
                         state.target_stream = Some(sid);
                         return Ok(Value::Undefined);
@@ -14716,18 +15170,6 @@ impl Interp {
                         "ЗаписьТекста.Открыть: не указан путь".into(),
                     ));
                 }
-                let sep_arg = args.get(2);
-                let sep = match sep_arg {
-                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
-                        let text = v.to_1c_string();
-                        if text.is_empty() {
-                            default_line_separator()
-                        } else {
-                            text
-                        }
-                    }
-                    _ => default_line_separator(),
-                };
                 let append = args.get(3).map(|v| v.truthy()).unwrap_or(false);
                 if append {
                     std::fs::OpenOptions::new()
@@ -14753,7 +15195,9 @@ impl Interp {
                 state.file_path = Some(path);
                 state.append = append;
                 state.line_sep = sep;
+                state.encoding = encoding;
                 state.open = true;
+                state.target_stream = None;
                 Ok(Value::Undefined)
             }
             "установитьстроку" | "setstring" => {
@@ -14770,18 +15214,21 @@ impl Interp {
             }
             "записать" | "write" => {
                 let text = value_text_plain(&arg(0));
-                let (open, target) = {
+                let (open, target, encoding) = {
                     let state = self.text_writers.get(id).ok_or_else(|| {
                         LangError::Runtime("объект ЗаписьТекста не найден".into())
                     })?;
-                    (state.open, state.target_stream)
+                    (state.open, state.target_stream, state.encoding.clone())
                 };
                 if !open {
                     return Err(LangError::Runtime("ЗаписьТекста не открыт".into()));
                 }
                 match target {
                     Some(sid) => {
-                        self.stream_write_bytes(sid, text.as_bytes())?;
+                        let bytes = encode_text_bytes(&text, &encoding).map_err(|e| {
+                            LangError::Runtime(format!("ЗаписьТекста.Записать: {}", e))
+                        })?;
+                        self.stream_write_bytes(sid, &bytes)?;
                     }
                     None => {
                         if let Some(state) = self.text_writers.get_mut(id) {
@@ -14793,19 +15240,26 @@ impl Interp {
             }
             "записатьстроку" | "writeline" => {
                 let text = value_text_plain(&arg(0));
-                let (open, target, sep) = {
+                let (open, target, sep, encoding) = {
                     let state = self.text_writers.get(id).ok_or_else(|| {
                         LangError::Runtime("объект ЗаписьТекста не найден".into())
                     })?;
-                    (state.open, state.target_stream, state.line_sep.clone())
+                    (
+                        state.open,
+                        state.target_stream,
+                        state.line_sep.clone(),
+                        state.encoding.clone(),
+                    )
                 };
                 if !open {
                     return Err(LangError::Runtime("ЗаписьТекста не открыт".into()));
                 }
                 match target {
                     Some(sid) => {
-                        let mut bytes = text.into_bytes();
-                        bytes.extend_from_slice(sep.as_bytes());
+                        let combined = format!("{}{}", text, sep);
+                        let bytes = encode_text_bytes(&combined, &encoding).map_err(|e| {
+                            LangError::Runtime(format!("ЗаписьТекста.ЗаписатьСтроку: {}", e))
+                        })?;
                         self.stream_write_bytes(sid, &bytes)?;
                     }
                     None => {
@@ -14818,7 +15272,7 @@ impl Interp {
                 Ok(Value::Undefined)
             }
             "закрыть" | "close" => {
-                let (open, path, append, buffer) = {
+                let (open, path, append, buffer, encoding) = {
                     let state = self.text_writers.get(id).ok_or_else(|| {
                         LangError::Runtime("объект ЗаписьТекста не найден".into())
                     })?;
@@ -14827,18 +15281,22 @@ impl Interp {
                         state.file_path.clone(),
                         state.append,
                         state.buffer.clone(),
+                        state.encoding.clone(),
                     )
                 };
                 if open {
                     if let Some(path) = path {
+                        let bytes = encode_text_bytes(&buffer, &encoding).map_err(|e| {
+                            LangError::Runtime(format!("ЗаписьТекста.Закрыть: {}", e))
+                        })?;
                         let write_result = if append {
                             std::fs::OpenOptions::new()
                                 .create(true)
                                 .append(true)
                                 .open(&path)
-                                .and_then(|mut f| f.write_all(buffer.as_bytes()))
+                                .and_then(|mut f| f.write_all(&bytes))
                         } else {
-                            std::fs::write(&path, buffer.as_bytes())
+                            std::fs::write(&path, &bytes)
                         };
                         write_result.map_err(|e| {
                             LangError::Runtime(format!(
@@ -16192,6 +16650,14 @@ impl Interp {
             }
             "очистить" | "clear" => {
                 self.binary_buffers[id].data.clear();
+                Ok(Value::Undefined)
+            }
+            "заполнить" | "fill" => {
+                let value = arg_num(0, "значение")?;
+                let byte = (value.trunc() as i64 & 0xFF) as u8;
+                for b in self.binary_buffers[id].data.iter_mut() {
+                    *b = byte;
+                }
                 Ok(Value::Undefined)
             }
             "установитьразмер" | "resize" => {
@@ -18946,6 +19412,34 @@ impl Interp {
                                         String::from_utf8_lossy(&data[from..to]).into_owned(),
                                     ))
                                 }
+                                "записать" | "write" => {
+                                    let path = Self::file_path_text(&arg(0))
+                                        .unwrap_or_else(|| arg(0).to_1c_string());
+                                    if path.trim().is_empty() {
+                                        return Err(LangError::Runtime(
+                                            "ДвоичныеДанные.Записать: не указан путь".into(),
+                                        ));
+                                    }
+                                    std::fs::write(&path, &data).map_err(|e| {
+                                        LangError::Runtime(format!(
+                                            "ДвоичныеДанные.Записать {}: {}",
+                                            path, e
+                                        ))
+                                    })?;
+                                    Ok(Value::Undefined)
+                                }
+                                "сравнить" | "compare" => {
+                                    let other = self.value_bytes(&arg(0)).ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "ДвоичныеДанные.Сравнить: ожидались двоичные данные"
+                                                .into(),
+                                        )
+                                    })?;
+                                    Ok(Value::Bool(other == data))
+                                }
+                                "получитьбуфердвоичныхданных" | "getbinarybuffer" => {
+                                    Ok(self.make_binary_buffer_marker(data, false))
+                                }
                                 "открытьпотокдлячтения" | "openreadstream" => {
                                     Ok(self.make_memory_stream_marker(data, 0))
                                 }
@@ -18956,6 +19450,83 @@ impl Interp {
                                 ))),
                             }
                         }
+                        "картинка" | "picture" | "image" => {
+                            let data = self.value_bytes(target).unwrap_or_default();
+                            match m.as_str() {
+                                "получитьдвоичныеданные" | "getbinarydata" => {
+                                    Ok(self.make_binary_data(&data))
+                                }
+                                "записать" | "write" => {
+                                    let path = Self::file_path_text(&arg(0))
+                                        .unwrap_or_else(|| arg(0).to_1c_string());
+                                    if path.trim().is_empty() {
+                                        return Err(LangError::Runtime(
+                                            "Картинка.Записать: не указан путь".into(),
+                                        ));
+                                    }
+                                    std::fs::write(&path, &data).map_err(|e| {
+                                        LangError::Runtime(format!(
+                                            "Картинка.Записать {}: {}",
+                                            path, e
+                                        ))
+                                    })?;
+                                    Ok(Value::Undefined)
+                                }
+                                "сравнить" | "compare" => {
+                                    let other = self.value_bytes(&arg(0)).ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "Картинка.Сравнить: ожидалась картинка".into(),
+                                        )
+                                    })?;
+                                    Ok(Value::Bool(other == data))
+                                }
+                                "получитьбуфердвоичныхданных" | "getbinarybuffer" => {
+                                    Ok(self.make_binary_buffer_marker(data, false))
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод Картинка.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "сжатиеданных" | "datacompression" => match m.as_str() {
+                            // Modeled: raw DEFLATE (RFC 1951) via
+                            // `storage::deflate`, the same codec used for 1C
+                            // container entries. No zlib/gzip/ZIP wrapper is
+                            // added; `Сжать`/`Распаковать` round-trip.
+                            "сжать" | "compress" | "сжимать" => {
+                                let bytes = self.value_bytes(&arg(0)).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "СжатиеДанных.Сжать: ожидались двоичные данные"
+                                            .into(),
+                                    )
+                                })?;
+                                let compressed = crate::storage::deflate::encode(&bytes);
+                                Ok(self.make_binary_data(&compressed))
+                            }
+                            "распаковать" | "decompress" | "разжимать" => {
+                                let bytes = self.value_bytes(&arg(0)).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "СжатиеДанных.Распаковать: ожидались двоичные данные"
+                                            .into(),
+                                    )
+                                })?;
+                                let out =
+                                    crate::storage::deflate::inflate_raw(&bytes).map_err(|e| {
+                                        LangError::Runtime(format!(
+                                            "СжатиеДанных.Распаковать: {}",
+                                            e
+                                        ))
+                                    })?;
+                                Ok(self.make_binary_data(&out))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод СжатиеДанных.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "потоквпамяти" | "memorystream" => {
                             self.call_memory_stream_method(target, m.as_str(), args)
                         }
@@ -19622,6 +20193,64 @@ impl Interp {
                     let cols = arg(0);
                     self.vt_unload(*id, &cols)
                 }
+                "переместить" | "move" => {
+                    let victim = arg(0);
+                    let target = arg(1).as_number().unwrap_or(-1.0) as isize;
+                    let source_idx = match victim {
+                        Value::ValueTableRow(handle) => {
+                            let (tid, ridx) = self.vt_row_parts(handle)?;
+                            if tid != *id {
+                                return Err(LangError::Runtime(
+                                    "ТаблицаЗначений.Переместить: строка принадлежит другой таблице"
+                                        .into(),
+                                ));
+                            }
+                            ridx as isize
+                        }
+                        other => other.as_number().unwrap_or(-1.0) as isize,
+                    };
+                    let len = self.vt_table(*id)?.rows.len() as isize;
+                    if source_idx < 0 || source_idx >= len || target < 0 || target >= len {
+                        return Err(LangError::Runtime(format!(
+                            "ТаблицаЗначений.Переместить: индекс вне границ (размер {})",
+                            len
+                        )));
+                    }
+                    if source_idx != target {
+                        let table = self.vt_table_mut(*id)?;
+                        let row = table.rows.remove(source_idx as usize);
+                        table.rows.insert(target as usize, row);
+                        // Keep existing row handles pointing at the same rows.
+                        for handle in &mut self.value_table_rows {
+                            if handle.table_id != *id {
+                                continue;
+                            }
+                            let r = handle.row as isize;
+                            if source_idx < target {
+                                if r == source_idx {
+                                    handle.row = target as usize;
+                                } else if r > source_idx && r <= target {
+                                    handle.row = (r - 1) as usize;
+                                }
+                            } else if r == source_idx {
+                                handle.row = target as usize;
+                            } else if r >= target && r < source_idx {
+                                handle.row = (r + 1) as usize;
+                            }
+                        }
+                    }
+                    Ok(Value::Undefined)
+                }
+                "индекс" | "index" => {
+                    let victim = arg(0);
+                    if let Value::ValueTableRow(handle) = victim {
+                        let (tid, ridx) = self.vt_row_parts(handle)?;
+                        if tid == *id {
+                            return Ok(Value::Number(ridx as f64));
+                        }
+                    }
+                    Ok(Value::Number(-1.0))
+                }
                 _ => Err(LangError::Runtime(format!(
                     "метод таблицы значений {} не поддерживается",
                     name
@@ -19634,12 +20263,59 @@ impl Interp {
                     let col = arg(0).to_1c_string();
                     self.vt_columns_add(*id, &col)
                 }
+                "вставить" | "insert" => {
+                    let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                    let col = arg(1).to_1c_string();
+                    if col.trim().is_empty() {
+                        return Err(LangError::Runtime(
+                            "КолонкиТаблицыЗначений.Вставить: не указано имя колонки".into(),
+                        ));
+                    }
+                    let table = self.vt_table_mut(*id)?;
+                    if idx < 0 || idx as usize > table.columns.len() {
+                        return Err(LangError::Runtime(format!(
+                            "КолонкиТаблицыЗначений.Вставить: индекс {} вне границ (размер {})",
+                            idx,
+                            table.columns.len()
+                        )));
+                    }
+                    if table.columns.iter().any(|c| names_eq(c, &col)) {
+                        return Err(LangError::Runtime(format!(
+                            "колонка {} уже существует в таблице значений",
+                            col
+                        )));
+                    }
+                    table.columns.insert(idx as usize, col.clone());
+                    for row in &mut table.rows {
+                        row.insert(col.clone(), Value::Undefined);
+                    }
+                    Ok(Value::Undefined)
+                }
                 "количество" | "count" => {
                     Ok(Value::Number(self.vt_table(*id)?.columns.len() as f64))
                 }
                 "найти" | "find" => {
                     let name = arg(0).to_1c_string();
                     self.vt_columns_find(*id, &name)
+                }
+                "индекс" | "index" => {
+                    let name = arg(0).to_1c_string();
+                    let pos = self
+                        .vt_table(*id)?
+                        .columns
+                        .iter()
+                        .position(|c| names_eq(c, &name))
+                        .map(|i| i as f64)
+                        .unwrap_or(-1.0);
+                    Ok(Value::Number(pos))
+                }
+                "очистить" | "clear" => {
+                    let table = self.vt_table_mut(*id)?;
+                    table.columns.clear();
+                    for row in &mut table.rows {
+                        row.clear();
+                    }
+                    Ok(Value::Undefined)
                 }
                 "удалить" | "delete" => {
                     let victim = arg(0);
@@ -20047,6 +20723,93 @@ fn parse_sort_specs(spec: &Value) -> Vec<(String, bool)> {
         if !column.is_empty() {
             out.push((column, desc));
         }
+    }
+    out
+}
+
+/// Prefixes every `&Параметр` reference outside string literals and comments
+/// with `prefix`. Used to keep temporary-table history statements isolated
+/// from later queries' parameter values.
+fn rename_query_parameters(text: &str, prefix: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + prefix.len() * 2);
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if line_comment {
+            out.push(c);
+            if c == '\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            out.push(c);
+            if c == '*' && next == Some('/') {
+                out.push('/');
+                i += 2;
+                block_comment = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                if next == Some(q) {
+                    out.push(q);
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && next == Some('/') {
+            line_comment = true;
+            out.push(c);
+            out.push('/');
+            i += 2;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            block_comment = true;
+            out.push(c);
+            out.push('*');
+            i += 2;
+            continue;
+        }
+        if c == '&' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j > start {
+                out.push('&');
+                out.push_str(prefix);
+                for ch in &chars[start..j] {
+                    out.push(*ch);
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
     }
     out
 }
@@ -22174,6 +22937,15 @@ fn bytes_from_value_simple(v: &Value) -> Option<Vec<u8>> {
             if names_eq(kind, "ХранилищеЗначения") {
                 return s.get("Значение").and_then(bytes_from_value_simple);
             }
+            if names_eq(kind, "Картинка") {
+                if let Some(Value::Array(items)) = s.get("Байты") {
+                    return Some(bytes_from_array(items));
+                }
+                if let Some(Value::String(encoded)) = s.get("Данные") {
+                    return base64_decode(encoded).or_else(|| Some(encoded.as_bytes().to_vec()));
+                }
+                return Some(Vec::new());
+            }
             if names_eq(kind, "Файл") {
                 let path = s
                     .get(PATH_KEY)
@@ -22714,6 +23486,137 @@ fn current_universal_ms() -> f64 {
     // 1C counts milliseconds since 01.01.0001 00:00:00.
     let days_to_1970 = -days_from_civil(1, 1, 1) as f64;
     unix_ms + days_to_1970 * 86_400_000.0
+}
+
+fn make_picture_marker(name: &str, bytes: &[u8]) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String("Картинка".into()));
+    s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+    s.insert("Имя".to_string(), Value::String(name.to_string()));
+    s.insert(
+        "Байты".to_string(),
+        Value::Array(bytes.iter().map(|b| Value::Number(*b as f64)).collect()),
+    );
+    Value::Structure(s)
+}
+
+/// Dimensions parsed from PNG/GIF/BMP/JPEG headers. `None` when the format is
+/// unknown or the header is truncated.
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature, then IHDR chunk: length(4), type(4), width(4), height(4).
+    if bytes.len() >= 24
+        && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF87a/GIF89a: logical screen width/height are little-endian u16.
+    if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // BMP: BITMAPFILEHEADER(14) + DIB header (12 for core, >=40 for info/V4/V5).
+    if bytes.len() >= 26 && &bytes[..2] == b"BM" {
+        let dib = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        let (w, h) = if dib == 12 {
+            (
+                u16::from_le_bytes([bytes[18], bytes[19]]) as i32,
+                u16::from_le_bytes([bytes[20], bytes[21]]) as i32,
+            )
+        } else {
+            (
+                i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]),
+                i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]),
+            )
+        };
+        let (w, h) = (w.unsigned_abs(), h.unsigned_abs());
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG: scan markers for a Start Of Frame segment.
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == 0xFF {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+            let marker = bytes[j];
+            i = j + 1;
+            if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 {
+                break;
+            }
+            if (0xC0..=0xCF).contains(&marker)
+                && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
+            {
+                if i + 7 <= bytes.len() {
+                    let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+            }
+            i += seg_len;
+        }
+    }
+    // Minimal SVG support: width/height attributes in the opening tag.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<svg") || trimmed.starts_with("<?xml") && trimmed.contains("<svg")
+        {
+            let attr = |key: &str| -> Option<u32> {
+                let lower = trimmed.to_ascii_lowercase();
+                let needle = format!("{}=", key);
+                let pos = lower.find(&needle)?;
+                let rest = trimmed[pos + needle.len()..].trim_start();
+                let quote = rest.chars().next()?;
+                if quote != '"' && quote != '\'' {
+                    return None;
+                }
+                let value: String = rest[1..].chars().take_while(|c| *c != quote).collect();
+                let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u32>().ok().filter(|n| *n > 0)
+            };
+            if let (Some(w), Some(h)) = (attr("width"), attr("height")) {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
+/// Picture dimensions: parsed from the image header when possible, otherwise
+/// the modeled fallback 16x16 used by the clone for opaque image formats.
+fn picture_dimensions_or_modeled(bytes: &[u8]) -> (f64, f64) {
+    match image_dimensions(bytes) {
+        Some((w, h)) => (w as f64, h as f64),
+        None => (16.0, 16.0),
+    }
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
