@@ -41,7 +41,7 @@
 
 ### В работе у наших агентов (W25/W26)
 
-- [~] W25-MXL `[claimed by agent-a]` `src/meta/mxl.rs`, `src/report/mod.rs` — полная MXL-совместимость: числовые форматы при рендере, картинки, разрешение палитры/тем, Excel-совместимый экспорт.
+- [x] W25-MXL `[done by agent-a]` `src/meta/mxl.rs`, `src/report/mod.rs` — MXL: числовые форматы (`MxlNumberFormat`, форматирование в `render_text/render_rows/render_html/ReportTable`), ячейки-картинки (alt-текст/плейсхолдер `[Рисунок]`), `MxlColor::resolved_rgb/resolved_css` (палитра/темы, неизвестное безопасно), SpreadsheetML 2003 экспорт (`ReportTable::to_spreadsheet_xml*`, `Report::export_spreadsheet_xml`); +7 тестов, guarded-проверка на 253 MOXCEL реальной AccBase.
 - [~] W25-CFG `[claimed by agent-c]` `src/meta/config_edit.rs`, `src/apply_config.rs`, `src/storage/cd1.rs`, `src/designer/model.rs`, `src/bin/loop_check.rs` — полная правка `CONFIG` и схемы: добавление/удаление объектов всех видов модели в `CONFIG`, запись форм/модулей/регистров, round-trip без потерь, сохранение в копию базы и запуск предприятия; `loop_check` зелёный.
 
 ## Свободно сейчас (W26+)
