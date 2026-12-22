@@ -25,6 +25,17 @@ impl EventLevel {
             EventLevel::Error => "Error",
         }
     }
+
+    /// Parses a level name case-insensitively (`Information`, `Warning`,
+    /// `Error`, also Russian `Информация`/`Предупреждение`/`Ошибка`).
+    pub fn parse(text: &str) -> Option<EventLevel> {
+        match text.trim().to_lowercase().as_str() {
+            "information" | "info" | "информация" => Some(EventLevel::Information),
+            "warning" | "warn" | "предупреждение" => Some(EventLevel::Warning),
+            "error" | "ошибка" => Some(EventLevel::Error),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for EventLevel {
@@ -335,6 +346,9 @@ mod tests {
         log.clear();
         assert!(log.is_empty());
         assert_eq!(log.level_counts(), [0, 0, 0]);
+        assert_eq!(EventLevel::parse("warning"), Some(EventLevel::Warning));
+        assert_eq!(EventLevel::parse("Ошибка"), Some(EventLevel::Error));
+        assert_eq!(EventLevel::parse("unknown"), None);
     }
 
     #[test]

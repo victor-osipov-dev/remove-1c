@@ -33,6 +33,19 @@ impl SessionKind {
             SessionKind::Server => "Server",
         }
     }
+
+    /// Parses a session kind from its API names (`1C:Enterprise`/`Enterprise`,
+    /// `Configurator`/`Designer`, `Server`). Case-insensitive.
+    pub fn parse(text: &str) -> Option<SessionKind> {
+        match text.trim().to_lowercase().as_str() {
+            "1c:enterprise" | "enterprise" | "1с:предприятие" | "предприятие" | "" => {
+                Some(SessionKind::Enterprise)
+            }
+            "configurator" | "designer" | "конфигуратор" => Some(SessionKind::Designer),
+            "server" | "сервер" => Some(SessionKind::Server),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SessionKind {
@@ -138,10 +151,16 @@ impl SessionManager {
         now: impl Into<String>,
     ) -> Result<u64, SessionError> {
         let now = now.into();
-        match self.rights.user(user) {
-            None => return Err(SessionError::UnknownUser(user.into())),
-            Some(u) if u.disabled => return Err(SessionError::DisabledUser(user.into())),
-            Some(_) => {}
+        if self.rights.has_users() {
+            match self.rights.user(user) {
+                None => return Err(SessionError::UnknownUser(user.into())),
+                Some(u) if u.disabled => return Err(SessionError::DisabledUser(user.into())),
+                Some(_) => {}
+            }
+        } else if user.trim().is_empty() {
+            // Without registered users the caller authenticated the name
+            // itself (demo/base compatibility), but an empty name is invalid.
+            return Err(SessionError::UnknownUser(user.into()));
         }
         if self.max_sessions > 0 && self.active_sessions().len() >= self.max_sessions {
             return Err(SessionError::SessionLimit {
@@ -194,6 +213,11 @@ impl SessionManager {
         self.sessions.get(&number)
     }
 
+    /// Number of currently open sessions.
+    pub fn active_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.is_active()).count()
+    }
+
     /// Open sessions in number order.
     pub fn active_sessions(&self) -> Vec<&Session> {
         self.sessions.values().filter(|s| s.is_active()).collect()
@@ -221,6 +245,11 @@ impl SessionManager {
             .ok_or(SessionError::UnknownSession(number))?;
         if session.closed {
             return Err(SessionError::AlreadyClosed(number));
+        }
+        // Without registered users the caller (server authentication layer)
+        // already authenticated the session, matching `Db::has_right`.
+        if !self.rights.has_users() {
+            return Ok(());
         }
         if self.rights.has_right(&session.user, object, right) {
             Ok(())
@@ -343,5 +372,37 @@ mod tests {
             manager.check_right(ivanov, "Номенклатура", Right::Read),
             Err(SessionError::AlreadyClosed(ivanov))
         );
+    }
+
+    #[test]
+    fn no_users_mode_accepts_authenticated_names_and_is_unlimited() {
+        let mut manager = SessionManager::new(RightsManager::new(), 0);
+        assert_eq!(
+            manager.open("", SessionKind::Enterprise, "t"),
+            Err(SessionError::UnknownUser(String::new()))
+        );
+        let first = manager.open("Иванов", SessionKind::Enterprise, "t").unwrap();
+        let second = manager.open("Петров", SessionKind::Server, "t").unwrap();
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(manager.active_count(), 2);
+        manager
+            .check_right(first, "ЛюбойОбъект", Right::Administration)
+            .unwrap();
+        manager.close(first).unwrap();
+        assert_eq!(manager.active_count(), 1);
+        assert_eq!(
+            manager.check_right(first, "ЛюбойОбъект", Right::Read),
+            Err(SessionError::AlreadyClosed(first))
+        );
+    }
+
+    #[test]
+    fn parses_session_kind_names() {
+        assert_eq!(SessionKind::parse("enterprise"), Some(SessionKind::Enterprise));
+        assert_eq!(SessionKind::parse("1C:Enterprise"), Some(SessionKind::Enterprise));
+        assert_eq!(SessionKind::parse("Конфигуратор"), Some(SessionKind::Designer));
+        assert_eq!(SessionKind::parse("SERVER"), Some(SessionKind::Server));
+        assert_eq!(SessionKind::parse(""), Some(SessionKind::Enterprise));
+        assert_eq!(SessionKind::parse("web"), None);
     }
 }
