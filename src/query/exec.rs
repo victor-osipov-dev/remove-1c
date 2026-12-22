@@ -189,12 +189,20 @@ fn document_names(obj: &MetadataObject) -> Vec<String> {
     names
 }
 
+/// Columns of a direct query over a typed accumulation register. 1C (verified
+/// against 8.3.27 via COM) exposes the standard record fields `Период`,
+/// `Регистратор`, `НомерСтроки`, `Активность` first, then dimensions and
+/// resources in metadata order. (`ВидДвижения` is not a direct-query field in
+/// this platform: selecting it is a query compilation error.)
 fn register_names(obj: &MetadataObject) -> Vec<String> {
     let mut names = Vec::new();
-    for a in &obj.attributes {
-        push_unique(&mut names, &a.name);
+    for n in ["Период", "Регистратор", "НомерСтроки", "Активность"] {
+        push_unique(&mut names, n);
     }
-    push_unique(&mut names, "Регистратор");
+    let (dims, resources) = register_layout(obj);
+    for n in dims.iter().chain(resources.iter()) {
+        push_unique(&mut names, n);
+    }
     names
 }
 
@@ -541,25 +549,44 @@ fn document_fields(obj: &MetadataObject, doc: &crate::core::DocumentObject) -> V
     out
 }
 
-fn register_fields(obj: &MetadataObject, m: &Movement) -> Vec<(String, Value)> {
+fn register_fields(
+    db: &Db,
+    obj: &MetadataObject,
+    m: &Movement,
+    line_no: usize,
+) -> Vec<(String, Value)> {
     let mut out = Vec::new();
-    for a in &obj.attributes {
+    let period = movement_period_key(db, m)
+        .map(|key| Value::Date(format_date_key(key)))
+        .unwrap_or(Value::Null);
+    push_field(&mut out, "Период", period);
+    push_field(&mut out, "Регистратор", Value::Ref(m.registrar.clone()));
+    push_field(&mut out, "НомерСтроки", Value::Number(line_no as f64));
+    push_field(&mut out, "Активность", Value::Bool(true));
+    let (dims, resources) = register_layout(obj);
+    for name in dims.iter().chain(resources.iter()) {
         let value = if let Some((_, v)) = m
             .dims
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
         {
             v.clone()
         } else if let Some((_, n)) = m
             .resources
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
         {
             Value::Number(*n)
-        } else {
+        } else if let Some(a) = obj
+            .attributes
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+        {
             a.ty.default_value()
+        } else {
+            Value::Undefined
         };
-        push_field(&mut out, &a.name, value);
+        push_field(&mut out, name, value);
     }
     for (k, v) in &m.dims {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
@@ -571,11 +598,6 @@ fn register_fields(obj: &MetadataObject, m: &Movement) -> Vec<(String, Value)> {
             out.push((k.clone(), Value::Number(*n)));
         }
     }
-    push_field(
-        &mut out,
-        "Регистратор",
-        Value::Ref(m.registrar.clone()),
-    );
     out
 }
 
@@ -832,8 +854,13 @@ fn build_register_source(
         columns: base_names,
         rows: Vec::new(),
     };
+    let mut line_numbers: HashMap<(String, String), usize> = HashMap::new();
     for movement in db.register_movements(&obj.name) {
-        let fields = register_fields(obj, movement);
+        let counter = line_numbers
+            .entry((movement.registrar.object.clone(), movement.registrar.key.clone()))
+            .or_insert(0);
+        *counter += 1;
+        let fields = register_fields(db, obj, movement, *counter);
         build_normal_row(&mut source, fields, &ns_names);
     }
     source
@@ -2440,7 +2467,7 @@ fn apply_virtual_condition(
     validate_expr(condition, &source.schema)?;
     let mut rows = Vec::with_capacity(source.rows.len());
     for row in source.rows.into_iter() {
-        if eval_expr(condition, &row, env)?.truthy() {
+        if Truth::from_value(&eval_expr(condition, &row, env)?).is_true() {
             rows.push(row);
         }
     }
@@ -4904,7 +4931,7 @@ fn apply_join(
         let mut matched = false;
         for (ri, right_row) in right.rows.iter().enumerate() {
             let combined = combine_rows(left_row, right_row);
-            if eval_expr(on, &combined, env)?.truthy() {
+            if Truth::from_value(&eval_expr(on, &combined, env)?).is_true() {
                 matched = true;
                 if needs_empty_left {
                     right_matched[ri] = true;
@@ -5286,6 +5313,11 @@ fn eval_expr(
         )),
         Expr::InList { expr, list } => {
             let v = eval_expr(expr, row, env)?;
+            // 1C: `NULL IN (...)` is unknown, while for a non-NULL value NULL
+            // items in the list are simply ignored (`2 IN (1, NULL)` is false).
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             let mut found = false;
             for item in list {
                 let iv = eval_expr(item, row, env)?;
@@ -5304,18 +5336,20 @@ fn eval_expr(
                 .ok_or_else(|| {
                     QueryError::Unsupported("subquery was not evaluated".into())
                 })?;
+            // 1C's `IN (subquery)` is definite (NULL operands/rows do not
+            // match and yield false rather than unknown).
             Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
         }
         Expr::Between { expr, low, high } => {
             let v = eval_expr(expr, row, env)?;
             let lo = eval_expr(low, row, env)?;
             let hi = eval_expr(high, row, env)?;
-            Ok(Value::Bool(between_inclusive(&v, &lo, &hi)))
+            Ok(between_truth(&v, &lo, &hi).to_value())
         }
         Expr::Like { expr, pattern } => {
             let v = eval_expr(expr, row, env)?;
             let p = eval_expr(pattern, row, env)?;
-            Ok(Value::Bool(like_eval(&v, &p)))
+            Ok(like_truth(&v, &p).to_value())
         }
         Expr::IsNull { expr, negated } => {
             let v = eval_expr(expr, row, env)?;
@@ -5335,9 +5369,9 @@ fn eval_expr(
                 let matched = match &operand_val {
                     Some(ov) => {
                         let cv = eval_expr(cond, row, env)?;
-                        values_equal(ov, &cv)
+                        truth_eq(ov, &cv).is_true()
                     }
-                    None => eval_expr(cond, row, env)?.truthy(),
+                    None => Truth::from_value(&eval_expr(cond, row, env)?).is_true(),
                 };
                 if matched {
                     return eval_expr(value, row, env);
@@ -5360,19 +5394,21 @@ fn eval_expr(
         }
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = eval_expr(left, row, env)?.truthy();
-                if !l {
+                let l = Truth::from_value(&eval_expr(left, row, env)?);
+                if l == Truth::False {
                     Ok(Value::Bool(false))
                 } else {
-                    Ok(Value::Bool(eval_expr(right, row, env)?.truthy()))
+                    let r = Truth::from_value(&eval_expr(right, row, env)?);
+                    Ok(l.and(r).to_value())
                 }
             }
             BinOp::Or => {
-                let l = eval_expr(left, row, env)?.truthy();
-                if l {
+                let l = Truth::from_value(&eval_expr(left, row, env)?);
+                if l == Truth::True {
                     Ok(Value::Bool(true))
                 } else {
-                    Ok(Value::Bool(eval_expr(right, row, env)?.truthy()))
+                    let r = Truth::from_value(&eval_expr(right, row, env)?);
+                    Ok(l.or(r).to_value())
                 }
             }
             _ => {
@@ -5519,7 +5555,8 @@ fn add_date_key(key: i64, unit: &str, amount: i64) -> Result<i64, QueryError> {
 /// 1C-style `ПРЕДСТАВЛЕНИЕ(value)` used by query expressions.
 fn presentation_of_value(db: &Db, v: &Value) -> String {
     match v {
-        Value::Null => "NULL".to_string(),
+        // Callers return SQL NULL for NULL before formatting; kept blank here.
+        Value::Null => String::new(),
         Value::Undefined => String::new(),
         Value::Ref(r) => {
             if r.key.is_empty() {
@@ -5754,6 +5791,10 @@ fn eval_function_with(
             let v = eval_arg(args.first().ok_or_else(|| {
                 QueryError::Syntax("ПРЕДСТАВЛЕНИЕ requires an argument".into())
             })?)?;
+            // 1C: ПРЕДСТАВЛЕНИЕ(NULL) is NULL, not the string "NULL".
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             Ok(Value::String(presentation_of_value(db, &v)))
         }
         "подстрока" | "substring" => {
@@ -5762,7 +5803,11 @@ fn eval_function_with(
                     "ПОДСТРОКА requires a string and a start position".into(),
                 ));
             }
-            let text = eval_arg(&args[0])?.to_1c_string();
+            let first = eval_arg(&args[0])?;
+            if is_null_value(&first) {
+                return Ok(Value::Null);
+            }
+            let text = first.to_1c_string();
             let start = value_as_number(&eval_arg(&args[1])?).unwrap_or(1.0);
             let chars: Vec<char> = text.chars().collect();
             let start_idx = if start < 1.0 {
@@ -6038,9 +6083,12 @@ fn eval_group_expr(
                 let matched = match &operand_val {
                     Some(ov) => {
                         let cv = eval_group_expr(cond, source, rows, env, aliases)?;
-                        values_equal(ov, &cv)
+                        truth_eq(ov, &cv).is_true()
                     }
-                    None => eval_group_expr(cond, source, rows, env, aliases)?.truthy(),
+                    None => Truth::from_value(&eval_group_expr(
+                        cond, source, rows, env, aliases,
+                    )?)
+                    .is_true(),
                 };
                 if matched {
                     return eval_group_expr(value, source, rows, env, aliases);
@@ -6068,23 +6116,27 @@ fn eval_group_expr(
         }
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = eval_group_expr(left, source, rows, env, aliases)?.truthy();
-                if !l {
+                let l = Truth::from_value(&eval_group_expr(
+                    left, source, rows, env, aliases,
+                )?);
+                if l == Truth::False {
                     Ok(Value::Bool(false))
                 } else {
-                    Ok(Value::Bool(
-                        eval_group_expr(right, source, rows, env, aliases)?.truthy(),
-                    ))
+                    let r =
+                        Truth::from_value(&eval_group_expr(right, source, rows, env, aliases)?);
+                    Ok(l.and(r).to_value())
                 }
             }
             BinOp::Or => {
-                let l = eval_group_expr(left, source, rows, env, aliases)?.truthy();
-                if l {
+                let l = Truth::from_value(&eval_group_expr(
+                    left, source, rows, env, aliases,
+                )?);
+                if l == Truth::True {
                     Ok(Value::Bool(true))
                 } else {
-                    Ok(Value::Bool(
-                        eval_group_expr(right, source, rows, env, aliases)?.truthy(),
-                    ))
+                    let r =
+                        Truth::from_value(&eval_group_expr(right, source, rows, env, aliases)?);
+                    Ok(l.or(r).to_value())
                 }
             }
             _ => {
@@ -6095,6 +6147,9 @@ fn eval_group_expr(
         },
         Expr::InList { expr, list } => {
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            if is_null_value(&v) {
+                return Ok(Value::Null);
+            }
             let mut found = false;
             for item in list {
                 let iv = eval_group_expr(item, source, rows, env, aliases)?;
@@ -6119,12 +6174,12 @@ fn eval_group_expr(
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
             let lo = eval_group_expr(low, source, rows, env, aliases)?;
             let hi = eval_group_expr(high, source, rows, env, aliases)?;
-            Ok(Value::Bool(between_inclusive(&v, &lo, &hi)))
+            Ok(between_truth(&v, &lo, &hi).to_value())
         }
         Expr::Like { expr, pattern } => {
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
             let p = eval_group_expr(pattern, source, rows, env, aliases)?;
-            Ok(Value::Bool(like_eval(&v, &p)))
+            Ok(like_truth(&v, &p).to_value())
         }
         _ => {
             let empty = RowData::default();
@@ -6215,11 +6270,75 @@ fn eval_aggregate(
     }
 }
 
+/// Three-valued logic used by the 1C query language. SQL `NULL` is both the
+/// null value and the result of an unknown boolean predicate; `Bool(false)`
+/// is a definite false and never represents unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    fn from_value(value: &Value) -> Truth {
+        match value {
+            Value::Null => Truth::Unknown,
+            Value::Bool(true) => Truth::True,
+            Value::Bool(false) => Truth::False,
+            other => {
+                if other.truthy() {
+                    Truth::True
+                } else {
+                    Truth::False
+                }
+            }
+        }
+    }
+
+    fn to_value(self) -> Value {
+        match self {
+            Truth::True => Value::Bool(true),
+            Truth::False => Value::Bool(false),
+            Truth::Unknown => Value::Null,
+        }
+    }
+
+    fn is_true(self) -> bool {
+        self == Truth::True
+    }
+
+    fn not(self) -> Truth {
+        match self {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        }
+    }
+
+    fn and(self, other: Truth) -> Truth {
+        match (self, other) {
+            (Truth::False, _) | (_, Truth::False) => Truth::False,
+            (Truth::True, Truth::True) => Truth::True,
+            _ => Truth::Unknown,
+        }
+    }
+
+    fn or(self, other: Truth) -> Truth {
+        match (self, other) {
+            (Truth::True, _) | (_, Truth::True) => Truth::True,
+            (Truth::False, Truth::False) => Truth::False,
+            _ => Truth::Unknown,
+        }
+    }
+}
+
 fn apply_unary(op: UnOp, v: Value) -> Result<Value, QueryError> {
     match op {
-        UnOp::Not => Ok(Value::Bool(!v.truthy())),
+        UnOp::Not => Ok(Truth::from_value(&v).not().to_value()),
         UnOp::Neg => match v {
             Value::Number(n) => Ok(Value::Number(-n)),
+            Value::Null => Ok(Value::Null),
             other => Err(QueryError::Unsupported(format!(
                 "unary minus on non-number: {}",
                 other
@@ -6235,17 +6354,41 @@ fn apply_unary(op: UnOp, v: Value) -> Result<Value, QueryError> {
     }
 }
 
-fn between_inclusive(v: &Value, low: &Value, high: &Value) -> bool {
-    if is_nullish(v) || is_nullish(low) || is_nullish(high) {
-        return false;
+fn truth_eq(a: &Value, b: &Value) -> Truth {
+    if is_null_value(a) || is_null_value(b) {
+        Truth::Unknown
+    } else if values_equal(a, b) {
+        Truth::True
+    } else {
+        Truth::False
     }
-    let Some(a) = compare_non_null(v, low) else {
-        return false;
+}
+
+fn truth_compare(op: BinOp, l: &Value, r: &Value) -> Truth {
+    if is_null_value(l) || is_null_value(r) {
+        return Truth::Unknown;
+    }
+    let Some(ord) = compare_non_null(l, r) else {
+        return Truth::False;
     };
-    let Some(b) = compare_non_null(v, high) else {
-        return false;
+    let res = match op {
+        BinOp::Lt => ord == Ordering::Less,
+        BinOp::Gt => ord == Ordering::Greater,
+        BinOp::Le => ord != Ordering::Greater,
+        BinOp::Ge => ord != Ordering::Less,
+        _ => false,
     };
-    a != Ordering::Less && b != Ordering::Greater
+    if res {
+        Truth::True
+    } else {
+        Truth::False
+    }
+}
+
+fn between_truth(v: &Value, low: &Value, high: &Value) -> Truth {
+    // `v BETWEEN low AND high` is `v >= low AND v <= high` in three-valued
+    // logic: `1 BETWEEN 2 AND NULL` is false, not unknown.
+    truth_compare(BinOp::Ge, v, low).and(truth_compare(BinOp::Le, v, high))
 }
 
 fn like_match(text: &str, pattern: &str) -> bool {
@@ -6273,16 +6416,27 @@ fn like_match(text: &str, pattern: &str) -> bool {
     dp[t.len()][p.len()]
 }
 
-fn like_eval(value: &Value, pattern: &Value) -> bool {
-    if is_nullish(value) || is_nullish(pattern) {
-        return false;
+fn like_truth(value: &Value, pattern: &Value) -> Truth {
+    if is_null_value(value) || is_null_value(pattern) {
+        return Truth::Unknown;
     }
-    like_match(&value.to_1c_string(), &pattern.to_1c_string())
+    if matches!(value, Value::Undefined) || matches!(pattern, Value::Undefined) {
+        return Truth::False;
+    }
+    if like_match(&value.to_1c_string(), &pattern.to_1c_string()) {
+        Truth::True
+    } else {
+        Truth::False
+    }
 }
 
 fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, QueryError> {
     match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+            // NULL propagates through arithmetic (including `NULL / 0`).
+            if is_null_value(&l) || is_null_value(&r) {
+                return Ok(Value::Null);
+            }
             let (Value::Number(a), Value::Number(b)) = (&l, &r) else {
                 return Err(QueryError::Unsupported(format!(
                     "arithmetic on non-numbers: {} and {}",
@@ -6303,37 +6457,10 @@ fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, QueryError> {
             };
             Ok(Value::Number(result))
         }
-        BinOp::Eq => {
-            if is_null_value(&l) || is_null_value(&r) {
-                Ok(Value::Bool(false))
-            } else {
-                Ok(Value::Bool(values_equal(&l, &r)))
-            }
-        }
-        BinOp::Ne => {
-            if is_null_value(&l) || is_null_value(&r) {
-                Ok(Value::Bool(false))
-            } else {
-                Ok(Value::Bool(!values_equal(&l, &r)))
-            }
-        }
+        BinOp::Eq => Ok(truth_eq(&l, &r).to_value()),
+        BinOp::Ne => Ok(truth_eq(&l, &r).not().to_value()),
         BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-            if is_null_value(&l) || is_null_value(&r) || matches!(l, Value::Undefined)
-                || matches!(r, Value::Undefined)
-            {
-                return Ok(Value::Bool(false));
-            }
-            let Some(ord) = compare_non_null(&l, &r) else {
-                return Ok(Value::Bool(false));
-            };
-            let res = match op {
-                BinOp::Lt => ord == Ordering::Less,
-                BinOp::Gt => ord == Ordering::Greater,
-                BinOp::Le => ord != Ordering::Greater,
-                BinOp::Ge => ord != Ordering::Less,
-                _ => unreachable!(),
-            };
-            Ok(Value::Bool(res))
+            Ok(truth_compare(op, &l, &r).to_value())
         }
         BinOp::And | BinOp::Or => unreachable!(),
     }
@@ -6350,10 +6477,12 @@ fn is_nullish(v: &Value) -> bool {
     matches!(v, Value::Undefined | Value::Null)
 }
 
+/// Definite equality for non-NULL values. SQL NULL never compares equal here;
+/// predicate evaluation wraps this through [`truth_eq`] so `NULL = NULL`
+/// yields unknown (`Value::Null`). Plain `Value`/BSL equality is unaffected.
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Undefined, Value::Undefined) => true,
-        // SQL/1C: `NULL = NULL` is unknown (false in predicates).
         (Value::Null, Value::Null) => false,
         (Value::Undefined, _) | (_, Value::Undefined) => false,
         (Value::Null, _) | (_, Value::Null) => false,
@@ -6376,7 +6505,14 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 }
 
 fn compare_non_null(a: &Value, b: &Value) -> Option<Ordering> {
+    if is_null_value(a) || is_null_value(b) {
+        return None;
+    }
     match (a, b) {
+        // 1C orders `Неопределено` before every other value for `<`/`>`.
+        (Value::Undefined, Value::Undefined) => Some(Ordering::Equal),
+        (Value::Undefined, _) => Some(Ordering::Less),
+        (_, Value::Undefined) => Some(Ordering::Greater),
         (Value::Number(x), Value::Number(y)) => x.partial_cmp(y),
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
@@ -7080,7 +7216,7 @@ fn rollup_accounting_source(
     let mut groups: Vec<Group> = Vec::new();
     for idx in 0..source.rows.len() {
         if let Some(w) = &query.where_expr {
-            if !eval_expr(w, &source.rows[idx], env)?.truthy() {
+            if !Truth::from_value(&eval_expr(w, &source.rows[idx], env)?).is_true() {
                 continue;
             }
         }
@@ -7150,7 +7286,7 @@ fn execute_query_single(
 
     let mut subqueries = HashMap::new();
     collect_subqueries(query, db, params, temps, &mut subqueries)?;
-    let env = EvalEnv {
+    let mut env = EvalEnv {
         db,
         params,
         subqueries,
@@ -7177,6 +7313,16 @@ fn execute_query_single(
         validate_expr_full(h, &source.schema, Some(&columns))?;
     }
     let orders = resolve_orders(query, &projections, &source)?;
+    // Projections and resolved ORDER BY expressions are cloned from the AST,
+    // so subqueries inside them need their own cache entries.
+    for p in &projections {
+        collect_expr_subqueries(&p.expr, db, params, temps, &mut env.subqueries)?;
+    }
+    for ord in &orders {
+        if let OrderKey::Expr(e) = &ord.key {
+            collect_expr_subqueries(e, db, params, temps, &mut env.subqueries)?;
+        }
+    }
 
     let select_has_agg = query.select.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => has_aggregate(expr),
@@ -7202,7 +7348,7 @@ fn execute_query_single(
     for (idx, row) in source.rows.iter().enumerate() {
         if !where_preapplied {
             if let Some(w) = &query.where_expr {
-                if !eval_expr(w, row, &env)?.truthy() {
+                if !Truth::from_value(&eval_expr(w, row, &env)?).is_true() {
                     continue;
                 }
             }
@@ -7244,7 +7390,7 @@ fn execute_query_single(
                     });
                 }
                 let cond = eval_group_expr(h, &source, &rows, &env, Some(&aliases))?;
-                if !cond.truthy() {
+                if !Truth::from_value(&cond).is_true() {
                     continue;
                 }
             }

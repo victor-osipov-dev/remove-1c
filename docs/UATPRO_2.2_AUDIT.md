@@ -314,3 +314,22 @@ ExternalDataSource), 2023 формы (1819 с модулем), 986 объект�
   (`forms` пусты) — следующая задача в `meta/loader.rs`.
 - **Тесты**: `cargo test --lib` — 1017 passed, 0 failed, 9 ignored;
   `cargo test --bin gui` — 109 passed; `cargo check --bins` — ок.
+
+### Обновление W24 (формы Report/DP, 3VL NULL, BSL потоки/DOM)
+
+- **Формы**: исправлен разбор заголовков форм (вложенные `[1,[0,[12|13|14,...]]]`,
+  tag 14, прямой `[13,...]`). В УАТ 2656 форм (Report 36/DP 537), ЗУП 3338
+  (Report 277/DP 977), Gitter 165 (Report 4/DP 140). `ObjectForm::open` на
+  реальных формах УАТ открывает формы без падений; для исполнения нужны
+  `ИмяФормы`/`Элементы` и общие модули.
+- **СКД**: найден формат шаблона — metadata `[2,6,desc]`, ресурс `.0` после
+  inflate = 24-байтный префикс + BOM-разделённые XML `<SchemaFile>
+  <dataCompositionSchema>` и `<Settings>`; загрузка СКД в модель — следующая
+  задача.
+- **Запросы**: реализована трёхзначная логика NULL/Неопределено по COM;
+  прямой запрос регистра накопления получил стандартные поля и порядок колонок.
+  `query` — 110 passed (2 ignored).
+- **BSL**: потоки, буферы, `ЧтениеДанных`/`ЗаписьДанных`, DOM/HTML/XPath,
+  объекты компоновки; `lang::` — 169 passed.
+- **Тесты**: `cargo test --lib` — 1037 passed, 0 failed, 9 ignored;
+  `cargo test --bin gui` — 109 passed; `cargo check --bins` — ок.

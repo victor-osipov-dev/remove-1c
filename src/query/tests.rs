@@ -363,6 +363,55 @@ fn register_movements_select() {
 }
 
 #[test]
+fn direct_accumulation_register_exposes_standard_record_fields() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Период, Регистратор, НомерСтроки, Активность, \
+         Номенклатура, Количество ИЗ ОстаткиТоваров",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.columns,
+        vec![
+            "Период",
+            "Регистратор",
+            "НомерСтроки",
+            "Активность",
+            "Номенклатура",
+            "Количество"
+        ]
+    );
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Date("31.12.2026 23:00:00".into()),
+            Value::Ref(Ref::new("Заказы", "00000001")),
+            Value::Number(1.0),
+            Value::Bool(true),
+            Value::Ref(Ref::new("Номенклатура", "000000001")),
+            Value::Number(2.0),
+        ]]
+    );
+
+    // SELECT * follows the 1C column order: standard fields, dimensions,
+    // resources (verified against 8.3.27 via COM).
+    let star = execute(&db, "ВЫБРАТЬ * ИЗ ОстаткиТоваров", &params(&[])).unwrap();
+    assert_eq!(
+        star.columns,
+        vec![
+            "Период",
+            "Регистратор",
+            "НомерСтроки",
+            "Активность",
+            "Номенклатура",
+            "Количество"
+        ]
+    );
+}
+
+#[test]
 fn query_errors_syntax_table_field_join() {
     let db = demo_db();
     assert!(matches!(
@@ -4901,7 +4950,7 @@ fn presentation_resolves_catalog_document_enum_and_null() {
     assert_eq!(
         literals.rows,
         vec![vec![
-            Value::String("NULL".into()),
+            Value::Null,
             Value::String(String::new()),
             Value::String(String::new())
         ]]
@@ -4914,7 +4963,9 @@ fn select_without_from_and_sql_null_semantics() {
     let res = execute(
         &db,
         "ВЫБРАТЬ 1 КАК Х, Неопределено = Неопределено КАК У, NULL = NULL КАК Н, \
-         NULL <> NULL КАК НН, ЕСТЬNULL(Неопределено, 5) = Неопределено КАК Е",
+         NULL <> NULL КАК НН, ЕСТЬNULL(Неопределено, 5) = Неопределено КАК Е, \
+         NULL = Неопределено КАК НУ, NULL <> Неопределено КАК ННУ, \
+         NULL = 1 КАК Н1, 1 = NULL КАК Н2, NULL < 1 КАК Н3, NULL <= NULL КАК Н4",
         &params(&[]),
     )
     .unwrap();
@@ -4923,9 +4974,15 @@ fn select_without_from_and_sql_null_semantics() {
         vec![vec![
             Value::Number(1.0),
             Value::Bool(true),
-            Value::Bool(false),
-            Value::Bool(false),
+            Value::Null,
+            Value::Null,
             Value::Bool(true),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
         ]]
     );
     let cond = execute(
@@ -4953,6 +5010,145 @@ fn select_without_from_and_sql_null_semantics() {
         vec![vec![Value::Number(5.0), Value::Undefined]]
     );
 
+    // Three-valued logic: unknown is NULL, definite false stays Bool(false).
+    let logic = execute(
+        &db,
+        "ВЫБРАТЬ NULL И ИСТИНА КАК И1, NULL И ЛОЖЬ КАК И2, \
+         NULL ИЛИ ЛОЖЬ КАК И3, NULL ИЛИ ИСТИНА КАК И4, НЕ NULL КАК И5, \
+         НЕ (NULL = 1) КАК И6, NULL ЕСТЬ NULL КАК И7, \
+         NULL ЕСТЬ НЕ NULL КАК И8, NULL И NULL КАК И9, NULL ИЛИ NULL КАК И10",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        logic.rows,
+        vec![vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Null,
+            Value::Bool(true),
+            Value::Null,
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+
+    // WHERE only passes definite true predicates.
+    for (query, expected_rows) in [
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ NULL", 0usize),
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ NULL = NULL", 0),
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ НЕ (NULL = 1)", 0),
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ NULL И ЛОЖЬ", 0),
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ NULL ИЛИ ЛОЖЬ", 0),
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ NULL ИЛИ ИСТИНА", 1),
+        ("ВЫБРАТЬ 1 КАК Х ГДЕ NULL ЕСТЬ NULL", 1),
+    ] {
+        let res = execute(&db, query, &params(&[])).unwrap();
+        assert_eq!(res.rows.len(), expected_rows, "query: {}", query);
+    }
+
+    // NULL propagates through arithmetic and unary minus.
+    let arith = execute(
+        &db,
+        "ВЫБРАТЬ NULL + 1 КАК А1, 1 + NULL КАК А2, NULL - 1 КАК А3, \
+         NULL * 2 КАК А4, NULL / 2 КАК А5, 2 / NULL КАК А6, \
+         NULL / 0 КАК А7, -NULL КАК А8",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(arith.rows, vec![vec![Value::Null; 8]]);
+
+    // NULL in IN/BETWEEN/LIKE/CASE follows 1C's rules.
+    let predicates = execute(
+        &db,
+        "ВЫБРАТЬ NULL В (1, 2) КАК В1, NULL В (NULL) КАК В2, \
+         1 В (NULL) КАК В3, 2 В (1, NULL) КАК В4, 1 В (1, NULL) КАК В5, \
+         NULL В (ВЫБРАТЬ 1 КАК П) КАК В6, 1 В (ВЫБРАТЬ NULL КАК П) КАК В7, \
+         NULL МЕЖДУ 1 И 2 КАК М1, 1 МЕЖДУ NULL И 2 КАК М2, \
+         2 МЕЖДУ NULL И 2 КАК М3, 1 МЕЖДУ 2 И NULL КАК М4, \
+         3 МЕЖДУ NULL И 2 КАК М5, \"abc\" ПОДОБНО NULL КАК П1, \
+         NULL ПОДОБНО \"%\" КАК П2, \
+         ВЫБОР КОГДА NULL = 1 ТОГДА 1 ИНАЧЕ 2 КОНЕЦ КАК К1, \
+         ВЫБОР NULL КОГДА NULL ТОГДА 1 ИНАЧЕ 2 КОНЕЦ КАК К2, \
+         ВЫБОР КОГДА NULL ИЛИ ИСТИНА ТОГДА 1 ИНАЧЕ 2 КОНЕЦ КАК К3, \
+         ВЫБОР КОГДА NULL И ЛОЖЬ ТОГДА 1 ИНАЧЕ 2 КОНЕЦ КАК К4, \
+         ЕСТЬNULL(NULL = 1, 5) КАК К5",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        predicates.rows,
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Null,
+            Value::Null,
+            Value::Number(2.0),
+            Value::Number(2.0),
+            Value::Number(1.0),
+            Value::Number(2.0),
+            Value::Number(5.0),
+        ]]
+    );
+
+    // `Неопределено` is not NULL, compares equal to itself and orders before
+    // all other non-NULL values.
+    let undefined = execute(
+        &db,
+        "ВЫБРАТЬ Неопределено < Неопределено КАК У1, Неопределено <= Неопределено КАК У2, \
+         Неопределено < 1 КАК У3, 1 < Неопределено КАК У4, \
+         1 > Неопределено КАК У5, Неопределено = 1 КАК У6, \
+         Неопределено <> 1 КАК У7, Неопределено = NULL КАК У8",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        undefined.rows,
+        vec![vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Null,
+        ]]
+    );
+
+    // Presentation/string helpers and NULL: ПРЕДСТАВЛЕНИЕ(NULL) is NULL,
+    // while СТРОКА(NULL) is an empty string and ПОДСТРОКА propagates NULL.
+    let strings = execute(
+        &db,
+        "ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(NULL) КАК П0, \
+         ПРЕДСТАВЛЕНИЕ(ЕСТЬNULL(NULL, \"x\")) КАК П1, \
+         СТРОКА(NULL) КАК С0, ПОДСТРОКА(NULL, 1, 2) КАК С1",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        strings.rows,
+        vec![vec![
+            Value::Null,
+            Value::String("x".into()),
+            Value::String(String::new()),
+            Value::Null,
+        ]]
+    );
+
     // COUNT counts Undefined as a value but ignores SQL NULL.
     let counts = execute(
         &db,
@@ -4964,6 +5160,102 @@ fn select_without_from_and_sql_null_semantics() {
         counts.rows,
         vec![vec![Value::Number(2.0), Value::Number(0.0)]]
     );
+}
+
+#[test]
+fn null_in_joins_grouping_having_and_ordering() {
+    let mut db = demo_db();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
+        item.attrs.insert("Доп".into(), Value::Null);
+    }
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
+        item.attrs.insert("Доп".into(), Value::Number(5.0));
+    }
+
+    // NULL keys never satisfy JOIN ON equality (NULL = NULL is unknown).
+    let join = execute(
+        &db,
+        "ВЫБРАТЬ А.X КАК X, Б.Y КАК Y \
+         ИЗ (ВЫБРАТЬ NULL КАК X ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 1 КАК X) КАК А \
+         ЛЕВОЕ ВНЕШНЕЕ СОЕДИНЕНИЕ \
+           (ВЫБРАТЬ NULL КАК X, 10 КАК Y ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 1 КАК X, 20 КАК Y) КАК Б \
+           ПО А.X = Б.X \
+         УПОРЯДОЧИТЬ ПО А.X",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        join.rows,
+        vec![
+            vec![Value::Null, Value::Null],
+            vec![Value::Number(1.0), Value::Number(20.0)],
+        ]
+    );
+
+    // NULL sorts first ascending and last descending.
+    let asc = execute(
+        &db,
+        "ВЫБРАТЬ Т.X КАК X \
+         ИЗ (ВЫБРАТЬ NULL КАК X ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 1 КАК X ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ NULL КАК X) КАК Т \
+         УПОРЯДОЧИТЬ ПО Т.X ВОЗР",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        asc.rows,
+        vec![
+            vec![Value::Null],
+            vec![Value::Null],
+            vec![Value::Number(1.0)],
+        ]
+    );
+    let desc = execute(
+        &db,
+        "ВЫБРАТЬ Т.X КАК X \
+         ИЗ (ВЫБРАТЬ NULL КАК X ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 1 КАК X) КАК Т \
+         УПОРЯДОЧИТЬ ПО Т.X УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        desc.rows,
+        vec![vec![Value::Number(1.0)], vec![Value::Null]]
+    );
+
+    // GROUP BY groups NULLs together; HAVING keeps only definite true.
+    let grouped = execute(
+        &db,
+        "ВЫБРАТЬ Доп, КОЛИЧЕСТВО(*) КАК К \
+         ИЗ Номенклатура СГРУППИРОВАТЬ ПО Доп УПОРЯДОЧИТЬ ПО Доп",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        grouped.rows,
+        vec![
+            vec![Value::Null, Value::Number(1.0)],
+            vec![Value::Number(5.0), Value::Number(1.0)],
+        ]
+    );
+    let having_true = execute(
+        &db,
+        "ВЫБРАТЬ Доп, КОЛИЧЕСТВО(*) КАК К ИЗ Номенклатура \
+         СГРУППИРОВАТЬ ПО Доп ИМЕЮЩИЕ Доп ЕСТЬ NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        having_true.rows,
+        vec![vec![Value::Null, Value::Number(1.0)]]
+    );
+    let having_unknown = execute(
+        &db,
+        "ВЫБРАТЬ Доп, КОЛИЧЕСТВО(*) КАК К ИЗ Номенклатура \
+         СГРУППИРОВАТЬ ПО Доп ИМЕЮЩИЕ NULL = NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(having_unknown.rows.is_empty());
 }
 
 #[test]
@@ -5316,7 +5608,7 @@ fn typed_reference_attributes_distinguish_null_and_empty_reference() {
                 Value::String("000000001".into()),
                 Value::Null,
                 Value::Bool(true),
-                Value::Bool(false),
+                Value::Null,
                 Value::String("нет".into()),
             ],
             vec![

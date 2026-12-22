@@ -2588,17 +2588,33 @@ fn form_metadata_desc(value: &V8Value) -> Option<NamedDesc> {
     if top.len() < 2 || top[0].as_f64() != Some(1.0) {
         return None;
     }
-    let header = top[1].as_list()?;
-    if header.len() < 2 || header[0].as_f64() != Some(0.0) {
-        return None;
+    let mut header = top[1].as_list()?;
+    // Real 8.3 configurations wrap managed form metadata (typically the forms
+    // of reports and data processors) in one more header level:
+    // `{1,{1,{0,{12|13|14,<desc>,...},{0}}},0}` instead of
+    // `{1,{0,{12|13|14,<desc>,...}},0}`. Unwrap those `[1, <inner>]` levels
+    // until the `[0, <tag record>]` or direct legacy header is reached.
+    let mut unwrapped = 0;
+    while header.first().and_then(|v| v.as_f64()) == Some(1.0) && unwrapped < 4 {
+        header = header.get(1)?.as_list()?;
+        unwrapped += 1;
     }
-    let inner = header[1].as_list()?;
-    // Demo/older bases use tag 13, the 8.3 accounting configuration tag 12;
-    // both wrap the same named descriptor at index 1.
-    if inner.len() < 2 || !matches!(inner[0].as_f64(), Some(12.0) | Some(13.0)) {
-        return None;
+    // Main descriptor container `{0,{12|13|14,<desc>,...},...}`. Tag 13 in
+    // demo/older bases, 12 in the accounting configuration, 14 in HRM 3.1.
+    if header.len() >= 2 && header[0].as_f64() == Some(0.0) {
+        let inner = header[1].as_list()?;
+        if inner.len() < 2 || !matches!(inner[0].as_f64(), Some(12.0) | Some(13.0) | Some(14.0)) {
+            return None;
+        }
+        return named_desc(&inner[1]);
     }
-    named_desc(&inner[1])
+    // Legacy direct form header `{1,{13,{3,<desc>,...},...},0}` observed on
+    // business processes in UATPro/HRM. Class 12 is a common module and class
+    // 14 a constant/filter criterion, so only 13 is accepted here.
+    if header.len() >= 2 && header[0].as_f64() == Some(13.0) {
+        return named_desc(&header[1]);
+    }
+    None
 }
 
 fn object_metadata_info(value: &V8Value) -> Option<(NamedDesc, Option<String>, Option<i64>)> {
@@ -6808,6 +6824,95 @@ mod tests {
         assert_eq!(object.forms.len(), 1);
         assert_eq!(object.forms[0].name, "ФормаЭлемента");
         assert_eq!(object.forms[0].kind, FormKind::Item);
+    }
+
+    #[test]
+    fn parses_nested_and_direct_form_metadata_descriptors() {
+        let form_guid = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let nested_tag12 = r##"{1,{1,{0,{12,{1,{0,0,FORM_GUID},"ФормаОтчета",{1,"ru","Форма отчета"},"",0,1,32e087ab-1491-49b6-aba7-43571b41ac2b,3},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},{0}}},0}"##.replace("FORM_GUID", form_guid);
+        let nested_tag14 = r##"{1,{1,{0,{14,{3,{1,0,FORM_GUID},"ФормаОтчета",{1,"ru","Форма отчета"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},0},{0}}},0}"##.replace("FORM_GUID", form_guid);
+        let direct_13 = r##"{1,{13,{3,{1,0,FORM_GUID},"ФормаВыбора",{1,"ru","Форма выбора"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},0}"##.replace("FORM_GUID", form_guid);
+        for (text, name, synonym) in [
+            (nested_tag12.as_str(), "ФормаОтчета", "Форма отчета"),
+            (nested_tag14.as_str(), "ФормаОтчета", "Форма отчета"),
+            (direct_13.as_str(), "ФормаВыбора", "Форма выбора"),
+        ] {
+            let desc = form_metadata_desc(&parse_v8_json(text).unwrap())
+                .expect("form descriptor");
+            assert_eq!(desc.guid, form_guid);
+            assert_eq!(desc.name, name);
+            assert_eq!(desc.synonym, synonym);
+        }
+        // A nested event-handler descriptor (inner tag 0) is not a form.
+        let handler = r#"{1,{1,{0,{0,0,FORM_GUID},"Обработчик",{1,"ru","Обработчик"},"",{"Pattern",{"B"}},"BeforeWrite",00000000-0000-0000-0000-000000000000,"ОбработчикПередЗаписью",0}}}"#.replace("FORM_GUID", form_guid);
+        assert!(form_metadata_desc(&parse_v8_json(&handler).unwrap()).is_none());
+        // Direct class 12 (common module) and class 14 (constant/filter) are not forms.
+        let common_module = r#"{1,{12,{1,"ru","Модуль"},"",0,0},0}"#;
+        assert!(form_metadata_desc(&parse_v8_json(common_module).unwrap()).is_none());
+        let constant = r#"{1,{14,{26,{2,{0,{0,0,FORM_GUID},"Константа",{1,"ru","Константа"},""},{"Pattern",{"B"}}},0},{0}},0}"#.replace("FORM_GUID", form_guid);
+        assert!(form_metadata_desc(&parse_v8_json(&constant).unwrap()).is_none());
+    }
+
+    #[test]
+    fn links_report_and_data_processor_with_nested_and_direct_forms() {
+        let report_guid = "11111111-1111-1111-1111-111111111111";
+        let dp_guid = "22222222-2222-2222-2222-222222222222";
+        let report_form_guid = "cccccccc-cccc-cccc-cccc-ccccccccccc1";
+        let report_form14_guid = "cccccccc-cccc-cccc-cccc-ccccccccccc2";
+        let dp_form_guid = "cccccccc-cccc-cccc-cccc-ccccccccccc3";
+        let handler_guid = "cccccccc-cccc-cccc-cccc-ccccccccccc4";
+        let report_text = r#"{1,{19,11111111-1111-1111-1111-111111111111,22222222-2222-2222-2222-222222222222,{0,{1,{0,0,REPORT_GUID},"ОтчетТест",{1,"ru","Отчет тест"},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,0,0,0,0},0,{a3b368c0-29e2-11d6-a3c7-0050bae0a776,2,FORM12_GUID,FORM14_GUID}}"#
+            .replace("REPORT_GUID", report_guid)
+            .replace("FORM12_GUID", report_form_guid)
+            .replace("FORM14_GUID", report_form14_guid);
+        let dp_text = r#"{1,{17,11111111-1111-1111-1111-111111111111,22222222-2222-2222-2222-222222222222,{0,{1,{0,0,DP_GUID},"ОбработкаТест",{1,"ru","Обработка тест"},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,0},0,{a3b368c0-29e2-11d6-a3c7-0050bae0a776,1,FORM13_GUID}}"#
+            .replace("DP_GUID", dp_guid)
+            .replace("FORM13_GUID", dp_form_guid);
+        let report_form_text = r##"{1,{1,{0,{12,{1,{0,0,FORM_GUID},"ФормаОтчета",{1,"ru","Форма отчета"},"",0,1,32e087ab-1491-49b6-aba7-43571b41ac2b,3},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},{0}}},0}"##.replace("FORM_GUID", report_form_guid);
+        let report_form14_text = r##"{1,{1,{0,{14,{3,{1,0,FORM_GUID},"ФормаСписка",{1,"ru","Форма списка"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},0},{0}}},0}"##.replace("FORM_GUID", report_form14_guid);
+        let dp_form_text = r##"{1,{13,{3,{1,0,FORM_GUID},"ФормаВыбора",{1,"ru","Форма выбора"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},0}"##.replace("FORM_GUID", dp_form_guid);
+        let handler_text = r#"{1,{1,{0,{0,0,FORM_GUID},"Обработчик",{1,"ru","Обработчик"},"",{"Pattern",{"B"}},"BeforeWrite",00000000-0000-0000-0000-000000000000,"ОбработчикПередЗаписью",0}}}"#.replace("FORM_GUID", handler_guid);
+        let files = vec![
+            ConfigFile { filename: report_guid.into(), value: parse_v8_json(&report_text).unwrap(), has_config_name: false },
+            ConfigFile { filename: dp_guid.into(), value: parse_v8_json(&dp_text).unwrap(), has_config_name: false },
+            ConfigFile { filename: report_form_guid.into(), value: parse_v8_json(&report_form_text).unwrap(), has_config_name: false },
+            ConfigFile { filename: report_form14_guid.into(), value: parse_v8_json(&report_form14_text).unwrap(), has_config_name: false },
+            ConfigFile { filename: dp_form_guid.into(), value: parse_v8_json(&dp_form_text).unwrap(), has_config_name: false },
+            ConfigFile { filename: handler_guid.into(), value: parse_v8_json(&handler_text).unwrap(), has_config_name: false },
+        ];
+        let layouts = [
+            (report_form_guid, r#"{4,{"ru","ФормаОтчета"},"// модуль формы"}"#),
+            (report_form14_guid, r#"{4,{"ru","ФормаСписка"},""}"#),
+            (dp_form_guid, r#"{4,{"ru","ФормаВыбора"},""}"#),
+        ];
+        let entries: Vec<crate::storage::dt::DtEntry> = layouts
+            .iter()
+            .map(|(guid, layout)| crate::storage::dt::DtEntry {
+                name: format!("{guid}.0"),
+                data: crate::storage::deflate::encode(format!("\u{feff}{layout}").as_bytes()),
+            })
+            .collect();
+        let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
+        assert!(form_file_to_guid.contains_key(report_form_guid));
+        assert!(form_file_to_guid.contains_key(report_form14_guid));
+        assert!(form_file_to_guid.contains_key(dp_form_guid));
+        let resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let config = build_configuration_with_resources(&files, &[], None, Some(&resources)).unwrap();
+        let report = config.object("ОтчетТест").expect("report loaded");
+        assert_eq!(report.kind, ObjectKind::Report);
+        assert_eq!(report.forms.len(), 2);
+        assert_eq!(
+            report.forms.iter().map(|f| (f.name.as_str(), f.kind)).collect::<Vec<_>>(),
+            vec![("ФормаОтчета", FormKind::Item), ("ФормаСписка", FormKind::List)]
+        );
+        assert!(report.forms.iter().all(|f| f.layout.is_some()));
+        let dp = config.object("ОбработкаТест").expect("data processor loaded");
+        assert_eq!(dp.kind, ObjectKind::DataProcessor);
+        assert_eq!(dp.forms.len(), 1);
+        assert_eq!(dp.forms[0].name, "ФормаВыбора");
+        assert_eq!(dp.forms[0].kind, FormKind::Choice);
+        assert!(dp.forms[0].layout.is_some());
+        assert!(config.objects.iter().all(|o| !o.forms.iter().any(|f| f.name == "Обработчик")));
     }
 
     #[test]

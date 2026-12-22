@@ -291,6 +291,14 @@ fn is_known_root_name(key: &str) -> bool {
             | "сериализаторxdto"
             | "сериализаторхдто"
             | "xdtoserializer"
+            | "позициявпотоке"
+            | "streamposition"
+            | "кодировкатекста"
+            | "textencoding"
+            | "порядокбайтов"
+            | "byteorder"
+            | "типрезультатаdomxpath"
+            | "domxpathresulttype"
     )
 }
 
@@ -309,6 +317,7 @@ const PARENT_KEY: &str = "\u{1}1c_parent";
 const DISPLAY_KEY: &str = "\u{1}1c_display";
 const OBJ_KIND_KEY: &str = "\u{1}1c_object_collection";
 const XDTO_VALUE_KEY: &str = "\u{1}1c_xdto_value";
+const NODE_KEY: &str = "\u{1}1c_node";
 
 fn marker_with_args(kind: &str, vals: &[Value]) -> Value {
     let mut s = BTreeMap::new();
@@ -596,6 +605,9 @@ fn binary_data_text(v: &Value) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Structure(s) => {
             let kind = s.get(MARKER_KEY).and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(Value::Array(items)) = s.get("Байты") {
+                return Some(String::from_utf8_lossy(&bytes_from_array(items)).into_owned());
+            }
             if names_eq(kind, "Файл") {
                 let path = s
                     .get(PATH_KEY)
@@ -664,6 +676,33 @@ fn canonical_type_name(raw: &str) -> String {
         "чтениетекста" | "textreader" => "ЧтениеТекста".into(),
         "записьтекста" | "textwriter" => "ЗаписьТекста".into(),
         "потоквпамяти" | "memorystream" => "ПотокВПамяти".into(),
+        "буфердвоичныхданных" | "binarybuffer" | "binarydatabuffer" => {
+            "БуферДвоичныхДанных".into()
+        }
+        "чтениеданных" | "datareader" => "ЧтениеДанных".into(),
+        "записьданных" | "datawriter" => "ЗаписьДанных".into(),
+        "результатчтенияданных" | "datareadresult" => "РезультатЧтенияДанных".into(),
+        "построительdom" | "dombuilder" => "ПостроительDOM".into(),
+        "записьdom" | "domwriter" => "ЗаписьDOM".into(),
+        "чтениеhtml" | "htmlreader" => "ЧтениеHTML".into(),
+        "записьhtml" | "htmlwriter" => "ЗаписьHTML".into(),
+        "документdom" | "domdocument" => "ДокументDOM".into(),
+        "элементdom" | "domelement" => "ЭлементDOM".into(),
+        "атрибутdom" | "domattribute" => "АтрибутDOM".into(),
+        "текстdom" | "domtext" => "ТекстDOM".into(),
+        "комментарийdom" | "domcomment" => "КомментарийDOM".into(),
+        "узелdom" | "domnode" => "УзелDOM".into(),
+        "списокузловdom" | "domnodelist" => "СписокУзловDOM".into(),
+        "коллекцияатрибутовdom" | "domattributecollection" => "КоллекцияАтрибутовDOM".into(),
+        "полекомпоновкиданных" | "datacompositionfield" => "ПолеКомпоновкиДанных".into(),
+        "параметркомпоновкиданных" | "datacompositionparameter" => {
+            "ПараметрКомпоновкиДанных".into()
+        }
+        "параметрвыбора" | "choiceparameter" => "ПараметрВыбора".into(),
+        "результатdomxpath" | "domxpathresult" => "РезультатDOMXPath".into(),
+        "разыменовательпространствименdom" => "РазыменовательПространствИменDOM".into(),
+        "параметрычтенияxml" => "ПараметрыЧтенияXML".into(),
+        "параметрызаписиxml" => "ПараметрыЗаписиXML".into(),
         "запрос" | "query" => "Запрос".into(),
         "результатзапроса" | "queryresult" => "РезультатЗапроса".into(),
         "выборкаизрезультатазапроса" => "ВыборкаИзРезультатаЗапроса".into(),
@@ -784,6 +823,8 @@ struct TextWriterState {
     append: bool,
     line_sep: String,
     open: bool,
+    /// Target `ПотокВПамяти` id when the writer wraps a memory stream.
+    target_stream: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -920,6 +961,440 @@ struct XmlWriterState {
     tag_open: bool,
 }
 
+/// Modeled `ПотокВПамяти`: raw bytes, current position and open flag.
+#[derive(Debug, Clone, Default)]
+struct MemoryStreamState {
+    data: Vec<u8>,
+    pos: usize,
+    open: bool,
+}
+
+/// Modeled `БуферДвоичныхДанных`: fixed byte buffer and byte order.
+#[derive(Debug, Clone, Default)]
+struct BinaryBufferState {
+    data: Vec<u8>,
+    /// `ПорядокБайтов.BigEndian`; little-endian by default (1C default).
+    big_endian: bool,
+}
+
+/// Result of a modeled `ДокументDOM.ВычислитьВыражениеXPath` call.
+#[derive(Debug, Clone, Default)]
+struct XPathResultState {
+    /// Selected nodes as `(document id, node id)`.
+    nodes: Vec<(usize, usize)>,
+    pos: usize,
+    /// Value returned for `ТипРезультатаDOMXPath.Строка`.
+    string_value: String,
+}
+
+/// Modeled `ЧтениеДанных`: source bytes, cursor, encoding and byte order.
+#[derive(Debug, Clone, Default)]
+struct DataReaderState {
+    data: Vec<u8>,
+    pos: usize,
+    /// Canonical encoding key (`utf-8`, `utf-16le`, `windows-1251`, ...).
+    encoding: String,
+    big_endian: bool,
+    open: bool,
+    line_sep: String,
+    /// Original stream marker for `ИсходныйПоток()`.
+    source_stream: Option<Value>,
+}
+
+/// Modeled `ЗаписьДанных`: target memory stream (or internal buffer).
+#[derive(Debug, Clone, Default)]
+struct DataWriterState {
+    target_stream: Option<usize>,
+    /// Bytes written when no target stream was supplied.
+    buffer: Vec<u8>,
+    encoding: String,
+    big_endian: bool,
+    open: bool,
+}
+
+/// Result of `ЧтениеДанных.Прочитать()` / `ПрочитатьДо()`.
+#[derive(Debug, Clone, Default)]
+struct DataReadResultState {
+    data: Vec<u8>,
+    marker_found: bool,
+}
+
+/// DOM node kind for the minimal DOM implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomNodeKind {
+    Document,
+    Element,
+    Attribute,
+    Text,
+    Comment,
+    CData,
+    ProcessingInstruction,
+}
+
+impl DomNodeKind {
+    fn type_name(self) -> &'static str {
+        match self {
+            DomNodeKind::Document => "ДокументDOM",
+            DomNodeKind::Element => "ЭлементDOM",
+            DomNodeKind::Attribute => "АтрибутDOM",
+            DomNodeKind::Text | DomNodeKind::CData => "ТекстDOM",
+            DomNodeKind::Comment => "КомментарийDOM",
+            DomNodeKind::ProcessingInstruction => "ИнструкцияОбработкиDOM",
+        }
+    }
+
+    fn node_type_enum(self) -> &'static str {
+        match self {
+            DomNodeKind::Document => "Документ",
+            DomNodeKind::Element => "Элемент",
+            DomNodeKind::Attribute => "Атрибут",
+            DomNodeKind::Text => "Текст",
+            DomNodeKind::Comment => "Комментарий",
+            DomNodeKind::CData => "СекцияCDATA",
+            DomNodeKind::ProcessingInstruction => "ИнструкцияОбработки",
+        }
+    }
+
+    fn node_name(self) -> &'static str {
+        match self {
+            DomNodeKind::Document => "#document",
+            DomNodeKind::Element => "",
+            DomNodeKind::Attribute => "",
+            DomNodeKind::Text => "#text",
+            DomNodeKind::Comment => "#comment",
+            DomNodeKind::CData => "#cdata-section",
+            DomNodeKind::ProcessingInstruction => "",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DomNode {
+    kind: DomNodeKind,
+    /// Element/attribute/PI qualified name.
+    name: String,
+    /// Attribute value / text / comment / CDATA / PI data.
+    value: String,
+    /// Attribute node indices (elements only).
+    attrs: Vec<usize>,
+    /// Child node indices.
+    children: Vec<usize>,
+    parent: Option<usize>,
+}
+
+/// Modeled DOM document (minimal XML/HTML DOM tree).
+#[derive(Debug, Clone, Default)]
+struct DomDocumentState {
+    nodes: Vec<DomNode>,
+    html: bool,
+}
+
+impl DomDocumentState {
+    fn new(html: bool) -> Self {
+        DomDocumentState {
+            nodes: vec![DomNode {
+                kind: DomNodeKind::Document,
+                name: String::new(),
+                value: String::new(),
+                attrs: Vec::new(),
+                children: Vec::new(),
+                parent: None,
+            }],
+            html,
+        }
+    }
+
+    fn add_node(&mut self, parent: usize, kind: DomNodeKind, name: &str, value: &str) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(DomNode {
+            kind,
+            name: name.to_string(),
+            value: value.to_string(),
+            attrs: Vec::new(),
+            children: Vec::new(),
+            parent: Some(parent),
+        });
+        if kind != DomNodeKind::Attribute {
+            self.nodes[parent].children.push(id);
+        }
+        id
+    }
+
+    /// Concatenates descendant text/CDATA node values.
+    fn text_content(&self, node: usize) -> String {
+        let Some(n) = self.nodes.get(node) else {
+            return String::new();
+        };
+        match n.kind {
+            DomNodeKind::Attribute
+            | DomNodeKind::Text
+            | DomNodeKind::Comment
+            | DomNodeKind::CData
+            | DomNodeKind::ProcessingInstruction => n.value.clone(),
+            DomNodeKind::Document | DomNodeKind::Element => {
+                let mut out = String::new();
+                self.collect_text(node, &mut out);
+                out
+            }
+        }
+    }
+
+    fn collect_text(&self, node: usize, out: &mut String) {
+        let Some(n) = self.nodes.get(node) else {
+            return;
+        };
+        for &child in &n.children {
+            if let Some(c) = self.nodes.get(child) {
+                match c.kind {
+                    DomNodeKind::Text | DomNodeKind::CData => out.push_str(&c.value),
+                    DomNodeKind::Element => self.collect_text(child, out),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn set_text_content(&mut self, node: usize, text: &str) {
+        let Some(n) = self.nodes.get(node) else {
+            return;
+        };
+        match n.kind {
+            DomNodeKind::Attribute
+            | DomNodeKind::Text
+            | DomNodeKind::Comment
+            | DomNodeKind::CData
+            | DomNodeKind::ProcessingInstruction => {
+                if let Some(n) = self.nodes.get_mut(node) {
+                    n.value = text.to_string();
+                }
+            }
+            DomNodeKind::Element | DomNodeKind::Document => {
+                let old_children = self.nodes[node].children.clone();
+                for child in old_children {
+                    self.remove_node(child);
+                }
+                if !text.is_empty() {
+                    self.add_node(node, DomNodeKind::Text, "", text);
+                }
+            }
+        }
+    }
+
+    fn remove_node(&mut self, node: usize) {
+        if let Some(parent) = self.nodes.get(node).and_then(|n| n.parent) {
+            if let Some(p) = self.nodes.get_mut(parent) {
+                p.children.retain(|c| *c != node);
+            }
+        }
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.parent = None;
+        }
+    }
+
+    fn detach_for_insert(&mut self, node: usize) {
+        if let Some(parent) = self.nodes.get(node).and_then(|n| n.parent) {
+            if let Some(p) = self.nodes.get_mut(parent) {
+                p.children.retain(|c| *c != node);
+            }
+            if let Some(n) = self.nodes.get_mut(node) {
+                n.parent = None;
+            }
+        }
+    }
+
+    fn normalize(&mut self, node: usize) {
+        let children = self.nodes.get(node).map(|n| n.children.clone()).unwrap_or_default();
+        let mut merged: Vec<usize> = Vec::new();
+        for child in children {
+            let is_empty_text = self
+                .nodes
+                .get(child)
+                .map(|n| n.kind == DomNodeKind::Text && n.value.is_empty())
+                .unwrap_or(false);
+            if is_empty_text {
+                self.remove_node(child);
+                continue;
+            }
+            let prev_is_text = merged
+                .last()
+                .and_then(|p| self.nodes.get(*p))
+                .map(|n| n.kind == DomNodeKind::Text)
+                .unwrap_or(false);
+            let cur_is_text = self
+                .nodes
+                .get(child)
+                .map(|n| n.kind == DomNodeKind::Text)
+                .unwrap_or(false);
+            if prev_is_text && cur_is_text {
+                let added = self.nodes.get(child).map(|n| n.value.clone()).unwrap_or_default();
+                if let Some(prev) = merged.last().copied() {
+                    if let Some(p) = self.nodes.get_mut(prev) {
+                        p.value.push_str(&added);
+                    }
+                }
+                self.remove_node(child);
+            } else {
+                merged.push(child);
+            }
+        }
+        for child in merged {
+            self.normalize(child);
+        }
+    }
+
+    fn find_attr(&self, node: usize, name: &str) -> Option<usize> {
+        self.nodes.get(node).and_then(|n| {
+            n.attrs.iter().copied().find(|id| {
+                self.nodes
+                    .get(*id)
+                    .map(|a| names_eq(&a.name, name))
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    fn set_attr(&mut self, node: usize, name: &str, value: &str) -> usize {
+        if let Some(existing) = self.find_attr(node, name) {
+            if let Some(a) = self.nodes.get_mut(existing) {
+                a.value = value.to_string();
+            }
+            return existing;
+        }
+        let attr = self.add_node(node, DomNodeKind::Attribute, name, value);
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.attrs.push(attr);
+        }
+        attr
+    }
+
+    fn remove_attr(&mut self, node: usize, name: &str) -> Option<usize> {
+        let attr = self.find_attr(node, name)?;
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.attrs.retain(|a| *a != attr);
+        }
+        if let Some(a) = self.nodes.get_mut(attr) {
+            a.parent = None;
+        }
+        Some(attr)
+    }
+
+    fn collect_descendant_elements(&self, node: usize, wanted: &str, out: &mut Vec<usize>) {
+        let Some(n) = self.nodes.get(node) else {
+            return;
+        };
+        for &child in &n.children {
+            let Some(c) = self.nodes.get(child) else {
+                continue;
+            };
+            if c.kind == DomNodeKind::Element
+                && (wanted == "*"
+                    || names_eq(&c.name, wanted)
+                    || names_eq(&xml_local_name(&c.name), wanted)
+                    || names_eq(&xml_local_name(&c.name), &xml_local_name(wanted)))
+            {
+                out.push(child);
+            }
+            self.collect_descendant_elements(child, wanted, out);
+        }
+    }
+
+    fn serialize_node(&self, node: usize, out: &mut String, html: bool) {
+        let Some(n) = self.nodes.get(node) else {
+            return;
+        };
+        match n.kind {
+            DomNodeKind::Document => {
+                for &c in &n.children {
+                    self.serialize_node(c, out, html);
+                }
+            }
+            DomNodeKind::Element => {
+                out.push('<');
+                out.push_str(&n.name);
+                for &aid in &n.attrs {
+                    if let Some(a) = self.nodes.get(aid) {
+                        out.push(' ');
+                        out.push_str(&a.name);
+                        out.push_str("=\"");
+                        out.push_str(&xml_escape(&a.value));
+                        out.push('"');
+                    }
+                }
+                if n.children.is_empty() {
+                    if html && is_html_void_tag(&n.name) {
+                        out.push('>');
+                    } else {
+                        out.push_str("/>");
+                    }
+                } else {
+                    out.push('>');
+                    for &c in &n.children {
+                        self.serialize_node(c, out, html);
+                    }
+                    out.push_str("</");
+                    out.push_str(&n.name);
+                    out.push('>');
+                }
+            }
+            DomNodeKind::Text => out.push_str(&xml_escape(&n.value)),
+            DomNodeKind::CData => {
+                out.push_str("<![CDATA[");
+                out.push_str(&n.value);
+                out.push_str("]]>");
+            }
+            DomNodeKind::Comment => {
+                out.push_str("<!--");
+                out.push_str(&n.value);
+                out.push_str("-->");
+            }
+            DomNodeKind::ProcessingInstruction => {
+                out.push_str("<?");
+                out.push_str(&n.name);
+                if !n.value.is_empty() {
+                    out.push(' ');
+                    out.push_str(&n.value);
+                }
+                out.push_str("?>");
+            }
+            DomNodeKind::Attribute => {}
+        }
+    }
+}
+
+fn collect_dom_text_descendants(doc: &DomDocumentState, node: usize, out: &mut Vec<usize>) {
+    if let Some(n) = doc.nodes.get(node) {
+        for &child in &n.children {
+            if let Some(c) = doc.nodes.get(child) {
+                match c.kind {
+                    DomNodeKind::Text | DomNodeKind::CData => out.push(child),
+                    DomNodeKind::Element => collect_dom_text_descendants(doc, child, out),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn is_html_void_tag(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 /// Parsed common module (общий модуль) cached for the interpreter session.
 struct CommonModuleProgram {
     funcs: HashMap<String, FunctionDef>,
@@ -1018,6 +1493,26 @@ pub struct Interp {
     text_readers: Vec<TextReaderState>,
     /// Modeled `ЗаписьТекста` objects.
     text_writers: Vec<TextWriterState>,
+    /// Modeled `ПотокВПамяти` objects.
+    memory_streams: Vec<MemoryStreamState>,
+    /// Modeled `БуферДвоичныхДанных` objects.
+    binary_buffers: Vec<BinaryBufferState>,
+    /// Modeled `ЧтениеДанных` objects.
+    data_readers: Vec<DataReaderState>,
+    /// Modeled `ЗаписьДанных` objects.
+    data_writers: Vec<DataWriterState>,
+    /// Results of `ЧтениеДанных.Прочитать()` / `ПрочитатьДо()`.
+    data_read_results: Vec<DataReadResultState>,
+    /// Modeled DOM documents and their nodes.
+    dom_documents: Vec<DomDocumentState>,
+    /// Last document produced by each `ПостроительDOM`.
+    dom_builders: Vec<Option<usize>>,
+    /// Modeled `ЧтениеHTML` source texts.
+    html_readers: Vec<String>,
+    /// Modeled `ЗаписьHTML` output buffers.
+    html_writers: Vec<String>,
+    /// Results of DOM XPath evaluations.
+    xpath_results: Vec<XPathResultState>,
 }
 
 impl Default for Interp {
@@ -1074,6 +1569,16 @@ impl Interp {
             temp_table_managers: Vec::new(),
             text_readers: Vec::new(),
             text_writers: Vec::new(),
+            memory_streams: Vec::new(),
+            binary_buffers: Vec::new(),
+            data_readers: Vec::new(),
+            data_writers: Vec::new(),
+            data_read_results: Vec::new(),
+            dom_documents: Vec::new(),
+            dom_builders: Vec::new(),
+            html_readers: Vec::new(),
+            html_writers: Vec::new(),
+            xpath_results: Vec::new(),
         }
     }
 
@@ -1770,6 +2275,8 @@ impl Interp {
                                 | "списокзначений"
                                 | "строкидеревазначений"
                                 | "колонкидеревазначений"
+                                | "списокузловdom"
+                                | "коллекцияатрибутовdom"
                         );
                         if collection_kind == "фиксированнаяструктура" {
                             let mut out = Vec::new();
@@ -1787,6 +2294,10 @@ impl Interp {
                             } else if collection_kind == "строкидеревазначений" {
                                 self.marker_collection_items(&s)
                             } else if collection_kind == "колонкидеревазначений" {
+                                self.marker_collection_items(&s)
+                            } else if collection_kind == "списокузловdom"
+                                || collection_kind == "коллекцияатрибутовdom"
+                            {
                                 self.marker_collection_items(&s)
                             } else {
                                 match s.get(ITEMS_KEY) {
@@ -1967,6 +2478,7 @@ impl Interp {
                                     | "элементсписказначений"
                                     | "фиксированнаяструктура"
                                     | "уникальныйидентификатор"
+                                    | "буфердвоичныхданных"
                             ) {
                                 return self.assign_index(&handle, idx, value);
                             }
@@ -2164,6 +2676,18 @@ impl Interp {
                     }
                     "типузлаdom" | "domnodetype" => {
                         Ok(named_marker("Перечисление", "ТипУзлаDOM"))
+                    }
+                    "позициявпотоке" | "streamposition" => {
+                        Ok(named_marker("Перечисление", "ПозицияВПотоке"))
+                    }
+                    "кодировкатекста" | "textencoding" => {
+                        Ok(named_marker("Перечисление", "КодировкаТекста"))
+                    }
+                    "порядокбайтов" | "byteorder" => {
+                        Ok(named_marker("Перечисление", "ПорядокБайтов"))
+                    }
+                    "типрезультатаdomxpath" | "domxpathresulttype" => {
+                        Ok(named_marker("Перечисление", "ТипРезультатаDOMXPath"))
                     }
                     "форматдатыjson" | "jsondateformat" => {
                         Ok(named_marker("Перечисление", "ФорматДатыJSON"))
@@ -2464,6 +2988,25 @@ impl Interp {
                             .and_then(|v| v.as_str())
                             .map(|x| norm(x))
                             .unwrap_or_default();
+                        if kind == "буфердвоичныхданных" {
+                            let id = streaming_id(&Value::Structure(s.clone()))
+                                .filter(|id| *id < self.binary_buffers.len())
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "объект БуферДвоичныхДанных не найден".into(),
+                                    )
+                                })?;
+                            let idx = n as isize;
+                            let data = &self.binary_buffers[id].data;
+                            if idx < 0 || idx as usize >= data.len() {
+                                return Err(LangError::Runtime(format!(
+                                    "индекс {} вне границ буфера двоичных данных (размер {})",
+                                    idx,
+                                    data.len()
+                                )));
+                            }
+                            return Ok(Value::Number(data[idx as usize] as f64));
+                        }
                         if matches!(
                             kind.as_str(),
                             "метаданныеколлекция"
@@ -2473,6 +3016,8 @@ impl Interp {
                                 | "списокзначений"
                                 | "строкидеревазначений"
                                 | "колонкидеревазначений"
+                                | "списокузловdom"
+                                | "коллекцияатрибутовdom"
                         ) {
                             let items = self.marker_collection_items(&s);
                             let idx = n as isize;
@@ -4045,18 +4590,124 @@ impl Interp {
                     .or_else(|_| std::env::var("HOSTNAME"))
                     .unwrap_or_else(|_| "localhost".to_string()),
             )),
-            "получитьдвоичныеданныеизстроки" | "getbinarydatafromstring" => Ok(arg(0)),
-            "получитьстрокуиздвоичныхданных" | "getstringfrombinarydata" => {
-                Ok(Value::String(arg(0).to_1c_string()))
+            "получитьдвоичныеданныеизстроки" | "getbinarydatafromstring" => {
+                let text = arg(0).to_1c_string();
+                let big = false;
+                let enc = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, big)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into())
+                    }
+                    _ => "utf-8".to_string(),
+                };
+                let bytes = encode_text_bytes(&text, &enc).map_err(|e| {
+                    LangError::Runtime(format!("ПолучитьДвоичныеДанныеИзСтроки: {}", e))
+                })?;
+                Ok(self.make_binary_data(&bytes))
             }
-            "base64строка" | "base64string" => Ok(Value::String(base64_encode(
-                arg(0).to_1c_string().as_bytes(),
-            ))),
-            "base64значение" | "base64value" => Ok(Value::String(
-                base64_decode(&arg(0).to_1c_string())
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default(),
-            )),
+            "получитьстрокуиздвоичныхданных" | "getstringfrombinarydata" => {
+                let bytes = self
+                    .value_bytes(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string().into_bytes());
+                let big = false;
+                let enc = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, big)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into())
+                    }
+                    _ => "utf-8".to_string(),
+                };
+                Ok(Value::String(decode_text_bytes(&bytes, &enc)))
+            }
+            "base64строка" | "base64string" => {
+                let bytes = self
+                    .value_bytes(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string().into_bytes());
+                Ok(Value::String(base64_encode(&bytes)))
+            }
+            "base64значение" | "base64value" => {
+                let bytes = base64_decode(&arg(0).to_1c_string()).unwrap_or_default();
+                Ok(self.make_binary_data(&bytes))
+            }
+            "получитьбуфердвоичныхданныхиздвоичныхданных"
+            | "getbinarybufferfrombinarydata" => {
+                let bytes = self
+                    .value_bytes(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string().into_bytes());
+                Ok(self.make_binary_buffer_marker(bytes, false))
+            }
+            "получитьбуфердвоичныхданныхизстроки" | "getbinarybufferfromstring" => {
+                let text = arg(0).to_1c_string();
+                let enc = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, false)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into())
+                    }
+                    _ => "utf-8".to_string(),
+                };
+                let mut bytes = encode_text_bytes(&text, &enc).map_err(|e| {
+                    LangError::Runtime(format!("ПолучитьБуферДвоичныхДанныхИзСтроки: {}", e))
+                })?;
+                if args.get(2).map(|v| v.truthy()).unwrap_or(false) {
+                    let bom: &[u8] = match enc.as_str() {
+                        "utf-16le" => &[0xFF, 0xFE],
+                        "utf-16be" => &[0xFE, 0xFF],
+                        "utf-8" => &[0xEF, 0xBB, 0xBF],
+                        _ => &[],
+                    };
+                    if !bom.is_empty() {
+                        let mut with_bom = bom.to_vec();
+                        with_bom.extend_from_slice(&bytes);
+                        bytes = with_bom;
+                    }
+                }
+                Ok(self.make_binary_buffer_marker(bytes, false))
+            }
+            "получитьбуфердвоичныхданныхизhexстроки" | "getbinarybufferfromhexstring" => {
+                let bytes = hex_decode_bytes(&arg(0).to_1c_string()).map_err(|e| {
+                    LangError::Runtime(format!("ПолучитьБуферДвоичныхДанныхИзHexСтроки: {}", e))
+                })?;
+                Ok(self.make_binary_buffer_marker(bytes, false))
+            }
+            "получитьбуфердвоичныхданныхизbase64строки"
+            | "getbinarybufferfrombase64string" => {
+                let bytes = base64_decode(&arg(0).to_1c_string()).ok_or_else(|| {
+                    LangError::Runtime(
+                        "ПолучитьБуферДвоичныхДанныхИзBase64Строки: некорректные данные Base64"
+                            .into(),
+                    )
+                })?;
+                Ok(self.make_binary_buffer_marker(bytes, false))
+            }
+            "получитьдвоичныеданныеизбуферадвоичныхданных"
+            | "getbinarydatafrombinarybuffer" => {
+                let bytes = self.value_bytes(&arg(0)).ok_or_else(|| {
+                    LangError::Runtime(
+                        "ПолучитьДвоичныеДанныеИзБуфераДвоичныхДанных: ожидался буфер"
+                            .into(),
+                    )
+                })?;
+                Ok(self.make_binary_data(&bytes))
+            }
+            "получитьстрокуизбуферадвоичныхданных" | "getstringfrombinarybuffer" => {
+                let bytes = self.value_bytes(&arg(0)).ok_or_else(|| {
+                    LangError::Runtime(
+                        "ПолучитьСтрокуИзБуфераДвоичныхДанных: ожидался буфер".into(),
+                    )
+                })?;
+                let enc = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, false)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into())
+                    }
+                    _ => "utf-8".to_string(),
+                };
+                Ok(Value::String(decode_text_bytes(&bytes, &enc)))
+            }
             "pow" => Ok(Value::Number(
                 arg(0).as_number().unwrap_or(0.0).powf(arg(1).as_number().unwrap_or(1.0)),
             )),
@@ -4187,17 +4838,20 @@ impl Interp {
             "получитьhexстрокуиздвоичныхданных"
             | "получитьhexстрокуизбуферадвоичныхданных"
             | "gethexstringfrombinarydata" => {
-                Ok(Value::String(hex_encode(arg(0).to_1c_string().as_bytes())))
+                let bytes = self
+                    .value_bytes(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string().into_bytes());
+                Ok(Value::String(hex_encode(&bytes)))
             }
             "получитьbase64строкуиздвоичныхданных" | "getbase64stringfrombinarydata" => {
-                Ok(Value::String(base64_encode(arg(0).to_1c_string().as_bytes())))
+                let bytes = self
+                    .value_bytes(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string().into_bytes());
+                Ok(Value::String(base64_encode(&bytes)))
             }
             "получитьдвоичныеданныеизbase64строки" | "getbinarydatafrombase64string" => {
-                Ok(Value::String(
-                    base64_decode(&arg(0).to_1c_string())
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        .unwrap_or_default(),
-                ))
+                let bytes = base64_decode(&arg(0).to_1c_string()).unwrap_or_default();
+                Ok(self.make_binary_data(&bytes))
             }
             "кодироватьстроку" | "encodestring" | "раскодироватьстроку" | "decodestring" => {
                 let text = arg(0).to_1c_string();
@@ -4617,15 +5271,34 @@ impl Interp {
         }
     }
 
-    /// Ascending sort by column: numbers/strings compare naturally,
-    /// Undefined/Null always go last (stable).
-    fn vt_sort(&mut self, table_id: usize, name: &str) -> Result<Value, LangError> {
-        let column = self.vt_column(table_id, name)?;
+    /// Sorts rows by one or more columns; a trailing `Возр`/`Убыв` (or
+    /// `Asc`/`Desc`) selects the direction for each column. Stable.
+    fn vt_sort(&mut self, table_id: usize, spec: &Value) -> Result<Value, LangError> {
+        let specs = parse_sort_specs(spec);
+        if specs.is_empty() {
+            return Err(LangError::Runtime(
+                "ТаблицаЗначений.Сортировать: не указана колонка сортировки".into(),
+            ));
+        }
+        let mut resolved = Vec::new();
+        for (name, desc) in specs {
+            let column = self.vt_column(table_id, &name)?;
+            resolved.push((column, desc));
+        }
         let table = self.vt_table_mut(table_id)?;
         table.rows.sort_by(|a, b| {
-            let av = a.get(&column).cloned().unwrap_or(Value::Undefined);
-            let bv = b.get(&column).cloned().unwrap_or(Value::Undefined);
-            compare_vt_values(&av, &bv)
+            for (column, desc) in &resolved {
+                let av = a.get(column).cloned().unwrap_or(Value::Undefined);
+                let bv = b.get(column).cloned().unwrap_or(Value::Undefined);
+                let mut ord = compare_vt_values(&av, &bv);
+                if *desc {
+                    ord = ord.reverse();
+                }
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
         });
         Ok(Value::Undefined)
     }
@@ -4808,10 +5481,28 @@ impl Interp {
         Ok(Value::Undefined)
     }
 
-    fn vt_convolve(&mut self, table_id: usize, columns: &Value) -> Result<Value, LangError> {
-        let group_cols = {
+    fn vt_convolve(
+        &mut self,
+        table_id: usize,
+        columns: &Value,
+        sums: &Value,
+    ) -> Result<Value, LangError> {
+        let (group_cols, sum_cols) = {
             let table = self.vt_table(table_id)?;
-            Self::column_list(table, columns)
+            let group = Self::column_list(table, columns);
+            let sum: Vec<String> = match sums {
+                Value::Undefined | Value::Null => table
+                    .columns
+                    .iter()
+                    .filter(|c| !group.contains(c))
+                    .cloned()
+                    .collect(),
+                other => Self::column_list(table, other)
+                    .into_iter()
+                    .filter(|c| !group.contains(c))
+                    .collect(),
+            };
+            (group, sum)
         };
         let source = self.vt_table(table_id)?.clone();
         let mut new_table = ValueTableState {
@@ -4826,10 +5517,7 @@ impl Interp {
                 .collect();
             if let Some((_, idx)) = groups.iter().find(|(k, _)| *k == key) {
                 let target = &mut new_table.rows[*idx];
-                for c in &source.columns {
-                    if group_cols.contains(c) {
-                        continue;
-                    }
+                for c in &sum_cols {
                     let incoming = row.get(c).cloned().unwrap_or(Value::Undefined);
                     let current = target.get(c).cloned().unwrap_or(Value::Undefined);
                     match (current.as_number(), incoming.as_number()) {
@@ -4865,12 +5553,16 @@ impl Interp {
         Ok(Value::Array(out))
     }
 
-    fn vt_unload(&self, table_id: usize) -> Result<Value, LangError> {
+    fn vt_unload(&self, table_id: usize, columns: &Value) -> Result<Value, LangError> {
         let table = self.vt_table(table_id)?;
+        let cols = match columns {
+            Value::Undefined | Value::Null => table.columns.clone(),
+            other => Self::column_list(table, other),
+        };
         let mut rows = Vec::with_capacity(table.rows.len());
         for row in &table.rows {
             let mut s = BTreeMap::new();
-            for c in &table.columns {
+            for c in &cols {
                 s.insert(c.clone(), row.get(c).cloned().unwrap_or(Value::Undefined));
             }
             rows.push(Value::Structure(s));
@@ -5727,6 +6419,27 @@ impl Interp {
             .and_then(|v| v.as_str())
             .map(|k| norm(k))
             .unwrap_or_default();
+        if marker_kind_text == "коллекцияатрибутовdom" {
+            let doc_id_opt = s
+                .get(ID_KEY)
+                .and_then(|v| v.as_number())
+                .map(|n| n as usize);
+            let node_id = s
+                .get(NODE_KEY)
+                .and_then(|v| v.as_number())
+                .map(|n| n as usize)
+                .unwrap_or(0);
+            if let (Some(doc_id), Some(doc)) = (doc_id_opt, doc_id_opt.and_then(|id| self.dom_documents.get(id))) {
+                if let Some(node) = doc.nodes.get(node_id) {
+                    return node
+                        .attrs
+                        .iter()
+                        .map(|aid| self.dom_node_marker(doc_id, *aid))
+                        .collect();
+                }
+            }
+            return Vec::new();
+        }
         if marker_kind_text == "списокзначений" {
             if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
                 if let Some(list) = self.value_lists.get(id) {
@@ -6944,6 +7657,197 @@ impl Interp {
                 }
                 _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             },
+            "потоквпамяти" | "memorystream" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.memory_streams.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ПотокВПамяти не найден".into())
+                    })?;
+                let st = &self.memory_streams[id];
+                match norm(name).as_str() {
+                    "размер" | "size" => Ok(Value::Number(st.data.len() as f64)),
+                    "текущаяпозиция" | "currentposition" | "position" => {
+                        Ok(Value::Number(st.pos as f64))
+                    }
+                    "открыт" | "isopen" => Ok(Value::Bool(st.open)),
+                    _ => Err(LangError::Runtime(format!(
+                        "у ПотокВПамяти нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "буфердвоичныхданных" | "binarybuffer" | "binarydatabuffer" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.binary_buffers.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект БуферДвоичныхДанных не найден".into())
+                    })?;
+                let st = &self.binary_buffers[id];
+                match norm(name).as_str() {
+                    "размер" | "size" => Ok(Value::Number(st.data.len() as f64)),
+                    "порядокбайтов" | "byteorder" => Ok(Value::String(if st.big_endian {
+                        "BigEndian".into()
+                    } else {
+                        "LittleEndian".into()
+                    })),
+                    _ => Err(LangError::Runtime(format!(
+                        "у БуфераДвоичныхДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "чтениеданных" | "datareader" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.data_readers.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ЧтениеДанных не найден".into())
+                    })?;
+                let st = &self.data_readers[id];
+                match norm(name).as_str() {
+                    "чтениезавершено" | "eof" | "readingcompleted" => {
+                        Ok(Value::Bool(st.pos >= st.data.len()))
+                    }
+                    "разделительстрок" | "lineseparator" => {
+                        Ok(Value::String(if st.line_sep.is_empty() {
+                            "\n".into()
+                        } else {
+                            st.line_sep.clone()
+                        }))
+                    }
+                    "открыт" | "isopen" => Ok(Value::Bool(st.open)),
+                    "кодировка" | "encoding" => Ok(Value::String(st.encoding.clone())),
+                    _ => Err(LangError::Runtime(format!(
+                        "у ЧтениеДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "записьданных" | "datawriter" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.data_writers.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ЗаписьДанных не найден".into())
+                    })?;
+                match norm(name).as_str() {
+                    "открыт" | "isopen" => Ok(Value::Bool(self.data_writers[id].open)),
+                    _ => Err(LangError::Runtime(format!(
+                        "у ЗаписьДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "результатчтенияданных" | "datareadresult" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.data_read_results.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("результат чтения данных не найден".into())
+                    })?;
+                match norm(name).as_str() {
+                    "маркернайден" | "markerfound" => {
+                        Ok(Value::Bool(self.data_read_results[id].marker_found))
+                    }
+                    "размер" | "size" => {
+                        Ok(Value::Number(self.data_read_results[id].data.len() as f64))
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у РезультатЧтенияДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "результатdomxpath" | "domxpathresult" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.xpath_results.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("результат XPath не найден".into())
+                    })?;
+                match norm(name).as_str() {
+                    "строковоезначение" | "stringvalue" | "строка" | "string" => {
+                        Ok(Value::String(self.xpath_results[id].string_value.clone()))
+                    }
+                    "количество" | "count" => {
+                        Ok(Value::Number(self.xpath_results[id].nodes.len() as f64))
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у РезультатDOMXPath нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "двоичныеданные" | "binarydata" => match norm(name).as_str() {
+                "размер" | "size" => Ok(Value::Number(
+                    self.value_bytes(&Value::Structure(s.clone()))
+                        .map(|b| b.len())
+                        .unwrap_or(0) as f64,
+                )),
+                _ => Err(LangError::Runtime(format!(
+                    "у ДвоичныхДанных нет свойства {}",
+                    name
+                ))),
+            },
+            "построительdom" | "dombuilder" => match norm(name).as_str() {
+                "документ" | "document" => {
+                    let id = streaming_id(&Value::Structure(s.clone())).unwrap_or(usize::MAX);
+                    Ok(self
+                        .dom_builders
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .map(|doc_id| self.dom_node_marker(doc_id, 0))
+                        .unwrap_or(Value::Undefined))
+                }
+                _ => Err(LangError::Runtime(format!(
+                    "у ПостроителяDOM нет свойства {}",
+                    name
+                ))),
+            },
+            "полекомпоновкиданных"
+            | "datacompositionfield"
+            | "параметркомпоновкиданных"
+            | "datacompositionparameter"
+            | "параметрвыбора"
+            | "choiceparameter"
+            | "описаниеоповещения"
+            | "notificationdescription" => {
+                if let Some((_, v)) = s
+                    .iter()
+                    .find(|(k, _)| !k.starts_with('\u{1}') && names_eq(k, name))
+                {
+                    Ok(v.clone())
+                } else {
+                    Err(LangError::Runtime(format!(
+                        "у {} нет свойства {}",
+                        canonical_type_name(kind),
+                        name
+                    )))
+                }
+            }
+            "документdom"
+            | "domdocument"
+            | "элементdom"
+            | "domelement"
+            | "атрибутdom"
+            | "domattribute"
+            | "текстdom"
+            | "domtext"
+            | "комментарийdom"
+            | "domcomment"
+            | "узелdom"
+            | "domnode"
+            | "инструкцияобработкиdom" => self.dom_property_of(s, kind, name),
+            "списокузловdom" | "domnodelist" | "коллекцияатрибутовdom"
+            | "domattributecollection" => {
+                if norm(name) == "количество" || norm(name) == "count" {
+                    let items = self.marker_collection_items(s);
+                    Ok(Value::Number(items.len() as f64))
+                } else {
+                    Err(LangError::Runtime(format!(
+                        "у {} нет свойства {}",
+                        canonical_type_name(kind),
+                        name
+                    )))
+                }
+            }
             _ => Ok(Value::Undefined),
         }
     }
@@ -7184,7 +8088,204 @@ impl Interp {
                 s.insert("ИмяПроцедуры".to_string(), vals.first().cloned().unwrap_or(Value::Undefined));
                 s.insert("Модуль".to_string(), vals.get(1).cloned().unwrap_or(Value::Undefined));
                 s.insert("ДополнительныеПараметры".to_string(), vals.get(2).cloned().unwrap_or(Value::Undefined));
+                if let Some(extra) = vals.get(3) {
+                    s.insert("ПараметрыОповещения".to_string(), extra.clone());
+                }
                 Ok(Value::Structure(s))
+            }
+            "полекомпоновкиданных" | "datacompositionfield" => {
+                let path = vals
+                    .first()
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ПолеКомпоновкиДанных".into()),
+                );
+                s.insert("ПутьКДанным".to_string(), Value::String(path.clone()));
+                s.insert("ПолноеИмя".to_string(), Value::String(path));
+                s.insert("Имя".to_string(), Value::String(name));
+                Ok(Value::Structure(s))
+            }
+            "параметркомпоновкиданных" | "datacompositionparameter" => {
+                let name = vals
+                    .first()
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ПараметрКомпоновкиДанных".into()),
+                );
+                s.insert("Имя".to_string(), Value::String(name.clone()));
+                s.insert("ПутьКДанным".to_string(), Value::String(name));
+                Ok(Value::Structure(s))
+            }
+            "параметрвыбора" | "choiceparameter" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ПараметрВыбора".into()),
+                );
+                s.insert(
+                    "Имя".to_string(),
+                    vals.first().cloned().unwrap_or(Value::String(String::new())),
+                );
+                s.insert(
+                    "Значение".to_string(),
+                    vals.get(1).cloned().unwrap_or(Value::Undefined),
+                );
+                Ok(Value::Structure(s))
+            }
+            "потоквпамяти" | "memorystream" => {
+                let mut data = Vec::new();
+                match vals.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => {}
+                    Some(Value::Number(n)) => {
+                        if !n.is_finite() || *n < 0.0 {
+                            return Err(LangError::Runtime(
+                                "ПотокВПамяти: недопустимый размер".into(),
+                            ));
+                        }
+                        // A numeric constructor argument is a capacity hint.
+                    }
+                    Some(first) => {
+                        data = self.value_bytes(first).ok_or_else(|| {
+                            LangError::Runtime(
+                                "ПотокВПамяти: неподдерживаемый источник данных".into(),
+                            )
+                        })?;
+                    }
+                }
+                Ok(self.make_memory_stream_marker(data, 0))
+            }
+            "буфердвоичныхданных" | "binarybuffer" | "binarydatabuffer" => {
+                let big_endian = vals
+                    .get(1)
+                    .and_then(byte_order_big_endian)
+                    .unwrap_or(false);
+                let data = match vals.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+                    Some(Value::Number(n)) => {
+                        if !n.is_finite() || *n < 0.0 || *n > 100_000_000.0 {
+                            return Err(LangError::Runtime(
+                                "БуферДвоичныхДанных: недопустимый размер".into(),
+                            ));
+                        }
+                        vec![0u8; *n as usize]
+                    }
+                    Some(first) => self.value_bytes(first).ok_or_else(|| {
+                        LangError::Runtime(
+                            "БуферДвоичныхДанных: неподдерживаемый источник данных".into(),
+                        )
+                    })?,
+                };
+                Ok(self.make_binary_buffer_marker(data, big_endian))
+            }
+            "чтениеданных" | "datareader" => {
+                let source = vals.first().cloned().unwrap_or(Value::Undefined);
+                let big_endian = vals
+                    .get(2)
+                    .and_then(byte_order_big_endian)
+                    .unwrap_or(false);
+                let encoding = match vals.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, big_endian)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into())
+                    }
+                    _ => "utf-8".to_string(),
+                };
+                let kind = marker_kind(&source).unwrap_or("");
+                let (data, source_stream) = if names_eq(kind, "ПотокВПамяти") {
+                    let sid = self.stream_id_of(&source)?;
+                    let (stream_data, pos, open) = {
+                        let st = self.memory_streams.get(sid).ok_or_else(|| {
+                            LangError::Runtime("объект ПотокВПамяти не найден".into())
+                        })?;
+                        (st.data.clone(), st.pos, st.open)
+                    };
+                    if !open {
+                        return Err(LangError::Runtime("ПотокВПамяти закрыт".into()));
+                    }
+                    let data = if pos < stream_data.len() {
+                        stream_data[pos..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(st) = self.memory_streams.get_mut(sid) {
+                        st.pos = st.data.len();
+                    }
+                    (data, Some(source.clone()))
+                } else {
+                    let data = self.value_bytes(&source).ok_or_else(|| {
+                        LangError::Runtime(
+                            "ЧтениеДанных: неподдерживаемый источник данных".into(),
+                        )
+                    })?;
+                    (data, None)
+                };
+                Ok(self.make_data_reader_marker(DataReaderState {
+                    data,
+                    pos: 0,
+                    encoding,
+                    big_endian,
+                    open: true,
+                    line_sep: "\n".to_string(),
+                    source_stream,
+                }))
+            }
+            "записьданных" | "datawriter" => {
+                let big_endian = vals
+                    .get(2)
+                    .and_then(byte_order_big_endian)
+                    .unwrap_or(false);
+                let encoding = match vals.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, big_endian)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| "utf-8".into())
+                    }
+                    _ => "utf-8".to_string(),
+                };
+                let mut target_stream = None;
+                if let Some(first) = vals.first() {
+                    if !matches!(first, Value::Undefined | Value::Null) {
+                        let kind = marker_kind(first).unwrap_or("");
+                        if names_eq(kind, "ПотокВПамяти") {
+                            target_stream = Some(self.stream_id_of(first)?);
+                        } else {
+                            return Err(LangError::Runtime(
+                                "ЗаписьДанных: ожидался ПотокВПамяти".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(self.make_data_writer_marker(DataWriterState {
+                    target_stream,
+                    buffer: Vec::new(),
+                    encoding,
+                    big_endian,
+                    open: true,
+                }))
+            }
+            "построительdom" | "dombuilder" => {
+                let id = self.dom_builders.len();
+                self.dom_builders.push(None);
+                Ok(streaming_marker("ПостроительDOM", id))
+            }
+            "записьdom" | "domwriter" => Ok(marker_object("ЗаписьDOM")),
+            "чтениеhtml" | "htmlreader" => {
+                let id = self.html_readers.len();
+                self.html_readers.push(String::new());
+                Ok(streaming_marker("ЧтениеHTML", id))
+            }
+            "записьhtml" | "htmlwriter" => {
+                let id = self.html_writers.len();
+                self.html_writers.push(String::new());
+                Ok(streaming_marker("ЗаписьHTML", id))
             }
             "уникальныйидентификатор" | "uuid" => {
                 let uuid = match vals.first() {
@@ -7324,14 +8425,15 @@ impl Interp {
                 Ok(Value::Structure(s))
             }
             "двоичныеданные" | "binarydata" => {
-                let mut s = BTreeMap::new();
-                s.insert(
-                    MARKER_KEY.to_string(),
-                    Value::String("ДвоичныеДанные".into()),
-                );
-                let data = vals.first().cloned().unwrap_or(Value::String(String::new()));
-                s.insert("Данные".to_string(), data);
-                Ok(Value::Structure(s))
+                let bytes = match vals.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+                    Some(first) => self.value_bytes(first).ok_or_else(|| {
+                        LangError::Runtime(
+                            "ДвоичныеДанные: неподдерживаемый источник данных".into(),
+                        )
+                    })?,
+                };
+                Ok(self.make_binary_data(&bytes))
             }
             "фиксированныймассив" | "fixedarray" => Ok(Value::Array(vals)),
             "фиксированнаяструктура" | "fixedstructure" => {
@@ -7486,29 +8588,36 @@ impl Interp {
                 }
                 let append = vals.get(3).map(|v| v.truthy()).unwrap_or(false);
                 if let Some(first) = vals.first() {
-                    let path = Self::file_path_text(first).unwrap_or_default();
-                    if !path.trim().is_empty() {
-                        state.file_path = Some(path.clone());
-                        state.append = append;
+                    let kind = marker_kind(first).unwrap_or("");
+                    if names_eq(kind, "ПотокВПамяти") {
+                        let sid = self.stream_id_of(first)?;
+                        state.target_stream = Some(sid);
                         state.open = true;
-                        if !append {
-                            std::fs::write(&path, "").map_err(|e| {
-                                LangError::Runtime(format!(
-                                    "ЗаписьТекста.Открыть {}: {}",
-                                    path, e
-                                ))
-                            })?;
-                        } else {
-                            std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&path)
-                                .map_err(|e| {
+                    } else {
+                        let path = Self::file_path_text(first).unwrap_or_default();
+                        if !path.trim().is_empty() {
+                            state.file_path = Some(path.clone());
+                            state.append = append;
+                            state.open = true;
+                            if !append {
+                                std::fs::write(&path, "").map_err(|e| {
                                     LangError::Runtime(format!(
                                         "ЗаписьТекста.Открыть {}: {}",
                                         path, e
                                     ))
                                 })?;
+                            } else {
+                                std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&path)
+                                    .map_err(|e| {
+                                        LangError::Runtime(format!(
+                                            "ЗаписьТекста.Открыть {}: {}",
+                                            path, e
+                                        ))
+                                    })?;
+                            }
                         }
                     }
                 }
@@ -7518,8 +8627,7 @@ impl Interp {
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
-            "полекомпоновкиданных" | "datacompositionfield"
-            | "tempfilemanager" | "параметрвыбора" | "choiceparameter"
+            "tempfilemanager"
             | "квалификаторыстроки" | "stringqualifiers" | "квалификаторычисла"
             | "numberqualifiers" | "квалификаторыдаты" | "datequalifiers" | "текстовыйдокумент"
             | "textdocument"
@@ -7527,19 +8635,17 @@ impl Interp {
             | "datacompression"
             | "картинка" | "picture" | "диалогвыборафайла" | "filedialog"
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
-            | "datahashing" | "параметркомпоновкиданных" | "схемазапроса" | "queryschema"
+            | "datahashing" | "схемазапроса" | "queryschema"
             | "сочетаниеклавиш"
             | "keycombination" | "моментвремени" | "pointintime" | "расписаниерегламентногозадания"
-            | "процессоркомпоновкиданных" | "записьdom" | "domwriter"
-            | "построительdom" | "dombuilder" | "выражениесхемызапроса"
+            | "процессоркомпоновкиданных"
+            | "выражениесхемызапроса"
             | "значениетодерева" | "диапазон" | "range" | "настройкикомпоновкиданных"
-            | "потоквпамяти" | "memorystream" | "рамка" | "frame" | "чтениеданных"
-            | "dataareader" | "wsопределения" | "wsdefinition" | "отборкомпоновкиданных"
+            | "рамка" | "frame" | "wsопределения" | "wsdefinition" | "отборкомпоновкиданных"
             | "пользовательскиенастройкикомпоновкиданных" | "построительзапроса"
             | "querybuilder" | "форматированныйдокумент"
-            | "записьданных" | "datawriter" | "интернетпочтовыйпрофиль"
-            | "построительотчета" | "чтениеhtml" | "htmlreader"
-            | "записьhtml" | "htmlwriter" | "квалификаторыдаты2"
+            | "интернетпочтовыйпрофиль"
+            | "построительотчета" | "квалификаторыдаты2"
             | "описаниеисточникаданных" | "параметрызаписиjson" | "параметрызаписиxml"
             | "параметрычтенияxml" | "табличныйдокументтаблицы" => {
                 let display = canonical_type_name(type_key);
@@ -7593,6 +8699,210 @@ impl Interp {
             return None;
         }
         xml_source_text(v)
+    }
+
+    // ---- Binary data / memory streams / binary buffers ---------------------
+
+    fn value_bytes(&self, v: &Value) -> Option<Vec<u8>> {
+        if let Some(kind) = marker_kind(v) {
+            match norm(kind).as_str() {
+                "буфердвоичныхданных" => {
+                    if let Some(id) = streaming_id(v) {
+                        if let Some(b) = self.binary_buffers.get(id) {
+                            return Some(b.data.clone());
+                        }
+                    }
+                }
+                "потоквпамяти" => {
+                    if let Some(id) = streaming_id(v) {
+                        if let Some(s) = self.memory_streams.get(id) {
+                            return Some(s.data.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        bytes_from_value_simple(v)
+    }
+
+    fn binary_text_of(&self, v: &Value) -> Option<String> {
+        self.value_bytes(v)
+            .map(|b| decode_text_bytes(&b, "utf-8"))
+    }
+
+    fn make_binary_data(&self, bytes: &[u8]) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ДвоичныеДанные".into()),
+        );
+        s.insert(
+            "Байты".to_string(),
+            Value::Array(bytes.iter().map(|b| Value::Number(*b as f64)).collect()),
+        );
+        s.insert(
+            "Данные".to_string(),
+            Value::String(String::from_utf8_lossy(bytes).into_owned()),
+        );
+        Value::Structure(s)
+    }
+
+    fn make_binary_buffer_marker(&mut self, data: Vec<u8>, big_endian: bool) -> Value {
+        let id = self.binary_buffers.len();
+        self.binary_buffers.push(BinaryBufferState { data, big_endian });
+        streaming_marker("БуферДвоичныхДанных", id)
+    }
+
+    fn make_memory_stream_marker(&mut self, data: Vec<u8>, pos: usize) -> Value {
+        let id = self.memory_streams.len();
+        self.memory_streams.push(MemoryStreamState {
+            data,
+            pos,
+            open: true,
+        });
+        streaming_marker("ПотокВПамяти", id)
+    }
+
+    fn make_data_reader_marker(&mut self, state: DataReaderState) -> Value {
+        let id = self.data_readers.len();
+        self.data_readers.push(state);
+        streaming_marker("ЧтениеДанных", id)
+    }
+
+    fn make_data_writer_marker(&mut self, state: DataWriterState) -> Value {
+        let id = self.data_writers.len();
+        self.data_writers.push(state);
+        streaming_marker("ЗаписьДанных", id)
+    }
+
+    fn make_data_read_result_marker(&mut self, data: Vec<u8>, marker_found: bool) -> Value {
+        let id = self.data_read_results.len();
+        self.data_read_results.push(DataReadResultState {
+            data,
+            marker_found,
+        });
+        streaming_marker("РезультатЧтенияДанных", id)
+    }
+
+    fn buffer_id_of(&self, v: &Value) -> Result<usize, LangError> {
+        if let Some(kind) = marker_kind(v) {
+            if names_eq(kind, "БуферДвоичныхДанных") {
+                if let Some(id) = streaming_id(v) {
+                    if id < self.binary_buffers.len() {
+                        return Ok(id);
+                    }
+                }
+            }
+        }
+        Err(LangError::Runtime(
+            "объект БуферДвоичныхДанных не найден".into(),
+        ))
+    }
+
+    fn stream_id_of(&self, v: &Value) -> Result<usize, LangError> {
+        if let Some(kind) = marker_kind(v) {
+            if names_eq(kind, "ПотокВПамяти") {
+                if let Some(id) = streaming_id(v) {
+                    if id < self.memory_streams.len() {
+                        return Ok(id);
+                    }
+                }
+            }
+        }
+        Err(LangError::Runtime("объект ПотокВПамяти не найден".into()))
+    }
+
+    /// Writes `bytes` to the stream at its current position, extending the
+    /// stream if needed, and advances the position.
+    fn stream_write_bytes(&mut self, id: usize, bytes: &[u8]) -> Result<(), LangError> {
+        let state = self
+            .memory_streams
+            .get_mut(id)
+            .ok_or_else(|| LangError::Runtime("объект ПотокВПамяти не найден".into()))?;
+        if !state.open {
+            return Err(LangError::Runtime("ПотокВПамяти закрыт".into()));
+        }
+        if state.pos > state.data.len() {
+            state.data.resize(state.pos, 0);
+        }
+        let end = state.pos + bytes.len();
+        if end > state.data.len() {
+            state.data.resize(end, 0);
+        }
+        state.data[state.pos..end].copy_from_slice(bytes);
+        state.pos = end;
+        Ok(())
+    }
+
+    fn stream_read_into_buffer(
+        &mut self,
+        stream_id: usize,
+        buffer_id: usize,
+        offset: usize,
+        count: usize,
+    ) -> Result<usize, LangError> {
+        let (available, pos) = {
+            let stream = self
+                .memory_streams
+                .get(stream_id)
+                .ok_or_else(|| LangError::Runtime("объект ПотокВПамяти не найден".into()))?;
+            if !stream.open {
+                return Err(LangError::Runtime("ПотокВПамяти закрыт".into()));
+            }
+            (stream.data.len(), stream.pos)
+        };
+        let max_buf = self
+            .binary_buffers
+            .get(buffer_id)
+            .map(|b| b.data.len())
+            .ok_or_else(|| LangError::Runtime("объект БуферДвоичныхДанных не найден".into()))?;
+        if offset > max_buf {
+            return Err(LangError::Runtime(
+                "ПотокВПамяти.Прочитать: смещение вне буфера".into(),
+            ));
+        }
+        let remaining_stream = available.saturating_sub(pos);
+        let room = max_buf - offset;
+        let n = count.min(remaining_stream).min(room);
+        let chunk: Vec<u8> = {
+            let stream = self.memory_streams.get(stream_id).unwrap();
+            stream.data[pos..pos + n].to_vec()
+        };
+        {
+            let buf = self.binary_buffers.get_mut(buffer_id).unwrap();
+            buf.data[offset..offset + n].copy_from_slice(&chunk);
+        }
+        if let Some(stream) = self.memory_streams.get_mut(stream_id) {
+            stream.pos += n;
+        }
+        Ok(n)
+    }
+
+    fn data_writer_write_bytes(
+        &mut self,
+        writer_id: usize,
+        bytes: &[u8],
+    ) -> Result<(), LangError> {
+        let (target, open) = {
+            let w = self
+                .data_writers
+                .get(writer_id)
+                .ok_or_else(|| LangError::Runtime("объект ЗаписьДанных не найден".into()))?;
+            (w.target_stream, w.open)
+        };
+        if !open {
+            return Err(LangError::Runtime("ЗаписьДанных закрыт".into()));
+        }
+        match target {
+            Some(stream_id) => self.stream_write_bytes(stream_id, bytes)?,
+            None => {
+                if let Some(w) = self.data_writers.get_mut(writer_id) {
+                    w.buffer.extend_from_slice(bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn require_db(&self) -> Result<(), LangError> {
@@ -9162,6 +10472,13 @@ impl Interp {
                     "уникальныйидентификатор" => Err(LangError::Runtime(
                         "УникальныйИдентификатор: изменение свойств невозможно".into(),
                     )),
+                    "документdom" | "domdocument" | "элементdom" | "domelement"
+                    | "атрибутdom" | "domattribute" | "текстdom" | "domtext"
+                    | "комментарийdom" | "domcomment" | "узелdom" | "domnode" => {
+                        let target = Value::Structure(s.clone());
+                        let _ = target;
+                        self.dom_set_property(s, name, value)
+                    }
                     _ => Err(LangError::Runtime(
                         "присваивание полю структуры возможно только через переменную".into(),
                     )),
@@ -9209,6 +10526,39 @@ impl Interp {
             }
         }
         match (target, index) {
+            (Value::Structure(s), Value::Number(n)) => {
+                let kind = s
+                    .get(MARKER_KEY)
+                    .and_then(|v| v.as_str())
+                    .map(|k| norm(k))
+                    .unwrap_or_default();
+                if kind == "буфердвоичныхданных" {
+                    let id = streaming_id(&Value::Structure(s.clone()))
+                        .filter(|id| *id < self.binary_buffers.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("объект БуферДвоичныхДанных не найден".into())
+                        })?;
+                    let idx = n as isize;
+                    let byte_val = value.as_number().ok_or_else(|| {
+                        LangError::Runtime(
+                            "БуферДвоичныхДанных: значение байта должно быть числом".into(),
+                        )
+                    })?;
+                    let data = &mut self.binary_buffers[id].data;
+                    if idx < 0 || idx as usize >= data.len() {
+                        return Err(LangError::Runtime(format!(
+                            "индекс {} вне границ буфера двоичных данных (размер {})",
+                            idx,
+                            data.len()
+                        )));
+                    }
+                    data[idx as usize] = (byte_val.trunc() as i64 & 0xFF) as u8;
+                    return Ok(());
+                }
+                Err(LangError::Runtime(
+                    "присваивание вложенному индексу не поддерживается".into(),
+                ))
+            }
             (Value::TabularRow(id), Value::String(k)) => self.set_row_property(*id, &k, value),
             (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_set(*id, &k, value),
             (Value::Structure(s), Value::String(_)) => {
@@ -9794,6 +11144,10 @@ impl Interp {
             "пометкаудаления" | "marked" | "пометка" | "mark" => Ok(Value::Bool(el.marked)),
             "картинка" | "picture" => Ok(el.picture.clone()),
             "идентификатор" | "identifier" | "id" => Ok(Value::String(el.identifier.clone())),
+            "индекс" | "index" => {
+                let pos = list.items.iter().position(|x| x.id == elem_id).unwrap_or(0);
+                Ok(Value::Number(pos as f64))
+            }
             _ => Err(LangError::Runtime(format!(
                 "у элемента списка значений нет свойства {}",
                 name
@@ -10013,7 +11367,7 @@ impl Interp {
                     .unwrap_or(-1.0);
                 Ok(Value::Number(pos))
             }
-            "найтипозначению" | "findbyvalue" => {
+            "найтипозначению" | "findbyvalue" | "найти" | "find" => {
                 let needle = arg(0);
                 match self.list_element_index_for_value(list_id, &needle) {
                     Some(pos) => {
@@ -10063,7 +11417,7 @@ impl Interp {
                 self.value_lists.push(state);
                 Ok(self.value_list_marker(new_id))
             }
-            "выгрузить" | "unload" => {
+            "выгрузить" | "unload" | "выгрузитьзначения" | "unloadvalues" => {
                 let list = self
                     .value_lists
                     .get(list_id)
@@ -10072,7 +11426,7 @@ impl Interp {
                     list.items.iter().map(|el| el.value.clone()).collect(),
                 ))
             }
-            "загрузить" | "load" => {
+            "загрузить" | "load" | "загрузитьзначения" | "loadvalues" => {
                 let items = match arg(0) {
                     Value::Array(items) => items,
                     other => {
@@ -10138,6 +11492,34 @@ impl Interp {
                 Ok(Value::Undefined)
             }
             "сортироватьпопредставлению" | "sortbypresentation" => {
+                let desc = args.first().map(sort_direction_desc).unwrap_or(false);
+                let key = |el: &ValueListElement| {
+                    el.presentation
+                        .clone()
+                        .unwrap_or_else(|| value_text_plain(&el.value))
+                };
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    list.items.sort_by(|a, b| {
+                        let ord = key(a).cmp(&key(b));
+                        if desc {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
+                    });
+                }
+                Ok(Value::Undefined)
+            }
+            "заполнитьпометки" | "fillmarks" => {
+                let flag = arg(0).truthy();
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    for el in &mut list.items {
+                        el.marked = flag;
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "сортировать" | "sort" => {
                 let desc = args.first().map(sort_direction_desc).unwrap_or(false);
                 let key = |el: &ValueListElement| {
                     el.presentation
@@ -10621,6 +12003,60 @@ impl Interp {
         Ok(out)
     }
 
+    fn tree_sort_children(
+        &mut self,
+        tree_id: usize,
+        parent: Option<usize>,
+        specs: &[(String, bool)],
+        recursive: bool,
+    ) -> Result<(), LangError> {
+        let mut ids = self.tree_siblings(tree_id, parent);
+        {
+            let tree = self.tree_state(tree_id)?;
+            ids.sort_by(|a, b| {
+                for (col, desc) in specs {
+                    let av = tree
+                        .rows
+                        .get(*a)
+                        .and_then(|r| r.values.get(col))
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
+                    let bv = tree
+                        .rows
+                        .get(*b)
+                        .and_then(|r| r.values.get(col))
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
+                    let mut ord = compare_vt_values(&av, &bv);
+                    if *desc {
+                        ord = ord.reverse();
+                    }
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        {
+            let tree = self.tree_state_mut(tree_id)?;
+            match parent {
+                Some(pid) => {
+                    if let Some(row) = tree.rows.get_mut(pid) {
+                        row.children = ids.clone();
+                    }
+                }
+                None => tree.top = ids.clone(),
+            }
+        }
+        if recursive {
+            for id in ids {
+                self.tree_sort_children(tree_id, Some(id), specs, true)?;
+            }
+        }
+        Ok(())
+    }
+
     fn call_tree_method(
         &mut self,
         target: &Value,
@@ -10639,6 +12075,21 @@ impl Interp {
                 let new_id = self.value_trees.len();
                 self.value_trees.push(state);
                 Ok(self.tree_marker(new_id))
+            }
+            "сортировать" | "sort" => {
+                let spec = args.first().cloned().unwrap_or(Value::Undefined);
+                let parsed = parse_sort_specs(&spec);
+                if parsed.is_empty() {
+                    return Err(LangError::Runtime(
+                        "ДеревоЗначений.Сортировать: не указана колонка сортировки".into(),
+                    ));
+                }
+                let mut resolved = Vec::new();
+                for (name, desc) in parsed {
+                    resolved.push((self.tree_column(tree_id, &name)?, desc));
+                }
+                self.tree_sort_children(tree_id, None, &resolved, true)?;
+                Ok(Value::Undefined)
             }
             "выгрузитьколонку" | "unloadcolumn" => {
                 let col_name = args
@@ -10728,6 +12179,23 @@ impl Interp {
                 let filter = arg(0);
                 let rows = self.tree_find_rows(tree_id, parent, &filter)?;
                 Ok(Value::Array(rows))
+            }
+            "сортировать" | "sort" => {
+                let spec = arg(0);
+                let recursive = args.get(1).map(|v| v.truthy()).unwrap_or(false);
+                let parsed = parse_sort_specs(&spec);
+                if parsed.is_empty() {
+                    return Err(LangError::Runtime(
+                        "СтрокиДереваЗначений.Сортировать: не указана колонка сортировки"
+                            .into(),
+                    ));
+                }
+                let mut resolved = Vec::new();
+                for (name, desc) in parsed {
+                    resolved.push((self.tree_column(tree_id, &name)?, desc));
+                }
+                self.tree_sort_children(tree_id, parent, &resolved, recursive)?;
+                Ok(Value::Undefined)
             }
             "индекс" | "index" => {
                 let victim = arg(0);
@@ -11013,14 +12481,14 @@ impl Interp {
                     });
                 }
                 "двоичныеданные" | "потоквпамяти" | "хранилищезначения" => {
-                    return binary_data_text(v).ok_or_else(|| {
+                    return self.binary_text_of(v).ok_or_else(|| {
                         LangError::Runtime(
                             "ЧтениеТекста: неподдерживаемый источник данных".into(),
                         )
                     });
                 }
                 _ => {
-                    if let Some(text) = binary_data_text(v) {
+                    if let Some(text) = self.binary_text_of(v) {
                         return Ok(text);
                     }
                     return Err(LangError::Runtime(format!(
@@ -11159,6 +12627,35 @@ impl Interp {
             .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
         match m {
             "открыть" | "open" => {
+                if let Some(first) = args.first() {
+                    if marker_kind(first)
+                        .map(|k| names_eq(k, "ПотокВПамяти"))
+                        .unwrap_or(false)
+                    {
+                        let sid = self.stream_id_of(first)?;
+                        let sep = match args.get(2) {
+                            Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                                let text = v.to_1c_string();
+                                if text.is_empty() {
+                                    default_line_separator()
+                                } else {
+                                    text
+                                }
+                            }
+                            _ => default_line_separator(),
+                        };
+                        let state = self.text_writers.get_mut(id).ok_or_else(|| {
+                            LangError::Runtime("объект ЗаписьТекста не найден".into())
+                        })?;
+                        state.buffer.clear();
+                        state.file_path = None;
+                        state.append = false;
+                        state.line_sep = sep;
+                        state.open = true;
+                        state.target_stream = Some(sid);
+                        return Ok(Value::Undefined);
+                    }
+                }
                 let path = Self::file_path_text(&arg(0))
                     .unwrap_or_else(|| arg(0).to_1c_string());
                 if path.trim().is_empty() {
@@ -11215,32 +12712,56 @@ impl Interp {
                 state.file_path = None;
                 state.append = false;
                 state.open = true;
+                state.target_stream = None;
                 Ok(Value::Undefined)
             }
             "записать" | "write" => {
                 let text = value_text_plain(&arg(0));
-                let state = self
-                    .text_writers
-                    .get_mut(id)
-                    .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
-                if !state.open {
+                let (open, target) = {
+                    let state = self.text_writers.get(id).ok_or_else(|| {
+                        LangError::Runtime("объект ЗаписьТекста не найден".into())
+                    })?;
+                    (state.open, state.target_stream)
+                };
+                if !open {
                     return Err(LangError::Runtime("ЗаписьТекста не открыт".into()));
                 }
-                state.buffer.push_str(&text);
+                match target {
+                    Some(sid) => {
+                        self.stream_write_bytes(sid, text.as_bytes())?;
+                    }
+                    None => {
+                        if let Some(state) = self.text_writers.get_mut(id) {
+                            state.buffer.push_str(&text);
+                        }
+                    }
+                }
                 Ok(Value::Undefined)
             }
             "записатьстроку" | "writeline" => {
                 let text = value_text_plain(&arg(0));
-                let state = self
-                    .text_writers
-                    .get_mut(id)
-                    .ok_or_else(|| LangError::Runtime("объект ЗаписьТекста не найден".into()))?;
-                if !state.open {
+                let (open, target, sep) = {
+                    let state = self.text_writers.get(id).ok_or_else(|| {
+                        LangError::Runtime("объект ЗаписьТекста не найден".into())
+                    })?;
+                    (state.open, state.target_stream, state.line_sep.clone())
+                };
+                if !open {
                     return Err(LangError::Runtime("ЗаписьТекста не открыт".into()));
                 }
-                let sep = state.line_sep.clone();
-                state.buffer.push_str(&text);
-                state.buffer.push_str(&sep);
+                match target {
+                    Some(sid) => {
+                        let mut bytes = text.into_bytes();
+                        bytes.extend_from_slice(sep.as_bytes());
+                        self.stream_write_bytes(sid, &bytes)?;
+                    }
+                    None => {
+                        if let Some(state) = self.text_writers.get_mut(id) {
+                            state.buffer.push_str(&text);
+                            state.buffer.push_str(&sep);
+                        }
+                    }
+                }
                 Ok(Value::Undefined)
             }
             "закрыть" | "close" => {
@@ -11282,6 +12803,2152 @@ impl Interp {
             "скопировать" | "copy" => Ok(target.clone()),
             _ => Err(LangError::Runtime(format!(
                 "метод ЗаписьТекста.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    // ---- DOM / ПостроительDOM / ЗаписьDOM -----------------------------------
+
+    fn dom_collection_marker(&self, kind: &str, items: Vec<Value>) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+        s.insert(ITEMS_KEY.to_string(), Value::Array(items));
+        Value::Structure(s)
+    }
+
+    fn dom_node_marker(&self, doc_id: usize, node_id: usize) -> Value {
+        let kind = self
+            .dom_documents
+            .get(doc_id)
+            .and_then(|d| d.nodes.get(node_id))
+            .map(|n| n.kind.type_name())
+            .unwrap_or("УзелDOM");
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+        s.insert(ID_KEY.to_string(), Value::Number(doc_id as f64));
+        s.insert(NODE_KEY.to_string(), Value::Number(node_id as f64));
+        Value::Structure(s)
+    }
+
+    fn dom_ids_of_structure(
+        &self,
+        s: &BTreeMap<String, Value>,
+    ) -> Result<(usize, usize), LangError> {
+        let kind = s.get(MARKER_KEY).and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(
+            norm(kind).as_str(),
+            "документdom"
+                | "domdocument"
+                | "элементdom"
+                | "domelement"
+                | "атрибутdom"
+                | "domattribute"
+                | "текстdom"
+                | "domtext"
+                | "комментарийdom"
+                | "domcomment"
+                | "узелdom"
+                | "domnode"
+                | "инструкцияобработкиdom"
+                | "коллекцияатрибутовdom"
+                | "domattributecollection"
+        ) {
+            return Err(LangError::Runtime("ожидался узел DOM".into()));
+        }
+        let doc_id = s
+            .get(ID_KEY)
+            .and_then(|v| v.as_number())
+            .map(|n| n as usize)
+            .filter(|id| *id < self.dom_documents.len())
+            .ok_or_else(|| LangError::Runtime("документ DOM не найден".into()))?;
+        let node_id = s
+            .get(NODE_KEY)
+            .and_then(|v| v.as_number())
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        if node_id >= self.dom_documents[doc_id].nodes.len() {
+            return Err(LangError::Runtime("узел DOM не найден".into()));
+        }
+        Ok((doc_id, node_id))
+    }
+
+    fn dom_node_ids(&self, v: &Value) -> Result<(usize, usize), LangError> {
+        match v {
+            Value::Structure(s) => self.dom_ids_of_structure(s),
+            _ => Err(LangError::Runtime("ожидался узел DOM".into())),
+        }
+    }
+
+    fn dom_source_text(&self, source: &Value) -> Result<(String, bool), LangError> {
+        if let Some(kind) = marker_kind(source) {
+            if names_eq(kind, "ЧтениеXML") {
+                let id = streaming_id(source)
+                    .filter(|id| *id < self.xml_readers.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ЧтениеXML не найден".into())
+                    })?;
+                return Ok((self.xml_readers[id].source_text.clone(), false));
+            }
+            if names_eq(kind, "ЧтениеHTML") {
+                let id = streaming_id(source)
+                    .filter(|id| *id < self.html_readers.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ЧтениеHTML не найден".into())
+                    })?;
+                return Ok((self.html_readers[id].clone(), true));
+            }
+            if names_eq(kind, "Файл") {
+                let path = Self::file_path_text(source).unwrap_or_default();
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    LangError::Runtime(format!("ПостроительDOM.Прочитать {}: {}", path, e))
+                })?;
+                let lower = text.to_lowercase();
+                let html = lower.contains("<html") || lower.contains("<!doctype html");
+                return Ok((text, html));
+            }
+            if let Value::Structure(s) = source {
+                if let Some(Value::String(text)) = s.get("Текст") {
+                    let lower = text.to_lowercase();
+                    let html = lower.contains("<html") || lower.contains("<!doctype html");
+                    return Ok((text.clone(), html));
+                }
+            }
+        }
+        if let Value::String(text) = source {
+            let lower = text.to_lowercase();
+            let html = lower.contains("<html") || lower.contains("<!doctype html");
+            return Ok((text.clone(), html));
+        }
+        Err(LangError::Runtime(
+            "ПостроительDOM.Прочитать: ожидался ЧтениеXML, ЧтениеHTML или строка XML/HTML"
+                .into(),
+        ))
+    }
+
+    fn parse_dom_text(&mut self, text: &str, html: bool) -> Result<usize, LangError> {
+        let events = parse_xml_events(text)
+            .map_err(|e| LangError::Runtime(format!("ПостроительDOM.Прочитать: {}", e)))?;
+        let mut doc = DomDocumentState::new(html);
+        let mut stack: Vec<usize> = vec![0];
+        for ev in events {
+            match ev.kind {
+                "НачалоЭлемента" => {
+                    let parent = *stack.last().unwrap_or(&0);
+                    let id = doc.add_node(parent, DomNodeKind::Element, &ev.name, "");
+                    for (an, av) in &ev.attrs {
+                        let aid = doc.add_node(id, DomNodeKind::Attribute, an, av);
+                        doc.nodes[id].attrs.push(aid);
+                    }
+                    if !(html && is_html_void_tag(&ev.name)) {
+                        stack.push(id);
+                    }
+                }
+                "КонецЭлемента" => {
+                    if let Some(pos) = stack
+                        .iter()
+                        .rposition(|id| *id != 0 && names_eq(&doc.nodes[*id].name, &ev.name))
+                    {
+                        stack.truncate(pos);
+                    } else if !html && stack.len() > 1 {
+                        stack.pop();
+                    }
+                }
+                "Текст" => {
+                    if !ev.value.is_empty() {
+                        let parent = *stack.last().unwrap_or(&0);
+                        doc.add_node(parent, DomNodeKind::Text, "", &ev.value);
+                    }
+                }
+                "Комментарий" => {
+                    let parent = *stack.last().unwrap_or(&0);
+                    doc.add_node(parent, DomNodeKind::Comment, "", &ev.value);
+                }
+                "СекцияCDATA" => {
+                    let parent = *stack.last().unwrap_or(&0);
+                    doc.add_node(parent, DomNodeKind::CData, "", &ev.value);
+                }
+                "ИнструкцияОбработки" => {
+                    let parent = *stack.last().unwrap_or(&0);
+                    doc.add_node(
+                        parent,
+                        DomNodeKind::ProcessingInstruction,
+                        &ev.name,
+                        &ev.value,
+                    );
+                }
+                _ => {}
+            }
+        }
+        let id = self.dom_documents.len();
+        self.dom_documents.push(doc);
+        Ok(id)
+    }
+
+    fn call_dom_builder_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.dom_builders.len())
+            .ok_or_else(|| LangError::Runtime("объект ПостроительDOM не найден".into()))?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        match m {
+            "прочитать" | "read" => {
+                let (text, html) = self.dom_source_text(&arg(0))?;
+                let doc_id = self.parse_dom_text(&text, html)?;
+                self.dom_builders[id] = Some(doc_id);
+                Ok(self.dom_node_marker(doc_id, 0))
+            }
+            "записать" | "write" => self.call_dom_writer_method(target, "записать", args),
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ПостроительDOM.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_dom_writer_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        match m {
+            "записать" | "write" => {
+                let (doc_id, node_id) = self.dom_node_ids(&arg(0))?;
+                let writer = arg(1);
+                let writer_kind = marker_kind(&writer).unwrap_or("").to_string();
+                let doc_is_html = self.dom_documents[doc_id].html;
+                if names_eq(&writer_kind, "ЗаписьHTML") {
+                    let wid = streaming_id(&writer)
+                        .filter(|id| *id < self.html_writers.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("объект ЗаписьHTML не найден".into())
+                        })?;
+                    let mut out = String::new();
+                    self.dom_documents[doc_id].serialize_node(node_id, &mut out, true);
+                    self.html_writers[wid] = out;
+                    return Ok(Value::Undefined);
+                }
+                if names_eq(&writer_kind, "ЗаписьXML") {
+                    let wid = streaming_id(&writer)
+                        .filter(|id| *id < self.xml_writers.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("объект ЗаписьXML не найден".into())
+                        })?;
+                    let doc = &self.dom_documents[doc_id];
+                    let mut out = String::new();
+                    if doc
+                        .nodes
+                        .get(node_id)
+                        .map(|n| n.kind == DomNodeKind::Document)
+                        .unwrap_or(false)
+                    {
+                        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+                    }
+                    doc.serialize_node(node_id, &mut out, false);
+                    let st = &mut self.xml_writers[wid];
+                    st.buffer = out;
+                    st.stack.clear();
+                    st.tag_open = false;
+                    st.open = true;
+                    st.file_path = st.file_path.take();
+                    return Ok(Value::Undefined);
+                }
+                if names_eq(&writer_kind, "ЗаписьТекста") {
+                    let wid = streaming_id(&writer)
+                        .filter(|id| *id < self.text_writers.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("объект ЗаписьТекста не найден".into())
+                        })?;
+                    let mut out = String::new();
+                    self.dom_documents[doc_id].serialize_node(node_id, &mut out, doc_is_html);
+                    self.text_writers[wid].buffer.push_str(&out);
+                    return Ok(Value::Undefined);
+                }
+                Err(LangError::Runtime(
+                    "ЗаписьDOM.Записать: ожидался объект ЗаписьXML или ЗаписьHTML".into(),
+                ))
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЗаписьDOM.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn dom_property_of(
+        &self,
+        s: &BTreeMap<String, Value>,
+        _kind: &str,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let (doc_id, node_id) = self.dom_ids_of_structure(s)?;
+        let doc = &self.dom_documents[doc_id];
+        let node = doc
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| LangError::Runtime("узел DOM не найден".into()))?;
+        let prop = norm(name);
+        match prop.as_str() {
+            "типузла" | "nodetype" => Ok(Value::Ref(Ref::new(
+                "Перечисление.ТипУзлаDOM",
+                node.kind.node_type_enum(),
+            ))),
+            "имя" | "name" | "имяузла" | "nodename" => Ok(Value::String(if node.name.is_empty()
+                && !matches!(node.kind, DomNodeKind::ProcessingInstruction)
+            {
+                node.kind.node_name().to_string()
+            } else if node.kind == DomNodeKind::Element
+                || node.kind == DomNodeKind::Attribute
+                || node.kind == DomNodeKind::ProcessingInstruction
+            {
+                node.name.clone()
+            } else {
+                node.kind.node_name().to_string()
+            })),
+            "имяэлемента" | "elementname" | "имятега" | "tagname" => Ok(Value::String(
+                if matches!(node.kind, DomNodeKind::Element | DomNodeKind::Attribute) {
+                    node.name.clone()
+                } else {
+                    node.kind.node_name().to_string()
+                },
+            )),
+            "локальноеимя" | "localname" => Ok(Value::String(if node.name.is_empty() {
+                node.kind.node_name().to_string()
+            } else {
+                xml_local_name(&node.name)
+            })),
+            "префикс" | "prefix" => Ok(Value::String(xml_prefix(&node.name))),
+            "пространствоимен" | "namespace" | "namespaceuri" => {
+                Ok(Value::String(String::new()))
+            }
+            "текстовоесодержимое" | "textcontent" | "текст" | "text" => {
+                Ok(Value::String(doc.text_content(node_id)))
+            }
+            "значение" | "value" => Ok(Value::String(match node.kind {
+                DomNodeKind::Attribute
+                | DomNodeKind::Text
+                | DomNodeKind::Comment
+                | DomNodeKind::CData
+                | DomNodeKind::ProcessingInstruction => node.value.clone(),
+                _ => doc.text_content(node_id),
+            })),
+            "имякласса" | "classname" => Ok(match doc.find_attr(node_id, "class") {
+                Some(aid) => Value::String(
+                    doc.nodes
+                        .get(aid)
+                        .map(|a| a.value.clone())
+                        .unwrap_or_default(),
+                ),
+                None => Value::Undefined,
+            }),
+            "родительскийузел" | "parentnode" => Ok(match node.parent {
+                Some(pid) => self.dom_node_marker(doc_id, pid),
+                None => Value::Undefined,
+            }),
+            "первыйдочерний" | "firstchild" => Ok(node
+                .children
+                .first()
+                .map(|id| self.dom_node_marker(doc_id, *id))
+                .unwrap_or(Value::Undefined)),
+            "последнийдочерний" | "lastchild" => Ok(node
+                .children
+                .last()
+                .map(|id| self.dom_node_marker(doc_id, *id))
+                .unwrap_or(Value::Undefined)),
+            "следующийузел" | "nextsibling" | "предыдущийузел" | "previoussibling" => {
+                let parent = match node.parent {
+                    Some(pid) => Some(pid),
+                    None => None,
+                };
+                let Some(pid) = parent else {
+                    return Ok(Value::Undefined);
+                };
+                let siblings = &doc.nodes[pid].children;
+                let Some(pos) = siblings.iter().position(|id| *id == node_id) else {
+                    return Ok(Value::Undefined);
+                };
+                let next = if matches!(prop.as_str(), "следующийузел" | "nextsibling") {
+                    siblings.get(pos + 1)
+                } else {
+                    pos.checked_sub(1).and_then(|p| siblings.get(p))
+                };
+                Ok(next
+                    .map(|id| self.dom_node_marker(doc_id, *id))
+                    .unwrap_or(Value::Undefined))
+            }
+            "дочерниеузлы" | "childnodes" => {
+                let items = node
+                    .children
+                    .iter()
+                    .map(|id| self.dom_node_marker(doc_id, *id))
+                    .collect();
+                Ok(self.dom_collection_marker("СписокУзловDOM", items))
+            }
+            "атрибуты" | "attributes" => {
+                let mut attrs = BTreeMap::new();
+                attrs.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("КоллекцияАтрибутовDOM".into()),
+                );
+                attrs.insert(ID_KEY.to_string(), Value::Number(doc_id as f64));
+                attrs.insert(NODE_KEY.to_string(), Value::Number(node_id as f64));
+                Ok(Value::Structure(attrs))
+            }
+            "элементдокумента" | "documentelement" | "корневойэлемент" | "root" => {
+                let root_id = if node.kind == DomNodeKind::Document {
+                    node.children
+                        .iter()
+                        .copied()
+                        .find(|id| {
+                            doc.nodes
+                                .get(*id)
+                                .map(|n| n.kind == DomNodeKind::Element)
+                                .unwrap_or(false)
+                        })
+                } else if node.kind == DomNodeKind::Element {
+                    Some(node_id)
+                } else {
+                    None
+                };
+                Ok(root_id
+                    .map(|id| self.dom_node_marker(doc_id, id))
+                    .unwrap_or(Value::Undefined))
+            }
+            "владелецдокумента" | "ownerdocument" => Ok(self.dom_node_marker(doc_id, 0)),
+            _ => Err(LangError::Runtime(format!(
+                "у {} нет свойства {}",
+                node.kind.type_name(),
+                name
+            ))),
+        }
+    }
+
+    fn dom_set_property(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+        value: Value,
+    ) -> Result<(), LangError> {
+        let (doc_id, node_id) = self.dom_ids_of_structure(s)?;
+        let text = value_text_plain(&value);
+        let prop = norm(name);
+        let doc = &mut self.dom_documents[doc_id];
+        match prop.as_str() {
+            "текстовоесодержимое" | "textcontent" | "текст" | "text" => {
+                doc.set_text_content(node_id, &text);
+                Ok(())
+            }
+            "значение" | "value" => {
+                let node = doc
+                    .nodes
+                    .get_mut(node_id)
+                    .ok_or_else(|| LangError::Runtime("узел DOM не найден".into()))?;
+                match node.kind {
+                    DomNodeKind::Attribute
+                    | DomNodeKind::Text
+                    | DomNodeKind::Comment
+                    | DomNodeKind::CData
+                    | DomNodeKind::ProcessingInstruction => {
+                        node.value = text;
+                        Ok(())
+                    }
+                    _ => {
+                        doc.set_text_content(node_id, &text);
+                        Ok(())
+                    }
+                }
+            }
+            "имякласса" | "classname" => {
+                doc.set_attr(node_id, "class", &text);
+                Ok(())
+            }
+            _ => Err(LangError::Runtime(format!(
+                "присваивание свойства {} узла DOM не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dom_node_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let (doc_id, node_id) = self.dom_node_ids(target)?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        match m {
+            "получитьэлементыпоимени" | "getelementsbytagname" | "getelementsbyname" => {
+                if args.is_empty() {
+                    return Err(LangError::Runtime(
+                        "ПолучитьЭлементыПоИмени: не указано имя элемента".into(),
+                    ));
+                }
+                let mut wanted = arg(0).to_1c_string();
+                if wanted.trim() == "*" && args.len() >= 2 {
+                    let second = arg(1).to_1c_string();
+                    if !second.trim().is_empty() {
+                        wanted = second;
+                    }
+                }
+                if wanted.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "ПолучитьЭлементыПоИмени: пустое имя элемента".into(),
+                    ));
+                }
+                let mut out = Vec::new();
+                self.dom_documents[doc_id].collect_descendant_elements(
+                    node_id,
+                    wanted.trim(),
+                    &mut out,
+                );
+                let markers = out
+                    .into_iter()
+                    .map(|id| self.dom_node_marker(doc_id, id))
+                    .collect();
+                Ok(self.dom_collection_marker("СписокУзловDOM", markers))
+            }
+            "получитьэлементпоимени" | "getelementbyname" => {
+                let wanted = arg(0).to_1c_string();
+                let mut out = Vec::new();
+                self.dom_documents[doc_id].collect_descendant_elements(
+                    node_id,
+                    wanted.trim(),
+                    &mut out,
+                );
+                Ok(out
+                    .first()
+                    .map(|id| self.dom_node_marker(doc_id, *id))
+                    .unwrap_or(Value::Undefined))
+            }
+            "получитьатрибут" | "getattribute" => {
+                let name = arg(0).to_1c_string();
+                let doc = &self.dom_documents[doc_id];
+                Ok(doc
+                    .find_attr(node_id, &name)
+                    .and_then(|aid| doc.nodes.get(aid))
+                    .map(|a| Value::String(a.value.clone()))
+                    .unwrap_or(Value::Undefined))
+            }
+            "установитьатрибут" | "setattribute" => {
+                let name = arg(0).to_1c_string();
+                if name.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "УстановитьАтрибут: не указано имя атрибута".into(),
+                    ));
+                }
+                let value = value_text_plain(&arg(1));
+                self.dom_documents[doc_id].set_attr(node_id, name.trim(), &value);
+                Ok(Value::Undefined)
+            }
+            "удалитьатрибут" | "removeattribute" => {
+                let name = arg(0).to_1c_string();
+                self.dom_documents[doc_id].remove_attr(node_id, &name);
+                Ok(Value::Undefined)
+            }
+            "нормализовать" | "normalize" => {
+                self.dom_documents[doc_id].normalize(node_id);
+                Ok(Value::Undefined)
+            }
+            "естьдочерниеузлы" | "haschildnodes" => Ok(Value::Bool(
+                !self.dom_documents[doc_id].nodes[node_id]
+                    .children
+                    .is_empty(),
+            )),
+            "добавитьдочерний" | "appendchild" => {
+                let child_val = arg(0);
+                let (cdoc, cnode) = self.dom_node_ids(&child_val)?;
+                if cdoc != doc_id {
+                    return Err(LangError::Runtime(
+                        "ДобавитьДочерний: узлы принадлежат разным документам".into(),
+                    ));
+                }
+                if cnode == 0 || cnode == node_id {
+                    return Err(LangError::Runtime(
+                        "ДобавитьДочерний: недопустимый дочерний узел".into(),
+                    ));
+                }
+                let bad = {
+                    let doc = &self.dom_documents[doc_id];
+                    if doc.nodes[cnode].kind == DomNodeKind::Attribute {
+                        true
+                    } else {
+                        let mut cur = Some(node_id);
+                        let mut cycle = false;
+                        while let Some(id) = cur {
+                            if id == cnode {
+                                cycle = true;
+                                break;
+                            }
+                            cur = doc.nodes.get(id).and_then(|n| n.parent);
+                        }
+                        cycle
+                    }
+                };
+                if bad {
+                    return Err(LangError::Runtime(
+                        "ДобавитьДочерний: недопустимый дочерний узел".into(),
+                    ));
+                }
+                let doc = &mut self.dom_documents[doc_id];
+                doc.detach_for_insert(cnode);
+                doc.nodes[node_id].children.push(cnode);
+                doc.nodes[cnode].parent = Some(node_id);
+                Ok(self.dom_node_marker(doc_id, cnode))
+            }
+            "удалитьдочерний" | "removechild" => {
+                let child_val = arg(0);
+                let (cdoc, cnode) = self.dom_node_ids(&child_val)?;
+                if cdoc != doc_id {
+                    return Err(LangError::Runtime(
+                        "УдалитьДочерний: узлы принадлежат разным документам".into(),
+                    ));
+                }
+                let found = self
+                    .dom_documents
+                    .get(doc_id)
+                    .and_then(|d| d.nodes.get(node_id))
+                    .map(|n| n.children.contains(&cnode))
+                    .unwrap_or(false);
+                if found {
+                    let doc = &mut self.dom_documents[doc_id];
+                    doc.nodes[node_id].children.retain(|c| *c != cnode);
+                    if let Some(c) = doc.nodes.get_mut(cnode) {
+                        c.parent = None;
+                    }
+                    Ok(Value::Undefined)
+                } else {
+                    Err(LangError::Runtime(
+                        "УдалитьДочерний: узел не является дочерним".into(),
+                    ))
+                }
+            }
+            "создатьэлемент" | "createelement" => {
+                let name = arg(0).to_1c_string();
+                if name.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "СоздатьЭлемент: не указано имя элемента".into(),
+                    ));
+                }
+                let doc = &mut self.dom_documents[doc_id];
+                let id = doc.nodes.len();
+                doc.nodes.push(DomNode {
+                    kind: DomNodeKind::Element,
+                    name: name.trim().to_string(),
+                    value: String::new(),
+                    attrs: Vec::new(),
+                    children: Vec::new(),
+                    parent: None,
+                });
+                Ok(self.dom_node_marker(doc_id, id))
+            }
+            "создатьтекстовыйузел" | "createtextnode" => {
+                let text = arg(0).to_1c_string();
+                let doc = &mut self.dom_documents[doc_id];
+                let id = doc.nodes.len();
+                doc.nodes.push(DomNode {
+                    kind: DomNodeKind::Text,
+                    name: String::new(),
+                    value: text,
+                    attrs: Vec::new(),
+                    children: Vec::new(),
+                    parent: None,
+                });
+                Ok(self.dom_node_marker(doc_id, id))
+            }
+            "создатькомментарий" | "createcomment" => {
+                let text = arg(0).to_1c_string();
+                let doc = &mut self.dom_documents[doc_id];
+                let id = doc.nodes.len();
+                doc.nodes.push(DomNode {
+                    kind: DomNodeKind::Comment,
+                    name: String::new(),
+                    value: text,
+                    attrs: Vec::new(),
+                    children: Vec::new(),
+                    parent: None,
+                });
+                Ok(self.dom_node_marker(doc_id, id))
+            }
+            "создатьатрибут" | "createattribute" => {
+                let name = arg(0).to_1c_string();
+                if name.trim().is_empty() {
+                    return Err(LangError::Runtime(
+                        "СоздатьАтрибут: не указано имя атрибута".into(),
+                    ));
+                }
+                let value = value_text_plain(&arg(1));
+                let doc = &mut self.dom_documents[doc_id];
+                let id = doc.nodes.len();
+                doc.nodes.push(DomNode {
+                    kind: DomNodeKind::Attribute,
+                    name: name.trim().to_string(),
+                    value,
+                    attrs: Vec::new(),
+                    children: Vec::new(),
+                    parent: None,
+                });
+                Ok(self.dom_node_marker(doc_id, id))
+            }
+            "вычислитьвыражениеxpath" | "evaluatexpath" => {
+                let expr = arg(0).to_1c_string();
+                let context_node = match args.get(1) {
+                    Some(v) if matches!(v, Value::Structure(_)) => match self.dom_node_ids(v) {
+                        Ok((did, nid)) if did == doc_id => nid,
+                        _ => node_id,
+                    },
+                    _ => node_id,
+                };
+                let result_type = match args.get(3) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        enum_choice_key(v).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                self.dom_evaluate_xpath(doc_id, context_node, &expr, &result_type)
+            }
+            "создатьразыменовательпи" | "createnamespaceresolver" | "createnamespacecontext"
+            | "создатьразыменовательпространствимени" => {
+                Ok(marker_object("РазыменовательПространствИменDOM"))
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод DOM-узла {} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_xpath_result_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        _args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.xpath_results.len())
+            .ok_or_else(|| LangError::Runtime("результат XPath не найден".into()))?;
+        match m {
+            "получитьследующий" | "getnext" => {
+                let res = &mut self.xpath_results[id];
+                if res.pos < res.nodes.len() {
+                    let (doc_id, node_id) = res.nodes[res.pos];
+                    res.pos += 1;
+                    Ok(self.dom_node_marker(doc_id, node_id))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "сбросить" | "reset" => {
+                self.xpath_results[id].pos = 0;
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => {
+                let state = self.xpath_results[id].clone();
+                let new_id = self.xpath_results.len();
+                self.xpath_results.push(state);
+                Ok(streaming_marker("РезультатDOMXPath", new_id))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод РезультатDOMXPath.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn dom_evaluate_xpath(
+        &mut self,
+        doc_id: usize,
+        context_node: usize,
+        expr: &str,
+        result_type: &str,
+    ) -> Result<Value, LangError> {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return Err(LangError::Runtime(
+                "ВычислитьВыражениеXPath: пустое выражение".into(),
+            ));
+        }
+        let chars: Vec<char> = expr.chars().collect();
+        let mut i = 0usize;
+        let absolute = chars.first() == Some(&'/');
+        let mut descendant = false;
+        if absolute {
+            i = 1;
+            if chars.get(1) == Some(&'/') {
+                descendant = true;
+                i = 2;
+            }
+        } else if chars.get(0) == Some(&'.') && chars.get(1) == Some(&'/') {
+            i = 2;
+        }
+        let mut steps: Vec<(bool, String)> = Vec::new();
+        while i < chars.len() {
+            let start = i;
+            let mut bracket = 0i32;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '[' {
+                    bracket += 1;
+                } else if c == ']' {
+                    bracket -= 1;
+                } else if c == '/' && bracket == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            let step: String = chars[start..i].iter().collect();
+            let step = step.trim().to_string();
+            if !step.is_empty() {
+                steps.push((descendant, step));
+            }
+            if i < chars.len() {
+                i += 1;
+                if i < chars.len() && chars[i] == '/' {
+                    descendant = true;
+                    i += 1;
+                } else {
+                    descendant = false;
+                }
+            }
+        }
+        if steps.is_empty() {
+            return Err(LangError::Runtime(format!(
+                "ВычислитьВыражениеXPath: некорректное выражение '{}'",
+                expr
+            )));
+        }
+        let mut current: Vec<usize> = if absolute {
+            vec![0]
+        } else {
+            vec![context_node]
+        };
+        for (desc_axis, raw_step) in steps {
+            let (name_part, predicate) = match raw_step.find('[') {
+                Some(pos) if raw_step.ends_with(']') && pos > 0 => (
+                    raw_step[..pos].trim().to_string(),
+                    Some(raw_step[pos + 1..raw_step.len() - 1].trim().to_string()),
+                ),
+                _ => (raw_step.clone(), None),
+            };
+            let pred_index = predicate.and_then(|p| p.trim().parse::<usize>().ok());
+            let name = name_part.trim().to_string();
+            let name_lower = name.to_lowercase();
+            let mut next: Vec<usize> = Vec::new();
+            for &src in &current {
+                let mut matches: Vec<usize> = Vec::new();
+                if name_lower == "." {
+                    matches.push(src);
+                } else if name_lower == ".." {
+                    if let Some(pid) = self
+                        .dom_documents
+                        .get(doc_id)
+                        .and_then(|d| d.nodes.get(src))
+                        .and_then(|n| n.parent)
+                    {
+                        matches.push(pid);
+                    }
+                } else if name_lower == "text()" || name_lower == "@text" {
+                    if desc_axis {
+                        collect_dom_text_descendants(
+                            &self.dom_documents[doc_id],
+                            src,
+                            &mut matches,
+                        );
+                    } else if let Some(doc) = self.dom_documents.get(doc_id) {
+                        if let Some(n) = doc.nodes.get(src) {
+                            for &c in &n.children {
+                                if let Some(cn) = doc.nodes.get(c) {
+                                    if matches!(
+                                        cn.kind,
+                                        DomNodeKind::Text | DomNodeKind::CData
+                                    ) {
+                                        matches.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(attr_name) = name_lower.strip_prefix('@') {
+                    if let Some(doc) = self.dom_documents.get(doc_id) {
+                        if let Some(aid) = doc.find_attr(src, attr_name) {
+                            matches.push(aid);
+                        }
+                    }
+                } else {
+                    let wildcard = name_lower == "*";
+                    let wanted_local = name_lower
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or(&name_lower)
+                        .to_string();
+                    if desc_axis {
+                        let mut out = Vec::new();
+                        self.dom_documents[doc_id].collect_descendant_elements(
+                            src,
+                            if wildcard { "*" } else { wanted_local.as_str() },
+                            &mut out,
+                        );
+                        matches = out;
+                    } else if let Some(doc) = self.dom_documents.get(doc_id) {
+                        if let Some(n) = doc.nodes.get(src) {
+                            for &c in &n.children {
+                                if let Some(cn) = doc.nodes.get(c) {
+                                    if cn.kind == DomNodeKind::Element
+                                        && (wildcard
+                                            || names_eq(&cn.name, &name)
+                                            || names_eq(&cn.name, &wanted_local)
+                                            || names_eq(
+                                                &xml_local_name(&cn.name),
+                                                &wanted_local,
+                                            ))
+                                    {
+                                        matches.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(k) = pred_index {
+                    if k >= 1 && k <= matches.len() {
+                        next.push(matches[k - 1]);
+                    }
+                } else {
+                    next.extend(matches);
+                }
+            }
+            let mut deduped: Vec<usize> = Vec::new();
+            for id in next {
+                if !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            current = deduped;
+            if current.is_empty() {
+                break;
+            }
+        }
+        let type_key = result_type.to_lowercase();
+        let want_string = matches!(
+            type_key.as_str(),
+            "строка" | "string" | "stringvalue" | "строковоезначение"
+        );
+        if want_string {
+            let mut out = String::new();
+            {
+                let doc = &self.dom_documents[doc_id];
+                for &nid in &current {
+                    if let Some(n) = doc.nodes.get(nid) {
+                        match n.kind {
+                            DomNodeKind::Text
+                            | DomNodeKind::CData
+                            | DomNodeKind::Attribute => out.push_str(&n.value),
+                            _ => out.push_str(&doc.text_content(nid)),
+                        }
+                    }
+                }
+            }
+            let id = self.xpath_results.len();
+            self.xpath_results.push(XPathResultState {
+                nodes: Vec::new(),
+                pos: 0,
+                string_value: out,
+            });
+            Ok(streaming_marker("РезультатDOMXPath", id))
+        } else {
+            let nodes = current
+                .into_iter()
+                .map(|node_id| (doc_id, node_id))
+                .collect();
+            let id = self.xpath_results.len();
+            self.xpath_results.push(XPathResultState {
+                nodes,
+                pos: 0,
+                string_value: String::new(),
+            });
+            Ok(streaming_marker("РезультатDOMXPath", id))
+        }
+    }
+
+    fn call_dom_collection_method(
+        &mut self,
+        target: &Value,
+        kind: &str,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let Value::Structure(s) = target else {
+            return Err(LangError::Runtime("коллекция DOM не найдена".into()));
+        };
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let is_attr_collection = names_eq(kind, "КоллекцияАтрибутовDOM")
+            || names_eq(kind, "domattributecollection");
+        match m {
+            "количество" | "count" => {
+                let items = self.marker_collection_items(s);
+                Ok(Value::Number(items.len() as f64))
+            }
+            "получить" | "get" | "элемент" | "item" => {
+                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                if idx < 0 {
+                    return Ok(Value::Undefined);
+                }
+                let items = self.marker_collection_items(s);
+                Ok(items.get(idx as usize).cloned().unwrap_or(Value::Undefined))
+            }
+            "получитьименованныйэлемент" | "getnameditem" => {
+                if !is_attr_collection {
+                    return Err(LangError::Runtime(
+                        "метод ПолучитьИменованныйЭлемент поддерживается только для коллекции атрибутов DOM"
+                            .into(),
+                    ));
+                }
+                let name = arg(0).to_1c_string();
+                let (doc_id, node_id) = self.dom_ids_of_structure(s)?;
+                let doc = &self.dom_documents[doc_id];
+                Ok(doc
+                    .find_attr(node_id, &name)
+                    .map(|aid| self.dom_node_marker(doc_id, aid))
+                    .unwrap_or(Value::Undefined))
+            }
+            "установитьименованныйэлемент" | "setnameditem" => {
+                if !is_attr_collection {
+                    return Err(LangError::Runtime(
+                        "метод УстановитьИменованныйЭлемент поддерживается только для коллекции атрибутов DOM"
+                            .into(),
+                    ));
+                }
+                let (doc_id, node_id) = self.dom_ids_of_structure(s)?;
+                let attr_val = arg(0);
+                let (adoc, anode) = self.dom_node_ids(&attr_val)?;
+                if adoc != doc_id {
+                    return Err(LangError::Runtime(
+                        "УстановитьИменованныйЭлемент: атрибут из другого документа DOM"
+                            .into(),
+                    ));
+                }
+                let (name, value) = {
+                    let doc = &self.dom_documents[doc_id];
+                    let a = doc.nodes.get(anode).ok_or_else(|| {
+                        LangError::Runtime("атрибут DOM не найден".into())
+                    })?;
+                    if a.kind != DomNodeKind::Attribute {
+                        return Err(LangError::Runtime(
+                            "УстановитьИменованныйЭлемент: ожидался атрибут DOM".into(),
+                        ));
+                    }
+                    (a.name.clone(), a.value.clone())
+                };
+                let attr_id = self.dom_documents[doc_id].set_attr(node_id, &name, &value);
+                Ok(self.dom_node_marker(doc_id, attr_id))
+            }
+            "удалитьименованныйэлемент" | "removenameditem" => {
+                if !is_attr_collection {
+                    return Err(LangError::Runtime(
+                        "метод УдалитьИменованныйЭлемент поддерживается только для коллекции атрибутов DOM"
+                            .into(),
+                    ));
+                }
+                let name = arg(0).to_1c_string();
+                let (doc_id, node_id) = self.dom_ids_of_structure(s)?;
+                let removed = self.dom_documents[doc_id].remove_attr(node_id, &name);
+                Ok(removed
+                    .map(|aid| self.dom_node_marker(doc_id, aid))
+                    .unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод коллекции DOM {} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    // ---- ПотокВПамяти / БуферДвоичныхДанных --------------------------------
+
+    fn call_memory_stream_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = self.stream_id_of(target)?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        match m {
+            "размер" | "size" => Ok(Value::Number(
+                self.memory_streams[id].data.len() as f64,
+            )),
+            "текущаяпозиция" | "currentposition" | "position" => {
+                Ok(Value::Number(self.memory_streams[id].pos as f64))
+            }
+            "открыт" | "isopen" => Ok(Value::Bool(self.memory_streams[id].open)),
+            "закрыть" | "close" => {
+                self.memory_streams[id].open = false;
+                Ok(Value::Undefined)
+            }
+            "закрытьиполучитьдвоичныеданные" | "closeandgetbinarydata" => {
+                self.memory_streams[id].open = false;
+                let data = self.memory_streams[id].data.clone();
+                Ok(self.make_binary_data(&data))
+            }
+            "получитьдвоичныеданные" | "getbinarydata" => {
+                let data = self.memory_streams[id].data.clone();
+                Ok(self.make_binary_data(&data))
+            }
+            "скопировать" | "copy" => {
+                let state = self.memory_streams[id].clone();
+                let new_id = self.memory_streams.len();
+                self.memory_streams.push(state);
+                Ok(streaming_marker("ПотокВПамяти", new_id))
+            }
+            "перейти" | "seek" => {
+                let offset = arg(0).as_number().ok_or_else(|| {
+                    LangError::Runtime("ПотокВПамяти.Перейти: позиция должна быть числом".into())
+                })?;
+                if !offset.is_finite() {
+                    return Err(LangError::Runtime(
+                        "ПотокВПамяти.Перейти: недопустимая позиция".into(),
+                    ));
+                }
+                let mode = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        enum_choice_key(v).unwrap_or_else(|| "начало".into())
+                    }
+                    _ => "начало".to_string(),
+                };
+                let len = self.memory_streams[id].data.len() as i64;
+                let base = match mode.as_str() {
+                    "начало" | "start" | "begin" | "beginning" => 0i64,
+                    "текущая" | "current" | "currentposition" => {
+                        self.memory_streams[id].pos as i64
+                    }
+                    "конец" | "end" => len,
+                    other => {
+                        return Err(LangError::Runtime(format!(
+                            "ПотокВПамяти.Перейти: неизвестная позиция отсчёта '{}'",
+                            other
+                        )))
+                    }
+                };
+                let new_pos = base + offset.trunc() as i64;
+                if new_pos < 0 || new_pos > len {
+                    return Err(LangError::Runtime(format!(
+                        "ПотокВПамяти.Перейти: позиция {} вне потока (размер {})",
+                        new_pos, len
+                    )));
+                }
+                self.memory_streams[id].pos = new_pos as usize;
+                Ok(Value::Undefined)
+            }
+            "прочитать" | "read" => {
+                let buf = arg(0);
+                if matches!(buf, Value::Undefined | Value::Null) {
+                    // Прочитать() without target returns remaining data as BinaryData.
+                    let st = &self.memory_streams[id];
+                    if !st.open {
+                        return Err(LangError::Runtime("ПотокВПамяти закрыт".into()));
+                    }
+                    let chunk = if st.pos < st.data.len() {
+                        st.data[st.pos..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(self.make_binary_data(&chunk));
+                }
+                let buf_id = self.buffer_id_of(&buf)?;
+                let offset = args
+                    .get(1)
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0);
+                if offset < 0.0 || !offset.is_finite() {
+                    return Err(LangError::Runtime(
+                        "ПотокВПамяти.Прочитать: некорректное смещение в буфере".into(),
+                    ));
+                }
+                let offset = offset as usize;
+                let count = match args.get(2) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let n = v.as_number().ok_or_else(|| {
+                            LangError::Runtime(
+                                "ПотокВПамяти.Прочитать: размер должен быть числом".into(),
+                            )
+                        })?;
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "ПотокВПамяти.Прочитать: недопустимый размер".into(),
+                            ));
+                        }
+                        n as usize
+                    }
+                    _ => {
+                        let st = &self.memory_streams[id];
+                        let remaining = st.data.len().saturating_sub(st.pos);
+                        let room = self
+                            .binary_buffers
+                            .get(buf_id)
+                            .map(|b| b.data.len().saturating_sub(offset))
+                            .unwrap_or(0);
+                        remaining.min(room)
+                    }
+                };
+                let n = self.stream_read_into_buffer(id, buf_id, offset, count)?;
+                Ok(Value::Number(n as f64))
+            }
+            "записать" | "write" => {
+                let source = arg(0);
+                let bytes = self.value_bytes(&source).ok_or_else(|| {
+                    LangError::Runtime(
+                        "ПотокВПамяти.Записать: неподдерживаемый источник данных".into(),
+                    )
+                })?;
+                let src_off = args
+                    .get(1)
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0);
+                if src_off < 0.0 || !src_off.is_finite() {
+                    return Err(LangError::Runtime(
+                        "ПотокВПамяти.Записать: некорректное смещение".into(),
+                    ));
+                }
+                let src_off = src_off as usize;
+                if src_off > bytes.len() {
+                    return Err(LangError::Runtime(
+                        "ПотокВПамяти.Записать: смещение вне данных".into(),
+                    ));
+                }
+                let count = match args.get(2) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let n = v.as_number().ok_or_else(|| {
+                            LangError::Runtime(
+                                "ПотокВПамяти.Записать: размер должен быть числом".into(),
+                            )
+                        })?;
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "ПотокВПамяти.Записать: недопустимый размер".into(),
+                            ));
+                        }
+                        (n as usize).min(bytes.len() - src_off)
+                    }
+                    _ => bytes.len() - src_off,
+                };
+                let chunk = bytes[src_off..src_off + count].to_vec();
+                self.stream_write_bytes(id, &chunk)?;
+                Ok(Value::Undefined)
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод ПотокВПамяти.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_binary_buffer_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = self.buffer_id_of(target)?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let arg_num = |i: usize, label: &str| -> Result<f64, LangError> {
+            let v = arg(i);
+            let n = v.as_number().ok_or_else(|| {
+                LangError::Runtime(format!(
+                    "БуферДвоичныхДанных.{}: {} должно быть числом",
+                    m, label
+                ))
+            })?;
+            if !n.is_finite() {
+                return Err(LangError::Runtime(format!(
+                    "БуферДвоичныхДанных.{}: недопустимое число",
+                    m
+                )));
+            }
+            Ok(n)
+        };
+        match m {
+            "размер" | "size" => Ok(Value::Number(self.binary_buffers[id].data.len() as f64)),
+            "скопировать" | "copy" => {
+                let state = self.binary_buffers[id].clone();
+                let new_id = self.binary_buffers.len();
+                self.binary_buffers.push(state);
+                Ok(streaming_marker("БуферДвоичныхДанных", new_id))
+            }
+            "получить" | "get" => {
+                let idx = arg_num(0, "индекс")? as isize;
+                let data = &self.binary_buffers[id].data;
+                if idx < 0 || idx as usize >= data.len() {
+                    return Err(LangError::Runtime(format!(
+                        "БуферДвоичныхДанных.Получить: индекс {} вне диапазона (размер {})",
+                        idx,
+                        data.len()
+                    )));
+                }
+                Ok(Value::Number(data[idx as usize] as f64))
+            }
+            "установить" | "set" => {
+                let idx = arg_num(0, "индекс")? as isize;
+                let value = arg_num(1, "значение")?;
+                let data = &mut self.binary_buffers[id].data;
+                if idx < 0 || idx as usize >= data.len() {
+                    return Err(LangError::Runtime(format!(
+                        "БуферДвоичныхДанных.Установить: индекс {} вне диапазона (размер {})",
+                        idx,
+                        data.len()
+                    )));
+                }
+                data[idx as usize] = (value as i64 & 0xFF) as u8;
+                Ok(Value::Undefined)
+            }
+            "вставить" | "insert" => {
+                let idx = arg_num(0, "индекс")? as isize;
+                let value = arg_num(1, "значение")?;
+                let data = &mut self.binary_buffers[id].data;
+                if idx < 0 || idx as usize > data.len() {
+                    return Err(LangError::Runtime(format!(
+                        "БуферДвоичныхДанных.Вставить: индекс {} вне диапазона (размер {})",
+                        idx,
+                        data.len()
+                    )));
+                }
+                data.insert(idx as usize, (value as i64 & 0xFF) as u8);
+                Ok(Value::Undefined)
+            }
+            "удалить" | "delete" => {
+                let idx = arg_num(0, "индекс")? as isize;
+                let data = &mut self.binary_buffers[id].data;
+                if idx < 0 || idx as usize >= data.len() {
+                    return Err(LangError::Runtime(format!(
+                        "БуферДвоичныхДанных.Удалить: индекс {} вне диапазона (размер {})",
+                        idx,
+                        data.len()
+                    )));
+                }
+                data.remove(idx as usize);
+                Ok(Value::Undefined)
+            }
+            "очистить" | "clear" => {
+                self.binary_buffers[id].data.clear();
+                Ok(Value::Undefined)
+            }
+            "установитьразмер" | "resize" => {
+                let size = arg_num(0, "размер")?;
+                if size < 0.0 || size > 100_000_000.0 {
+                    return Err(LangError::Runtime(
+                        "БуферДвоичныхДанных.УстановитьРазмер: недопустимый размер".into(),
+                    ));
+                }
+                self.binary_buffers[id].data.resize(size as usize, 0);
+                Ok(Value::Undefined)
+            }
+            "прочитать" | "read" => {
+                let offset = arg_num(0, "смещение")?;
+                if offset < 0.0 {
+                    return Err(LangError::Runtime(
+                        "БуферДвоичныхДанных.Прочитать: отрицательное смещение".into(),
+                    ));
+                }
+                let offset = offset as usize;
+                let data_len = self.binary_buffers[id].data.len();
+                if offset > data_len {
+                    return Err(LangError::Runtime(
+                        "БуферДвоичныхДанных.Прочитать: смещение вне буфера".into(),
+                    ));
+                }
+                let count = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let n = arg_num(1, "количество")?;
+                        if n < 0.0 {
+                            return Err(LangError::Runtime(
+                                "БуферДвоичныхДанных.Прочитать: недопустимое количество"
+                                    .into(),
+                            ));
+                        }
+                        (n as usize).min(data_len - offset)
+                    }
+                    _ => data_len - offset,
+                };
+                let chunk = self.binary_buffers[id].data[offset..offset + count].to_vec();
+                let big = self.binary_buffers[id].big_endian;
+                Ok(self.make_binary_buffer_marker(chunk, big))
+            }
+            "записать" | "write" => {
+                let offset = arg_num(0, "смещение")?;
+                if offset < 0.0 || offset > 100_000_000.0 {
+                    return Err(LangError::Runtime(
+                        "БуферДвоичныхДанных.Записать: недопустимое смещение".into(),
+                    ));
+                }
+                let offset = offset as usize;
+                let source = arg(1);
+                let bytes = self.value_bytes(&source).ok_or_else(|| {
+                    LangError::Runtime(
+                        "БуферДвоичныхДанных.Записать: неподдерживаемый источник данных"
+                            .into(),
+                    )
+                })?;
+                let src_off = args
+                    .get(2)
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0)
+                    .max(0.0) as usize;
+                if src_off > bytes.len() {
+                    return Err(LangError::Runtime(
+                        "БуферДвоичныхДанных.Записать: смещение источника вне данных".into(),
+                    ));
+                }
+                let count = match args.get(3) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let n = v.as_number().unwrap_or(0.0);
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "БуферДвоичныхДанных.Записать: недопустимый размер".into(),
+                            ));
+                        }
+                        (n as usize).min(bytes.len() - src_off)
+                    }
+                    _ => bytes.len() - src_off,
+                };
+                let chunk = bytes[src_off..src_off + count].to_vec();
+                let data = &mut self.binary_buffers[id].data;
+                let end = offset + chunk.len();
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[offset..end].copy_from_slice(&chunk);
+                Ok(Value::Undefined)
+            }
+            "получитьдвоичныеданные" | "getbinarydata" => {
+                let data = self.binary_buffers[id].data.clone();
+                if args.is_empty()
+                    || matches!(args.first(), Some(Value::Undefined) | Some(Value::Null))
+                {
+                    return Ok(self.make_binary_data(&data));
+                }
+                let offset = arg_num(0, "смещение")?.max(0.0) as usize;
+                if offset > data.len() {
+                    return Err(LangError::Runtime(
+                        "БуферДвоичныхДанных.ПолучитьДвоичныеДанные: смещение вне буфера"
+                            .into(),
+                    ));
+                }
+                let count = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        (arg_num(1, "количество")?.max(0.0) as usize)
+                            .min(data.len() - offset)
+                    }
+                    _ => data.len() - offset,
+                };
+                let chunk = data[offset..offset + count].to_vec();
+                Ok(self.make_binary_data(&chunk))
+            }
+            "прочитатьцелое16" | "прочитатьцелое16беззнака" | "readint16" => {
+                let offset = arg_num(0, "смещение")?;
+                if offset < 0.0 {
+                    return Err(LangError::Runtime("БуферДвоичныхДанных: отрицательное смещение".into()));
+                }
+                let st = &self.binary_buffers[id];
+                let v = read_uint_bytes(&st.data, offset as usize, 2, st.big_endian)
+                    .ok_or_else(|| LangError::Runtime(
+                        "БуферДвоичныхДанных.ПрочитатьЦелое16: выход за границы буфера".into(),
+                    ))?;
+                Ok(Value::Number(v as f64))
+            }
+            "прочитатьцелое32" | "прочитатьцелое32беззнака" | "readint32" => {
+                let offset = arg_num(0, "смещение")?;
+                if offset < 0.0 {
+                    return Err(LangError::Runtime("БуферДвоичныхДанных: отрицательное смещение".into()));
+                }
+                let st = &self.binary_buffers[id];
+                let v = read_uint_bytes(&st.data, offset as usize, 4, st.big_endian)
+                    .ok_or_else(|| LangError::Runtime(
+                        "БуферДвоичныхДанных.ПрочитатьЦелое32: выход за границы буфера".into(),
+                    ))?;
+                Ok(Value::Number(v as f64))
+            }
+            "прочитатьцелое64" | "прочитатьцелое64беззнака" | "readint64" => {
+                let offset = arg_num(0, "смещение")?;
+                if offset < 0.0 {
+                    return Err(LangError::Runtime("БуферДвоичныхДанных: отрицательное смещение".into()));
+                }
+                let st = &self.binary_buffers[id];
+                let v = read_uint_bytes(&st.data, offset as usize, 8, st.big_endian)
+                    .ok_or_else(|| LangError::Runtime(
+                        "БуферДвоичныхДанных.ПрочитатьЦелое64: выход за границы буфера".into(),
+                    ))?;
+                Ok(Value::Number(v as f64))
+            }
+            "прочитатьбайт" | "readbyte" => {
+                let offset = arg_num(0, "смещение")?;
+                if offset < 0.0 {
+                    return Err(LangError::Runtime("БуферДвоичныхДанных: отрицательное смещение".into()));
+                }
+                let st = &self.binary_buffers[id];
+                let b = st
+                    .data
+                    .get(offset as usize)
+                    .copied()
+                    .ok_or_else(|| LangError::Runtime(
+                        "БуферДвоичныхДанных.ПрочитатьБайт: выход за границы буфера".into(),
+                    ))?;
+                Ok(Value::Number(b as f64))
+            }
+            "записатьцелое16" | "writeint16" => {
+                let offset = arg_num(0, "смещение")?;
+                let value = arg_num(1, "значение")?;
+                self.buffer_write_int(id, offset, value, 2, m)
+            }
+            "записатьцелое32" | "writeint32" => {
+                let offset = arg_num(0, "смещение")?;
+                let value = arg_num(1, "значение")?;
+                self.buffer_write_int(id, offset, value, 4, m)
+            }
+            "записатьцелое64" | "writeint64" => {
+                let offset = arg_num(0, "смещение")?;
+                let value = arg_num(1, "значение")?;
+                self.buffer_write_int(id, offset, value, 8, m)
+            }
+            "записатьбайт" | "writebyte" => {
+                let offset = arg_num(0, "смещение")?;
+                let value = arg_num(1, "значение")?;
+                self.buffer_write_int(id, offset, value, 1, m)
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод БуферДвоичныхДанных.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn buffer_write_int(
+        &mut self,
+        id: usize,
+        offset: f64,
+        value: f64,
+        len: usize,
+        m: &str,
+    ) -> Result<Value, LangError> {
+        if offset < 0.0 || !offset.is_finite() || offset > 100_000_000.0 {
+            return Err(LangError::Runtime(format!(
+                "БуферДвоичныхДанных.{}: недопустимое смещение",
+                m
+            )));
+        }
+        let offset = offset as usize;
+        let st = &mut self.binary_buffers[id];
+        let end = offset + len;
+        if end > st.data.len() {
+            st.data.resize(end, 0);
+        }
+        let v = value.trunc() as i64 as u64;
+        write_uint_bytes(&mut st.data, offset, v, len, st.big_endian);
+        Ok(Value::Undefined)
+    }
+
+    // ---- ЧтениеДанных / ЗаписьДанных ---------------------------------------
+
+    fn data_reader_find_marker(
+        &self,
+        state: &DataReaderState,
+        markers: &[String],
+    ) -> Option<(usize, usize)> {
+        let hay = &state.data[state.pos.min(state.data.len())..];
+        let mut best: Option<(usize, usize)> = None;
+        for marker in markers {
+            if marker.is_empty() {
+                continue;
+            }
+            let needle = encode_text_bytes(marker, &state.encoding)
+                .unwrap_or_else(|_| marker.as_bytes().to_vec());
+            if needle.is_empty() {
+                continue;
+            }
+            if let Some(pos) = find_subslice(hay, &needle) {
+                match best {
+                    None => best = Some((pos, needle.len())),
+                    Some((bp, bl)) => {
+                        if pos < bp || (pos == bp && needle.len() > bl) {
+                            best = Some((pos, needle.len()));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn data_reader_markers_from_value(v: &Value) -> Result<Vec<String>, LangError> {
+        match v {
+            Value::String(s) => Ok(vec![s.clone()]),
+            Value::Array(items) => Ok(items
+                .iter()
+                .filter_map(|x| match x {
+                    Value::String(s) => Some(s.clone()),
+                    other => Some(other.to_1c_string()),
+                })
+                .collect()),
+            Value::Undefined | Value::Null => Ok(Vec::new()),
+            other => Ok(vec![other.to_1c_string()]),
+        }
+    }
+
+    fn call_data_reader_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.data_readers.len())
+            .ok_or_else(|| LangError::Runtime("объект ЧтениеДанных не найден".into()))?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let ensure_open = |state: &DataReaderState| -> Result<(), LangError> {
+            if state.open {
+                Ok(())
+            } else {
+                Err(LangError::Runtime("ЧтениеДанных закрыт".into()))
+            }
+        };
+        match m {
+            "закрыть" | "close" => {
+                self.data_readers[id].open = false;
+                Ok(Value::Undefined)
+            }
+            "установитькодировку" | "setencoding" => {
+                let big = self.data_readers[id].big_endian;
+                let enc = encoding_key_from_value(&arg(0), big)
+                    .map_err(LangError::Runtime)?
+                    .ok_or_else(|| {
+                        LangError::Runtime("ЧтениеДанных: не указана кодировка".into())
+                    })?;
+                self.data_readers[id].encoding = enc;
+                Ok(Value::Undefined)
+            }
+            "установитьпорядокбайтов" | "setbyteorder" => {
+                let big = byte_order_big_endian(&arg(0)).ok_or_else(|| {
+                    LangError::Runtime("ЧтениеДанных: неверный порядок байтов".into())
+                })?;
+                self.data_readers[id].big_endian = big;
+                Ok(Value::Undefined)
+            }
+            "пропустить" | "skip" => {
+                let n = arg(0).as_number().ok_or_else(|| {
+                    LangError::Runtime("ЧтениеДанных.Пропустить: размер должен быть числом".into())
+                })?;
+                if n < 0.0 || !n.is_finite() {
+                    return Err(LangError::Runtime(
+                        "ЧтениеДанных.Пропустить: недопустимый размер".into(),
+                    ));
+                }
+                ensure_open(&self.data_readers[id])?;
+                let st = &mut self.data_readers[id];
+                st.pos = (st.pos + n as usize).min(st.data.len());
+                Ok(Value::Undefined)
+            }
+            "прочитатьбайт" | "readbyte" => {
+                ensure_open(&self.data_readers[id])?;
+                let st = &mut self.data_readers[id];
+                if st.pos >= st.data.len() {
+                    return Ok(Value::Undefined);
+                }
+                let b = st.data[st.pos];
+                st.pos += 1;
+                Ok(Value::Number(b as f64))
+            }
+            "прочитатьцелое16" | "прочитатьцелое16беззнака" | "readint16" => {
+                self.data_reader_read_int(id, 2)
+            }
+            "прочитатьцелое32" | "прочитатьцелое32беззнака" | "readint32" => {
+                self.data_reader_read_int(id, 4)
+            }
+            "прочитатьцелое64" | "прочитатьцелое64беззнака" | "readint64" => {
+                self.data_reader_read_int(id, 8)
+            }
+            "прочитатьстроку" | "readline" => {
+                ensure_open(&self.data_readers[id])?;
+                let encoding = self.data_readers[id].encoding.clone();
+                let big = self.data_readers[id].big_endian;
+                let unit = if encoding.starts_with("utf-16") { 2 } else { 1 };
+                let (line_bytes, sep) = {
+                    let st = &self.data_readers[id];
+                    let data = &st.data;
+                    let len = data.len();
+                    let start = st.pos.min(len);
+                    let mut i = start;
+                    let mut found = false;
+                    while i + unit <= len {
+                        let is_cr = if unit == 2 {
+                            let u = if big {
+                                ((data[i] as u16) << 8) | data[i + 1] as u16
+                            } else {
+                                (data[i] as u16) | ((data[i + 1] as u16) << 8)
+                            };
+                            u == 13
+                        } else {
+                            data[i] == b'\r'
+                        };
+                        let is_lf = if unit == 2 {
+                            let u = if big {
+                                ((data[i] as u16) << 8) | data[i + 1] as u16
+                            } else {
+                                (data[i] as u16) | ((data[i + 1] as u16) << 8)
+                            };
+                            u == 10
+                        } else {
+                            data[i] == b'\n'
+                        };
+                        if is_cr || is_lf {
+                            found = true;
+                            break;
+                        }
+                        i += unit;
+                    }
+                    let line_end = if found { i } else { len };
+                    let mut sep = String::new();
+                    let mut next_pos = line_end;
+                    if found {
+                        let next_cr_lf = if line_end + unit * 2 <= len {
+                            let read_unit = |p: usize| -> u16 {
+                                if unit == 2 {
+                                    if big {
+                                        ((data[p] as u16) << 8) | data[p + 1] as u16
+                                    } else {
+                                        (data[p] as u16) | ((data[p + 1] as u16) << 8)
+                                    }
+                                } else {
+                                    data[p] as u16
+                                }
+                            };
+                            read_unit(line_end) == 13 && read_unit(line_end + unit) == 10
+                        } else {
+                            false
+                        };
+                        if next_cr_lf {
+                            sep = "\r\n".to_string();
+                            next_pos = line_end + unit * 2;
+                        } else {
+                            let read_unit = if unit == 2 {
+                                if big {
+                                    ((data[line_end] as u16) << 8) | data[line_end + 1] as u16
+                                } else {
+                                    (data[line_end] as u16) | ((data[line_end + 1] as u16) << 8)
+                                }
+                            } else {
+                                data[line_end] as u16
+                            };
+                            sep = if read_unit == 13 { "\r".into() } else { "\n".into() };
+                            next_pos = line_end + unit;
+                        }
+                    }
+                    (data[start..line_end].to_vec(), (sep, next_pos))
+                };
+                let st = &mut self.data_readers[id];
+                let (sep, next_pos) = sep;
+                if !sep.is_empty() {
+                    st.line_sep = sep;
+                }
+                st.pos = next_pos;
+                Ok(Value::String(decode_text_bytes(&line_bytes, &encoding)))
+            }
+            "прочитатьвбуфердвоичныхданных" | "readtobinarybuffer" => {
+                ensure_open(&self.data_readers[id])?;
+                let size = match args.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => None,
+                    Some(v) => {
+                        let n = v.as_number().ok_or_else(|| {
+                            LangError::Runtime(
+                                "ЧтениеДанных.ПрочитатьВБуферДвоичныхДанных: размер должен быть числом"
+                                    .into(),
+                            )
+                        })?;
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "ЧтениеДанных.ПрочитатьВБуферДвоичныхДанных: недопустимый размер"
+                                    .into(),
+                            ));
+                        }
+                        Some(n as usize)
+                    }
+                };
+                let (chunk, big) = {
+                    let st = &mut self.data_readers[id];
+                    let remaining = st.data.len().saturating_sub(st.pos);
+                    let n = size.unwrap_or(remaining).min(remaining);
+                    let chunk = st.data[st.pos..st.pos + n].to_vec();
+                    st.pos += n;
+                    (chunk, st.big_endian)
+                };
+                Ok(self.make_binary_buffer_marker(chunk, big))
+            }
+            "прочитать" | "read" => {
+                ensure_open(&self.data_readers[id])?;
+                let size = match args.first() {
+                    None | Some(Value::Undefined) | Some(Value::Null) => None,
+                    Some(v) => {
+                        let n = v.as_number().ok_or_else(|| {
+                            LangError::Runtime(
+                                "ЧтениеДанных.Прочитать: размер должен быть числом".into(),
+                            )
+                        })?;
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "ЧтениеДанных.Прочитать: недопустимый размер".into(),
+                            ));
+                        }
+                        Some(n as usize)
+                    }
+                };
+                let (chunk, found) = {
+                    let st = &mut self.data_readers[id];
+                    let remaining = st.data.len().saturating_sub(st.pos);
+                    let n = size.unwrap_or(remaining).min(remaining);
+                    let chunk = st.data[st.pos..st.pos + n].to_vec();
+                    let found = st.pos + n < st.data.len();
+                    st.pos += n;
+                    (chunk, found)
+                };
+                Ok(self.make_data_read_result_marker(chunk, found))
+            }
+            "прочитатьдо" | "readuntil" => {
+                ensure_open(&self.data_readers[id])?;
+                let markers = Self::data_reader_markers_from_value(&arg(0))?;
+                let (chunk, found) = {
+                    let st = &self.data_readers[id];
+                    if let Some((rel_pos, mlen)) = self.data_reader_find_marker(st, &markers) {
+                        let start = st.pos;
+                        let end = st.pos + rel_pos;
+                        (st.data[start..end].to_vec(), Some(end + mlen))
+                    } else {
+                        let start = st.pos;
+                        let end = st.data.len();
+                        (st.data[start..end].to_vec(), None)
+                    }
+                };
+                let marker_found = found.is_some();
+                let st = &mut self.data_readers[id];
+                st.pos = found.unwrap_or(st.data.len());
+                Ok(self.make_data_read_result_marker(chunk, marker_found))
+            }
+            "пропуститьдо" | "skipuntil" => {
+                ensure_open(&self.data_readers[id])?;
+                let markers = Self::data_reader_markers_from_value(&arg(0))?;
+                let new_pos = {
+                    let st = &self.data_readers[id];
+                    match self.data_reader_find_marker(st, &markers) {
+                        Some((rel_pos, mlen)) => Some(st.pos + rel_pos + mlen),
+                        None => None,
+                    }
+                };
+                let st = &mut self.data_readers[id];
+                st.pos = new_pos.unwrap_or(st.data.len());
+                Ok(Value::Undefined)
+            }
+            "прочитатьсимволы" | "readchars" => {
+                ensure_open(&self.data_readers[id])?;
+                let count = arg(0).as_number().unwrap_or(0.0);
+                if count < 0.0 || !count.is_finite() {
+                    return Err(LangError::Runtime(
+                        "ЧтениеДанных.ПрочитатьСимволы: недопустимое количество".into(),
+                    ));
+                }
+                let count = count as usize;
+                let st = &self.data_readers[id];
+                let remaining = if st.pos < st.data.len() {
+                    decode_text_bytes(&st.data[st.pos..], &st.encoding)
+                } else {
+                    String::new()
+                };
+                let out: String = remaining.chars().take(count).collect();
+                let consumed = encode_text_bytes(&out, &st.encoding)
+                    .map(|b| b.len())
+                    .unwrap_or(0);
+                let st = &mut self.data_readers[id];
+                st.pos = (st.pos + consumed).min(st.data.len());
+                Ok(Value::String(out))
+            }
+            "исходныйпоток" | "sourcestream" => Ok(self.data_readers[id]
+                .source_stream
+                .clone()
+                .unwrap_or(Value::Undefined)),
+            "копироватьв" | "copyto" => {
+                ensure_open(&self.data_readers[id])?;
+                let destination = arg(0);
+                let kind = marker_kind(&destination).unwrap_or("");
+                if !names_eq(kind, "ЗаписьДанных") {
+                    return Err(LangError::Runtime(
+                        "ЧтениеДанных.КопироватьВ: ожидался объект ЗаписьДанных".into(),
+                    ));
+                }
+                let writer_id = streaming_id(&destination)
+                    .filter(|x| *x < self.data_writers.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект ЗаписьДанных не найден".into())
+                    })?;
+                let remaining = self.data_readers[id].data.len().saturating_sub(self.data_readers[id].pos);
+                let count = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        let n = v.as_number().ok_or_else(|| {
+                            LangError::Runtime(
+                                "ЧтениеДанных.КопироватьВ: размер должен быть числом".into(),
+                            )
+                        })?;
+                        if n < 0.0 || !n.is_finite() {
+                            return Err(LangError::Runtime(
+                                "ЧтениеДанных.КопироватьВ: недопустимый размер".into(),
+                            ));
+                        }
+                        (n as usize).min(remaining)
+                    }
+                    _ => remaining,
+                };
+                let chunk = {
+                    let st = &mut self.data_readers[id];
+                    let chunk = st.data[st.pos..st.pos + count].to_vec();
+                    st.pos += count;
+                    chunk
+                };
+                self.data_writer_write_bytes(writer_id, &chunk)?;
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => {
+                let state = self.data_readers[id].clone();
+                let new_id = self.data_readers.len();
+                self.data_readers.push(state);
+                Ok(streaming_marker("ЧтениеДанных", new_id))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод ЧтениеДанных.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn data_reader_read_int(&mut self, id: usize, len: usize) -> Result<Value, LangError> {
+        let st = &mut self.data_readers[id];
+        if !st.open {
+            return Err(LangError::Runtime("ЧтениеДанных закрыт".into()));
+        }
+        let v = read_uint_bytes(&st.data, st.pos, len, st.big_endian).ok_or_else(|| {
+            LangError::Runtime(format!(
+                "ЧтениеДанных: недостаточно данных для чтения {} байт",
+                len
+            ))
+        })?;
+        st.pos += len;
+        Ok(Value::Number(v as f64))
+    }
+
+    fn call_data_read_result_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        _args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.data_read_results.len())
+            .ok_or_else(|| {
+                LangError::Runtime("результат чтения данных не найден".into())
+            })?;
+        match m {
+            "получитьдвоичныеданные" | "getbinarydata" => {
+                let data = self.data_read_results[id].data.clone();
+                Ok(self.make_binary_data(&data))
+            }
+            "открытьпотокдлячтения" | "openreadstream" => {
+                let data = self.data_read_results[id].data.clone();
+                Ok(self.make_memory_stream_marker(data, 0))
+            }
+            "получитьбуфердвоичныхданных" | "getbinarybuffer" => {
+                let data = self.data_read_results[id].data.clone();
+                Ok(self.make_binary_buffer_marker(data, false))
+            }
+            "скопировать" | "copy" => {
+                let state = self.data_read_results[id].clone();
+                let new_id = self.data_read_results.len();
+                self.data_read_results.push(state);
+                Ok(streaming_marker("РезультатЧтенияДанных", new_id))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод РезультатЧтенияДанных.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_data_writer_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.data_writers.len())
+            .ok_or_else(|| LangError::Runtime("объект ЗаписьДанных не найден".into()))?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        let big = self.data_writers[id].big_endian;
+        let default_encoding = self.data_writers[id].encoding.clone();
+        match m {
+            "закрыть" | "close" => {
+                self.data_writers[id].open = false;
+                Ok(Value::Undefined)
+            }
+            "записать" | "write" => {
+                let bytes = self.value_bytes(&arg(0)).ok_or_else(|| {
+                    LangError::Runtime(
+                        "ЗаписьДанных.Записать: неподдерживаемый источник данных".into(),
+                    )
+                })?;
+                self.data_writer_write_bytes(id, &bytes)?;
+                Ok(Value::Undefined)
+            }
+            "записатьбуфердвоичныхданных" | "writebinarybuffer" => {
+                let bid = self.buffer_id_of(&arg(0))?;
+                let bytes = self.binary_buffers[bid].data.clone();
+                self.data_writer_write_bytes(id, &bytes)?;
+                Ok(Value::Undefined)
+            }
+            "записатьстроку" | "writestring" | "записатьсимволы" | "writechars" => {
+                let text = arg(0).to_1c_string();
+                let enc = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Undefined | Value::Null) => {
+                        encoding_key_from_value(v, big)
+                            .map_err(LangError::Runtime)?
+                            .unwrap_or_else(|| default_encoding.clone())
+                    }
+                    _ => default_encoding.clone(),
+                };
+                let bytes = encode_text_bytes(&text, &enc).map_err(|e| {
+                    LangError::Runtime(format!("ЗаписьДанных.ЗаписатьСтроку: {}", e))
+                })?;
+                self.data_writer_write_bytes(id, &bytes)?;
+                Ok(Value::Undefined)
+            }
+            "записатьбайт" | "writebyte" => {
+                let n = arg(0).as_number().ok_or_else(|| {
+                    LangError::Runtime("ЗаписьДанных.ЗаписатьБайт: значение должно быть числом".into())
+                })?;
+                let b = [(n.trunc() as i64 & 0xFF) as u8];
+                self.data_writer_write_bytes(id, &b)?;
+                Ok(Value::Undefined)
+            }
+            "записатьцелое16" | "writeint16" => {
+                let v = self.data_writer_number(&arg(0), "ЗаписатьЦелое16")?;
+                let mut buf = [0u8; 2];
+                write_uint_bytes(&mut buf, 0, v, 2, big);
+                self.data_writer_write_bytes(id, &buf)?;
+                Ok(Value::Undefined)
+            }
+            "записатьцелое32" | "writeint32" => {
+                let v = self.data_writer_number(&arg(0), "ЗаписатьЦелое32")?;
+                let mut buf = [0u8; 4];
+                write_uint_bytes(&mut buf, 0, v, 4, big);
+                self.data_writer_write_bytes(id, &buf)?;
+                Ok(Value::Undefined)
+            }
+            "записатьцелое64" | "writeint64" => {
+                let v = self.data_writer_number(&arg(0), "ЗаписатьЦелое64")?;
+                let mut buf = [0u8; 8];
+                write_uint_bytes(&mut buf, 0, v, 8, big);
+                self.data_writer_write_bytes(id, &buf)?;
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => {
+                let state = self.data_writers[id].clone();
+                let new_id = self.data_writers.len();
+                self.data_writers.push(state);
+                Ok(streaming_marker("ЗаписьДанных", new_id))
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод ЗаписьДанных.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn data_writer_number(&self, v: &Value, label: &str) -> Result<u64, LangError> {
+        let n = v.as_number().ok_or_else(|| {
+            LangError::Runtime(format!(
+                "ЗаписьДанных.{}: значение должно быть числом",
+                label
+            ))
+        })?;
+        if !n.is_finite() {
+            return Err(LangError::Runtime(format!(
+                "ЗаписьДанных.{}: недопустимое число",
+                label
+            )));
+        }
+        Ok(n.trunc() as i64 as u64)
+    }
+
+    // ---- ЧтениеHTML / ЗаписьHTML -------------------------------------------
+
+    fn call_html_reader_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.html_readers.len())
+            .ok_or_else(|| LangError::Runtime("объект ЧтениеHTML не найден".into()))?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        match m {
+            "установитьстроку" | "setstring" => {
+                self.html_readers[id] = arg(0).to_1c_string();
+                Ok(Value::Undefined)
+            }
+            "открытьфайл" | "openfile" => {
+                let path = Self::file_path_text(&arg(0))
+                    .unwrap_or_else(|| arg(0).to_1c_string());
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    LangError::Runtime(format!("ЧтениеHTML.ОткрытьФайл {}: {}", path, e))
+                })?;
+                self.html_readers[id] = text;
+                Ok(Value::Undefined)
+            }
+            "закрыть" | "close" => Ok(Value::Undefined),
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЧтениеHTML.{} не поддерживается",
+                m
+            ))),
+        }
+    }
+
+    fn call_html_writer_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(target)
+            .filter(|id| *id < self.html_writers.len())
+            .ok_or_else(|| LangError::Runtime("объект ЗаписьHTML не найден".into()))?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
+        match m {
+            "установитьстроку" | "setstring" => {
+                self.html_writers[id].clear();
+                Ok(Value::Undefined)
+            }
+            "закрыть" | "close" => Ok(Value::String(self.html_writers[id].clone())),
+            "записать" | "write" => {
+                self.html_writers[id].push_str(&value_text_plain(&arg(0)));
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЗаписьHTML.{} не поддерживается",
                 m
             ))),
         }
@@ -11362,7 +15029,7 @@ impl Interp {
             },
             Value::Array(a) => match m.as_str() {
                 "количество" | "count" => Ok(Value::Number(a.len() as f64)),
-                "получить" | "get" => {
+                "получить" | "get" | "элемент" | "item" => {
                     let i = arg(0).as_number().unwrap_or(-1.0) as isize;
                     if i < 0 || i as usize >= a.len() {
                         return Err(LangError::Runtime("индекс вне границ массива".into()));
@@ -12479,6 +16146,20 @@ impl Interp {
                             let id = streaming_id(target).ok_or_else(|| {
                                 LangError::Runtime("объект ЧтениеJSON не найден".into())
                             })?;
+                            if matches!(m.as_str(), "открытьпоток" | "openstream") {
+                                let text = self.binary_text_of(&arg(0)).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "ЧтениеJSON.ОткрытьПоток: поток не поддерживается"
+                                            .into(),
+                                    )
+                                })?;
+                                let state = self.json_readers.get_mut(id).ok_or_else(|| {
+                                    LangError::Runtime("объект ЧтениеJSON не найден".into())
+                                })?;
+                                state.text = text;
+                                state.open = true;
+                                return Ok(Value::Undefined);
+                            }
                             let state = self.json_readers.get_mut(id).ok_or_else(|| {
                                 LangError::Runtime("объект ЧтениеJSON не найден".into())
                             })?;
@@ -12632,6 +16313,25 @@ impl Interp {
                             let id = streaming_id(target).ok_or_else(|| {
                                 LangError::Runtime("объект ЧтениеXML не найден".into())
                             })?;
+                            if matches!(m.as_str(), "открытьпоток" | "openstream") {
+                                let text = self.binary_text_of(&arg(0)).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "ЧтениеXML.ОткрытьПоток: поток не поддерживается"
+                                            .into(),
+                                    )
+                                })?;
+                                let events = parse_xml_events(&text).map_err(|e| {
+                                    LangError::Runtime(format!("ЧтениеXML: {}", e))
+                                })?;
+                                let state = self.xml_readers.get_mut(id).ok_or_else(|| {
+                                    LangError::Runtime("объект ЧтениеXML не найден".into())
+                                })?;
+                                state.source_text = text;
+                                state.events = events;
+                                state.current = -1;
+                                state.open = true;
+                                return Ok(Value::Undefined);
+                            }
                             let state = self.xml_readers.get_mut(id).ok_or_else(|| {
                                 LangError::Runtime("объект ЧтениеXML не найден".into())
                             })?;
@@ -12743,6 +16443,27 @@ impl Interp {
                             let id = streaming_id(target).ok_or_else(|| {
                                 LangError::Runtime("объект ЗаписьXML не найден".into())
                             })?;
+                            if matches!(
+                                m.as_str(),
+                                "установитьдвоичныеданные" | "setbinarydata"
+                            ) {
+                                let data = if args.is_empty() {
+                                    String::new()
+                                } else {
+                                    self.binary_text_of(&arg(0)).unwrap_or_default()
+                                };
+                                let state = self.xml_writers.get_mut(id).ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "объект ЗаписьXML не найден".into(),
+                                    )
+                                })?;
+                                *state = XmlWriterState {
+                                    buffer: data,
+                                    open: true,
+                                    ..Default::default()
+                                };
+                                return Ok(Value::Undefined);
+                            }
                             let state = self.xml_writers.get_mut(id).ok_or_else(|| {
                                 LangError::Runtime("объект ЗаписьXML не найден".into())
                             })?;
@@ -12962,11 +16683,7 @@ impl Interp {
                             ))),
                         },
                         "двоичныеданные" | "binarydata" => {
-                            let data = s
-                                .get("Данные")
-                                .map(|v| value_text_plain(v))
-                                .unwrap_or_default()
-                                .into_bytes();
+                            let data = self.value_bytes(target).unwrap_or_default();
                             match m.as_str() {
                                 "размер" | "size" => Ok(Value::Number(data.len() as f64)),
                                 "получить" | "get" => {
@@ -12995,18 +16712,7 @@ impl Interp {
                                     ))
                                 }
                                 "открытьпотокдлячтения" | "openreadstream" => {
-                                    let mut stream = BTreeMap::new();
-                                    stream.insert(
-                                        MARKER_KEY.to_string(),
-                                        Value::String("ПотокВПамяти".into()),
-                                    );
-                                    stream.insert(
-                                        "Данные".to_string(),
-                                        Value::String(
-                                            String::from_utf8_lossy(&data).into_owned(),
-                                        ),
-                                    );
-                                    Ok(Value::Structure(stream))
+                                    Ok(self.make_memory_stream_marker(data, 0))
                                 }
                                 "скопировать" | "copy" => Ok(target.clone()),
                                 _ => Err(LangError::Runtime(format!(
@@ -13015,6 +16721,53 @@ impl Interp {
                                 ))),
                             }
                         }
+                        "потоквпамяти" | "memorystream" => {
+                            self.call_memory_stream_method(target, m.as_str(), args)
+                        }
+                        "буфердвоичныхданных" | "binarybuffer" | "binarydatabuffer" => {
+                            self.call_binary_buffer_method(target, m.as_str(), args)
+                        }
+                        "чтениеданных" | "datareader" => {
+                            self.call_data_reader_method(target, m.as_str(), args)
+                        }
+                        "записьданных" | "datawriter" => {
+                            self.call_data_writer_method(target, m.as_str(), args)
+                        }
+                        "результатчтенияданных" | "datareadresult" => {
+                            self.call_data_read_result_method(target, m.as_str(), args)
+                        }
+                        "результатdomxpath" | "domxpathresult" => {
+                            self.call_xpath_result_method(target, m.as_str(), args)
+                        }
+                        "построительdom" | "dombuilder" => {
+                            self.call_dom_builder_method(target, m.as_str(), args)
+                        }
+                        "записьdom" | "domwriter" => {
+                            self.call_dom_writer_method(target, m.as_str(), args)
+                        }
+                        "чтениеhtml" | "htmlreader" => {
+                            self.call_html_reader_method(target, m.as_str(), args)
+                        }
+                        "записьhtml" | "htmlwriter" => {
+                            self.call_html_writer_method(target, m.as_str(), args)
+                        }
+                        "документdom" | "domdocument" | "элементdom" | "domelement"
+                        | "атрибутdom" | "domattribute" | "текстdom" | "domtext"
+                        | "комментарийdom" | "domcomment" | "узелdom" | "domnode"
+                        | "инструкцияобработкиdom" => {
+                            self.call_dom_node_method(target, m.as_str(), args)
+                        }
+                        "списокузловdom" | "domnodelist" | "коллекцияатрибутовdom"
+                        | "domattributecollection" => {
+                            self.call_dom_collection_method(target, kind, m.as_str(), args)
+                        }
+                        "описаниеоповещения" | "notificationdescription" => match m.as_str() {
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ОписаниеОповещения.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         _ => match m.as_str() {
                             "скопировать" | "copy" => Ok(target.clone()),
                             _ => Err(LangError::Runtime(format!(
@@ -13514,8 +17267,20 @@ impl Interp {
                     self.vt_row_handle(*id, idx)
                 }
                 "удалить" | "delete" => {
-                    let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
-                    self.vt_delete_row(*id, idx)
+                    let victim = arg(0);
+                    if let Value::ValueTableRow(handle) = victim {
+                        let (tid, ridx) = self.vt_row_parts(handle)?;
+                        if tid != *id {
+                            return Err(LangError::Runtime(
+                                "ТаблицаЗначений.Удалить: строка принадлежит другой таблице"
+                                    .into(),
+                            ));
+                        }
+                        self.vt_delete_row(*id, ridx as isize)
+                    } else {
+                        let idx = victim.as_number().unwrap_or(-1.0) as isize;
+                        self.vt_delete_row(*id, idx)
+                    }
                 }
                 "очистить" | "clear" => {
                     let table = self.vt_table_mut(*id)?;
@@ -13537,8 +17302,8 @@ impl Interp {
                     self.vt_find(*id, &value, &col)
                 }
                 "сортировать" | "sort" => {
-                    let col = arg(0).to_1c_string();
-                    self.vt_sort(*id, &col)
+                    let spec = arg(0);
+                    self.vt_sort(*id, &spec)
                 }
                 "найтистроки" | "findrows" => {
                     let filter = arg(0);
@@ -13556,7 +17321,8 @@ impl Interp {
                 }
                 "свернуть" | "convolve" | "group" => {
                     let cols = arg(0);
-                    self.vt_convolve(*id, &cols)
+                    let sums = arg(1);
+                    self.vt_convolve(*id, &cols, &sums)
                 }
                 "заполнитьзначения" | "fillvalues" => {
                     let value = arg(0);
@@ -13569,7 +17335,10 @@ impl Interp {
                 }
                 "выбратьстроку" | "chooserow" => self.vt_choose_row(*id),
                 "выбратьстроки" | "chooserows" => self.vt_choose_rows(*id),
-                "выгрузить" | "unload" => self.vt_unload(*id),
+                "выгрузить" | "unload" => {
+                    let cols = arg(0);
+                    self.vt_unload(*id, &cols)
+                }
                 _ => Err(LangError::Runtime(format!(
                     "метод таблицы значений {} не поддерживается",
                     name
@@ -13590,8 +17359,24 @@ impl Interp {
                     self.vt_columns_find(*id, &name)
                 }
                 "удалить" | "delete" => {
-                    let name = arg(0).to_1c_string();
-                    self.vt_columns_remove(*id, &name)
+                    let victim = arg(0);
+                    if let Some(n) = victim.as_number() {
+                        let idx = n as isize;
+                        let name = self
+                            .vt_table(*id)?
+                            .columns
+                            .get(idx.max(0) as usize)
+                            .cloned()
+                            .ok_or_else(|| {
+                                LangError::Runtime(
+                                    "КолонкиТаблицыЗначений.Удалить: индекс вне границ".into(),
+                                )
+                            })?;
+                        self.vt_columns_remove(*id, &name)
+                    } else {
+                        let name = victim.to_1c_string();
+                        self.vt_columns_remove(*id, &name)
+                    }
                 }
                 "получить" | "get" => {
                     let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
@@ -13687,6 +17472,53 @@ fn assign_nested_structure_field(
                 | "менеджервременныхтаблиц"
                 | "чтениетекста"
                 | "записьтекста"
+                | "потоквпамяти"
+                | "memorystream"
+                | "буфердвоичныхданных"
+                | "binarybuffer"
+                | "binarydatabuffer"
+                | "чтениеданных"
+                | "datareader"
+                | "записьданных"
+                | "datawriter"
+                | "результатчтенияданных"
+                | "datareadresult"
+                | "построительdom"
+                | "dombuilder"
+                | "записьdom"
+                | "domwriter"
+                | "чтениеhtml"
+                | "htmlreader"
+                | "записьhtml"
+                | "htmlwriter"
+                | "документdom"
+                | "domdocument"
+                | "элементdom"
+                | "domelement"
+                | "атрибутdom"
+                | "domattribute"
+                | "текстdom"
+                | "domtext"
+                | "комментарийdom"
+                | "domcomment"
+                | "узелdom"
+                | "domnode"
+                | "инструкцияобработкиdom"
+                | "списокузловdom"
+                | "domnodelist"
+                | "коллекцияатрибутовdom"
+                | "domattributecollection"
+                | "полекомпоновкиданных"
+                | "datacompositionfield"
+                | "параметркомпоновкиданных"
+                | "datacompositionparameter"
+                | "параметрвыбора"
+                | "choiceparameter"
+                | "описаниеоповещения"
+                | "notificationdescription"
+                | "результатdomxpath"
+                | "domxpathresult"
+                | "разыменовательпространствименdom"
         ) {
             return Ok(false);
         }
@@ -13870,6 +17702,70 @@ fn default_line_separator() -> String {
 fn sort_direction_desc(v: &Value) -> bool {
     let text = value_text_plain(v).to_lowercase();
     text.contains("убыв") || text.contains("desc") || text.contains("вниз")
+}
+
+/// Parses 1C sort specifications like `"Ключ Убыв"`, `"Имя, Сумма Возр"` or
+/// an array of such strings into `(column, descending)` pairs.
+fn parse_sort_specs(spec: &Value) -> Vec<(String, bool)> {
+    let mut parts: Vec<String> = Vec::new();
+    match spec {
+        Value::String(text) => {
+            for part in text.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                parts.extend(parse_sort_specs(item).into_iter().map(|(c, d)| {
+                    if d {
+                        format!("{} Убыв", c)
+                    } else {
+                        c
+                    }
+                }));
+            }
+        }
+        Value::Undefined | Value::Null => {}
+        other => {
+            let text = value_text_plain(other);
+            for part in text.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        let lower = part.to_lowercase();
+        let mut desc = false;
+        let mut column = part.trim().to_string();
+        for (suffix, is_desc) in [
+            (" убыв", true),
+            (" desc", true),
+            (" убывание", true),
+            (" возр", false),
+            (" asc", false),
+            (" возрастание", false),
+        ] {
+            if lower.ends_with(suffix) {
+                let cut = part.len() - suffix.len();
+                if part.is_char_boundary(cut) {
+                    column = part[..cut].trim().to_string();
+                    desc = is_desc;
+                }
+                break;
+            }
+        }
+        if !column.is_empty() {
+            out.push((column, desc));
+        }
+    }
+    out
 }
 
 /// Splits a 1C query text into `;`-separated statements, ignoring separators
@@ -15767,6 +19663,251 @@ fn enum_choice_key(v: &Value) -> Option<String> {
                         .to_lowercase(),
                 )
             }
+        }
+        _ => None,
+    }
+}
+
+const CP1251_HIGH: [char; 64] = [
+    'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ',
+    'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{fffd}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ',
+    '\u{a0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{ad}', '®', 'Ї',
+    '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+];
+
+fn cp1251_decode_byte(b: u8) -> char {
+    if b < 0x80 {
+        b as char
+    } else if b < 0xC0 {
+        CP1251_HIGH[(b - 0x80) as usize]
+    } else {
+        char::from_u32(0x0410 + (b - 0xC0) as u32).unwrap_or('?')
+    }
+}
+
+fn cp1251_encode_char(ch: char) -> Option<u8> {
+    if (ch as u32) < 0x80 {
+        return Some(ch as u8);
+    }
+    let code = ch as u32;
+    if (0x0410..=0x044F).contains(&code) {
+        return Some(0xC0 + (code - 0x0410) as u8);
+    }
+    CP1251_HIGH
+        .iter()
+        .position(|c| *c == ch)
+        .map(|i| 0x80 + i as u8)
+}
+
+/// Normalizes a 1C encoding name/enum member to a canonical key.
+fn normalize_encoding_key(raw: &str, big_endian: bool) -> Option<String> {
+    let key: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match key.as_str() {
+        "utf8" => Some("utf-8".into()),
+        "utf16" | "unicode" => Some(if big_endian {
+            "utf-16be".into()
+        } else {
+            "utf-16le".into()
+        }),
+        "utf16le" => Some("utf-16le".into()),
+        "utf16be" => Some("utf-16be".into()),
+        "windows1251" | "cp1251" | "win1251" | "ansi" | "oem" | "ascii" => {
+            Some("windows-1251".into())
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a canonical encoding key from a `КодировкаТекста` enum value or a
+/// string like `"utf-8"` / `"windows-1251"`. `None` for `Неопределено`.
+fn encoding_key_from_value(
+    v: &Value,
+    big_endian: bool,
+) -> Result<Option<String>, String> {
+    match v {
+        Value::Undefined | Value::Null => return Ok(None),
+        _ => {}
+    }
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        Value::Ref(r) => r.key.clone(),
+        other => enum_choice_key(other).unwrap_or_else(|| other.to_1c_string()),
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    normalize_encoding_key(&raw, big_endian)
+        .map(Some)
+        .ok_or_else(|| format!("неизвестная кодировка '{}'", raw))
+}
+
+fn byte_order_big_endian(v: &Value) -> Option<bool> {
+    let key = enum_choice_key(v)?;
+    match key.as_str() {
+        "bigendian" | "big" => Some(true),
+        "littleendian" | "little" => Some(false),
+        _ => None,
+    }
+}
+
+fn decode_text_bytes(bytes: &[u8], encoding: &str) -> String {
+    match encoding {
+        "utf-16le" | "utf-16be" => {
+            let big = encoding == "utf-16be";
+            let mut units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
+            let mut i = 0usize;
+            while i + 1 < bytes.len() {
+                let u = if big {
+                    ((bytes[i] as u16) << 8) | bytes[i + 1] as u16
+                } else {
+                    (bytes[i] as u16) | ((bytes[i + 1] as u16) << 8)
+                };
+                units.push(u);
+                i += 2;
+            }
+            if units.first() == Some(&0xFEFF) {
+                units.remove(0);
+            }
+            char::decode_utf16(units.into_iter())
+                .map(|r| r.unwrap_or('\u{fffd}'))
+                .collect()
+        }
+        "windows-1251" => {
+            let s: String = bytes.iter().map(|b| cp1251_decode_byte(*b)).collect();
+            s.strip_prefix('\u{feff}').unwrap_or(&s).to_string()
+        }
+        _ => {
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            s.strip_prefix('\u{feff}').unwrap_or(&s).to_string()
+        }
+    }
+}
+
+fn encode_text_bytes(text: &str, encoding: &str) -> Result<Vec<u8>, String> {
+    match encoding {
+        "utf-8" => Ok(text.as_bytes().to_vec()),
+        "utf-16le" | "utf-16be" => {
+            let big = encoding == "utf-16be";
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                if big {
+                    out.push((unit >> 8) as u8);
+                    out.push((unit & 0xFF) as u8);
+                } else {
+                    out.push((unit & 0xFF) as u8);
+                    out.push((unit >> 8) as u8);
+                }
+            }
+            Ok(out)
+        }
+        "windows-1251" => Ok(text
+            .chars()
+            .map(|ch| cp1251_encode_char(ch).unwrap_or(b'?'))
+            .collect()),
+        other => Err(format!("кодировка {} не поддерживается", other)),
+    }
+}
+
+fn read_uint_bytes(bytes: &[u8], start: usize, len: usize, big_endian: bool) -> Option<u64> {
+    if start + len > bytes.len() || len == 0 || len > 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    if big_endian {
+        for b in &bytes[start..start + len] {
+            value = (value << 8) | *b as u64;
+        }
+    } else {
+        for (i, b) in bytes[start..start + len].iter().enumerate() {
+            value |= (*b as u64) << (8 * i);
+        }
+    }
+    Some(value)
+}
+
+fn write_uint_bytes(bytes: &mut [u8], start: usize, value: u64, len: usize, big_endian: bool) {
+    if big_endian {
+        for i in 0..len {
+            let shift = 8 * (len - 1 - i);
+            bytes[start + i] = ((value >> shift) & 0xFF) as u8;
+        }
+    } else {
+        for i in 0..len {
+            bytes[start + i] = ((value >> (8 * i)) & 0xFF) as u8;
+        }
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn bytes_from_array(items: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Value::Number(n) => {
+                if n.is_finite() {
+                    out.push((*n as i64 as u64 & 0xFF) as u8);
+                }
+            }
+            Value::String(s) => out.extend_from_slice(s.as_bytes()),
+            Value::Array(nested) => out.extend(bytes_from_array(nested)),
+            other => {
+                if let Some(b) = bytes_from_value_simple(other) {
+                    out.extend(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts raw bytes from plain values and legacy binary markers without
+/// accessing interpreter-owned state (`ПотокВПамяти`, `БуферДвоичныхДанных`).
+fn bytes_from_value_simple(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        Value::Array(items) => Some(bytes_from_array(items)),
+        Value::Structure(s) => {
+            let kind = s.get(MARKER_KEY).and_then(|k| k.as_str()).unwrap_or("");
+            if names_eq(kind, "ДвоичныеДанные") {
+                if let Some(Value::Array(items)) = s.get("Байты") {
+                    return Some(bytes_from_array(items));
+                }
+                if let Some(inner) = s.get("Данные") {
+                    return bytes_from_value_simple(inner);
+                }
+                return Some(Vec::new());
+            }
+            if names_eq(kind, "ХранилищеЗначения") {
+                return s.get("Значение").and_then(bytes_from_value_simple);
+            }
+            if names_eq(kind, "Файл") {
+                let path = s
+                    .get(PATH_KEY)
+                    .map(|p| p.to_1c_string())
+                    .unwrap_or_default();
+                return std::fs::read(path).ok();
+            }
+            if names_eq(kind, "БуферДвоичныхДанных") {
+                for key in ["Данные", "Байты", ITEMS_KEY] {
+                    if let Some(inner) = s.get(key) {
+                        if let Some(bytes) = bytes_from_value_simple(inner) {
+                            return Some(bytes);
+                        }
+                    }
+                }
+            }
+            None
         }
         _ => None,
     }

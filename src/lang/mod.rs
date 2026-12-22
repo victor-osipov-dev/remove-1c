@@ -31,6 +31,8 @@ mod tests_platform_api;
 mod tests_managers_api;
 #[cfg(test)]
 mod tests_w23a;
+#[cfg(test)]
+mod tests_w24c;
 
 pub use interp::{
     DocumentEvent, DocumentEventOutcome, FormEvent, FormEventInput, FormEventOutcome, Interp,

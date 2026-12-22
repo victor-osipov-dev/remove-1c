@@ -56,7 +56,13 @@
 //! Subqueries execute independently of the outer row (no correlated field
 //! references; modeled restriction) but share query parameters.
 //! Strings compare case-sensitively (modeled restriction); dates compare
-//! chronologically by parsed date key; LIKE is case-sensitive (modeled).
+//! chronologically by parsed date key; LIKE/ПОДОБНО is case-insensitive
+//! (including Cyrillic). Predicates follow 1C/SQL three-valued logic: unknown
+//! results are `Value::Null` (`NULL = NULL` and `NULL = Неопределено` yield
+//! NULL, `НЕ NULL`/`NULL И ИСТИНА`/`NULL ИЛИ ЛОЖЬ` yield NULL while
+//! `NULL И ЛОЖЬ` is false and `NULL ИЛИ ИСТИНА` is true). WHERE/HAVING/JOIN ON
+//! accept only definite true; `ПРЕДСТАВЛЕНИЕ(NULL)` returns NULL;
+//! `ЕСТЬ NULL` is true only for SQL NULL (not `Неопределено`).
 //!
 //! ## Raw `.dt` tables
 //!

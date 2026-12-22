@@ -161,22 +161,33 @@ fn find_named_desc(value: &V8Value) -> Option<(String, String, String)> {
     None
 }
 
-/// `{1,{0,{13|12,<name descriptor>,...}},0}`: tag 13 in the demo base, tag 12
-/// in the 8.3 accounting configuration.
+/// `{1,{0,{13|12|14,<name descriptor>,...}}}`: tag 13 in the demo base and
+/// UATPro, tag 12 in the 8.3 accounting configuration, tag 14 in HRM 3.1.
+/// Real configurations also use a nested `{1,{1,{0,{<tag>,<desc>,...}}}}`
+/// header (report/data processor forms) and a direct `{1,{13,<desc>,...}}`
+/// header (business process forms).
 fn form_metadata_desc(value: &V8Value) -> Option<(String, String, String)> {
     let top = value.as_list()?;
     if top.len() < 2 || top[0].as_f64() != Some(1.0) {
         return None;
     }
-    let header = top[1].as_list()?;
-    if header.len() < 2 || header[0].as_f64() != Some(0.0) {
-        return None;
+    let mut header = top[1].as_list()?;
+    let mut unwrapped = 0;
+    while header.first().and_then(|v| v.as_f64()) == Some(1.0) && unwrapped < 4 {
+        header = header.get(1)?.as_list()?;
+        unwrapped += 1;
     }
-    let inner = header[1].as_list()?;
-    if inner.len() < 2 || !matches!(inner[0].as_f64(), Some(12.0) | Some(13.0)) {
-        return None;
+    if header.len() >= 2 && header[0].as_f64() == Some(0.0) {
+        let inner = header[1].as_list()?;
+        if inner.len() < 2 || !matches!(inner[0].as_f64(), Some(12.0) | Some(13.0) | Some(14.0)) {
+            return None;
+        }
+        return named_desc(&inner[1]);
     }
-    named_desc(&inner[1])
+    if header.len() >= 2 && header[0].as_f64() == Some(13.0) {
+        return named_desc(&header[1]);
+    }
+    None
 }
 
 fn object_metadata_file(value: &V8Value) -> Option<(Option<ObjectKind>, String, Option<String>)> {
@@ -186,8 +197,10 @@ fn object_metadata_file(value: &V8Value) -> Option<(Option<ObjectKind>, String, 
     }
     let header = top[1].as_list()?;
     let code = header.first().and_then(|v| v.as_f64());
-    // Header code 0 marks a form metadata stream, not an object.
-    if code == Some(0.0) {
+    // Header codes 0/1/13 mark form metadata streams, not objects: code 0 is
+    // the plain form descriptor, 1 the nested report/data-processor form
+    // wrapper and 13 the direct legacy form header.
+    if matches!(code, Some(0.0) | Some(1.0) | Some(13.0)) || form_metadata_desc(value).is_some() {
         return None;
     }
     let desc = header[1..].iter().find_map(find_named_desc)?;
@@ -733,6 +746,33 @@ mod tests {
         assert_eq!(guid, "4dc312a0-e86a-48d1-a381-2a7ae569fa8d");
         assert_eq!(name, "ФормаСписка");
         assert_eq!(synonym, "Форма списка");
+    }
+
+    #[test]
+    fn parses_nested_and_direct_form_metadata_descriptors() {
+        let guid = "4dc312a0-e86a-48d1-a381-2a7ae569fa8d";
+        let nested12 = r##"{1,{1,{0,{12,{1,{0,0,FORM_GUID},"ФормаОтчета",{1,"ru","Форма отчета"},"",0,1,32e087ab-1491-49b6-aba7-43571b41ac2b,3},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},{0}}},0}"##.replace("FORM_GUID", guid);
+        let nested14 = r##"{1,{1,{0,{14,{3,{1,0,FORM_GUID},"ФормаОтчета",{1,"ru","Форма отчета"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},0},{0}}},0}"##.replace("FORM_GUID", guid);
+        let direct13 = r##"{1,{13,{3,{1,0,FORM_GUID},"ФормаВыбора",{1,"ru","Форма выбора"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},0}"##.replace("FORM_GUID", guid);
+        for (text, name) in [
+            (nested12.as_str(), "ФормаОтчета"),
+            (nested14.as_str(), "ФормаОтчета"),
+            (direct13.as_str(), "ФормаВыбора"),
+        ] {
+            let value = parse_v8_json(text).unwrap();
+            let (g, n, _) = form_metadata_desc(&value).expect("form descriptor");
+            assert_eq!(g, guid);
+            assert_eq!(n, name);
+            assert!(object_metadata_file(&value).is_none());
+        }
+        let old = parse_v8_json(r#"{1,{0,{13,{3,{1,0,4dc312a0-e86a-48d1-a381-2a7ae569fa8d},"ФормаСписка",{1,"ru","Форма списка"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{0}}},0}"#).unwrap();
+        assert!(form_metadata_desc(&old).is_some());
+        assert!(object_metadata_file(&old).is_none());
+        // An event handler wrapper with inner tag 0 is not a form.
+        let handler = r#"{1,{1,{0,{0,0,FORM_GUID},"Обработчик",{1,"ru","Обработчик"},"",{"Pattern",{"B"}},"BeforeWrite",00000000-0000-0000-0000-000000000000,"ОбработчикПередЗаписью",0}}}"#.replace("FORM_GUID", guid);
+        let handler = parse_v8_json(&handler).unwrap();
+        assert!(form_metadata_desc(&handler).is_none());
+        assert!(object_metadata_file(&handler).is_none());
     }
 
     #[test]
