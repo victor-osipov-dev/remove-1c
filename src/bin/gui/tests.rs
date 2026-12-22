@@ -7938,3 +7938,291 @@ fn legacy_title_search_filters_and_opens_objects() {
     reset_list_view_store();
     report_ui::close();
 }
+
+#[test]
+fn report_form_dcs_styled_preview_and_exports_use_appearance() {
+    let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>НаборДанных1</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Артикул</dataPath><field>Артикул</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена, Артикул ИЗ Номенклатура</query>
+    </dataSet>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+    let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <appearance>
+    <dcscor:item xsi:type="SettingsParameterValue">
+      <dcscor:parameter>ЦветФона</dcscor:parameter>
+      <dcscor:value xsi:type="xs:string">#F0F0F0</dcscor:value>
+    </dcscor:item>
+  </appearance>
+  <conditionalAppearance>
+    <item>
+      <use>true</use>
+      <selection><item><field>Цена</field></item></selection>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Цена</left>
+          <comparisonType>GreaterOrEqual</comparisonType>
+          <right xsi:type="xs:decimal">100</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ЦветТекста</dcscor:parameter>
+          <dcscor:value xsi:type="v8ui:Color">#FF0000</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ЦветФона</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">#FFFF00</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Жирный</dcscor:parameter>
+          <dcscor:value xsi:type="xs:boolean">true</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Курсив</dcscor:parameter>
+          <dcscor:value xsi:type="xs:boolean">true</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ГоризонтальноеПоложение</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">Right</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Формат</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">ЧДЦ=2</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>true</use>
+      <selection><item><field>Цена</field></item></selection>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Цена</left>
+          <comparisonType>Less</comparisonType>
+          <right xsi:type="xs:decimal">100</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Текст</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">дешево</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>true</use>
+      <selection/>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Наименование</left>
+          <comparisonType>Equal</comparisonType>
+          <right xsi:type="xs:string">Скрытая</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Видимость</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">false</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>true</use>
+      <selection><item><field>Артикул</field></item></selection>
+      <filter/>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Видимость</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">false</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+  </conditionalAppearance>
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+    <item xsi:type="SelectedItemField"><field>Артикул</field></item>
+  </selection>
+</Settings>"#;
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::new();
+    let obj = test_meta_object("ОтчетСКДСтиль", "Отчёт СКД стиль", ObjectKind::Report);
+    app.session.db.config.objects.push(obj);
+    app.session
+        .db
+        .config
+        .object_extras
+        .insert(
+            "ОтчетСКДСтиль".into(),
+            remove_1c::meta::ObjectExtras {
+                dcs_templates: vec![remove_1c::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000021".into(),
+                    name: "СхемаСоСтилем".into(),
+                    synonym: "Схема со стилем".into(),
+                    schema_xml: Some(schema_xml.into()),
+                    settings_xml: vec![settings_xml.into()],
+                }],
+                ..Default::default()
+            },
+        );
+    for (name, price, article) in [
+        ("Товар", 200.0, "A-1"),
+        ("Дешёвый", 60.0, "A-2"),
+        ("Скрытая", 300.0, "A-3"),
+    ] {
+        let item = app
+            .session
+            .db
+            .create_catalog_item("Номенклатура", "", name)
+            .unwrap();
+        let attrs = &mut app
+            .session
+            .db
+            .catalog_item_mut("Номенклатура", &item.key)
+            .unwrap()
+            .attrs;
+        attrs.insert("Цена".into(), Value::Number(price));
+        attrs.insert("Артикул".into(), Value::String(article.into()));
+    }
+    let mut form = remove_1c::forms::ObjectForm::open(&mut app.session.db, "ОтчетСКДСтиль", None)
+        .expect("open styled DCS report form");
+    form.run_data_composition(&mut app.session.db)
+        .expect("run styled DCS report from form");
+    assert!(form.styled_result().is_some(), "styled DCS result stored");
+    rf_shell_with_page(
+        &mut app,
+        EntObjectPage {
+            name: "ОтчетСКДСтиль".into(),
+            title: "Отчёт СКД стиль".into(),
+            kind: EntItemKind::Report,
+            section_title: "Отчёты".into(),
+            selected_form: None,
+        },
+    );
+    app.enterprise_shell.as_mut().unwrap().report_form = Some(form);
+
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        let mut out = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                app.draw_enterprise_shell(&p, rect, ctx, None, false, false, 1.0);
+            },
+        );
+        texts.clear();
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        out.textures_delta.clear();
+    }
+    assert!(texts.iter().any(|t| t == "200.00"), "{:?}", texts);
+    assert!(texts.iter().any(|t| t == "дешево"), "{:?}", texts);
+    assert!(texts.iter().any(|t| t == "Сохранить HTML…"), "{:?}", texts);
+    assert!(texts.iter().any(|t| t == "Сохранить CSV…"), "{:?}", texts);
+    assert!(texts.iter().any(|t| t == "Сохранить XML (Excel)…"), "{:?}", texts);
+    assert!(texts.iter().any(|t| t == "Открыть предпросмотр отчёта"), "{:?}", texts);
+    assert!(!texts.iter().any(|t| t.contains("Артикул")), "{:?}", texts);
+    assert!(!texts.iter().any(|t| t.contains("Скрытая")), "{:?}", texts);
+
+    // The preview opened from the form shows visible rows/columns and styled texts.
+    assert!(app.ent_report_form_preview());
+    let (preview_title, preview_table) = report_ui::current().expect("report preview open");
+    assert!(preview_title.contains("Отчёт СКД стиль"), "{}", preview_title);
+    assert_eq!(preview_table.columns, vec!["Наименование", "Цена"]);
+    assert!(preview_table.rows.iter().any(|row| {
+        row == &vec!["Товар".to_string(), "200.00".to_string()]
+    }));
+    assert!(preview_table.rows.iter().any(|row| {
+        row == &vec!["Дешёвый".to_string(), "дешево".to_string()]
+    }));
+    assert!(preview_table
+        .rows
+        .iter()
+        .all(|row| !row.iter().any(|cell| cell == "Скрытая")));
+    report_ui::close();
+
+    // Styled export helper writes HTML/CSV/SpreadsheetML from the form result.
+    let dir = std::env::temp_dir().join(format!("remove1c_w26_13_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (csv_path, html_path, xml_path) = {
+        let shell = app.enterprise_shell.as_ref().unwrap();
+        let form = shell.report_form.as_ref().unwrap();
+        let csv_path = write_report_form_export(
+            &dir,
+            "Отчёт СКД стиль",
+            ReportExportFormat::Csv,
+            form,
+        )
+        .expect("styled CSV export");
+        let html_path = write_report_form_export(
+            &dir,
+            "Отчёт СКД стиль",
+            ReportExportFormat::Html,
+            form,
+        )
+        .expect("styled HTML export");
+        let xml_path = write_report_form_export(
+            &dir,
+            "Отчёт СКД стиль",
+            ReportExportFormat::SpreadsheetXml,
+            form,
+        )
+        .expect("styled XML export");
+        (csv_path, html_path, xml_path)
+    };
+    let csv = std::fs::read_to_string(&csv_path).expect("read CSV");
+    assert!(csv.starts_with("\u{feff}Наименование,Цена\r\n"), "{:?}", csv);
+    assert!(csv.contains("Товар,200.00"), "{:?}", csv);
+    assert!(csv.contains("Дешёвый,дешево"), "{:?}", csv);
+    assert!(!csv.contains("Артикул"), "{:?}", csv);
+    assert!(!csv.contains("Скрытая"), "{:?}", csv);
+    let html = std::fs::read_to_string(&html_path).expect("read HTML");
+    assert!(html.contains("color:#FF0000"), "{}", html);
+    assert!(html.contains("background-color:#FFFF00"), "{}", html);
+    assert!(html.contains("font-weight:bold"), "{}", html);
+    assert!(html.contains("font-style:italic"), "{}", html);
+    assert!(html.contains("text-align:right"), "{}", html);
+    assert!(html.contains(">200.00</td>"), "{}", html);
+    assert!(html.contains(">дешево</td>"), "{}", html);
+    assert!(html.contains("@page"), "print layout CSS included");
+    assert!(!html.contains("<th>Артикул</th>"), "{}", html);
+    assert!(!html.contains("Скрытая"), "{}", html);
+    let xml = std::fs::read_to_string(&xml_path).expect("read XML");
+    assert!(xml.contains("ss:Color=\"#FF0000\""), "{}", xml);
+    assert!(xml.contains("ss:Color=\"#FFFF00\""), "{}", xml);
+    assert!(xml.contains("ss:Bold=\"1\""), "{}", xml);
+    assert!(xml.contains("ss:Italic=\"1\""), "{}", xml);
+    assert!(xml.contains("ss:Horizontal=\"Right\""), "{}", xml);
+    assert!(xml.contains(">200.00</Data>"), "{}", xml);
+    assert!(xml.contains(">дешево</Data>"), "{}", xml);
+    assert!(!xml.contains("Артикул"), "{}", xml);
+    assert!(!xml.contains("Скрытая"), "{}", xml);
+    let _ = std::fs::remove_dir_all(&dir);
+    report_ui::close();
+    app.ent_close_report_form();
+}

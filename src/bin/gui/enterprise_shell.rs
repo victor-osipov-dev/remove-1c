@@ -227,7 +227,7 @@ impl App {
         let Some(form) = shell.report_form.as_ref() else {
             return false;
         };
-        let Some(table) = form.result_table.clone() else {
+        let Some(table) = form.visible_result_table() else {
             return false;
         };
         let page_title = shell
@@ -4128,7 +4128,18 @@ impl App {
                 let outcome =
                     draw_report_form_window(ctx, &page, form, &mut self.session.db);
                 if let Some((title, table)) = outcome.preview {
-                    report_ui::open_with_dir(title, table, dir);
+                    report_ui::open_with_dir(title, table, dir.clone());
+                }
+                if let Some(format) = outcome.export {
+                    let title = format!("{} — {}", page.title, form.window_title());
+                    match write_report_form_export(&dir, &title, format, form) {
+                        Ok(path) => form
+                            .messages
+                            .push(format!("Сохранено: {}", path.display())),
+                        Err(error) => form
+                            .messages
+                            .push(format!("Не удалось сохранить файл: {}", error)),
+                    }
                 }
                 if outcome.persist {
                     self.persist_data_snapshot();
@@ -4556,12 +4567,69 @@ impl App {
     }
 }
 
+/// Export format button of the report/data-processor form result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportExportFormat {
+    Csv,
+    Html,
+    SpreadsheetXml,
+}
+
+/// Writes the current result of a report/DCS form to `dir` as CSV, HTML or
+/// SpreadsheetML 2003 XML and returns the written path. Uses the styled DCS
+/// variants when the last result came from a DCS variant (appearance colors,
+/// background, bold/italic, alignment, replacement/formatted texts, hidden
+/// rows/columns/cells) and the plain table otherwise.
+pub(super) fn write_report_form_export(
+    dir: &std::path::Path,
+    title: &str,
+    format: ReportExportFormat,
+    form: &remove_1c::forms::ObjectForm,
+) -> std::io::Result<std::path::PathBuf> {
+    let (extension, content) = match format {
+        ReportExportFormat::Csv => (
+            "csv",
+            form.result_export_csv().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "нет результата отчёта")
+            })?,
+        ),
+        ReportExportFormat::Html => {
+            let html = form.result_export_html(title).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "нет результата отчёта")
+            })?;
+            let with_print = html.replacen(
+                "</style>",
+                &format!("{}</style>", report_ui::PRINT_LAYOUT_CSS),
+                1,
+            );
+            ("html", with_print)
+        }
+        ReportExportFormat::SpreadsheetXml => (
+            "xml",
+            form.result_export_spreadsheet_xml(title).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "нет результата отчёта")
+            })?,
+        ),
+    };
+    std::fs::create_dir_all(dir)?;
+    let stem = report_ui::sanitize_file_stem(title);
+    let mut path = dir.join(format!("{}.{}", stem, extension));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{}_{}.{}", stem, n, extension));
+        n += 1;
+    }
+    std::fs::write(&path, content)?;
+    Ok(path)
+}
+
 /// Deferred side effects of one report/data-processor form frame.
 #[derive(Default)]
 struct ReportFormWindowOutcome {
     close: bool,
     persist: bool,
     preview: Option<(String, remove_1c::report::ReportTable)>,
+    export: Option<ReportExportFormat>,
 }
 
 /// Parsed GUI metadata of one DCS template (variants and parameters).
@@ -4672,6 +4740,150 @@ fn render_report_table(
             egui::RichText::new(format!(
                 "… ещё {} строк",
                 table.rows.len() - max_rows
+            ))
+            .weak(),
+        );
+    }
+}
+
+/// Parses a DCS color (`#RGB`, `#RRGGBB`, `#RRGGBBAA` or common CSS names)
+/// into an egui color for the styled preview. Unsupported values are ignored.
+fn styled_cell_color(text: &str) -> Option<egui::Color32> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
+        let parse_pair = |pair: &str| u8::from_str_radix(pair, 16).ok();
+        return match hex.len() {
+            3 => {
+                let mut digits = hex.chars().map(|c| c.to_digit(16));
+                let r = digits.next()?? as u8;
+                let g = digits.next()?? as u8;
+                let b = digits.next()?? as u8;
+                Some(egui::Color32::from_rgb(r * 17, g * 17, b * 17))
+            }
+            6 | 8 => {
+                let r = parse_pair(hex.get(0..2)?)?;
+                let g = parse_pair(hex.get(2..4)?)?;
+                let b = parse_pair(hex.get(4..6)?)?;
+                let a = if hex.len() == 8 {
+                    parse_pair(hex.get(6..8)?)?
+                } else {
+                    0xFF
+                };
+                Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+            }
+            _ => None,
+        };
+    }
+    match trimmed.to_lowercase().as_str() {
+        "black" | "чёрный" | "черный" => Some(egui::Color32::from_rgb(0, 0, 0)),
+        "white" | "белый" => Some(egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)),
+        "red" | "красный" => Some(egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
+        "green" | "зелёный" | "зеленый" => Some(egui::Color32::from_rgb(0x20, 0x80, 0x20)),
+        "blue" | "синий" => Some(egui::Color32::from_rgb(0x20, 0x40, 0xC0)),
+        "yellow" | "жёлтый" | "желтый" => Some(egui::Color32::from_rgb(0xFF, 0xF0, 0x60)),
+        "gray" | "grey" | "серый" => Some(egui::Color32::from_rgb(0x80, 0x80, 0x80)),
+        _ => None,
+    }
+}
+
+/// Renders a styled DCS result in the form window: hidden rows/columns are
+/// omitted, hidden cells blanked, cell text colors/background, bold/italic
+/// and horizontal alignment are applied.
+fn render_styled_report_table(
+    ui: &mut egui::Ui,
+    styled: &remove_1c::report::StyledReportTable,
+    id: &str,
+    max_rows: usize,
+) {
+    let visible_columns = styled.appearance.visible_columns();
+    let visible_rows = styled.appearance.visible_rows();
+    if visible_rows.is_empty() && visible_columns.is_empty() {
+        ui.label(egui::RichText::new("Таблица пуста").weak());
+        return;
+    }
+    egui::Grid::new(format!("ent_report_form_styled_tbl_{}", id))
+        .striped(true)
+        .min_col_width(40.0)
+        .show(ui, |ui| {
+            if !visible_columns.is_empty() {
+                for &column in &visible_columns {
+                    let title = styled
+                        .table
+                        .columns
+                        .get(column)
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.strong(title);
+                }
+                ui.end_row();
+            }
+            for &row_index in visible_rows.iter().take(max_rows) {
+                for &column in &visible_columns {
+                    let cell = styled.appearance.cell(row_index, column);
+                    let appearance = cell.cloned().unwrap_or_default();
+                    let hidden = appearance.hidden == Some(true);
+                    let text = if hidden {
+                        String::new()
+                    } else {
+                        styled
+                            .table
+                            .rows
+                            .get(row_index)
+                            .and_then(|row| row.get(column))
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    let mut rich = egui::RichText::new(text);
+                    if let Some(color) = appearance
+                        .color
+                        .as_deref()
+                        .and_then(styled_cell_color)
+                    {
+                        rich = rich.color(color);
+                    }
+                    if appearance.bold == Some(true) {
+                        rich = rich.strong();
+                    }
+                    if appearance.italic == Some(true) {
+                        rich = rich.italics();
+                    }
+                    let mut frame = egui::Frame::NONE;
+                    if let Some(background) = appearance
+                        .background
+                        .as_deref()
+                        .and_then(styled_cell_color)
+                    {
+                        frame = frame
+                            .fill(background)
+                            .inner_margin(egui::Margin::symmetric(2, 1));
+                    }
+                    let horizontal = match appearance
+                        .horizontal_align
+                        .as_deref()
+                        .map(|align| align.trim().to_lowercase())
+                        .as_deref()
+                    {
+                        Some("center") | Some("центр") => egui::Align::Center,
+                        Some("right") | Some("право") => egui::Align::Max,
+                        _ => egui::Align::Min,
+                    };
+                    frame.show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down(horizontal), |ui| {
+                            ui.add(egui::Label::new(rich));
+                        });
+                    });
+                }
+                ui.end_row();
+            }
+        });
+    if visible_rows.len() > max_rows {
+        ui.label(
+            egui::RichText::new(format!(
+                "… ещё {} строк",
+                visible_rows.len() - max_rows
             ))
             .weak(),
         );
@@ -4962,9 +5174,17 @@ fn draw_report_form_window(
                     }
                     if let Some(table) = form.result_table.clone() {
                         ui.separator();
-                        let cols = report_table_cols(&table);
+                        let styled = form.result_styled.clone();
+                        let visible_cols = styled
+                            .as_ref()
+                            .map(|s| s.appearance.visible_columns().len())
+                            .unwrap_or_else(|| report_table_cols(&table));
+                        let visible_rows = styled
+                            .as_ref()
+                            .map(|s| s.appearance.visible_rows().len())
+                            .unwrap_or_else(|| table.row_count());
                         let source = form.result_source.clone().unwrap_or_default();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Результат{}: строк {}, колонок {}",
@@ -4973,17 +5193,32 @@ fn draw_report_form_window(
                                     } else {
                                         format!(" ({})", source)
                                     },
-                                    table.row_count(),
-                                    cols
+                                    visible_rows,
+                                    visible_cols
                                 ))
                                 .strong(),
                             );
                             if ui.button("Открыть предпросмотр отчёта").clicked() {
                                 let preview_title = format!("{} — {}", page.title, title);
-                                outcome.preview = Some((preview_title, table.clone()));
+                                let preview_table =
+                                    form.visible_result_table().unwrap_or_else(|| table.clone());
+                                outcome.preview = Some((preview_title, preview_table));
+                            }
+                            if ui.button("Сохранить CSV…").clicked() {
+                                outcome.export = Some(ReportExportFormat::Csv);
+                            }
+                            if ui.button("Сохранить HTML…").clicked() {
+                                outcome.export = Some(ReportExportFormat::Html);
+                            }
+                            if ui.button("Сохранить XML (Excel)…").clicked() {
+                                outcome.export = Some(ReportExportFormat::SpreadsheetXml);
                             }
                         });
-                        render_report_table(ui, &table, "result", 12);
+                        if let Some(styled) = &styled {
+                            render_styled_report_table(ui, styled, "result", 12);
+                        } else {
+                            render_report_table(ui, &table, "result", 12);
+                        }
                     }
                     ui.separator();
                     let attr_names = form.attribute_names();
