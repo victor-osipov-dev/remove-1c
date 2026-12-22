@@ -37,6 +37,12 @@
 - [ ] W15c (остальное) — общие формы class 4/13, `posting`/`number_auto`, типизированный импорт строк новых видов.
 - [ ] W19+ (остальное) — динамические списки с отборами/настройками/условным оформлением, декодирование RLS из CONFIG и RLS в GUI/формах/BSL, отчёты/обработки/СКД-объекты, сервер/сеансы, полная MXL-совместимость (картинки/числовые форматы/выгрузка); конфигуратор — по остаточному принципу.
 
+### W25 — взято в работу
+
+- [ ] W25-A `[claimed by agent-a]` `src/meta/loader.rs`, `src/meta/config_headers.rs`, `src/meta/forms.rs`, `src/meta/mod.rs`, `src/core/dt_load.rs` — декодировать `posting`/`number_auto` из метаданных (сейчас в `loader.rs` захардкожены `false`), загрузка общих форм class 4/13 в `Configuration`, использование флагов в `dt_load`; тесты + guarded-проверка на реальной базе.
+- [ ] W25-B `[claimed by agent-b]` `src/meta/rights.rs`, `src/core/db.rs`, `src/query/exec.rs`, `src/api.rs`, `src/core/snapshot.rs` — RLS end-to-end: автоподключение шаблонов/ограничений ролей из загруженной конфигурации в `Db`/`Session`, разворачивание шаблонов `#Если`/`#Шаблон`/`ПоЗначениям`, fail-closed, RLS в запросах/чтении BSL; тесты.
+- [ ] W25-C `[claimed by agent-c]` `src/meta/config_edit.rs`, `src/apply_config.rs`, `src/core/persist.rs`, `src/storage/cd1.rs`, `src/designer/model.rs`, `src/bin/loop_check.rs` — полная правка `CONFIG` и схемы: добавление/удаление объектов всех видов модели в `CONFIG`, запись форм/модулей/регистров, сохранение новых объектов/реквизитов в копию базы и запуск предприятия; `loop_check` зелёный.
+
 ## Сделано в последних волнах
 
 - [x] W1 `src/meta/loader.rs` — извлечение и привязка модулей объектов из CONFIG (выполнено: 1506 объектов с модулями на выгрузке БП 3.0.111). `[done by modules-loader]`

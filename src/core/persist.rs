@@ -3474,8 +3474,17 @@ mod tests {
             rows2[0].get("Номенклатура"),
             Some(&Value::Ref(Ref::new("Номенклатура", "000000001")))
         );
-        assert_eq!(rows2[1].get("Номенклатура"), Some(&Value::Undefined));
-        assert_eq!(rows2[2].get("Номенклатура"), Some(&Value::Undefined));
+        // W23-B: the typed 1CD loader keeps an empty reference distinct from
+        // NULL/Undefined: rows whose reference column is a zero GUID resolve to
+        // an empty reference of the attribute's type (`Ref(obj, "")`).
+        assert_eq!(
+            rows2[1].get("Номенклатура"),
+            Some(&Value::Ref(Ref::new("Номенклатура", "")))
+        );
+        assert_eq!(
+            rows2[2].get("Номенклатура"),
+            Some(&Value::Ref(Ref::new("Номенклатура", "")))
+        );
 
         // Auto-numbering continues after the largest loaded numbers.
         let next_cat = db
