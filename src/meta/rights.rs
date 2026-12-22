@@ -510,6 +510,172 @@ impl From<super::config_headers::RoleRlsTemplate> for RlsTemplate {
     }
 }
 
+fn is_guid_file_base(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, byte) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_role_rls_templates(
+    by_name: &mut BTreeMap<String, Option<RlsTemplate>>,
+    templates: &[super::config_headers::RoleRlsTemplate],
+) {
+    for template in templates {
+        let name = template.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let converted = RlsTemplate::from_role_template(template);
+        let key = name.to_lowercase();
+        match by_name.get_mut(&key) {
+            None => {
+                by_name.insert(key, Some(converted));
+            }
+            Some(slot) => {
+                if let Some(existing) = slot {
+                    if existing.params != converted.params || existing.body != converted.body {
+                        // Same-named templates with different bodies are ambiguous:
+                        // drop the name so expansion stays fail-closed.
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extracts RLS access-restriction templates from decoded CONFIG role
+/// resources (`<role_guid>.0` filenames with [`super::loader::V8Value`]
+/// payloads).
+///
+/// Same-named templates with different bodies/parameters are omitted so that
+/// expansion can never pick an arbitrary definition.
+pub fn rls_templates_from_role_resources<I>(resources: I) -> Vec<RlsTemplate>
+where
+    I: IntoIterator<Item = (String, super::loader::V8Value)>,
+{
+    let mut by_name: BTreeMap<String, Option<RlsTemplate>> = BTreeMap::new();
+    let mut seen: BTreeMap<String, super::loader::V8Value> = BTreeMap::new();
+    for (filename, value) in resources {
+        let Some(base) = filename.strip_suffix(".0") else {
+            continue;
+        };
+        if !is_guid_file_base(base) {
+            continue;
+        }
+        // Avoid parsing the same role resource twice if the caller passes
+        // duplicates (last occurrence wins, as in a file store).
+        seen.insert(filename.to_ascii_lowercase(), value);
+    }
+    for value in seen.values() {
+        let rights = super::config_headers::RoleRightsFile::parse(value);
+        merge_role_rls_templates(&mut by_name, &rights.templates);
+    }
+    by_name.into_values().flatten().collect()
+}
+
+/// Role metadata GUIDs (lower-case) declared by a loaded configuration.
+pub fn role_guids_from_configuration(config: &Configuration) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |guid: &str| {
+        let guid = guid.trim().to_ascii_lowercase();
+        if !guid.is_empty() && !out.iter().any(|existing| existing == &guid) {
+            out.push(guid);
+        }
+    };
+    for meta in &config.metadata_refs {
+        if meta.kind_code != ROLE_METADATA_KIND_CODE || meta.name.trim().is_empty() {
+            continue;
+        }
+        push(&meta.guid);
+    }
+    for extras in config.object_extras.values() {
+        for rights in &extras.rights {
+            push(&rights.role_guid);
+        }
+    }
+    out
+}
+
+/// Decodes RLS templates from raw CONFIG file-store entries (`CONFIG` table
+/// rows / `.cf` entries / `.dt` `Config` folder). Only `<role_guid>.0`
+/// resources whose base GUID is one of `role_guids` are decoded.
+pub fn rls_templates_from_config_entries(
+    entries: &[crate::storage::dt::DtEntry],
+    role_guids: &[String],
+) -> Vec<RlsTemplate> {
+    if role_guids.is_empty() || entries.is_empty() {
+        return Vec::new();
+    }
+    let wanted: BTreeMap<String, ()> = role_guids
+        .iter()
+        .map(|guid| (guid.trim().to_ascii_lowercase(), ()))
+        .collect();
+    let mut resources: Vec<(String, super::loader::V8Value)> = Vec::new();
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+    for entry in entries {
+        let Some(base) = entry.name.strip_suffix(".0") else {
+            continue;
+        };
+        if !is_guid_file_base(base) {
+            continue;
+        }
+        let base_key = base.to_ascii_lowercase();
+        let key = entry.name.to_ascii_lowercase();
+        if !wanted.contains_key(&base_key) || seen.contains_key(&key) {
+            continue;
+        }
+        let Some(cf) = crate::meta::loader::decode_config_file(entry.name.clone(), &entry.data)
+        else {
+            continue;
+        };
+        seen.insert(key, ());
+        resources.push((entry.name.clone(), cf.value));
+    }
+    rls_templates_from_role_resources(resources)
+}
+
+/// Extra context used when expanding 1C RLS template scripts.
+///
+/// 1C templates can refer to two built-in textual placeholders that are not
+/// declared in the template signature:
+/// * `#ИмяТекущейТаблицы` (filled from `table_name` when known);
+/// * `#ИмяТекущегоПраваДоступа` (the right being checked; access restrictions
+///   evaluated by this module are read restrictions, so it defaults to
+///   `Чтение`).
+///
+/// Missing `table_name` leaves the placeholder unresolved, which makes the
+/// affected condition fail closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RlsExpansionContext<'a> {
+    pub table_name: Option<&'a str>,
+    pub right: Option<&'a str>,
+}
+
+impl<'a> RlsExpansionContext<'a> {
+    pub fn with_table_name(table_name: &'a str) -> Self {
+        Self {
+            table_name: Some(table_name),
+            right: None,
+        }
+    }
+
+    fn right_text(&self) -> &'a str {
+        self.right.unwrap_or("Чтение")
+    }
+}
+
 /// Compiled RLS predicate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledRestriction {
@@ -546,6 +712,19 @@ impl CompiledRestriction {
         Ok(CompiledRestriction { ast })
     }
 
+    /// Same as [`Self::parse_with_context`] with extra template-expansion
+    /// context (`#ИмяТекущейТаблицы` / `#ИмяТекущегоПраваДоступа`).
+    pub fn parse_with_context_names(
+        expression: &str,
+        parameters: &BTreeMap<String, Value>,
+        templates: &[RlsTemplate],
+        context: &RlsExpansionContext<'_>,
+    ) -> Result<CompiledRestriction, String> {
+        let expanded =
+            expand_rls_expression_with_context(expression, parameters, templates, context)?;
+        Self::parse(&expanded)
+    }
+
     /// Expands preprocessor directives and simple template calls using
     /// `parameters` and `templates`, then parses the resulting predicate.
     ///
@@ -556,8 +735,12 @@ impl CompiledRestriction {
         parameters: &BTreeMap<String, Value>,
         templates: &[RlsTemplate],
     ) -> Result<CompiledRestriction, String> {
-        let expanded = expand_rls_expression(expression, parameters, templates)?;
-        Self::parse(&expanded)
+        Self::parse_with_context_names(
+            expression,
+            parameters,
+            templates,
+            &RlsExpansionContext::default(),
+        )
     }
 
     /// Alias for [`Self::parse_with_context`].
@@ -613,7 +796,25 @@ pub fn row_matches_restriction_with_context(
     params: &BTreeMap<String, Value>,
     templates: &[RlsTemplate],
 ) -> bool {
-    match CompiledRestriction::parse_with_context(expression, params, templates) {
+    row_matches_restriction_with_context_names(
+        expression,
+        fields,
+        params,
+        templates,
+        &RlsExpansionContext::default(),
+    )
+}
+
+/// Like [`row_matches_restriction_with_context`] with table/right context for
+/// the built-in template placeholders. Errors stay fail-closed.
+pub fn row_matches_restriction_with_context_names(
+    expression: &str,
+    fields: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+    templates: &[RlsTemplate],
+    context: &RlsExpansionContext<'_>,
+) -> bool {
+    match CompiledRestriction::parse_with_context_names(expression, params, templates, context) {
         Ok(compiled) => compiled.matches_with_params(fields, params),
         Err(_) => false,
     }
@@ -659,6 +860,22 @@ pub fn expand_rls_expression(
     parameters: &BTreeMap<String, Value>,
     templates: &[RlsTemplate],
 ) -> Result<String, String> {
+    expand_rls_expression_with_context(
+        expression,
+        parameters,
+        templates,
+        &RlsExpansionContext::default(),
+    )
+}
+
+/// Same as [`expand_rls_expression`] with table/right context for the
+/// built-in `#ИмяТекущейТаблицы` / `#ИмяТекущегоПраваДоступа` placeholders.
+pub fn expand_rls_expression_with_context(
+    expression: &str,
+    parameters: &BTreeMap<String, Value>,
+    templates: &[RlsTemplate],
+    context: &RlsExpansionContext<'_>,
+) -> Result<String, String> {
     let cleaned = strip_rls_comments(expression)?;
     if !has_hash_outside_strings(&cleaned)? {
         let trimmed = cleaned.trim();
@@ -667,8 +884,8 @@ pub fn expand_rls_expression(
         }
         return Ok(trimmed.to_string());
     }
-    let expanded = expand_rls_script(&cleaned, parameters, templates, 0)?;
-    if expanded.contains('#') {
+    let expanded = expand_rls_script(&cleaned, parameters, templates, context, 0)?;
+    if has_hash_outside_strings(&expanded)? {
         return Err(
             "unresolved RLS template macro or placeholder in expression".to_string(),
         );
@@ -947,6 +1164,7 @@ enum RlsToken {
     LParen,
     RParen,
     Comma,
+    Plus,
     Op(RlsCmpOp),
 }
 
@@ -971,6 +1189,10 @@ fn rls_tokenize(text: &str) -> Result<Vec<RlsToken>, String> {
             }
             ',' => {
                 tokens.push(RlsToken::Comma);
+                i += 1;
+            }
+            '+' => {
+                tokens.push(RlsToken::Plus);
                 i += 1;
             }
             '=' => {
@@ -1130,6 +1352,7 @@ fn describe_token(token: &RlsToken) -> String {
         RlsToken::LParen => "'('".to_string(),
         RlsToken::RParen => "')'".to_string(),
         RlsToken::Comma => "','".to_string(),
+        RlsToken::Plus => "'+'".to_string(),
         RlsToken::Op(op) => format!(
             "'{}'",
             match op {
@@ -1655,10 +1878,28 @@ fn template_arg_value(raw: &str) -> String {
     raw.to_string()
 }
 
+fn rls_quote_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+fn rls_builtin_placeholder(lower: &str, context: &RlsExpansionContext<'_>) -> Option<String> {
+    match lower {
+        "имятекущейтаблицы" | "currenttablename" => context
+            .table_name
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string),
+        "имятекущегоправадоступа" | "currentaccessright" | "currentright" => {
+            Some(context.right_text().to_string())
+        }
+        _ => None,
+    }
+}
+
 fn substitute_template_body(
     body: &str,
     template: &RlsTemplate,
     args: &[String],
+    context: &RlsExpansionContext<'_>,
 ) -> Result<String, String> {
     let chars: Vec<char> = body.chars().collect();
     let param_index: BTreeMap<String, usize> = template
@@ -1669,9 +1910,37 @@ fn substitute_template_body(
         .collect();
     let mut out = String::with_capacity(body.len());
     let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let push_arg = |out: &mut String, value: &str, quote: Option<char>| {
+        if let Some(q) = quote {
+            out.push_str(&value.replace(q, &format!("{q}{q}")));
+        } else {
+            out.push_str(value);
+        }
+    };
     while i < chars.len() {
-        if chars[i] != '#' {
-            out.push(chars[i]);
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                if chars.get(i + 1) == Some(&q) {
+                    out.push(q);
+                    out.push(q);
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c != '#' {
+            out.push(c);
             i += 1;
             continue;
         }
@@ -1704,13 +1973,19 @@ fn substitute_template_body(
                     let idx: usize = number
                         .parse()
                         .map_err(|_| format!("invalid template parameter number '{}'", number))?;
-                    let Some(value) = args.get(idx.saturating_sub(1)) else {
+                    if idx == 0 {
+                        return Err(format!(
+                            "template '{}' parameter number must start at 1",
+                            template.name
+                        ));
+                    }
+                    let Some(value) = args.get(idx - 1) else {
                         return Err(format!(
                             "template '{}' parameter #{} is not provided",
                             template.name, number
                         ));
                     };
-                    out.push_str(value);
+                    push_arg(&mut out, value, quote);
                     i = j + 1;
                     continue;
                 }
@@ -1727,7 +2002,16 @@ fn substitute_template_body(
                     template.name, word
                 ));
             };
-            out.push_str(value);
+            push_arg(&mut out, value, quote);
+            i = after;
+            continue;
+        }
+        if let Some(value) = rls_builtin_placeholder(&lower, context) {
+            if let Some(q) = quote {
+                out.push_str(&value.replace(q, &format!("{q}{q}")));
+            } else {
+                out.push_str(&rls_quote_string(&value));
+            }
             i = after;
             continue;
         }
@@ -1744,6 +2028,7 @@ fn expand_rls_script(
     text: &str,
     parameters: &BTreeMap<String, Value>,
     templates: &[RlsTemplate],
+    context: &RlsExpansionContext<'_>,
     depth: usize,
 ) -> Result<String, String> {
     if depth > 32 {
@@ -1834,7 +2119,8 @@ fn expand_rls_script(
                     }
                 }
                 if let Some(body) = chosen {
-                    let expanded = expand_rls_script(body, parameters, templates, depth)?;
+                    let expanded =
+                        expand_rls_script(body, parameters, templates, context, depth)?;
                     out.push_str(&expanded);
                 }
                 i = cursor;
@@ -1856,15 +2142,46 @@ fn expand_rls_script(
                 } else {
                     (Vec::new(), after)
                 };
+                let (template_name, template_args): (String, &[String]) =
+                    if lower == "шаблон" || lower == "template" {
+                        let Some((first, rest)) = args.split_first() else {
+                            return Err(
+                                "explicit #Шаблон call requires a template name".to_string()
+                            );
+                        };
+                        let name = first.trim();
+                        if name.is_empty() {
+                            return Err(
+                                "explicit #Шаблон call requires a template name".to_string()
+                            );
+                        }
+                        (name.to_string(), rest)
+                    } else {
+                        (word.clone(), args.as_slice())
+                    };
+                let wanted = template_name.to_lowercase();
                 let Some(template) = templates
                     .iter()
-                    .find(|t| t.name.to_lowercase() == lower)
+                    .find(|t| t.name.to_lowercase() == wanted)
                 else {
-                    return Err(format!("unsupported RLS template '#{}'", word));
+                    return Err(format!(
+                        "unsupported RLS template '#{}'",
+                        template_name
+                    ));
                 };
-                let substituted = substitute_template_body(&template.body, template, &args)?;
-                let expanded =
-                    expand_rls_script(&substituted, parameters, templates, depth + 1)?;
+                let substituted = substitute_template_body(
+                    &template.body,
+                    template,
+                    template_args,
+                    context,
+                )?;
+                let expanded = expand_rls_script(
+                    &substituted,
+                    parameters,
+                    templates,
+                    context,
+                    depth + 1,
+                )?;
                 out.push_str(&expanded);
                 i = end;
             }
@@ -1895,6 +2212,33 @@ fn evaluate_rls_condition(
         ));
     }
     Ok(value)
+}
+
+fn known_value_ref(qualified: &str) -> Result<Value, String> {
+    let parts: Vec<&str> = qualified
+        .split('.')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() >= 3 {
+        let object = parts[parts.len() - 2];
+        let last = parts[parts.len() - 1].to_lowercase();
+        if last == "пустаяссылка" || last == "emptyref" {
+            return Ok(Value::Ref(crate::core::value::Ref::new(object, "")));
+        }
+        if parts[0].eq_ignore_ascii_case("перечисление")
+            || parts[0].eq_ignore_ascii_case("enum")
+        {
+            return Ok(Value::Ref(crate::core::value::Ref::new(
+                object,
+                parts[parts.len() - 1],
+            )));
+        }
+    }
+    Err(format!(
+        "unsupported Значение(...) argument '{}' in preprocessor condition",
+        qualified
+    ))
 }
 
 struct RlsCondParser<'a> {
@@ -1997,6 +2341,30 @@ impl<'a> RlsCondParser<'a> {
     }
 
     fn parse_condition_value(&mut self) -> Result<Value, String> {
+        let mut left = self.parse_condition_atom()?;
+        while matches!(self.peek(), Some(RlsToken::Plus)) {
+            self.pos += 1;
+            let right = self.parse_condition_atom()?;
+            left = match (left, right) {
+                (Value::String(a), Value::String(b)) => Value::String(format!("{}{}", a, b)),
+                (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
+                (Value::String(a), other) => {
+                    Value::String(format!("{}{}", a, other.to_1c_string()))
+                }
+                (other, Value::String(b)) => {
+                    Value::String(format!("{}{}", other.to_1c_string(), b))
+                }
+                _ => {
+                    return Err(
+                        "unsupported '+' operands in preprocessor condition".to_string()
+                    )
+                }
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_condition_atom(&mut self) -> Result<Value, String> {
         let Some(token) = self.next() else {
             return Err("expected a value in preprocessor condition".to_string());
         };
@@ -2012,6 +2380,42 @@ impl<'a> RlsCondParser<'a> {
                     "ложь" | "false" | "нет" => Ok(Value::Bool(false)),
                     "null" => Ok(Value::Null),
                     "неопределено" | "undefined" => Ok(Value::Undefined),
+                    "значение" | "value"
+                        if matches!(self.peek(), Some(RlsToken::LParen)) =>
+                    {
+                        self.pos += 1;
+                        let target = match self.next() {
+                            Some(RlsToken::Ident(target)) => target,
+                            Some(other) => {
+                                return Err(format!(
+                                    "expected qualified name in Значение(), got {}",
+                                    describe_token(&other)
+                                ))
+                            }
+                            None => {
+                                return Err(
+                                    "unterminated Значение() in preprocessor condition"
+                                        .to_string(),
+                                )
+                            }
+                        };
+                        match self.next() {
+                            Some(RlsToken::RParen) => {}
+                            Some(other) => {
+                                return Err(format!(
+                                    "expected ')' after Значение(...), got {}",
+                                    describe_token(&other)
+                                ))
+                            }
+                            None => {
+                                return Err(
+                                    "unterminated Значение() in preprocessor condition"
+                                        .to_string(),
+                                )
+                            }
+                        }
+                        known_value_ref(&target)
+                    }
                     _ => Err(format!(
                         "unsupported identifier '{}' in preprocessor condition",
                         name
@@ -3908,5 +4312,333 @@ mod tests {
             std::slice::from_ref(&converted)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn rls_observed_template_kinds_placeholders_and_context() {
+        let row = rls_fields(&[
+            ("Автор", Value::String("Иванов".into())),
+            ("Code", Value::String("001".into())),
+            ("Организация", Value::String("Фирма1".into())),
+        ]);
+        let mut params = BTreeMap::new();
+        params.insert("Флаг".to_string(), Value::Bool(true));
+        params.insert(
+            "ТекущийПользователь".to_string(),
+            Value::String("Иванов".into()),
+        );
+        params.insert(
+            "Списки".to_string(),
+            Value::String("|Документ.Заказ:Контрагент;".into()),
+        );
+        params.insert("Поле".to_string(), Value::String("001".into()));
+        let templates = vec![
+            RlsTemplate::from_signature(
+                "ДляОбъекта(ПолеОбъекта)",
+                "#Если &Флаг #Тогда ГДЕ #ПолеОбъекта = &ТекущийПользователь #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+            RlsTemplate::from_signature(
+                "ДляРегистра(Регистр,Поле1,Поле2,Поле3,Поле4,Поле5)",
+                "#Если #ИмяТекущегоПраваДоступа <> \"Чтение\" #Тогда ГДЕ ИСТИНА #ИначеЕсли СтрСодержит(&Списки, #ИмяТекущейТаблицы + \":#Поле1;\") #Тогда ГДЕ Code = &Поле #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+            RlsTemplate::from_signature(
+                "ПоЗначениям()",
+                "#Если \"#Параметр(2)\" = \"Чтение\" И &Флаг #Тогда ГДЕ #ИмяТекущейТаблицы = \"Справочник.Товары\" И Организация = \"#Параметр(3)\" #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+            RlsTemplate::from_signature(
+                "Обертка()",
+                "#Если &Флаг #Тогда #Шаблон(\"ДляОбъекта\", \"Автор\") #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+            RlsTemplate::from_signature(
+                "ПроверкаВида()",
+                "#Если &Внешний = Значение(Справочник.ВнешниеПользователи.ПустаяСсылка) #Тогда ГДЕ ЛОЖЬ #Иначе ГДЕ Code = '001' #КонецЕсли",
+            ),
+        ];
+        let object_context = RlsExpansionContext::with_table_name("Справочник.Товары");
+
+        // ДляОбъекта with named parameter and #Если.
+        let direct = CompiledRestriction::parse_with_context_names(
+            "#ДляОбъекта(\"Автор\")",
+            &params,
+            &templates,
+            &object_context,
+        )
+        .unwrap();
+        assert!(direct.matches_with_params(&row, &params));
+
+        // ДляРегистра uses #ИмяТекущейТаблицы / #ИмяТекущегоПраваДоступа in a
+        // preprocessor condition with string concatenation; context table is
+        // passed in and the right defaults to Чтение.
+        let registry = CompiledRestriction::parse_with_context_names(
+            "#ДляРегистра(\"Регистр\", \"Контрагент\", \"\", \"\", \"\", \"\")",
+            &params,
+            &templates,
+            &RlsExpansionContext::with_table_name("Документ.Заказ"),
+        )
+        .unwrap();
+        assert!(registry.matches_with_params(&row, &params));
+        // Without a table name the built-in placeholder stays unresolved and
+        // the script fails closed instead of allowing the row.
+        assert!(CompiledRestriction::parse_with_context(
+            "#ДляРегистра(\"Регистр\", \"Контрагент\", \"\", \"\", \"\", \"\")",
+            &params,
+            &templates,
+        )
+        .is_err());
+
+        // ПоЗначениям positional #Параметр(n) and built-in table placeholder.
+        let values = CompiledRestriction::parse_with_context_names(
+            "#ПоЗначениям(\"Справочник.Товары\", \"Чтение\", \"Фирма1\")",
+            &params,
+            &templates,
+            &object_context,
+        )
+        .unwrap();
+        assert!(values.matches_with_params(&row, &params));
+        let wrong = CompiledRestriction::parse_with_context_names(
+            "#ПоЗначениям(\"Справочник.Товары\", \"Чтение\", \"Фирма2\")",
+            &params,
+            &templates,
+            &object_context,
+        )
+        .unwrap();
+        assert!(!wrong.matches_with_params(&row, &params));
+
+        // Nested templates via #Шаблон("Имя", args).
+        let nested = CompiledRestriction::parse_with_context_names(
+            "#Обертка()",
+            &params,
+            &templates,
+            &object_context,
+        )
+        .unwrap();
+        assert!(nested.matches_with_params(&row, &params));
+        let mut flag_off = params.clone();
+        flag_off.insert("Флаг".to_string(), Value::Bool(false));
+        let nested_off = CompiledRestriction::parse_with_context_names(
+            "#Обертка()",
+            &flag_off,
+            &templates,
+            &object_context,
+        )
+        .unwrap();
+        assert!(!nested_off.matches_with_params(&row, &flag_off));
+
+        // Значение(Справочник.X.ПустаяСсылка) resolves empty refs.
+        let empty_ref = Value::Ref(crate::core::value::Ref::new("ВнешниеПользователи", ""));
+        let mut ref_params = params.clone();
+        ref_params.insert("Внешний".to_string(), empty_ref);
+        let ref_check = CompiledRestriction::parse_with_context(
+            "#ПроверкаВида()",
+            &ref_params,
+            &templates,
+        )
+        .unwrap();
+        assert!(!ref_check.matches_with_params(&row, &ref_params));
+        // Missing Значение() parameter is fail-closed.
+        assert!(
+            CompiledRestriction::parse_with_context("#ПроверкаВида()", &params, &templates)
+                .is_err()
+        );
+
+        // Positional parameter zero is rejected.
+        let zero_template = RlsTemplate::from_signature("Zero()", "ГДЕ #Параметр(0) = 'x'");
+        assert!(CompiledRestriction::parse_with_context(
+            "#Zero()",
+            &params,
+            std::slice::from_ref(&zero_template)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rls_script_like_templates_stay_fail_closed() {
+        let row = rls_fields(&[("Code", Value::String("001".into()))]);
+        let mut params = BTreeMap::new();
+        params.insert("Флаг".to_string(), Value::Bool(true));
+        let templates = vec![
+            RlsTemplate::from_signature(
+                "Запрос",
+                "ВЫБРАТЬ ПЕРВЫЕ 1 ИСТИНА ИЗ РегистрСведений.КлючиДоступа КАК К",
+            ),
+            RlsTemplate::from_signature("ОшибкаШаблона", "Ошибка: обновите шаблон"),
+            RlsTemplate::from_signature(
+                "ВеткаОшибки",
+                "#Если &Флаг #Тогда Ошибка: нет прав #Иначе ГДЕ Code = '001' #КонецЕсли",
+            ),
+            RlsTemplate::from_signature("НеизвестныйВызов", "#НетТакогоШаблона(\"x\")"),
+        ];
+        for call in [
+            "#Запрос()",
+            "#ОшибкаШаблона()",
+            "#ВеткаОшибки()",
+            "#НеизвестныйВызов()",
+        ] {
+            assert!(
+                !row_matches_restriction_with_context(call, &row, &params, &templates),
+                "{call}"
+            );
+            assert!(CompiledRestriction::parse_with_context(call, &params, &templates).is_err());
+        }
+        // Unselected error branch is ignored, selected safe branch still works.
+        let branch = "#Если &Флаг #Тогда ГДЕ Code = '001' #Иначе Ошибка: нет прав #КонецЕсли";
+        assert!(row_matches_restriction_with_context(
+            branch, &row, &params, &templates
+        ));
+        let mut off = params.clone();
+        off.insert("Флаг".to_string(), Value::Bool(false));
+        assert!(!row_matches_restriction_with_context(
+            branch, &row, &off, &templates
+        ));
+    }
+
+    #[test]
+    fn role_resources_extract_templates_and_drop_conflicting_definitions() {
+        use crate::meta::loader::parse_v8_json;
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let right_read = "20000000-0000-0000-0000-000000000001";
+        let rights_group = "30000000-0000-0000-0000-000000000001";
+        let rls_read = "1c87578f-9e09-4ec0-a991-5629c87b1588";
+        let role_a = "40000000-0000-0000-0000-000000000001";
+        let role_b = "40000000-0000-0000-0000-000000000002";
+        let role_c = "40000000-0000-0000-0000-000000000003";
+        let rights_json = |doc_templates: &str| {
+            format!(
+                r#"{{10,{{1,{{{{1,{doc_guid},0,0}},{{1,2,{rights_group},1,{right_read},1,1,{{{rls_read},{{1,{{1,"ГДЕ Code = '001'",0}}}}}}}}}}}},{{{doc_templates}}},4294967295,1,0,4294967295}}"#
+            )
+        };
+        let resource_a = parse_v8_json(&rights_json(
+            r##"2,{"ДляОбъекта(ПолеОбъекта)","ГДЕ #ПолеОбъекта = 'x'"},{"ПоЗначениям()","#Если &Флаг #Тогда ГДЕ ИСТИНА #КонецЕсли"}"##,
+        ))
+        .unwrap();
+        let resource_b = parse_v8_json(&rights_json(
+            r##"1,{"ДляОбъекта(ПолеОбъекта)","ГДЕ #ПолеОбъекта = 'x'"}"##,
+        ))
+        .unwrap();
+        // Same-named template with a different body -> ambiguous, omitted.
+        let resource_c = parse_v8_json(&rights_json(
+            r##"1,{"ПоЗначениям()","ГДЕ ЛОЖЬ"}"##,
+        ))
+        .unwrap();
+        let templates = super::rls_templates_from_role_resources(vec![
+            (format!("{role_a}.0"), resource_a),
+            (format!("{role_b}.0"), resource_b),
+            (format!("{role_c}.0"), resource_c),
+        ]);
+        // ДляОбъекта (identical in two roles) is kept once; ПоЗначениям is
+        // ambiguous and dropped (fail-closed).
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].name, "ДляОбъекта");
+        assert_eq!(templates[0].params, vec!["ПолеОбъекта".to_string()]);
+        assert!(templates.iter().all(|t| t.name != "ПоЗначениям"));
+
+        let mut params = BTreeMap::new();
+        params.insert("Флаг".to_string(), Value::Bool(true));
+        let row = rls_fields(&[("Code", Value::String("001".into()))]);
+        // Ambiguous template is not registered -> fail-closed.
+        assert!(CompiledRestriction::parse_with_context(
+            "#ПоЗначениям()",
+            &params,
+            &templates
+        )
+        .is_err());
+        // Present template expands.
+        assert!(CompiledRestriction::parse_with_context(
+            "#ДляОбъекта(\"Code\")",
+            &params,
+            &templates
+        )
+        .is_ok());
+
+        // Raw CONFIG entries: decode only role GUIDs listed in the config.
+        let json_a = rights_json(
+            r##"1,{"ДляОбъекта(ПолеОбъекта)","ГДЕ #ПолеОбъекта = 'x'"}"##,
+        );
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(json_a.as_bytes());
+        let entries = vec![
+            crate::storage::dt::DtEntry {
+                name: format!("{role_a}.0"),
+                data: raw.clone(),
+            },
+            crate::storage::dt::DtEntry {
+                name: "99999999-9999-9999-9999-999999999999.0".into(),
+                data: raw,
+            },
+        ];
+        let from_entries =
+            super::rls_templates_from_config_entries(&entries, &[role_a.to_string()]);
+        assert_eq!(from_entries.len(), 1);
+        assert_eq!(from_entries[0].name, "ДляОбъекта");
+        // Unknown/empty role GUID lists are ignored.
+        assert!(super::rls_templates_from_config_entries(&entries, &[]).is_empty());
+        let _ = row;
+    }
+
+    /// Guarded real-base check (W26-4 / W25-B). Run with
+    /// `REMOVE1C_REAL_BASE_TEST=1` and optionally `REMOVE1C_REAL_BASE=<1Cv8.1CD>`.
+    /// Loads CONFIG read-only, decodes role templates/restrictions and reports
+    /// how many restrictions are parseable before/after template wiring.
+    #[test]
+    fn real_base_rls_template_wiring_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        let path = std::env::var("REMOVE1C_REAL_BASE").unwrap_or_else(|_| {
+            r"C:\Users\victor\Documents\AccBase\1Cv8.1CD".to_string()
+        });
+        let file = crate::storage::Cd1File::open(std::path::Path::new(&path)).unwrap();
+        let config = crate::meta::loader::load_configuration(&file).unwrap();
+        let entries = crate::meta::loader::load_config_entries(&file).unwrap();
+        let role_guids = super::role_guids_from_configuration(&config);
+        let templates = super::rls_templates_from_config_entries(&entries, &role_guids);
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut unique: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (object, extras) in &config.object_extras {
+            for expressions in extras.row_restrictions.values() {
+                for expression in expressions {
+                    rows.push((object.clone(), expression.clone()));
+                    unique.insert(expression.clone());
+                }
+            }
+        }
+        let count_parsed = |params: &BTreeMap<String, Value>, tpls: &[super::RlsTemplate]| -> usize {
+            rows.iter()
+                .filter(|(object, expression)| {
+                    let context = super::RlsExpansionContext::with_table_name(object);
+                    super::CompiledRestriction::parse_with_context_names(
+                        expression, params, tpls, &context,
+                    )
+                    .is_ok()
+                })
+                .count()
+        };
+        let empty = BTreeMap::new();
+        let before = count_parsed(&empty, &[]);
+        let after = count_parsed(&empty, &templates);
+        let mut scenario = BTreeMap::new();
+        scenario.insert(
+            "ограничениедоступанауровнезаписейуниверсально".to_string(),
+            Value::Bool(false),
+        );
+        scenario.insert(
+            "ограничениедоступанауровнезаписейвключено".to_string(),
+            Value::Bool(false),
+        );
+        let before_scenario = count_parsed(&scenario, &[]);
+        let after_scenario = count_parsed(&scenario, &templates);
+        eprintln!(
+            "REAL_RLS roles={} templates={} rows={} unique={} empty_params: {} -> {} ; scenario_params: {} -> {}",
+            role_guids.len(),
+            templates.len(),
+            rows.len(),
+            unique.len(),
+            before,
+            after,
+            before_scenario,
+            after_scenario
+        );
+        assert!(after >= before);
+        assert!(after_scenario >= before_scenario);
     }
 }

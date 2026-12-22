@@ -29,6 +29,7 @@ use super::db::{
 };
 use super::eventlog::{EventLevel, EventLog, EventLogEntry};
 use super::value::{Ref, Value};
+use crate::meta::rights::RlsTemplate;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -487,6 +488,21 @@ pub fn snapshot_data(db: &Db) -> Result<String, String> {
 
     w.rec("session_user", &[db.session_user().to_string()]);
     w.rec("session_date", &[db.session_date().to_string()]);
+    for (name, value) in db.session_parameters() {
+        w.rec(
+            "session_parameter",
+            &[name.clone(), encode_value(value)?],
+        );
+    }
+    for template in db.rls_templates() {
+        let mut fields = vec![
+            template.name.clone(),
+            template.params.len().to_string(),
+        ];
+        fields.extend(template.params.iter().cloned());
+        fields.push(template.body.clone());
+        w.rec("rls_template", &fields);
+    }
 
     for (name, next) in &db.next_catalog_code {
         w.rec("catalog_counter", &[name.clone(), next.to_string()]);
@@ -821,6 +837,8 @@ struct Parsed {
     next_document_number: BTreeMap<String, u64>,
     session_user: String,
     session_date: String,
+    session_parameters: BTreeMap<String, Value>,
+    rls_templates: Vec<RlsTemplate>,
     event_capacity: usize,
     event_entries: Vec<EventLogEntry>,
 }
@@ -842,6 +860,8 @@ impl Parsed {
             next_document_number: BTreeMap::new(),
             session_user: String::new(),
             session_date: String::new(),
+            session_parameters: BTreeMap::new(),
+            rls_templates: Vec::new(),
             event_capacity: 1000,
             event_entries: Vec::new(),
         }
@@ -855,6 +875,42 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
         }
         "session_date" => {
             parsed.session_date = f.next("session date")?;
+        }
+        "session_parameter" => {
+            let name = f.next("session parameter name")?;
+            let value = f.next_value("session parameter value")?;
+            if parsed.session_parameters.insert(name.clone(), value).is_some() {
+                return Err(format!(
+                    "line {}: duplicate session parameter '{}'",
+                    f.line,
+                    escape_str(&name)
+                ));
+            }
+        }
+        "rls_template" => {
+            let name = f.next("RLS template name")?;
+            let count = f.next_usize("RLS template parameter count")?;
+            let mut params = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                params.push(f.next("RLS template parameter")?);
+            }
+            let body = f.next("RLS template body")?;
+            if parsed
+                .rls_templates
+                .iter()
+                .any(|existing: &RlsTemplate| existing.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(format!(
+                    "line {}: duplicate RLS template '{}'",
+                    f.line,
+                    escape_str(&name)
+                ));
+            }
+            parsed.rls_templates.push(RlsTemplate {
+                name,
+                params,
+                body,
+            });
         }
         "catalog_counter" => {
             let name = f.next("catalog name")?;
@@ -1259,6 +1315,8 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
         next_document_number,
         session_user,
         session_date,
+        session_parameters,
+        rls_templates,
         event_capacity,
         event_entries,
     } = parsed;
@@ -1283,6 +1341,14 @@ pub fn apply_snapshot(db: &mut Db, text: &str) -> Result<(), String> {
     db.next_document_number = next_document_number;
     db.event_log = event_log;
     db.set_session_context(session_user, session_date);
+    // Older snapshots contain no session-parameter/RLS-template records:
+    // keep the target's runtime RLS state in that case.
+    if !session_parameters.is_empty() {
+        db.replace_session_parameters(session_parameters);
+    }
+    if !rls_templates.is_empty() {
+        db.replace_rls_templates(rls_templates);
+    }
     Ok(())
 }
 
@@ -2000,5 +2066,46 @@ mod tests {
         let err = apply_snapshot(&mut target, "not a snapshot").unwrap_err();
         assert!(!err.is_empty());
         assert!(target.raw_table("Reference53").is_some());
+    }
+
+    #[test]
+    fn snapshot_round_trips_session_parameters_and_rls_templates() {
+        use crate::meta::rights::RlsTemplate;
+
+        let mut source = sample_db();
+        assert!(!snapshot_data(&source).unwrap().contains("rls_template"));
+        source.set_session_parameter("&Код", Value::String("002".into()));
+        source.set_session_parameter("Флаг", Value::Bool(true));
+        let template = RlsTemplate::from_signature(
+            "ДляОбъекта(ПолеОбъекта)",
+            "#Если &Флаг #Тогда\n\tГДЕ #ПолеОбъекта = &Код #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+        );
+        source.set_rls_templates([template.clone()]);
+        let text = snapshot_data(&source).unwrap();
+        assert!(text.contains("session_parameter"));
+        assert!(text.contains("rls_template"));
+
+        let mut target = Db::new(demo_configuration());
+        apply_snapshot(&mut target, &text).unwrap();
+        assert_eq!(
+            target.session_parameter("код"),
+            Some(Value::String("002".into()))
+        );
+        assert_eq!(target.session_parameter("Флаг"), Some(Value::Bool(true)));
+        assert_eq!(target.rls_templates(), &[template.clone()]);
+        assert_eq!(snapshot_data(&target).unwrap(), text);
+
+        // An older snapshot without runtime-state records preserves the
+        // target's existing session parameters/templates.
+        let plain = snapshot_data(&sample_db()).unwrap();
+        assert!(!plain.contains("session_parameter"));
+        assert!(!plain.contains("rls_template"));
+        apply_snapshot(&mut target, &plain).unwrap();
+        assert_eq!(
+            target.session_parameter("Код"),
+            Some(Value::String("002".into()))
+        );
+        assert_eq!(target.rls_templates(), &[template]);
+        assert_eq!(snapshot_data(&target).unwrap(), text);
     }
 }
