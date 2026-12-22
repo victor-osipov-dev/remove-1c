@@ -322,6 +322,44 @@ fn main() {
                         plan_tabular_sections,
                         object_rows_total
                     );
+                    let accounting_entries: usize = db
+                        .accounting_registers
+                        .values()
+                        .map(Vec::len)
+                        .sum();
+                    let calculation_records: usize = db
+                        .calculation_registers
+                        .values()
+                        .map(Vec::len)
+                        .sum();
+                    let sequences: usize = db.sequences.values().map(Vec::len).sum();
+                    let mapped_items: usize = db
+                        .chart_of_accounts
+                        .values()
+                        .chain(db.chart_of_characteristic_types.values())
+                        .chain(db.chart_of_calculation_types.values())
+                        .chain(db.exchange_plans.values())
+                        .chain(db.filter_criteria.values())
+                        .map(Vec::len)
+                        .sum();
+                    let mapped_tabular_rows: usize = db
+                        .chart_of_accounts
+                        .values()
+                        .chain(db.chart_of_characteristic_types.values())
+                        .chain(db.chart_of_calculation_types.values())
+                        .chain(db.exchange_plans.values())
+                        .chain(db.filter_criteria.values())
+                        .flat_map(|items| items.iter())
+                        .map(|item| item.tabular.values().map(Vec::len).sum::<usize>())
+                        .sum();
+                    println!(
+                        "db2: accounting_entries={} calculation_records={} sequences={} mapped_items={} mapped_tabular_rows={}",
+                        accounting_entries,
+                        calculation_records,
+                        sequences,
+                        mapped_items,
+                        mapped_tabular_rows
+                    );
                     if object_rows_total > 0 {
                         println!("  journal/process/task rows: {:?}", object_rows);
                     }

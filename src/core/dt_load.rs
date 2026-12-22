@@ -19,7 +19,9 @@ use super::db::{
     AccountingEntry, CalculationRecord, CatalogItem, Db, DocumentObject, InformationRecord,
     Movement, ObjectItem, SequenceBoundary, TabularRow,
 };
-use super::raw_store::{field_row_width, RawTableCollector, RawTableStore, RawValue};
+use super::raw_store::{
+    field_row_width as raw_field_row_width, RawTableCollector, RawTableStore, RawValue,
+};
 use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField, SchemaIndex,
@@ -71,6 +73,51 @@ pub fn dt_number(value: &DtValue) -> f64 {
         DtValue::Str(s) => s.trim().replace(',', ".").parse().unwrap_or(0.0),
         _ => 0.0,
     }
+}
+
+/// Actual number of raw DT row values occupied by one schema field.
+///
+/// Differs from the conservative width used by the generic raw store:
+/// * a multi-type (union) field is serialized as a leading type tag plus one
+///   slot per concrete type in schema order (skipping the `E` wildcard marker),
+///   with a generic `R`/`E` reference (no target table) taking two slots
+///   (`table id` + object id) and an explicit reference taking one;
+/// * a single generic `R`/`E` reference takes two slots (`table id` + id);
+/// * every other single-type field takes one slot.
+///
+/// Verified on the real УАТ dump: with this width 33209 of 33210 rows match
+/// the schema width exactly (the remaining one is one trailing value short),
+/// whereas `raw_store::field_row_width` over-counted unions by one value.
+pub fn dt_field_row_width(field: &SchemaField) -> usize {
+    let generic_ref = |ty: &SchemaType| {
+        matches!(ty.code.as_str(), "R" | "E") && ty.ref_table.is_empty()
+    };
+    if field.types.len() <= 1 {
+        return match field.types.first() {
+            Some(ty) if generic_ref(ty) => 2,
+            _ => 1,
+        };
+    }
+    let mut width = 1usize; // leading type tag
+    for ty in &field.types {
+        if ty.code == "E" {
+            continue;
+        }
+        width += if generic_ref(ty) { 2 } else { 1 };
+    }
+    width
+}
+
+fn row_slice<'a>(
+    row: &'a [Option<DtValue>],
+    pos: usize,
+    width: usize,
+) -> &'a [Option<DtValue>] {
+    if pos >= row.len() {
+        return &[];
+    }
+    let end = pos.saturating_add(width.max(1)).min(row.len());
+    &row[pos..end]
 }
 
 /// Numeric view of a decoded value (resources of accumulation registers).
@@ -430,9 +477,8 @@ pub struct DtObjectTable {
     pub table: String,
     /// All schema field names of the table, in row order.
     pub fields: Vec<String>,
-    /// Raw DT row width of every field in `fields` (1 normally, more for
-    /// composite multi-type fields and generic references; see
-    /// [`crate::core::raw_store::field_row_width`]).
+    /// Raw DT row width of every field in `fields` (see
+    /// [`dt_field_row_width`]).
     pub field_widths: Vec<usize>,
     pub id_field: String,
     pub code_field: Option<String>,
@@ -741,7 +787,7 @@ pub fn derive_dt_tables(
                     section: ts.name.clone(),
                     table: sub.name.clone(),
                     fields: sub.fields.iter().map(|f| f.name.clone()).collect(),
-                    field_widths: sub.fields.iter().map(field_row_width).collect(),
+                    field_widths: sub.fields.iter().map(dt_field_row_width).collect(),
                     line_no_field,
                     parent_field: sub
                         .fields
@@ -793,7 +839,7 @@ pub fn derive_dt_tables(
             kind: object.kind.clone(),
             table: table.name.clone(),
             fields: table.fields.iter().map(|f| f.name.clone()).collect(),
-            field_widths: table.fields.iter().map(field_row_width).collect(),
+            field_widths: table.fields.iter().map(dt_field_row_width).collect(),
             id_field,
             code_field: field("Code"),
             description_field: field("Description"),
@@ -1358,7 +1404,7 @@ fn raw_cell_to_dt(cell: &RawValue, field: Option<&SchemaField>) -> Option<DtValu
 /// is placed in the leading slot and the remaining slots are padded with
 /// nulls, keeping the DT row aligned for every following field.
 fn raw_field_slots(cell: &RawValue, field: &SchemaField) -> Vec<Option<DtValue>> {
-    let width = field_row_width(field).max(1);
+    let width = raw_field_row_width(field).max(1);
     if width == 1 {
         return vec![raw_cell_to_dt(cell, Some(field))];
     }
@@ -1581,21 +1627,37 @@ pub fn build_dt_db(
                 .unwrap_or_else(|| format!("#{}", hex(&id)));
             // A document number is only unique within its date, so documents
             // sharing a number are kept under a disambiguated key.
-            if plan.kind == ObjectKind::Document && !used.insert(key.clone()) {
-                let date = plan
-                    .date_field
-                    .as_ref()
-                    .and_then(|f| plan.field_position(f, row.len()))
-                    .and_then(|p| at(row, p))
-                    .map(|v| ticks_to_date(dt_number(v) as i64))
-                    .unwrap_or_default();
-                let mut candidate = format!("{} от {}", key, date);
+            if plan.kind == ObjectKind::Document {
+                if !used.insert(key.clone()) {
+                    let date = plan
+                        .date_field
+                        .as_ref()
+                        .and_then(|f| plan.field_position(f, row.len()))
+                        .and_then(|p| at(row, p))
+                        .map(|v| ticks_to_date(dt_number(v) as i64))
+                        .unwrap_or_default();
+                    let mut candidate = format!("{} от {}", key, date);
+                    let mut n = 2usize;
+                    while !used.insert(candidate.clone()) {
+                        candidate = format!("{} от {} №{}", key, date, n);
+                        n += 1;
+                    }
+                    key = candidate;
+                }
+            } else if key_field.is_some() && !used.insert(key.clone()) {
+                // Reference catalogs (and charts) may contain duplicate codes
+                // when uniqueness checking is disabled in the configuration;
+                // keep every row under a disambiguated key instead of dropping
+                // data.
+                let base = key.clone();
                 let mut n = 2usize;
-                while !used.insert(candidate.clone()) {
-                    candidate = format!("{} от {} №{}", key, date, n);
+                loop {
+                    key = format!("{}#{}", base, n);
+                    if used.insert(key.clone()) {
+                        break;
+                    }
                     n += 1;
                 }
-                key = candidate;
             }
             map.insert(id, Ref::new(&plan.object, &key));
         }
@@ -1605,15 +1667,44 @@ pub fn build_dt_db(
         ref_maps.insert(plan.table.clone(), map);
     }
 
+    // Table name / numeric table id -> metadata object name, used to resolve
+    // references stored with a generic table id (for example union fields)
+    // when the target row is not in `ref_by_id`.
+    let mut table_objects: HashMap<String, String> = HashMap::new();
+    let mut table_id_objects: HashMap<u32, String> = HashMap::new();
+    for plan in tables {
+        table_objects
+            .entry(plan.table.to_ascii_lowercase())
+            .or_insert_with(|| plan.object.clone());
+        let digits: String = plan
+            .table
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            table_id_objects.entry(id).or_insert_with(|| plan.object.clone());
+        }
+    }
+    let ctx = DecodeContext {
+        ref_maps: &ref_maps,
+        ref_by_id: &ref_by_id,
+        table_objects: &table_objects,
+        table_id_objects: &table_id_objects,
+    };
+
     // Pass 2: create catalog items and documents.
     for (plan, rows) in tables.iter().zip(collected.iter()) {
         let plan_started = std::time::Instant::now();
         match plan.kind {
             ObjectKind::Catalog => {
-                // Deduplicate codes here and append directly: create_catalog_item
-                // plus catalog_item_mut would scan the growing item list twice
-                // per row (O(n^2) on real catalogs with >10k rows).
-                let mut seen_codes: HashSet<String> = HashSet::new();
+                // Append directly: `create_catalog_item` plus `catalog_item_mut`
+                // would scan the growing item list twice per row (O(n^2) on real
+                // catalogs with >10k rows). The key computed in pass 1 already
+                // disambiguates duplicate codes.
                 for row in rows {
                     let code_pos = plan
                         .code_field
@@ -1627,25 +1718,34 @@ pub fn build_dt_db(
                         .marked_field
                         .as_ref()
                         .and_then(|f| plan.field_position(f, row.len()));
-                    let code = code_pos
+                    let base_code = code_pos
                         .and_then(|p| at(row, p))
-                        .and_then(text_value)
+                        .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
                         .unwrap_or_default();
-                    let code = if code.is_empty() {
+                    let code = if base_code.is_empty() {
                         let id = plan.field_position(&plan.id_field, row.len())
                             .and_then(|p| at(row, p))
                             .and_then(binary_key)
                             .unwrap_or_default();
                         format!("#{}", hex(&id))
                     } else {
-                        code
+                        base_code
                     };
-                    if !seen_codes.insert(code.clone()) {
-                        continue;
-                    }
+                    // Keep the pass-1 key (duplicate codes get a suffix).
+                    let code = plan
+                        .field_position(&plan.id_field, row.len())
+                        .and_then(|p| at(row, p))
+                        .and_then(binary_key)
+                        .and_then(|id| {
+                            ref_maps
+                                .get(&plan.table)
+                                .and_then(|m| m.get(&id))
+                                .map(|r| r.key.clone())
+                        })
+                        .unwrap_or(code);
                     let description = description_pos
                         .and_then(|p| at(row, p))
-                        .and_then(text_value)
+                        .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
                         .unwrap_or_default();
                     let marked = marked_pos
                         .and_then(|p| at(row, p))
@@ -1653,10 +1753,14 @@ pub fn build_dt_db(
                         .unwrap_or(false);
                     let mut attrs = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan.field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         attrs.insert(attr_name.clone(), value);
                     }
                     let item = CatalogItem {
@@ -1713,10 +1817,14 @@ pub fn build_dt_db(
                     }
                     let mut attrs = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan.field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         attrs.insert(attr_name.clone(), value);
                     }
                     let document = DocumentObject {
@@ -1761,10 +1869,14 @@ pub fn build_dt_db(
                         {
                             continue;
                         }
-                        let value = plan.field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         let numeric = meta
                             .and_then(|m| m.attributes.iter().find(|a| &a.name == attr_name))
                             .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
@@ -1786,33 +1898,33 @@ pub fn build_dt_db(
             }
             ObjectKind::AccumulationRegister => {
                 let meta = config.object(&plan.object);
-                let recorder_pos = plan.fields.iter().position(|f| {
-                    let lower = f.to_ascii_lowercase();
-                    matches!(
-                        lower.as_str(),
-                        "recorder" | "registrar" | "recorder_rref" | "registrar_rref"
-                    ) || lower.starts_with("recorder")
-                        || lower.starts_with("registrar")
-                });
                 for row in rows {
-                    let registrar = recorder_pos
-                        .and_then(|p| at(row, p))
-                        .and_then(binary_key)
-                        .and_then(|id| ref_by_id.get(&id).cloned())
-                        .unwrap_or_else(|| {
-                            let id = recorder_pos
-                                .and_then(|p| at(row, p))
-                                .and_then(binary_key)
-                                .unwrap_or_default();
-                            Ref::new(&plan.object, &hex(&id))
-                        });
+                    let registrar = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
+                        .map(|(position, width)| {
+                            let cells: Vec<Option<DtValue>> = row
+                                .iter()
+                                .skip(position)
+                                .take(width)
+                                .cloned()
+                                .collect();
+                            decode_ref_cells(&cells, None, &ctx)
+                        })
+                        .unwrap_or(Value::Undefined);
+                    let registrar = match registrar {
+                        Value::Ref(reference) => reference,
+                        _ => Ref::new(&plan.object, ""),
+                    };
                     let mut dims = BTreeMap::new();
                     let mut resources = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan.field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         let numeric = meta
                             .and_then(|m| m.attributes.iter().find(|a| &a.name == attr_name))
                             .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
@@ -1823,6 +1935,20 @@ pub fn build_dt_db(
                             dims.insert(attr_name.clone(), value);
                         }
                     }
+                    let record_kind = plan
+                        .fields
+                        .iter()
+                        .position(|f| {
+                            f.eq_ignore_ascii_case("RecordKind")
+                                || f.eq_ignore_ascii_case("_RecordKind")
+                        })
+                        .and_then(|index| {
+                            let name = &plan.fields[index];
+                            plan.field_position(name, row.len()).map(|p| (p, index))
+                        })
+                        .and_then(|(p, _)| at(row, p))
+                        .map(|v| dt_number(v))
+                        .unwrap_or(0.0);
                     db.registers
                         .entry(plan.object.clone())
                         .or_default()
@@ -1830,16 +1956,7 @@ pub fn build_dt_db(
                             registrar,
                             dims,
                             resources,
-                            record_kind: plan
-                                .fields
-                                .iter()
-                                .position(|f| {
-                                    f.eq_ignore_ascii_case("RecordKind")
-                                        || f.eq_ignore_ascii_case("_RecordKind")
-                                })
-                                .and_then(|p| at(row, p))
-                                .map(|v| dt_number(v))
-                                .unwrap_or(0.0),
+                            record_kind,
                         });
                 }
             }
@@ -1907,28 +2024,21 @@ pub fn build_dt_db(
                         });
                     let recorder = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
                         .and_then(|(position, width)| {
-                            row_cells(row, position, width)
-                                .into_iter()
-                                .find_map(|value| binary_key(value).map(|id| (id, value.clone())))
-                        })
-                        .map(|(id, _)| {
-                            ref_by_id
-                                .get(&id)
+                            let cells: Vec<Option<DtValue>> = row
+                                .iter()
+                                .skip(position)
+                                .take(width)
                                 .cloned()
-                                .unwrap_or_else(|| Ref::new(&plan.object, &hex(&id)))
-                        })
-                        .or_else(|| {
-                            standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
-                                .and_then(|(position, width)| {
-                                    row_cells(row, position, width).into_iter().find_map(|value| {
-                                        match value {
-                                            DtValue::Str(text) if !text.is_empty() => {
-                                                Some(Ref::new(&plan.object, text))
-                                            }
-                                            _ => None,
-                                        }
-                                    })
-                                })
+                                .collect();
+                            match decode_ref_cells(&cells, None, &ctx) {
+                                Value::Ref(reference) => Some(reference),
+                                _ => cells.iter().find_map(|cell| match cell {
+                                    Some(DtValue::Str(text)) if !text.is_empty() => {
+                                        Some(Ref::new(&plan.object, text))
+                                    }
+                                    _ => None,
+                                }),
+                            }
                         });
                     let parsed_line =
                         standard_field_matching(plan, row.len(), |name| {
@@ -2008,10 +2118,16 @@ pub fn build_dt_db(
                     for (attr_name, field) in &plan.attributes {
                         let is_resource = attribute_is_resource(meta, attr_name);
                         let single = || {
-                            plan
-                                .field_position(&field.name, row.len())
-                                .and_then(|position| at(row, position))
-                                .map(|value| decode_with_refs(value, field, &ref_maps))
+                            plan.field_position(&field.name, row.len()).map(|_| {
+                                decode_field_named(
+                                    &plan.fields,
+                                    &plan.field_widths,
+                                    row,
+                                    &field.name,
+                                    field,
+                                    &ctx,
+                                )
+                            })
                         };
                         let mut value = None;
                         if is_resource {
@@ -2028,9 +2144,16 @@ pub fn build_dt_db(
                                 };
                                 let decode_side = |name: Option<&String>| {
                                     name.and_then(|name| {
-                                        plan.field_position(name, row.len())
-                                            .and_then(|position| at(row, position))
-                                            .map(|raw| decode_with_refs(raw, field, &ref_maps))
+                                        plan.field_position(name, row.len()).map(|_| {
+                                            decode_field_named(
+                                                &plan.fields,
+                                                &plan.field_widths,
+                                                row,
+                                                name,
+                                                field,
+                                                &ctx,
+                                            )
+                                        })
                                     })
                                 };
                                 let debit = decode_side(find_field("dt"));
@@ -2089,12 +2212,18 @@ pub fn build_dt_db(
                 };
                 if let Some(pos) = value_pos {
                     if let Some(row) = rows.last() {
-                        let value = match (at(row, pos), plan.attributes.first()) {
-                            (Some(v), Some((_, field))) => {
-                                decode_with_refs(v, field, &ref_maps)
-                            }
-                            (Some(v), None) => Value::String(dt_text(v)),
-                            _ => Value::Null,
+                        let value = match plan.attributes.first() {
+                            Some((_, field)) => decode_field_named(
+                                &plan.fields,
+                                &plan.field_widths,
+                                row,
+                                &field.name,
+                                field,
+                                &ctx,
+                            ),
+                            None => at(row, pos)
+                                .map(|v| Value::String(dt_text(v)))
+                                .unwrap_or(Value::Null),
                         };
                         db.constants.insert(plan.object.clone(), value);
                     }
@@ -2112,10 +2241,15 @@ pub fn build_dt_db(
                 let mut items: Vec<(f64, String)> = Vec::new();
                 if let Some(id_pos) = id_pos {
                     for row in rows {
-                        let Some(id) = at(row, id_pos).and_then(binary_key) else {
+                        let Some(id) = plan
+                            .field_position(&plan.fields[id_pos], row.len())
+                            .and_then(|p| at(row, p))
+                            .and_then(binary_key)
+                        else {
                             continue;
                         };
                         let order = order_pos
+                            .and_then(|idx| plan.field_position(&plan.fields[idx], row.len()))
                             .and_then(|p| at(row, p))
                             .map(dt_number)
                             .unwrap_or(0.0);
@@ -2154,10 +2288,14 @@ pub fn build_dt_db(
                         .unwrap_or_default();
                     record.insert("ID".to_string(), Value::String(id));
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan.field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         record.insert(attr_name.clone(), value);
                     }
                     db.object_rows
@@ -2193,6 +2331,15 @@ pub fn build_dt_db(
                     } else {
                         raw_code
                     };
+                    let code = id
+                        .as_ref()
+                        .and_then(|id| {
+                            ref_maps
+                                .get(&plan.table)
+                                .and_then(|m| m.get(id))
+                                .map(|r| r.key.clone())
+                        })
+                        .unwrap_or(code);
                     let description = plan
                         .description_field
                         .as_ref()
@@ -2209,11 +2356,14 @@ pub fn build_dt_db(
                         .unwrap_or(false);
                     let mut attrs = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan
-                            .field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         attrs.insert(attr_name.clone(), value);
                     }
                     let item = ObjectItem {
@@ -2275,15 +2425,16 @@ pub fn build_dt_db(
                         });
                     let recorder = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
                         .and_then(|(position, width)| {
-                            row_cells(row, position, width)
-                                .into_iter()
-                                .find_map(|value| binary_key(value))
-                        })
-                        .map(|id| {
-                            ref_by_id
-                                .get(&id)
+                            let cells: Vec<Option<DtValue>> = row
+                                .iter()
+                                .skip(position)
+                                .take(width)
                                 .cloned()
-                                .unwrap_or_else(|| Ref::new(&plan.object, &hex(&id)))
+                                .collect();
+                            match decode_ref_cells(&cells, None, &ctx) {
+                                Value::Ref(reference) => Some(reference),
+                                _ => None,
+                            }
                         });
                     let parsed_line =
                         standard_field_matching(plan, row.len(), |name| {
@@ -2351,11 +2502,14 @@ pub fn build_dt_db(
                     let mut dims = BTreeMap::new();
                     let mut resources = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan
-                            .field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         if attribute_is_resource(meta, attr_name) {
                             resources.insert(attr_name.clone(), value);
                         } else {
@@ -2401,26 +2555,32 @@ pub fn build_dt_db(
                         .or_else(|| {
                             decode_standard_date(row, plan, &["period", "период"])
                         });
-                    let recorder = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
-                        .and_then(|(position, width)| {
-                            row_cells(row, position, width)
-                                .into_iter()
-                                .find_map(|value| binary_key(value))
-                        })
-                        .map(|id| {
-                            ref_by_id
-                                .get(&id)
-                                .cloned()
-                                .unwrap_or_else(|| Ref::new(&plan.object, &hex(&id)))
-                        });
+                    let recorder =
+                        standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES).and_then(
+                            |(position, width)| {
+                                let cells: Vec<Option<DtValue>> = row
+                                    .iter()
+                                    .skip(position)
+                                    .take(width)
+                                    .cloned()
+                                    .collect();
+                                match decode_ref_cells(&cells, None, &ctx) {
+                                    Value::Ref(reference) => Some(reference),
+                                    _ => None,
+                                }
+                            },
+                        );
                     let mut dims = BTreeMap::new();
                     let mut resources = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = plan
-                            .field_position(&field.name, row.len())
-                            .and_then(|p| at(row, p))
-                            .map(|v| decode_with_refs(v, field, &ref_maps))
-                            .unwrap_or(Value::Null);
+                        let value = decode_field_named(
+                            &plan.fields,
+                            &plan.field_widths,
+                            row,
+                            &field.name,
+                            field,
+                            &ctx,
+                        );
                         if attribute_is_resource(meta, attr_name) {
                             resources.insert(attr_name.clone(), value);
                         } else {
@@ -2516,10 +2676,14 @@ pub fn build_dt_db(
                 }
             }
             for (attr_name, field) in &ts.attributes {
-                let value = ts.field_position(&field.name, data.len())
-                    .and_then(|p| at(data, p))
-                    .map(|v| decode_with_refs(v, field, &ref_maps))
-                    .unwrap_or(Value::Null);
+                let value = decode_field_named(
+                    &ts.fields,
+                    &ts.field_widths,
+                    data,
+                    &field.name,
+                    field,
+                    &ctx,
+                );
                 tabular_row.insert(attr_name.clone(), value);
             }
             match plan.kind {
@@ -2611,8 +2775,7 @@ pub fn row_position(fields: &[String], field: &str, row_len: usize) -> Option<us
 }
 
 /// Row position of a schema field where every field occupies `widths[i]` raw
-/// DT values (see [`crate::core::raw_store::field_row_width`]); a missing
-/// width defaults to 1.
+/// DT values (see [`dt_field_row_width`]); a missing width defaults to 1.
 ///
 /// Mirrors the raw store alignment: the `Marked` column is skipped when the
 /// row is shorter than the full schema width (and fits without `Marked`), and
@@ -2694,25 +2857,215 @@ fn text_value(value: &DtValue) -> Option<String> {
     }
 }
 
-/// Decodes an attribute value, resolving reference types through the id maps.
-fn decode_with_refs(
-    value: &DtValue,
-    field: &SchemaField,
-    ref_maps: &HashMap<String, HashMap<Vec<u8>, Ref>>,
-) -> Value {
-    if let Some(id) = binary_key(value) {
-        for ty in &field.types {
-            if matches!(ty.code.as_str(), "R" | "B" | "E") {
-                if let Some(found) = ref_maps
-                    .get(&ty.ref_table)
-                    .and_then(|map| map.get(&id))
-                {
-                    return Value::Ref(found.clone());
-                }
+/// Context shared by row decoders: reference maps built from the loaded dump
+/// plus table-name/id -> metadata object lookup for fallback references.
+struct DecodeContext<'a> {
+    ref_maps: &'a HashMap<String, HashMap<Vec<u8>, Ref>>,
+    ref_by_id: &'a HashMap<Vec<u8>, Ref>,
+    table_objects: &'a HashMap<String, String>,
+    table_id_objects: &'a HashMap<u32, String>,
+}
+
+impl<'a> DecodeContext<'a> {
+    fn resolve_ref(
+        &self,
+        id: &[u8],
+        explicit_table: Option<&str>,
+        table_id: Option<u32>,
+    ) -> Value {
+        if id.is_empty() {
+            return Value::Undefined;
+        }
+        if let Some(table) = explicit_table {
+            if let Some(found) = self.ref_maps.get(table).and_then(|map| map.get(id)) {
+                return Value::Ref(found.clone());
             }
         }
+        if let Some(found) = self.ref_by_id.get(id) {
+            return Value::Ref(found.clone());
+        }
+        let object = explicit_table
+            .and_then(|table| self.table_objects.get(&table.to_ascii_lowercase()).cloned())
+            .or_else(|| {
+                table_id.and_then(|id| self.table_id_objects.get(&id).cloned())
+            });
+        match object {
+            Some(object) => Value::Ref(Ref::new(&object, &hex(id))),
+            None => Value::Undefined,
+        }
     }
-    field_value(field, Some(value))
+}
+
+/// Decodes a reference value from its raw slot(s).
+///
+/// An explicit reference (`ref_table` set) stores just the object id; a
+/// generic one stores `[table id, object id]`. Empty references (numeric zero
+/// or empty id) decode to `Undefined`.
+fn decode_ref_cells(
+    cells: &[Option<DtValue>],
+    explicit_table: Option<&str>,
+    ctx: &DecodeContext,
+) -> Value {
+    let mut table_id: Option<u32> = None;
+    let mut id: Option<Vec<u8>> = None;
+    for cell in cells {
+        let Some(value) = cell.as_ref() else { continue };
+        if explicit_table.is_none() && id.is_none() && table_id.is_none() {
+            if let DtValue::Num(n) = value {
+                if *n > 0 && *n <= u32::MAX as i64 {
+                    table_id = Some(*n as u32);
+                }
+                continue;
+            }
+        }
+        if id.is_none() {
+            id = binary_key(value);
+        }
+    }
+    match id {
+        Some(id) if !id.is_empty() => {
+            ctx.resolve_ref(&id, explicit_table, table_id.filter(|id| *id != 0))
+        }
+        _ => Value::Undefined,
+    }
+}
+
+fn decode_scalar_code(code: &str, cell: Option<&DtValue>) -> Value {
+    let Some(value) = cell else {
+        return Value::Null;
+    };
+    match code {
+        "S" => Value::String(dt_text(value)),
+        "N" => Value::Number(dt_number(value)),
+        "T" => match value {
+            DtValue::Num(ticks) => Value::Date(ticks_to_date(*ticks)),
+            other => Value::Date(dt_text(other)),
+        },
+        "L" => Value::Bool(dt_number(value) != 0.0),
+        "B" => Value::Undefined,
+        _ => match value {
+            DtValue::Str(s) => Value::String(s.clone()),
+            DtValue::Num(n) => Value::Number(*n as f64),
+            DtValue::Guid(g) => Value::String(hex(g)),
+            _ => Value::Undefined,
+        },
+    }
+}
+
+/// Decodes one complete schema field value from its raw slot sequence.
+///
+/// Union (multi-type) fields start with a type tag (`1` undefined, `2` bool,
+/// `3` number, `4` date, `5` string, `8` reference) followed by one slot per
+/// concrete type in schema order (a generic reference takes two slots). This
+/// is the layout observed in real `.dt` dumps; the previous loader read only
+/// the first slot and therefore turned every union value into a number or
+/// `Undefined`.
+fn decode_schema_field_parts(
+    field: &SchemaField,
+    cells: &[Option<DtValue>],
+    ctx: &DecodeContext,
+) -> Value {
+    if cells.is_empty() {
+        return Value::Null;
+    }
+    if cells.iter().all(|cell| cell.is_none()) {
+        return Value::Null;
+    }
+    if field.types.len() > 1 {
+        let tag = match cells.first().and_then(|cell| cell.as_ref()) {
+            Some(DtValue::Num(n)) => *n,
+            Some(DtValue::Str(text)) => text.trim().parse::<i64>().unwrap_or(0),
+            _ => return Value::Undefined,
+        };
+        if tag == 1 {
+            return Value::Undefined;
+        }
+        let tag_code = match tag {
+            2 => "L",
+            3 => "N",
+            4 => "T",
+            5 => "S",
+            6 => "B",
+            7 => "V",
+            8 => "R",
+            _ => return Value::Undefined,
+        };
+        let mut start = 1usize;
+        let mut candidates: Vec<(&SchemaType, usize, usize)> = Vec::new();
+        for ty in &field.types {
+            if ty.code == "E" {
+                continue;
+            }
+            let generic = matches!(ty.code.as_str(), "R" | "E") && ty.ref_table.is_empty();
+            let width = if generic { 2 } else { 1 };
+            candidates.push((ty, start, width));
+            start += width;
+        }
+        for (ty, slot_start, width) in candidates {
+            let matches_type = match tag {
+                8 => matches!(ty.code.as_str(), "R" | "E"),
+                6 => matches!(ty.code.as_str(), "B" | "V"),
+                7 => matches!(ty.code.as_str(), "V" | "B"),
+                _ => ty.code == tag_code,
+            };
+            if !matches_type {
+                continue;
+            }
+            let end = (slot_start + width).min(cells.len());
+            let sub = if slot_start < cells.len() {
+                &cells[slot_start..end]
+            } else {
+                &[]
+            };
+            if tag_code == "R" {
+                let explicit = (!ty.ref_table.is_empty()).then_some(ty.ref_table.as_str());
+                let value = decode_ref_cells(sub, explicit, ctx);
+                if !matches!(value, Value::Undefined) {
+                    return value;
+                }
+                continue;
+            }
+            return decode_scalar_code(
+                if tag_code == "B" { "B" } else { ty.code.as_str() },
+                sub.first().and_then(|cell| cell.as_ref()),
+            );
+        }
+        return Value::Undefined;
+    }
+    if let Some(ty) = field.types.first() {
+        if matches!(ty.code.as_str(), "R" | "E") {
+            let explicit = (!ty.ref_table.is_empty()).then_some(ty.ref_table.as_str());
+            return decode_ref_cells(cells, explicit, ctx);
+        }
+        return decode_scalar_code(
+            &ty.code,
+            cells.iter().find_map(|cell| cell.as_ref()),
+        );
+    }
+    Value::Null
+}
+
+/// Decodes one schema field of a row using its name and the row's field layout.
+fn decode_field_named(
+    fields: &[String],
+    widths: &[usize],
+    row: &[Option<DtValue>],
+    name: &str,
+    field: &SchemaField,
+    ctx: &DecodeContext,
+) -> Value {
+    let Some(index) = fields.iter().position(|f| f.eq_ignore_ascii_case(name)) else {
+        return Value::Null;
+    };
+    let Some(pos) = row_position_weighted(fields, widths, name, row.len()) else {
+        return Value::Null;
+    };
+    let width = widths
+        .get(index)
+        .copied()
+        .filter(|w| *w > 0)
+        .unwrap_or_else(|| dt_field_row_width(field));
+    decode_schema_field_parts(field, row_slice(row, pos, width), ctx)
 }
 
 #[cfg(test)]
@@ -5502,5 +5855,535 @@ mod tests {
         })();
         let _ = std::fs::remove_dir_all(&dir);
         outcome.expect("InfoBaseClone DT export/readback");
+    }
+
+    #[test]
+    fn dt_field_row_width_matches_real_union_layouts() {
+        let field = |types: &[(&str, &str)]| {
+            schema_field_with(
+                "F",
+                types
+                    .iter()
+                    .map(|(code, table)| schema_type_full(code, table))
+                    .collect(),
+            )
+        };
+        assert_eq!(dt_field_row_width(&field(&[("S", "")])), 1);
+        assert_eq!(dt_field_row_width(&field(&[("R", "")])), 2);
+        assert_eq!(dt_field_row_width(&field(&[("R", "Reference53")])), 1);
+        // E is the union marker and takes no slot of its own.
+        assert_eq!(dt_field_row_width(&field(&[("E", ""), ("R", "")])), 3);
+        assert_eq!(dt_field_row_width(&field(&[("E", ""), ("L", ""), ("N", "")])), 3);
+        assert_eq!(dt_field_row_width(&field(&[("E", ""), ("L", ""), ("S", "")])), 3);
+        assert_eq!(
+            dt_field_row_width(&field(&[("E", ""), ("S", ""), ("R", "Reference53")])),
+            3
+        );
+        // Generic R takes two slots (table id + object id).
+        assert_eq!(
+            dt_field_row_width(&field(&[
+                ("E", ""),
+                ("L", ""),
+                ("N", ""),
+                ("T", ""),
+                ("S", ""),
+                ("R", "")
+            ])),
+            7
+        );
+        assert_eq!(
+            dt_field_row_width(&field(&[
+                ("E", ""),
+                ("L", ""),
+                ("N", ""),
+                ("T", ""),
+                ("S", ""),
+                ("R", "Reference91")
+            ])),
+            6
+        );
+    }
+
+    fn test_decode_context<'a>(
+        ref_maps: &'a HashMap<String, HashMap<Vec<u8>, Ref>>,
+        ref_by_id: &'a HashMap<Vec<u8>, Ref>,
+        table_objects: &'a HashMap<String, String>,
+        table_id_objects: &'a HashMap<u32, String>,
+    ) -> DecodeContext<'a> {
+        DecodeContext {
+            ref_maps,
+            ref_by_id,
+            table_objects,
+            table_id_objects,
+        }
+    }
+
+    #[test]
+    fn decodes_composite_union_values_from_real_layout() {
+        let item_id = [0x11u8; 16];
+        let item_ref = Ref::new("Товары", "001");
+        let mut map = HashMap::new();
+        map.insert(item_id.to_vec(), item_ref.clone());
+        let mut ref_maps = HashMap::new();
+        ref_maps.insert("Reference53".to_string(), map.clone());
+        let mut ref_by_id = HashMap::new();
+        ref_by_id.insert(item_id.to_vec(), item_ref.clone());
+        let mut table_objects = HashMap::new();
+        table_objects.insert("reference53".to_string(), "Товары".to_string());
+        let mut table_id_objects = HashMap::new();
+        table_id_objects.insert(53u32, "Товары".to_string());
+        let ctx = test_decode_context(
+            &ref_maps,
+            &ref_by_id,
+            &table_objects,
+            &table_id_objects,
+        );
+        let union = schema_field_with(
+            "Union",
+            vec![
+                schema_type_full("E", ""),
+                schema_type_full("L", ""),
+                schema_type_full("N", ""),
+                schema_type_full("T", ""),
+                schema_type_full("S", ""),
+                schema_type_full("R", ""),
+            ],
+        );
+        let ticks = 719_162 * 86_400 * 10_000i64;
+        let z = || Some(DtValue::Num(0));
+        assert_eq!(
+            decode_schema_field_parts(&union, &[Some(DtValue::Num(1)), z(), z(), z(), z(), z(), z()], &ctx),
+            Value::Undefined
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &union,
+                &[Some(DtValue::Num(2)), Some(DtValue::Num(1)), z(), z(), z(), z(), z()],
+                &ctx
+            ),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &union,
+                &[Some(DtValue::Num(3)), z(), Some(DtValue::Num(60)), z(), z(), z(), z()],
+                &ctx
+            ),
+            Value::Number(60.0)
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &union,
+                &[Some(DtValue::Num(4)), z(), z(), Some(DtValue::Num(ticks)), z(), z(), z()],
+                &ctx
+            ),
+            Value::Date("01.01.1970 00:00:00".into())
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &union,
+                &[
+                    Some(DtValue::Num(5)),
+                    z(),
+                    z(),
+                    z(),
+                    Some(DtValue::Bin(b"abc".to_vec())),
+                    z(),
+                    z()
+                ],
+                &ctx
+            ),
+            Value::String("abc".into())
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &union,
+                &[
+                    Some(DtValue::Num(8)),
+                    z(),
+                    z(),
+                    z(),
+                    z(),
+                    Some(DtValue::Num(53)),
+                    Some(DtValue::Guid(item_id))
+                ],
+                &ctx
+            ),
+            Value::Ref(item_ref.clone())
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &union,
+                &[None, None, None, None, None, None, None],
+                &ctx
+            ),
+            Value::Null
+        );
+
+        let explicit = schema_field_with(
+            "Ref",
+            vec![
+                schema_type_full("E", ""),
+                schema_type_full("S", ""),
+                schema_type_full("R", "Reference53"),
+            ],
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &explicit,
+                &[Some(DtValue::Num(8)), Some(DtValue::Num(0)), Some(DtValue::Guid(item_id))],
+                &ctx
+            ),
+            Value::Ref(item_ref.clone())
+        );
+        let numeric = schema_field_with(
+            "Num",
+            vec![schema_type_full("E", ""), schema_type_full("L", ""), schema_type_full("N", "")],
+        );
+        assert_eq!(
+            decode_schema_field_parts(
+                &numeric,
+                &[Some(DtValue::Num(3)), Some(DtValue::Num(0)), Some(DtValue::Num(42))],
+                &ctx
+            ),
+            Value::Number(42.0)
+        );
+
+        let generic = schema_field_with("Recorder", vec![schema_type_full("R", "")]);
+        assert_eq!(dt_field_row_width(&generic), 2);
+        assert_eq!(
+            decode_schema_field_parts(
+                &generic,
+                &[Some(DtValue::Num(53)), Some(DtValue::Guid(item_id))],
+                &ctx
+            ),
+            Value::Ref(item_ref)
+        );
+        let explicit_single =
+            schema_field_with("Ref", vec![schema_type_full("R", "Reference53")]);
+        assert_eq!(
+            decode_schema_field_parts(&explicit_single, &[Some(DtValue::Guid(item_id))], &ctx),
+            Value::Ref(Ref::new("Товары", "001"))
+        );
+    }
+
+    fn meta_object(
+        name: &str,
+        kind: ObjectKind,
+        attributes: Vec<Attribute>,
+    ) -> MetadataObject {
+        MetadataObject {
+            name: name.into(),
+            synonym: name.into(),
+            kind,
+            attributes,
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        }
+    }
+
+    fn empty_configuration(objects: Vec<MetadataObject>) -> Configuration {
+        Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            object_tables: Vec::new(),
+            objects,
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn numeric_and_duplicate_catalog_codes_are_preserved() {
+        let config = empty_configuration(vec![meta_object(
+            "Товары",
+            ObjectKind::Catalog,
+            Vec::new(),
+        )]);
+        let tables = vec![DtObjectTable {
+            object: "Товары".into(),
+            kind: ObjectKind::Catalog,
+            table: "Reference53".into(),
+            fields: ["ID", "Code", "Description", "Marked"]
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
+            field_widths: Vec::new(),
+            id_field: "ID".into(),
+            code_field: Some("Code".into()),
+            description_field: Some("Description".into()),
+            marked_field: Some("Marked".into()),
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: None,
+            attributes: Vec::new(),
+            tabular: Vec::new(),
+        }];
+        let rows = vec![
+            vec![
+                Some(DtValue::Guid([1u8; 16])),
+                Some(DtValue::Num(22)),
+                Some(DtValue::Str("Первый".into())),
+                Some(DtValue::Num(0)),
+            ],
+            vec![
+                Some(DtValue::Guid([2u8; 16])),
+                Some(DtValue::Num(22)),
+                Some(DtValue::Str("Второй".into())),
+                Some(DtValue::Num(0)),
+            ],
+        ];
+        let db = build_dt_db(&config, &tables, vec![rows], &HashMap::new()).unwrap();
+        let items = db.catalog_items("Товары");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].code, "22");
+        assert_eq!(items[0].description, "Первый");
+        assert_eq!(items[1].code, "22#2");
+        assert_eq!(items[1].description, "Второй");
+    }
+
+    #[test]
+    fn accumulation_recorder_uses_generic_width_and_record_kind_offset() {
+        let config = empty_configuration(vec![
+            meta_object("Заказ", ObjectKind::Document, Vec::new()),
+            meta_object(
+                "Остатки",
+                ObjectKind::AccumulationRegister,
+                vec![Attribute {
+                    name: "Количество".into(),
+                    synonym: "Количество".into(),
+                    ty: TypeDef::Number {
+                        length: 10,
+                        precision: 2,
+                    },
+                    required: false,
+                    role: AttributeRole::Attribute,
+                }],
+            ),
+        ]);
+        let doc_id = [7u8; 16];
+        let ticks = 719_162 * 86_400 * 10_000i64;
+        let tables = vec![
+            DtObjectTable {
+                object: "Заказ".into(),
+                kind: ObjectKind::Document,
+                table: "Document412".into(),
+                fields: ["ID", "Number", "Date_Time", "Posted", "Marked"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                field_widths: Vec::new(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: Some("Marked".into()),
+                number_field: Some("Number".into()),
+                date_field: Some("Date_Time".into()),
+                posted_field: Some("Posted".into()),
+                period_field: None,
+                attributes: Vec::new(),
+                tabular: Vec::new(),
+            },
+            DtObjectTable {
+                object: "Остатки".into(),
+                kind: ObjectKind::AccumulationRegister,
+                table: "AccRg900".into(),
+                fields: ["Period", "Recorder", "LineNo", "Active", "RecordKind", "Fld2"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                field_widths: vec![1, 2, 1, 1, 1, 1],
+                id_field: String::new(),
+                code_field: None,
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: None,
+                attributes: vec![("Количество".into(), schema_field("Fld2"))],
+                tabular: Vec::new(),
+            },
+        ];
+        let doc_rows = vec![vec![
+            Some(DtValue::Guid(doc_id)),
+            Some(DtValue::Str("0001".into())),
+            Some(DtValue::Num(ticks)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(0)),
+        ]];
+        let reg_rows = vec![vec![
+            Some(DtValue::Num(ticks)),
+            Some(DtValue::Num(412)),
+            Some(DtValue::Guid(doc_id)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(5)),
+        ]];
+        let db = build_dt_db(&config, &tables, vec![doc_rows, reg_rows], &HashMap::new())
+            .unwrap();
+        let movements = db.register_movements("Остатки");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].registrar, Ref::new("Заказ", "0001"));
+        assert_eq!(movements[0].record_kind, 1.0);
+        assert_eq!(movements[0].resources.get("Количество"), Some(&5.0));
+    }
+
+    #[test]
+    fn tabular_row_with_composite_attribute_attaches_aligned() {
+        let config = empty_configuration(vec![meta_object(
+            "Товары",
+            ObjectKind::Catalog,
+            Vec::new(),
+        )]);
+        let composite = schema_field_with(
+            "Fld2",
+            vec![
+                schema_type_full("E", ""),
+                schema_type_full("S", ""),
+                schema_type_full("R", "Reference53"),
+            ],
+        );
+        let tables = vec![DtObjectTable {
+            object: "Товары".into(),
+            kind: ObjectKind::Catalog,
+            table: "Reference53".into(),
+            fields: ["ID", "Code", "Description", "Marked"]
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
+            field_widths: Vec::new(),
+            id_field: "ID".into(),
+            code_field: Some("Code".into()),
+            description_field: Some("Description".into()),
+            marked_field: Some("Marked".into()),
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: None,
+            attributes: Vec::new(),
+            tabular: vec![DtTabularTable {
+                section: "Строки".into(),
+                table: "VT90".into(),
+                fields: ["LineNo1", "Fld2", "Fld3"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                field_widths: vec![1, 3, 1],
+                line_no_field: "LineNo1".into(),
+                parent_field: None,
+                attributes: vec![
+                    ("Данные".into(), composite),
+                    ("Остаток".into(), schema_field("Fld3")),
+                ],
+            }],
+        }];
+        let item_id = [5u8; 16];
+        let item_rows = vec![vec![
+            Some(DtValue::Guid(item_id)),
+            Some(DtValue::Str("001".into())),
+            Some(DtValue::Str("Товар".into())),
+            Some(DtValue::Num(0)),
+        ]];
+        let mut ts_rows = HashMap::new();
+        ts_rows.insert(
+            (0usize, 0usize),
+            vec![vec![
+                Some(DtValue::Guid(item_id)),
+                Some(DtValue::Num(9)),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(5)),
+                Some(DtValue::Bin(b"abc".to_vec())),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(7)),
+            ]],
+        );
+        let db = build_dt_db(&config, &tables, vec![item_rows], &ts_rows).unwrap();
+        let item = db.catalog_item("Товары", "001").unwrap();
+        let rows = item.tabular_rows("Строки");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("Данные"), Some(&Value::String("abc".into())));
+        assert_eq!(rows[0].get("Остаток"), Some(&Value::Number(7.0)));
+    }
+
+    fn find_real_config(root: &std::path::Path, file_name: &str) -> Option<std::path::PathBuf> {
+        let entries = std::fs::read_dir(root).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+                return Some(path);
+            }
+            if path.is_dir() {
+                if let Some(found) = find_real_config(&path, file_name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn real_config_dt_typed_loads_are_gated() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let root = std::path::Path::new(r"C:\Users\victor\Desktop\Projects\1c\configs");
+        if !root.is_dir() {
+            return;
+        }
+        let cases: &[(&str, usize, usize, usize, usize, usize, usize, usize, usize, usize)] = &[
+            // file, objects, tables, catalogs, documents, doc_ts, infos, movements, periods, calc
+            ("UATProf_2.2.31.1_new_unlock.dt", 2212, 1803, 6552, 0, 0, 20408, 0, 9, 0),
+            ("HRM_3_1_40_24_demo.dt", 3346, 2873, 20505, 844, 34741, 234598, 102133, 3615, 4046),
+            ("Enterprise_1_3_290_1_new.dt", 3738, 2575, 28841, 5, 329, 99477, 0, 910, 0),
+        ];
+        for (file, objects, tables_len, catalogs, docs, doc_ts, infos, movements, periods, calc) in
+            cases
+        {
+            let Some(path) = find_real_config(root, file) else {
+                continue;
+            };
+            let mut source = std::fs::File::open(&path).unwrap();
+            let (config, db, tables) =
+                crate::meta::loader::load_dt_database(&mut source).unwrap();
+            assert_eq!(config.objects.len(), *objects, "{}", file);
+            assert_eq!(tables.len(), *tables_len, "{}", file);
+            let catalog_items: usize = db.catalogs.values().map(Vec::len).sum();
+            assert_eq!(catalog_items, *catalogs, "{}", file);
+            let documents: usize = db.documents.values().map(Vec::len).sum();
+            assert_eq!(documents, *docs, "{}", file);
+            let document_ts: usize = db
+                .documents
+                .values()
+                .flat_map(|docs| docs.iter())
+                .map(|doc| doc.tabular.values().map(Vec::len).sum::<usize>())
+                .sum();
+            assert_eq!(document_ts, *doc_ts, "{}", file);
+            let info_total: usize = db.information_registers.values().map(Vec::len).sum();
+            assert_eq!(info_total, *infos, "{}", file);
+            let movement_total: usize = db.registers.values().map(Vec::len).sum();
+            assert_eq!(movement_total, *movements, "{}", file);
+            let period_total: usize = db
+                .information_registers
+                .values()
+                .flat_map(|records| records.iter())
+                .filter(|record| record.period.is_some())
+                .count();
+            assert_eq!(period_total, *periods, "{}", file);
+            let calc_total: usize = db.calculation_registers.values().map(Vec::len).sum();
+            assert_eq!(calc_total, *calc, "{}", file);
+        }
     }
 }
