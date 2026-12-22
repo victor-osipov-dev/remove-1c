@@ -22,6 +22,7 @@
 //! | `REMOVE1C_CACHE_DIR` | root directory for per-base disk caches | `%LOCALAPPDATA%\remove-1c\cache` (fallback `%TEMP%\remove-1c\cache`) |
 //! | `REMOVE1C_FORMS_CACHE` | `1/0`, `true/false`, `yes/no`, `on/off` | `true` |
 //! | `REMOVE1C_CACHE_COMPRESSION` | compress disk-cache entries | `true` |
+//! | `REMOVE1C_CACHE_MAX_MB` | per-base disk-cache size limit in MiB (`0` = unlimited) | `512` |
 //! | `REMOVE1C_CONFIG` | explicit INI file path (optional) | `%APPDATA%\remove-1c\storage.ini` if it exists |
 //!
 //! Numbers may carry an optional `m`/`mb` suffix (`256`, `256m`, `256MB`).
@@ -42,6 +43,7 @@
 //! cache_dir = C:\Users\me\AppData\Local\remove-1c\cache
 //! forms_cache = true
 //! cache_compression = true
+//! cache_max_mb = 512
 //!
 //! [memory]
 //! limit_mb = 0
@@ -57,7 +59,7 @@ use std::sync::{OnceLock, RwLock};
 use super::mem::{memory_counters, MIB};
 
 /// Environment variables recognised by [`StorageSettings`].
-pub const ENV_KEYS: [&str; 8] = [
+pub const ENV_KEYS: [&str; 9] = [
     "REMOVE1C_STORAGE_MODE",
     "REMOVE1C_MEMORY_LIMIT_MB",
     "REMOVE1C_MEMORY_HARD_LIMIT_MB",
@@ -66,12 +68,15 @@ pub const ENV_KEYS: [&str; 8] = [
     "REMOVE1C_CACHE_DIR",
     "REMOVE1C_FORMS_CACHE",
     "REMOVE1C_CACHE_COMPRESSION",
+    "REMOVE1C_CACHE_MAX_MB",
 ];
 
 /// Default 1CD page cache size in MiB.
 pub const DEFAULT_PAGE_CACHE_MB: u64 = 64;
 /// Default raw-table cache size in MiB.
 pub const DEFAULT_RAW_CACHE_MB: u64 = 128;
+/// Default per-base disk cache size limit in MiB (`0` = unlimited).
+pub const DEFAULT_CACHE_MAX_MB: u64 = 512;
 
 /// Overall storage/memory strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +195,8 @@ pub struct StorageSettings {
     pub forms_cache: bool,
     /// Compress disk-cache entries (when a cache layer supports it).
     pub cache_compression: bool,
+    /// Per-base disk cache size limit in MiB; `0` means unlimited.
+    pub cache_max_mb: u64,
 }
 
 impl Default for StorageSettings {
@@ -203,6 +210,7 @@ impl Default for StorageSettings {
             cache_dir: default_cache_root(),
             forms_cache: true,
             cache_compression: true,
+            cache_max_mb: DEFAULT_CACHE_MAX_MB,
         }
     }
 }
@@ -340,6 +348,9 @@ impl StorageSettings {
             | "storage.cache_compression" => {
                 self.cache_compression = parse_bool(value).map_err(err)?;
             }
+            "remove1c_cache_max_mb" | "cache_max_mb" | "storage.cache_max_mb" => {
+                self.cache_max_mb = parse_mb(value).map_err(err)?;
+            }
             _ => {}
         }
         Ok(())
@@ -392,6 +403,7 @@ impl StorageSettings {
             "cache_compression = {}\n",
             self.cache_compression
         ));
+        out.push_str(&format!("cache_max_mb = {}\n", self.cache_max_mb));
         out.push_str("[memory]\n");
         out.push_str(&format!("limit_mb = {}\n", self.memory_limit_mb));
         out.push_str(&format!(
@@ -534,6 +546,11 @@ impl StorageSettings {
         self.raw_cache_mb.saturating_mul(MIB)
     }
 
+    /// Effective per-base disk cache size limit in bytes (`0` = unlimited).
+    pub fn effective_cache_max_bytes(&self) -> u64 {
+        self.cache_max_mb.saturating_mul(MIB)
+    }
+
     /// Per-base cache directory: `<cache_dir>/<base_hash>`. Creates nothing.
     pub fn cache_dir_for(&self, base_path: &Path) -> PathBuf {
         self.cache_dir.join(crate::startup::base_hash(base_path))
@@ -597,7 +614,7 @@ impl StorageSettings {
     /// One-line settings summary for CLI/diagnostics.
     pub fn summary(&self) -> String {
         format!(
-            "mode={} (effective={}) memory_limit_mb={} memory_hard_limit_mb={} page_cache_mb={} raw_cache_mb={} cache_dir={} forms_cache={} cache_compression={}",
+            "mode={} (effective={}) memory_limit_mb={} memory_hard_limit_mb={} page_cache_mb={} raw_cache_mb={} cache_dir={} forms_cache={} cache_compression={} cache_max_mb={}",
             self.mode.as_str(),
             self.resolved_mode().as_str(),
             self.memory_limit_mb,
@@ -606,7 +623,8 @@ impl StorageSettings {
             self.raw_cache_mb,
             self.cache_dir.display(),
             self.forms_cache,
-            self.cache_compression
+            self.cache_compression,
+            self.cache_max_mb
         )
     }
 }
@@ -730,11 +748,13 @@ mod tests {
         assert_eq!(s.raw_cache_mb, 128);
         assert!(s.forms_cache);
         assert!(s.cache_compression);
+        assert_eq!(s.cache_max_mb, 512);
         assert!(s.cache_dir.ends_with("remove-1c\\cache") || s.cache_dir.ends_with("remove-1c/cache"));
         assert!(s.validate().is_ok());
         assert_eq!(s.resolved_mode(), StorageMode::Memory);
         assert_eq!(s.effective_page_cache_bytes(), 64 * MIB);
         assert_eq!(s.effective_raw_cache_bytes(), 128 * MIB);
+        assert_eq!(s.effective_cache_max_bytes(), 512 * MIB);
     }
 
     #[test]
@@ -768,6 +788,7 @@ mod tests {
             ("REMOVE1C_CACHE_DIR", &dir_s),
             ("REMOVE1C_FORMS_CACHE", "0"),
             ("REMOVE1C_CACHE_COMPRESSION", "false"),
+            ("REMOVE1C_CACHE_MAX_MB", "64"),
         ]);
         let s = StorageSettings::from_source(&lookup, None).unwrap();
         assert_eq!(s.mode, StorageMode::Hybrid);
@@ -778,11 +799,13 @@ mod tests {
         assert_eq!(s.cache_dir, dir);
         assert!(!s.forms_cache);
         assert!(!s.cache_compression);
+        assert_eq!(s.cache_max_mb, 64);
         assert_eq!(s.resolved_mode(), StorageMode::Hybrid);
         assert_eq!(s.memory_limit_bytes(), 512 * MIB);
         assert_eq!(s.memory_hard_limit_bytes(), 1024 * MIB);
         assert_eq!(s.effective_page_cache_bytes(), 32 * MIB);
         assert_eq!(s.effective_raw_cache_bytes(), 256 * MIB);
+        assert_eq!(s.effective_cache_max_bytes(), 64 * MIB);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -988,11 +1011,13 @@ mod tests {
             cache_dir: PathBuf::from(r"C:\custom\cache"),
             forms_cache: false,
             cache_compression: false,
+            cache_max_mb: 48,
         };
         set_storage_settings(custom.clone());
         assert_eq!(storage_settings(), custom);
         assert_eq!(effective_page_cache_bytes(), 16 * MIB);
         assert_eq!(effective_raw_cache_bytes(), 48 * MIB);
+        assert_eq!(custom.effective_cache_max_bytes(), 48 * MIB);
         assert_eq!(effective_storage_mode(), StorageMode::Hybrid);
         assert_eq!(
             cache_dir_for(Path::new(r"C:\bases\demo")),

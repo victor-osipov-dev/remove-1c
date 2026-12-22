@@ -13,6 +13,7 @@ pub mod raw_store;
 pub mod snapshot;
 pub mod mem;
 pub mod storage;
+pub mod cache;
 
 pub use db::{AccountingEntry, CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow};
 pub use persist::load_demo;
