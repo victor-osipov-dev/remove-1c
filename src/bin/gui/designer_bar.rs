@@ -554,7 +554,7 @@ impl App {
         } else {
             vec![
                 "F5 — запустить предприятие с текущей конфигурацией",
-                "F2 — конструктор запросов, F3 — отладчик, F4 — сообщения",
+                "F2 — конструктор, F3 — отладчик, F4 — сообщения, F6 — консоль запросов",
                 "Ctrl+N — новый проект, Ctrl+O — открыть, Ctrl+S — сохранить",
                 "Ctrl+Z / Ctrl+Y — отменить / повторить, Ctrl+F — поиск по дереву",
                 "Ctrl+Alt+M — фокус в поле поиска по дереву",
@@ -958,6 +958,10 @@ impl App {
         // The module editor is a floating window with its own egui text input:
         // while it is open the configurator shortcuts must not steal keys.
         if self.module_window_open {
+            return;
+        }
+        // Query console / debugger text fields own the keyboard while focused.
+        if Self::devtools_text_focused(ctx) {
             return;
         }
         // Delete confirmation and the «Действия» menu are modal: Esc closes
