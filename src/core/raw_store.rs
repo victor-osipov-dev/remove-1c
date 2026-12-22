@@ -17,9 +17,10 @@
 //! * [`RawTable`] stores one table with its schema metadata (fields, type
 //!   labels, kind, owner) and rows aligned to the schema fields. Composite
 //!   fields (several schema types) and generic references (`R` without a target
-//!   table) span several DT row values; all of them are kept in one cell as a
-//!   [`RawValue::List`]. Leading row values that are not part of the schema
-//!   field list (the parent id/service columns of `VT*` sub-table rows, see
+//!   table) span several DT row values; they are decoded from their slots
+//!   (union tag `1..8`, schema type order) into one typed [`RawValue`] cell.
+//!   Leading row values that are not part of the schema field list (the parent
+//!   id/service columns of `VT*` sub-table rows, see
 //!   [`super::dt_load::row_position`]) are preserved in [`RawTable::prefixes`]
 //!   instead of being lost.
 //! * [`RawTableStore`] is a name-indexed collection (`BTreeMap`) of the
@@ -37,7 +38,9 @@ use std::io::Read;
 use std::time::Instant;
 
 use super::dt_load::{dt_number, dt_text, timing_log};
-use crate::meta::loader::{resolve_physical_column, DbSchema, SchemaField, SchemaTable};
+use crate::meta::loader::{
+    resolve_physical_column, DbSchema, SchemaField, SchemaTable, SchemaType,
+};
 use crate::storage::cd1::{Cd1Field, Cd1File, Cd1Table, Cd1Value};
 use crate::storage::dt::{ticks_to_date, DtReader, DtValue};
 
@@ -487,28 +490,34 @@ fn decode_loose_value(value: Option<&DtValue>) -> RawValue {
 
 /// Number of raw DT row values occupied by one schema field.
 ///
-/// * Ordinary fields occupy one value.
-/// * Composite fields (more than one schema type, typically with the generic
-///   `E` code) are expanded in `.dt` rows to `types.len() + 1` values, e.g.
-///   `Chrc704`'s `Fld12255` with 6 types takes 7 values, `Reference94`'s
-///   `Fld4941` with `["E", "R"]` takes 3 values.
-/// * A generic reference field (single `R`/`E` type without a target
-///   `ref_table`, e.g. `Recorder` of an accumulation register or `Document` of
-///   a document journal) occupies two values: a kind/tag value followed by the
-///   object id. Checked on BP 3.0.111 where every non-sub-table row length is
-///   explained by these rules (0 top-level prefixed rows afterwards).
+/// Matches the real `.dt` layout verified on the real configurations (and the
+/// typed loader's [`super::dt_load::dt_field_row_width`]):
+///
+/// * a multi-type (union) field is a leading type tag (`1..8`) plus one slot
+///   per concrete type in schema order, skipping the `E` wildcard marker; a
+///   generic `R`/`E` reference (no target table) takes two slots (`table id` +
+///   object id) and an explicit `R/Table` reference takes one;
+/// * a single generic `R`/`E` reference takes two slots;
+/// * every other single-type field takes one slot.
 pub fn field_row_width(field: &SchemaField) -> usize {
-    if field.types.len() > 1 {
-        field.types.len() + 1
-    } else if let Some(ty) = field.types.first() {
-        if matches!(ty.code.as_str(), "R" | "E") && ty.ref_table.is_empty() {
-            2
-        } else {
-            1
-        }
-    } else {
-        1
+    if field.types.len() <= 1 {
+        return match field.types.first() {
+            Some(ty) if is_generic_ref(ty) => 2,
+            _ => 1,
+        };
     }
+    let mut width = 1usize; // leading type tag
+    for ty in &field.types {
+        if ty.code == "E" {
+            continue;
+        }
+        width += if is_generic_ref(ty) { 2 } else { 1 };
+    }
+    width
+}
+
+fn is_generic_ref(ty: &SchemaType) -> bool {
+    matches!(ty.code.as_str(), "R" | "E") && ty.ref_table.is_empty()
 }
 
 /// Decodes one field value according to its schema field type.
@@ -527,11 +536,26 @@ pub fn field_row_width(field: &SchemaField) -> usize {
 /// `L`, `0` for `N`. Absent fields are `None` (the row has no value slot) and
 /// always become [`RawValue::Null`].
 pub fn decode_raw_field(field: Option<&SchemaField>, value: Option<&DtValue>) -> RawValue {
+    decode_typed_value(field.and_then(field_code), field.and_then(ref_hint), value)
+}
+
+fn decode_type_value(ty: &SchemaType, value: Option<&DtValue>) -> RawValue {
+    let hint = if matches!(ty.code.as_str(), "R" | "B" | "E") && !ty.ref_table.is_empty() {
+        Some(ty.ref_table.as_str())
+    } else {
+        None
+    };
+    decode_typed_value(Some(ty.code.as_str()), hint, value)
+}
+
+fn decode_typed_value(
+    code: Option<&str>,
+    hint: Option<&str>,
+    value: Option<&DtValue>,
+) -> RawValue {
     let Some(value) = value else {
         return RawValue::Null;
     };
-    let code = field.and_then(field_code);
-    let hint = field.and_then(ref_hint);
     match value {
         DtValue::Num(n) => match code {
             Some("T") => RawValue::Date(ticks_to_date(*n).into_boxed_str()),
@@ -559,7 +583,7 @@ pub fn decode_raw_field(field: Option<&SchemaField>, value: Option<&DtValue>) ->
             _ => RawValue::String(s.as_str().into()),
         },
         DtValue::Bin(bytes) => {
-            if let Some(table) = field.and_then(ref_hint) {
+            if let Some(table) = hint {
                 RawValue::Ref(Box::new(RawRef {
                     table: table.to_string(),
                     id: bytes.clone(),
@@ -571,7 +595,7 @@ pub fn decode_raw_field(field: Option<&SchemaField>, value: Option<&DtValue>) ->
             }
         }
         DtValue::Guid(g) => {
-            if let Some(table) = field.and_then(ref_hint) {
+            if let Some(table) = hint {
                 RawValue::Ref(Box::new(RawRef {
                     table: table.to_string(),
                     id: g.to_vec(),
@@ -617,19 +641,140 @@ fn decode_prefix(table: &SchemaTable, prefix: &[Option<DtValue>]) -> Vec<RawValu
     out
 }
 
+fn loose_slots(values: &[Option<DtValue>]) -> RawValue {
+    RawValue::List(
+        values
+            .iter()
+            .map(|v| decode_loose_value(v.as_ref()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
+}
+
+/// Decodes the two slots (`table id` + object id) of a generic `R`/`E`
+/// reference (no target table) into [`RawValue::Ref`] with an empty table
+/// hint; an empty/zero reference keeps an empty id (queries map it to
+/// `Undefined`).
+fn decode_generic_reference_cell(values: &[Option<DtValue>]) -> RawValue {
+    if values.iter().all(|v| v.is_none()) {
+        return RawValue::Null;
+    }
+    let mut id: Option<Vec<u8>> = None;
+    let mut numeric_only = true;
+    for value in values {
+        match value {
+            None => {}
+            Some(DtValue::Guid(g)) => {
+                id = Some(g.to_vec());
+                break;
+            }
+            Some(DtValue::Bin(b)) if !b.is_empty() => {
+                id = Some(b.clone());
+                break;
+            }
+            Some(DtValue::Num(_)) => {}
+            Some(_) => numeric_only = false,
+        }
+    }
+    match id {
+        Some(id) => RawValue::Ref(Box::new(RawRef {
+            table: String::new(),
+            id,
+        })),
+        None if numeric_only => RawValue::Ref(Box::new(RawRef {
+            table: String::new(),
+            id: Vec::new(),
+        })),
+        None => loose_slots(values),
+    }
+}
+
+/// Decodes a multi-type (union) field cell: slot 0 is the type tag
+/// (`1` undefined/empty, `2` bool, `3` number, `4` date, `5` string,
+/// `6`/`7` binary/version, `8` reference), followed by one slot per concrete
+/// type in schema order (skipping the `E` wildcard marker; generic references
+/// take two slots). Mirrors the typed loader's slot decoding.
+fn decode_union_cell(field: &SchemaField, values: &[Option<DtValue>]) -> RawValue {
+    if values.iter().all(|v| v.is_none()) {
+        return RawValue::Null;
+    }
+    let tag = match values.first().and_then(|v| v.as_ref()) {
+        Some(DtValue::Num(n)) => *n,
+        Some(DtValue::Str(text)) => text.trim().parse::<i64>().unwrap_or(-1),
+        Some(_) => return loose_slots(values),
+        None => return loose_slots(values),
+    };
+    if tag == 0 || tag == 1 {
+        return RawValue::Null;
+    }
+    let tag_code = match tag {
+        2 => "L",
+        3 => "N",
+        4 => "T",
+        5 => "S",
+        6 => "B",
+        7 => "V",
+        8 => "R",
+        _ => return loose_slots(values),
+    };
+    let mut start = 1usize;
+    let mut candidates: Vec<(&SchemaType, usize, usize)> = Vec::new();
+    for ty in &field.types {
+        if ty.code == "E" {
+            continue;
+        }
+        let width = if is_generic_ref(ty) { 2 } else { 1 };
+        candidates.push((ty, start, width));
+        start += width;
+    }
+    let slice = |slot_start: usize, width: usize| -> &[Option<DtValue>] {
+        if slot_start >= values.len() {
+            &[]
+        } else {
+            let end = (slot_start + width).min(values.len());
+            &values[slot_start..end]
+        }
+    };
+    let mut fallback: Option<RawValue> = None;
+    for (ty, slot_start, width) in candidates {
+        let matches_type = match tag {
+            8 => matches!(ty.code.as_str(), "R" | "E"),
+            6 => matches!(ty.code.as_str(), "B" | "V"),
+            7 => matches!(ty.code.as_str(), "V" | "B"),
+            _ => ty.code == tag_code,
+        };
+        if !matches_type {
+            continue;
+        }
+        let sub = slice(slot_start, width);
+        if tag_code == "R" {
+            let decoded = if is_generic_ref(ty) {
+                decode_generic_reference_cell(sub)
+            } else {
+                decode_type_value(ty, sub.first().and_then(|v| v.as_ref()))
+            };
+            if matches!(&decoded, RawValue::Ref(r) if !r.id.is_empty()) {
+                return decoded;
+            }
+            if fallback.is_none() {
+                fallback = Some(decoded);
+            }
+            continue;
+        }
+        return decode_type_value(ty, sub.first().and_then(|v| v.as_ref()));
+    }
+    fallback.unwrap_or(RawValue::Null)
+}
+
 /// Decodes one schema field from the `values` slice that occupies its raw
-/// row width: a scalar for ordinary fields, or [`RawValue::List`] with the
-/// preserved raw components for composite (multi-type) and generic reference
-/// (two-value) fields.
+/// row width: a scalar for ordinary fields, a union-tag/slot value for
+/// composite (multi-type) fields, and a [`RawValue::Ref`] for generic
+/// two-slot references.
 fn decode_field_slice(field: &SchemaField, values: &[Option<DtValue>]) -> RawValue {
-    if field_row_width(field) > 1 {
-        RawValue::List(
-            values
-                .iter()
-                .map(|v| decode_loose_value(v.as_ref()))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        )
+    if field.types.len() > 1 {
+        decode_union_cell(field, values)
+    } else if field_row_width(field) > 1 {
+        decode_generic_reference_cell(values)
     } else {
         decode_raw_field(Some(field), values.first().and_then(|v| v.as_ref()))
     }
@@ -668,7 +813,7 @@ fn decode_fields_aligned(
 /// Alignment rules (verified against both real dumps):
 ///
 /// * every schema field occupies [`field_row_width`] values (1 normally,
-///   `types.len() + 1` for a composite multi-type field);
+///   1 tag + concrete slots for a union field, 2 for a generic reference);
 /// * real `VT*` (and other inline) rows start with extra prefix values
 ///   (parent id + service columns): the schema fields are right-aligned to
 ///   the tail of the row and the leading values are returned as the prefix;
@@ -1215,7 +1360,8 @@ mod tests {
 
     #[test]
     fn composite_fields_expand_and_empty_zero_decodes_by_type() {
-        // Composite field with 3 schema types occupies 3 + 1 = 4 row values.
+        // Composite field ["E", "L", "N"] occupies 1 tag + 2 concrete slots = 3
+        // row values (the E marker takes no slot of its own).
         let table = schema_table(
             "Reference94",
             "N",
@@ -1237,16 +1383,16 @@ mod tests {
             vec![],
         );
         assert_eq!(field_row_width(&table.fields[0]), 1);
-        assert_eq!(field_row_width(&table.fields[3]), 4);
-        // Row omits Marked: ID, Text, Union(4 values), Tail -> 1+1+4+1 = 7.
+        assert_eq!(field_row_width(&table.fields[3]), 3);
+        // Row omits Marked: ID, Text, Union(tag=3 number, L slot 0, N slot 42),
+        // Tail -> 1+1+3+1 = 6.
         let tail_id = [9u8; 16];
         let row = vec![
             Some(DtValue::Guid([1; 16])),
             Some(DtValue::Str("текст".into())),
-            Some(DtValue::Num(1)),
+            Some(DtValue::Num(3)),
             Some(DtValue::Num(0)),
-            Some(DtValue::Str("x".into())),
-            Some(DtValue::Guid([5; 16])),
+            Some(DtValue::Num(42)),
             Some(DtValue::Guid(tail_id)),
         ];
         let cells = decode_raw_row(&table, &row);
@@ -1254,29 +1400,23 @@ mod tests {
         assert!(is_ref(&cells[0], "Reference94", &[1; 16]));
         assert_eq!(cells[1], RawValue::Null, "omitted Marked stays Null");
         assert_eq!(cells[2], RawValue::String("текст".into()));
-        let RawValue::List(union) = &cells[3] else {
-            panic!("composite field must be preserved as a list: {:?}", cells[3]);
-        };
         assert_eq!(
-            union.as_ref(),
-            &[
-                RawValue::Number(1.0),
-                RawValue::Number(0.0),
-                RawValue::String("x".into()),
-                RawValue::Guid([5; 16]),
-            ]
+            cells[3],
+            RawValue::Number(42.0),
+            "union cell decodes to its tagged N slot"
         );
         assert!(
             is_ref(&cells[4], "Reference94", &tail_id),
             "Tail must stay aligned after the expanded composite field"
         );
-        // Same row with Marked present: width = 1+1+1+4+1 = 8.
+        // Same row with Marked present: width = 1+1+1+3+1 = 7.
         let mut full = vec![Some(DtValue::Guid([1; 16]))];
         full.push(Some(DtValue::Num(1)));
         full.extend(row[1..].iter().cloned());
         let full_cells = decode_raw_row(&table, &full);
         assert_eq!(full_cells[1], RawValue::Bool(true));
         assert_eq!(full_cells[2], RawValue::String("текст".into()));
+        assert_eq!(full_cells[3], RawValue::Number(42.0));
         assert!(is_ref(&full_cells[4], "Reference94", &tail_id));
 
         // Numeric zero is the empty/default value of non-numeric fields.
@@ -1326,8 +1466,9 @@ mod tests {
     #[test]
     fn generic_reference_fields_take_two_row_values() {
         // Accumulation register style row: Period, generic Recorder (R without
-        // target table -> tag + id), composite Value ["E", "R"] -> 3 values,
-        // and trailing Fld1348.
+        // target table -> table id + id, 2 values), composite Value
+        // ["E", "S", "R->Chrc1318"] -> tag + S slot + explicit R slot = 3
+        // values, and trailing Fld1348.
         let table = schema_table(
             "AccRgED30326",
             "N",
@@ -1337,7 +1478,11 @@ mod tests {
                 field("Recorder", vec![schema_type("R", "")]),
                 field(
                     "Value",
-                    vec![schema_type("E", ""), schema_type("R", "Chrc1318")],
+                    vec![
+                        schema_type("E", ""),
+                        schema_type("S", ""),
+                        schema_type("R", "Chrc1318"),
+                    ],
                 ),
                 field("Fld1348", vec![schema_type("N", "")]),
             ],
@@ -1353,7 +1498,7 @@ mod tests {
             Some(DtValue::Num(512)),
             Some(DtValue::Guid(recorder_id)),
             Some(DtValue::Num(8)),
-            Some(DtValue::Num(290)),
+            Some(DtValue::Num(0)),
             Some(DtValue::Guid(value_id)),
             Some(DtValue::Num(7)),
         ];
@@ -1362,25 +1507,12 @@ mod tests {
         assert_eq!(cells[0], RawValue::Date(ticks_to_date(ticks).into()));
         assert_eq!(
             cells[1],
-            RawValue::List(
-                vec![
-                    RawValue::Number(512.0),
-                    RawValue::Guid(recorder_id),
-                ]
-                .into_boxed_slice()
-            )
+            RawValue::Ref(Box::new(RawRef {
+                table: String::new(),
+                id: recorder_id.to_vec(),
+            }))
         );
-        assert_eq!(
-            cells[2],
-            RawValue::List(
-                vec![
-                    RawValue::Number(8.0),
-                    RawValue::Number(290.0),
-                    RawValue::Guid(value_id),
-                ]
-                .into_boxed_slice()
-            )
-        );
+        assert!(is_ref(&cells[2], "Chrc1318", &value_id));
         assert_eq!(cells[3], RawValue::Number(7.0));
         // A leading extra value belongs to the row prefix (like VT rows).
         let mut with_prefix = vec![Some(DtValue::Num(0))];
@@ -1388,6 +1520,149 @@ mod tests {
         let (prefix, cells2) = decode_raw_row_with_prefix(&table, &with_prefix);
         assert_eq!(prefix, vec![RawValue::Number(0.0)]);
         assert_eq!(cells2, cells);
+    }
+
+    #[test]
+    fn union_tags_and_slots_decode_into_typed_cells() {
+        // ["E", "L", "N", "T", "S", "R->Reference53"]:
+        // tag + L + N + T + S + explicit R = 6 values.
+        let table = schema_table(
+            "Reference95",
+            "N",
+            "",
+            vec![
+                field(
+                    "Union",
+                    vec![
+                        schema_type("E", ""),
+                        schema_type("L", ""),
+                        schema_type("N", ""),
+                        schema_type("T", ""),
+                        schema_type("S", ""),
+                        schema_type("R", "Reference53"),
+                    ],
+                ),
+                field("Tail", vec![schema_type("N", "")]),
+            ],
+            vec![],
+        );
+        assert_eq!(field_row_width(&table.fields[0]), 6);
+        let ticks = 719_162 * 86_400 * 10_000;
+        let id = [0x5au8; 16];
+        let decode = |slot: Vec<Option<DtValue>>| {
+            let mut row = slot;
+            row.push(Some(DtValue::Num(99)));
+            let cells = decode_raw_row(&table, &row);
+            assert_eq!(cells.len(), 2);
+            assert_eq!(
+                cells[1],
+                RawValue::Number(99.0),
+                "Tail stays aligned after the union field"
+            );
+            cells[0].clone()
+        };
+        let z = || Some(DtValue::Num(0));
+        assert_eq!(
+            decode(vec![
+                Some(DtValue::Num(1)), z(), z(), z(), z(), z()
+            ]),
+            RawValue::Null
+        );
+        assert_eq!(
+            decode(vec![
+                Some(DtValue::Num(2)), Some(DtValue::Num(1)), z(), z(), z(), z()
+            ]),
+            RawValue::Bool(true)
+        );
+        assert_eq!(
+            decode(vec![
+                Some(DtValue::Num(3)), z(), Some(DtValue::Num(42)), z(), z(), z()
+            ]),
+            RawValue::Number(42.0)
+        );
+        assert_eq!(
+            decode(vec![
+                Some(DtValue::Num(4)), z(), z(), Some(DtValue::Num(ticks)), z(), z()
+            ]),
+            RawValue::Date(ticks_to_date(ticks).into())
+        );
+        assert_eq!(
+            decode(vec![
+                Some(DtValue::Num(5)),
+                z(),
+                z(),
+                z(),
+                Some(DtValue::Bin(b"abc".to_vec())),
+                z()
+            ]),
+            RawValue::String("abc".into())
+        );
+        assert_eq!(
+            decode(vec![
+                Some(DtValue::Num(8)),
+                z(),
+                z(),
+                z(),
+                z(),
+                Some(DtValue::Guid(id))
+            ]),
+            RawValue::Ref(Box::new(RawRef {
+                table: "Reference53".into(),
+                id: id.to_vec(),
+            }))
+        );
+        // Union with a generic R: tag 8, table id 53, object id.
+        let generic = schema_table(
+            "Reference96",
+            "N",
+            "",
+            vec![
+                field(
+                    "Union",
+                    vec![schema_type("E", ""), schema_type("R", "")],
+                ),
+                field("Tail", vec![schema_type("R", "Reference96")]),
+            ],
+            vec![],
+        );
+        assert_eq!(field_row_width(&generic.fields[0]), 3);
+        let tail = [0x77u8; 16];
+        let cells = decode_raw_row(
+            &generic,
+            &[
+                Some(DtValue::Num(8)),
+                Some(DtValue::Num(53)),
+                Some(DtValue::Guid(id)),
+                Some(DtValue::Guid(tail)),
+            ],
+        );
+        assert_eq!(
+            cells[0],
+            RawValue::Ref(Box::new(RawRef {
+                table: String::new(),
+                id: id.to_vec(),
+            }))
+        );
+        assert!(is_ref(&cells[1], "Reference96", &tail));
+        // Generic reference inside a union with a nonzero table id and an
+        // empty object id is an empty reference, not a loose list.
+        let cells = decode_raw_row(
+            &generic,
+            &[
+                Some(DtValue::Num(8)),
+                Some(DtValue::Num(172)),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Guid(tail)),
+            ],
+        );
+        assert_eq!(
+            cells[0],
+            RawValue::Ref(Box::new(RawRef {
+                table: String::new(),
+                id: Vec::new(),
+            }))
+        );
+        assert!(is_ref(&cells[1], "Reference96", &tail));
     }
 
     #[test]
@@ -1726,5 +2001,402 @@ mod tests {
         let empty_dump = synthetic_dt(&[]);
         let empty = load_raw_tables(empty_dump.as_slice(), &schema).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn raw_queries_read_union_cells_and_following_fields() {
+        use crate::core::{Db, Value};
+        use crate::meta::demo::demo_configuration;
+        let table = schema_table(
+            "Reference94",
+            "N",
+            "",
+            vec![
+                field("ID", vec![schema_type("R", "Reference94")]),
+                field("Code", vec![schema_type("S", "")]),
+                field(
+                    "Union",
+                    vec![
+                        schema_type("E", ""),
+                        schema_type("L", ""),
+                        schema_type("N", ""),
+                        schema_type("R", "Reference94"),
+                    ],
+                ),
+                field("Tail", vec![schema_type("S", "")]),
+            ],
+            vec![],
+        );
+        // ID, Code, Union(tag=8 reference, L slot 0, N slot 0, R slot id),
+        // Tail => widths 1+1+4+1 = 7.
+        let id = [0x42u8; 16];
+        let union_ref = [0x43u8; 16];
+        let row1 = vec![
+            Some(DtValue::Guid(id)),
+            Some(DtValue::Str("001".into())),
+            Some(DtValue::Num(8)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Guid(union_ref)),
+            Some(DtValue::Str("tail-1".into())),
+        ];
+        // Union tag=3 number, L slot 0, N slot 42, R slot 0.
+        let row2 = vec![
+            Some(DtValue::Guid([0x44u8; 16])),
+            Some(DtValue::Str("002".into())),
+            Some(DtValue::Num(3)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(42)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Str("tail-2".into())),
+        ];
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![table.clone()],
+        };
+        let mut collector = RawTableCollector::new(&schema);
+        collector.push_row(0, &row1);
+        collector.push_row(0, &row2);
+        let store = collector.finish();
+        let raw = store.table("Reference94").unwrap();
+        assert_eq!(raw.fields, vec!["ID", "Code", "Union", "Tail"]);
+        assert!(is_ref(&raw.rows[0][2], "Reference94", &union_ref));
+        assert_eq!(raw.rows[1][2], RawValue::Number(42.0));
+        assert_eq!(
+            raw.field_value(0, "Tail"),
+            Some(&RawValue::String("tail-1".into()))
+        );
+        assert_eq!(
+            raw.field_value(1, "Tail"),
+            Some(&RawValue::String("tail-2".into()))
+        );
+
+        let mut db = Db::new(demo_configuration());
+        db.set_raw_tables(store);
+        let params = BTreeMap::new();
+        let result = crate::query::execute(
+            &db,
+            "ВЫБРАТЬ ID, Code, Union, Tail ИЗ Reference94 УПОРЯДОЧИТЬ ПО Code",
+            &params,
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["ID", "Code", "Union", "Tail"]);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0][1], Value::String("001".into()));
+        match &result.rows[0][2] {
+            Value::Ref(r) => assert_eq!(r.key, hex_bytes(&union_ref)),
+            other => panic!("expected reference union value, got {:?}", other),
+        }
+        assert_eq!(result.rows[0][3], Value::String("tail-1".into()));
+        assert_eq!(result.rows[1][2], Value::Number(42.0));
+        assert_eq!(result.rows[1][3], Value::String("tail-2".into()));
+    }
+
+    fn find_real_config(root: &std::path::Path, file_name: &str) -> Option<std::path::PathBuf> {
+        let entries = std::fs::read_dir(root).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+                return Some(path);
+            }
+            if path.is_dir() {
+                if let Some(found) = find_real_config(&path, file_name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn cell_matches_query(raw: &RawValue, value: &crate::core::Value) -> bool {
+        use crate::core::Value;
+        match raw {
+            RawValue::Null => matches!(value, Value::Null | Value::Undefined),
+            RawValue::Bool(b) => matches!(value, Value::Bool(v) if v == b),
+            RawValue::Number(n) => {
+                matches!(value, Value::Number(v) if (*v - *n).abs() <= 1e-6 * n.abs().max(1.0))
+            }
+            RawValue::String(s) => match value {
+                Value::String(v) => v == s.as_ref(),
+                Value::Null | Value::Undefined => s.is_empty(),
+                _ => false,
+            },
+            RawValue::Date(s) => matches!(value, Value::Date(v) if v == s.as_ref()),
+            RawValue::Guid(g) => match value {
+                Value::String(v) => *v == hex_bytes(g),
+                Value::Null | Value::Undefined => g.iter().all(|&b| b == 0),
+                _ => false,
+            },
+            RawValue::Bytes(g) => match value {
+                Value::String(v) => *v == hex_bytes(g),
+                Value::Null | Value::Undefined => g.is_empty() || g.iter().all(|&b| b == 0),
+                _ => false,
+            },
+            RawValue::Ref(r) => {
+                if r.id.is_empty() {
+                    matches!(value, Value::Undefined | Value::Null)
+                } else {
+                    matches!(value, Value::Ref(v) if v.key == hex_bytes(&r.id))
+                }
+            }
+            RawValue::List(_) => true,
+        }
+    }
+
+    #[test]
+    fn real_config_raw_widths_and_queries_are_gated() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let root = std::path::Path::new(r"C:\Users\victor\Desktop\Projects\1c\configs");
+        if !root.is_dir() {
+            return;
+        }
+        let filter: Vec<String> = std::env::var("REMOVE1C_REAL_FILES")
+            .ok()
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+            .unwrap_or_default();
+        // (rows, tables, new exact width, Marked-omitted fit, prefixed sub-table
+        // rows, remaining unexplained short rows) measured on the real dumps.
+        let cases: [(&str, usize, usize, usize, usize, usize, usize); 3] = [
+            ("UATProf_2.2.31.1_new_unlock.dt", 33210, 1202, 24016, 7082, 2111, 1),
+            ("HRM_3_1_40_24_demo.dt", 959014, 1799, 898771, 21455, 38788, 0),
+            ("Enterprise_1_3_290_1_new.dt", 140147, 1053, 106173, 30650, 3324, 0),
+        ];
+        for (file, exp_rows, exp_tables, exp_exact, exp_no_marked, exp_long, exp_short) in cases {
+            if !filter.is_empty() && !filter.iter().any(|f| f == file) {
+                continue;
+            }
+            let Some(path) = find_real_config(root, file) else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let plans = {
+                let mut source = std::fs::File::open(&path).unwrap();
+                crate::meta::loader::load_dt_plans(&mut source).unwrap()
+            };
+            let schema = plans.schema;
+            let flat = flatten_schema_table_refs(&schema);
+            let widths: Vec<usize> = flat
+                .iter()
+                .map(|t| t.fields.iter().map(field_row_width).sum())
+                .collect();
+            let mut collector = RawTableCollector::new(&schema);
+            let mut rows = 0usize;
+            let mut new_exact = 0usize;
+            let mut new_long = 0usize;
+            let mut new_short = 0usize;
+            let mut no_marked_exact_new = 0usize;
+            {
+                let mut source = std::fs::File::open(&path).unwrap();
+                crate::storage::dt::DtReader::new(&mut source)
+                    .unwrap()
+                    .read_database(|index, values| {
+                        let len = values.len();
+                        rows += 1;
+                        if let Some(&new) = widths.get(index) {
+                            match len.cmp(&new) {
+                                std::cmp::Ordering::Equal => new_exact += 1,
+                                std::cmp::Ordering::Greater => new_long += 1,
+                                std::cmp::Ordering::Less => new_short += 1,
+                            }
+                            if len < new {
+                                let no_marked: usize = flat[index]
+                                    .fields
+                                    .iter()
+                                    .filter(|f| !f.name.eq_ignore_ascii_case("Marked"))
+                                    .map(field_row_width)
+                                    .sum();
+                                if len == no_marked {
+                                    no_marked_exact_new += 1;
+                                }
+                            }
+                        }
+                        collector.push_row(index, &values);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let store = collector.finish();
+            assert_eq!(rows, exp_rows, "{}", file);
+            assert_eq!(store.len(), exp_tables, "{}", file);
+            assert_eq!(store.total_rows(), rows, "{}", file);
+            assert_eq!(new_exact, exp_exact, "{}", file);
+            assert_eq!(no_marked_exact_new, exp_no_marked, "{}", file);
+            assert_eq!(new_long, exp_long, "{}", file);
+            assert_eq!(new_short - no_marked_exact_new, exp_short, "{}", file);
+
+            let mut db = crate::core::Db::new(crate::meta::demo::demo_configuration());
+            db.set_raw_tables(store.clone());
+            let params = BTreeMap::new();
+            let mut category_samples = Vec::new();
+            for category in ["Reference", "Document", "AccumRg"] {
+                let mut all: Vec<&RawTable> = store
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.kind == "N" && t.name.starts_with(category) && t.row_count() > 0
+                    })
+                    .map(|(_, t)| t)
+                    .collect();
+                all.sort_by_key(|t| std::cmp::Reverse(t.row_count()));
+                let Some(top) = all.first() else {
+                    continue;
+                };
+                let mut sample_candidates: Vec<&RawTable> = all
+                    .iter()
+                    .copied()
+                    .filter(|t| t.row_count() <= 5000)
+                    .collect();
+                sample_candidates.sort_by_key(|t| std::cmp::Reverse(t.row_count()));
+                let sample = sample_candidates.first().copied().unwrap_or(top);
+                let sql = format!("ВЫБРАТЬ * ИЗ raw.{}", sample.name);
+                let result = crate::query::execute(&db, &sql, &params).unwrap();
+                assert_eq!(result.rows.len(), sample.row_count(), "{} {}", file, sample.name);
+                assert!(result.columns.len() >= sample.fields.len());
+                let max_prefix = sample.prefixes.iter().map(Vec::len).max().unwrap_or(0);
+                assert_eq!(result.columns.len(), sample.fields.len() + max_prefix);
+                let total_rows: usize = all.iter().map(|t| t.row_count()).sum();
+                category_samples.push(format!(
+                    "{}:{}tables/{}rows top={}({}x{}) q={}({}x{})",
+                    category,
+                    all.len(),
+                    total_rows,
+                    top.name,
+                    top.row_count(),
+                    top.fields.len(),
+                    sample.name,
+                    sample.row_count(),
+                    sample.fields.len()
+                ));
+            }
+            assert!(
+                category_samples.len() >= 2
+                    && category_samples[0].starts_with("Reference"),
+                "{}: {:?}",
+                file,
+                category_samples
+            );
+
+            // Choose a table with a decoded union cell and verify every column
+            // (including fields after the union field) through a raw query.
+            let mut union_sample = String::from("none");
+            let mut decoded_unions = 0usize;
+            let mut list_unions = 0usize;
+            let mut list_examples: Vec<String> = Vec::new();
+            for (name, table) in store.iter() {
+                let Some((u_idx, _)) = table
+                    .field_types
+                    .iter()
+                    .enumerate()
+                    .find(|(_, types)| types.len() > 1)
+                else {
+                    continue;
+                };
+                if table.rows.is_empty() {
+                    continue;
+                }
+                for (ri, row) in table.rows.iter().enumerate() {
+                    match row.get(u_idx) {
+                        Some(RawValue::List(_)) => {
+                            list_unions += 1;
+                            if list_examples.len() < 8 {
+                                list_examples.push(format!(
+                                    "{}#{} row {} types {:?} raw {:?}",
+                                    name, table.fields[u_idx], ri, table.field_types[u_idx], row.get(u_idx)
+                                ));
+                            }
+                        }
+                        Some(RawValue::Null) | None => {}
+                        Some(_) => decoded_unions += 1,
+                    }
+                }
+                if union_sample != "none" {
+                    continue;
+                }
+                if table.row_count() > 20000 {
+                    continue;
+                }
+                let has_value = table
+                    .rows
+                    .iter()
+                    .any(|r| !matches!(r.get(u_idx), Some(RawValue::Null) | Some(RawValue::List(_))));
+                if !has_value {
+                    continue;
+                }
+                let sql = format!("ВЫБРАТЬ * ИЗ raw.{}", name);
+                let Ok(result) = crate::query::execute(&db, &sql, &params) else {
+                    continue;
+                };
+                assert_eq!(result.rows.len(), table.row_count(), "{} {}", file, name);
+                for (ri, raw_row) in table.rows.iter().enumerate() {
+                    for (ci, raw_cell) in raw_row.iter().enumerate() {
+                        let value = &result.rows[ri][ci];
+                        assert!(
+                            cell_matches_query(raw_cell, value),
+                            "{} {} row {} col {} field {}: raw {:?} query {:?}",
+                            file,
+                            name,
+                            ri,
+                            ci,
+                            table.fields[ci],
+                            raw_cell,
+                            value
+                        );
+                    }
+                }
+                let (row_idx, _) = table
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| !matches!(r.get(u_idx), Some(RawValue::Null) | Some(RawValue::List(_))))
+                    .unwrap();
+                let col = result
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&table.fields[u_idx]))
+                    .unwrap();
+                let after = if u_idx + 1 < table.fields.len() {
+                    format!(
+                        "{}={}",
+                        table.fields[u_idx + 1],
+                        result.rows[row_idx][u_idx + 1].to_1c_string()
+                    )
+                } else {
+                    String::new()
+                };
+                union_sample = format!(
+                    "{}#{}({}) q={}={} after:{}",
+                    name,
+                    table.fields[u_idx],
+                    table.field_types[u_idx].join("+"),
+                    result.columns[col],
+                    result.rows[row_idx][col].to_1c_string(),
+                    after
+                );
+            }
+            assert_eq!(
+                list_unions, 0,
+                "{}: undecoded union lists remain: {:?}",
+                file, list_examples
+            );
+            assert!(decoded_unions > 0, "{}: no decoded union values", file);
+            println!(
+                "[raw-measure] {} rows={} exact={} short={} long={} no_marked_fit={} explained_short={} tables={} total_rows={} category=[{}] unions(decoded={} list={}) sample=[{}] elapsed={:.1}s",
+                file,
+                rows,
+                new_exact,
+                new_short,
+                new_long,
+                no_marked_exact_new,
+                new_short - no_marked_exact_new,
+                store.len(),
+                store.total_rows(),
+                category_samples.join(" "),
+                decoded_unions,
+                list_unions,
+                union_sample,
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
 }

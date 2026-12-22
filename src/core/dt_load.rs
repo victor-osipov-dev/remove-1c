@@ -77,7 +77,7 @@ pub fn dt_number(value: &DtValue) -> f64 {
 
 /// Actual number of raw DT row values occupied by one schema field.
 ///
-/// Differs from the conservative width used by the generic raw store:
+/// Mirrors [`super::raw_store::field_row_width`] (single source of truth):
 /// * a multi-type (union) field is serialized as a leading type tag plus one
 ///   slot per concrete type in schema order (skipping the `E` wildcard marker),
 ///   with a generic `R`/`E` reference (no target table) taking two slots
@@ -85,27 +85,12 @@ pub fn dt_number(value: &DtValue) -> f64 {
 /// * a single generic `R`/`E` reference takes two slots (`table id` + id);
 /// * every other single-type field takes one slot.
 ///
-/// Verified on the real УАТ dump: with this width 33209 of 33210 rows match
-/// the schema width exactly (the remaining one is one trailing value short),
-/// whereas `raw_store::field_row_width` over-counted unions by one value.
+/// Verified on the real УАТ dump: with this width 33209 of 33210 rows are
+/// explained by the schema width (exact, `Marked`-omitted or prefixed sub-table
+/// rows; the remaining one is one trailing value short), whereas the old
+/// `types.len() + 1` formula over-counted explicit-reference unions by one.
 pub fn dt_field_row_width(field: &SchemaField) -> usize {
-    let generic_ref = |ty: &SchemaType| {
-        matches!(ty.code.as_str(), "R" | "E") && ty.ref_table.is_empty()
-    };
-    if field.types.len() <= 1 {
-        return match field.types.first() {
-            Some(ty) if generic_ref(ty) => 2,
-            _ => 1,
-        };
-    }
-    let mut width = 1usize; // leading type tag
-    for ty in &field.types {
-        if ty.code == "E" {
-            continue;
-        }
-        width += if generic_ref(ty) { 2 } else { 1 };
-    }
-    width
+    super::raw_store::field_row_width(field)
 }
 
 fn row_slice<'a>(
@@ -5580,10 +5565,9 @@ mod tests {
             })),
             RawValue::List(
                 vec![
-                    RawValue::Number(1.0),
-                    RawValue::Bool(true),
+                    RawValue::Number(3.0),
+                    RawValue::Number(0.0),
                     RawValue::Number(9.0),
-                    RawValue::Guid([0x22; 16]),
                 ]
                 .into(),
             ),
@@ -5631,10 +5615,9 @@ mod tests {
                 Some(DtValue::Num(ticks)),
                 Some(DtValue::Bin(vec![1, 2, 3])),
                 Some(DtValue::Num(0)),
-                Some(DtValue::Num(1)),
-                Some(DtValue::Num(1)),
+                Some(DtValue::Num(3)),
+                Some(DtValue::Num(0)),
                 Some(DtValue::Num(9)),
-                Some(DtValue::Guid([0x22; 16])),
             ]
         );
         assert_eq!(
@@ -5648,7 +5631,6 @@ mod tests {
                 Some(DtValue::Bin(Vec::new())),
                 Some(DtValue::Guid([0x44; 16])),
                 Some(DtValue::Num(7)),
-                None,
                 None,
                 None,
             ]
