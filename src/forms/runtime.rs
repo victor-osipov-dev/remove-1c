@@ -2097,6 +2097,36 @@ impl ListForm {
         }
     }
 
+    /// Multi-column sort click (Ctrl/Shift+click on a header): cycle `field`
+    /// through ascending -> descending -> unsorted without dropping the other
+    /// sort keys. Returns the new direction for `field` (`None` = removed).
+    pub fn toggle_sort_multi(&mut self, field: &str) -> Option<bool> {
+        let mut keys = self.sort_keys();
+        match keys
+            .iter()
+            .position(|s| s.field.eq_ignore_ascii_case(field))
+        {
+            None => {
+                keys.push(ListSort {
+                    field: field.to_string(),
+                    ascending: true,
+                });
+                self.set_sorts(keys);
+                Some(true)
+            }
+            Some(idx) if keys[idx].ascending => {
+                keys[idx].ascending = false;
+                self.set_sorts(keys);
+                Some(false)
+            }
+            Some(idx) => {
+                keys.remove(idx);
+                self.set_sorts(keys);
+                None
+            }
+        }
+    }
+
     /// Sort direction of a column in the current sort list (`None` when not
     /// sorted by it).
     pub fn sort_direction(&self, field: &str) -> Option<bool> {
@@ -2631,6 +2661,18 @@ impl RegisterListForm {
         self.list.set_sort(field, ascending);
     }
 
+    pub fn toggle_sort(&mut self, field: &str) -> Option<bool> {
+        self.list.toggle_sort(field)
+    }
+
+    pub fn toggle_sort_multi(&mut self, field: &str) -> Option<bool> {
+        self.list.toggle_sort_multi(field)
+    }
+
+    pub fn sort_direction(&self, field: &str) -> Option<bool> {
+        self.list.sort_direction(field)
+    }
+
     pub fn clear_sort(&mut self) {
         self.list.clear_sort();
     }
@@ -2723,15 +2765,129 @@ fn appearance_format_display_text(
     values: &BTreeMap<String, Value>,
     original: &str,
 ) -> String {
-    if let Some(field) = format.text_field.as_deref() {
+    let mut out = if let Some(field) = format.text_field.as_deref() {
         if let Some(value) = super::managed::resolve_condition_value(values, field) {
-            return value.to_1c_string();
+            value.to_1c_string()
+        } else if let Some(text) = format.text.as_deref() {
+            text.to_string()
+        } else {
+            original.to_string()
+        }
+    } else if let Some(text) = format.text.as_deref() {
+        text.to_string()
+    } else {
+        original.to_string()
+    };
+    if let Some(pattern) = format.format.as_deref() {
+        if let Some(formatted) = apply_number_format_pattern(pattern, &out) {
+            out = formatted;
         }
     }
-    if let Some(text) = format.text.as_deref() {
-        return text.to_string();
+    out
+}
+
+/// Applies a conditional-appearance `Формат` pattern to numeric text.
+///
+/// Supports 1C format strings (`ЧДЦ=2`, `ЧРГ=1`, ...) and the MXL pattern
+/// descriptors/masks accepted by [`crate::meta::mxl::MxlNumberFormat`].
+/// Returns `None` for non-numeric text or an unrecognised pattern so callers
+/// keep the original text.
+pub fn apply_number_format_pattern(pattern: &str, text: &str) -> Option<String> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{a0}')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
     }
-    original.to_string()
+    let value = cleaned.replace(',', ".").parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let upper = pattern.to_uppercase();
+    if upper.contains("ЧДЦ")
+        || upper.contains("ЧРГ")
+        || upper.contains("ЧЦ=")
+        || upper.contains("ЧН=")
+        || upper.contains("ЧО=")
+        || upper.contains("ЧДН")
+    {
+        return apply_1c_format_string(pattern, &cleaned, value);
+    }
+    let parsed = crate::meta::mxl::MxlNumberFormat::parse(pattern);
+    parsed.format_number(value)
+}
+
+fn apply_1c_format_string(pattern: &str, original: &str, value: f64) -> Option<String> {
+    let mut fractional: Option<usize> = None;
+    let mut grouping = false;
+    let mut grouping_set = false;
+    for part in pattern.split(';') {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_uppercase();
+        let val = val.trim();
+        match key.as_str() {
+            "ЧДЦ" => {
+                let n = val.parse::<usize>().ok()?;
+                fractional = Some(n.min(18));
+            }
+            "ЧРГ" => {
+                grouping = matches!(
+                    val.to_uppercase().as_str(),
+                    "1" | "ДА" | "ИСТИНА" | "TRUE" | "YES"
+                );
+                grouping_set = true;
+            }
+            _ => {}
+        }
+    }
+    if fractional.is_none() && !grouping_set {
+        return None;
+    }
+    let digits = fractional.unwrap_or_else(|| {
+        let normalized = original.replace(',', ".");
+        normalized
+            .split_once('.')
+            .map(|(_, frac)| frac.trim_end_matches('0').len())
+            .unwrap_or(0)
+    });
+    let abs = value.abs();
+    let negative = value.is_sign_negative() && abs != 0.0;
+    let raw = format!("{:.*}", digits, abs);
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+        None => (raw, None),
+    };
+    let int_text = if grouping {
+        group_digits(&int_part)
+    } else {
+        int_part
+    };
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.push_str(&int_text);
+    if let (Some(frac), true) = (frac_part, digits > 0) {
+        out.push(',');
+        out.push_str(&frac);
+    }
+    Some(out)
+}
+
+fn group_digits(digits: &str) -> String {
+    let mut out = String::new();
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Cell text of a list row by column key, data path and layout name.
@@ -3274,6 +3430,18 @@ impl ChoiceForm {
         self.list.set_sort(field, ascending);
     }
 
+    pub fn toggle_sort(&mut self, field: &str) -> Option<bool> {
+        self.list.toggle_sort(field)
+    }
+
+    pub fn toggle_sort_multi(&mut self, field: &str) -> Option<bool> {
+        self.list.toggle_sort_multi(field)
+    }
+
+    pub fn sort_direction(&self, field: &str) -> Option<bool> {
+        self.list.sort_direction(field)
+    }
+
     pub fn clear_sort(&mut self) {
         self.list.clear_sort();
     }
@@ -3288,6 +3456,15 @@ impl ChoiceForm {
 
     pub fn set_search(&mut self, text: &str) {
         self.list.set_search(text);
+    }
+
+    pub fn title(&self) -> &str {
+        &self.list.model.title
+    }
+
+    /// Visible display columns of the choice list.
+    pub fn columns(&self) -> Vec<super::ListColumn> {
+        self.list.columns()
     }
 
     pub fn visible_rows(&self) -> Vec<&ListRow> {
@@ -3319,6 +3496,24 @@ impl ChoiceForm {
     /// Confirm the choice. `NoRecord` when nothing is selected.
     pub fn choose(&self) -> Result<Ref, FormError> {
         self.selected_ref().ok_or(FormError::NoRecord)
+    }
+
+    /// Quick selection: filter the choice list by the global `query` and
+    /// return the reference of the first matching row (`NoRecord` when nothing
+    /// matches). The matching row becomes the current selection.
+    pub fn quick_choose(&mut self, query: &str) -> Result<Ref, FormError> {
+        self.list.search = query.trim().to_string();
+        let first = self.list.filtered_indices().first().copied();
+        match first {
+            Some(idx) => {
+                self.list.select(idx);
+                self.choose()
+            }
+            None => {
+                self.list.selected = None;
+                Err(FormError::NoRecord)
+            }
+        }
     }
 }
 
@@ -6023,5 +6218,112 @@ mod tests {
         assert!(choice.cell_appearance(cheap, &name_col).text_color.is_none());
         assert!(choice.row_visible(expensive));
         assert!(choice.cell_visible(cheap, &name_col));
+    }
+
+    #[test]
+    fn list_and_choice_multi_sort_cycles_keys_without_losing_others() {
+        let mut db = demo_db();
+        let codes = add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(list.toggle_sort_multi("Наименование"), Some(true));
+        assert_eq!(list.sort_keys().len(), 1);
+        assert_eq!(list.toggle_sort_multi("Код"), Some(true));
+        assert_eq!(list.sort_keys().len(), 2);
+        assert_eq!(list.sort_keys()[0].field, "Наименование");
+        assert_eq!(list.sort_keys()[1].field, "Код");
+        // Cycling the primary key keeps the secondary key.
+        assert_eq!(list.toggle_sort_multi("Наименование"), Some(false));
+        assert_eq!(list.sort_keys().len(), 2);
+        assert!(!list.sort_keys()[0].ascending);
+        assert_eq!(list.toggle_sort_multi("Код"), Some(false));
+        assert_eq!(list.sort_keys().len(), 2);
+        assert_eq!(list.sort_keys()[1].field, "Код");
+        assert!(!list.sort_keys()[1].ascending);
+        assert_eq!(list.toggle_sort_multi("Код"), None);
+        assert_eq!(list.sort_keys().len(), 1);
+        assert_eq!(list.toggle_sort_multi("Наименование"), None);
+        assert!(list.sort_keys().is_empty());
+        // Plain toggle_sort still replaces the whole sort list.
+        list.set_sorts(vec![
+            ListSort {
+                field: "Наименование".into(),
+                ascending: true,
+            },
+            ListSort {
+                field: "Код".into(),
+                ascending: false,
+            },
+        ]);
+        assert_eq!(list.toggle_sort("Код"), Some(true));
+        assert_eq!(list.sort_keys().len(), 1);
+        assert_eq!(list.sort_keys()[0].field, "Код");
+
+        // Choice form exposes the same multi-sort API plus quick selection.
+        let mut choice = ChoiceForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(choice.title(), "Номенклатура");
+        assert!(!choice.columns().is_empty());
+        assert_eq!(choice.toggle_sort_multi("Наименование"), Some(true));
+        assert_eq!(choice.sort_direction("Наименование"), Some(true));
+        assert_eq!(choice.toggle_sort_multi("Наименование"), Some(false));
+        assert_eq!(choice.sort_direction("Наименование"), Some(false));
+        assert_eq!(choice.toggle_sort_multi("Наименование"), None);
+        assert!(matches!(
+            choice.quick_choose("нет такого"),
+            Err(FormError::NoRecord)
+        ));
+        let picked = choice.quick_choose("Банан").expect("quick choose");
+        assert_eq!(picked, Ref::new("Номенклатура", &codes[1]));
+        assert_eq!(choice.selected_row().unwrap().description, "Банан");
+        let picked2 = choice.quick_choose("Яблочный").expect("quick choose 2");
+        assert_eq!(picked2, Ref::new("Номенклатура", &codes[2]));
+    }
+
+    #[test]
+    fn conditional_appearance_applies_number_format_patterns() {
+        use crate::forms::managed::{AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison};
+        assert_eq!(
+            apply_number_format_pattern("ЧДЦ=2; ЧРГ=1", "1234.5").as_deref(),
+            Some("1 234,50")
+        );
+        assert_eq!(
+            apply_number_format_pattern("ЧДЦ=0", "-12.6").as_deref(),
+            Some("-13")
+        );
+        assert_eq!(apply_number_format_pattern("ЧДЦ=2", "text"), None);
+        assert_eq!(apply_number_format_pattern("ЧДЦ=2", ""), None);
+
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1234.5);
+        let mut reg = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        let qty = reg
+            .list
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(r.values.get("Количество"), Some(Value::Number(n)) if (*n - 1234.5).abs() < 1e-9)
+            })
+            .expect("row with quantity 1234.5");
+        let qty_col = reg
+            .all_columns()
+            .into_iter()
+            .find(|c| c.key.eq_ignore_ascii_case("Количество"))
+            .expect("Количество column");
+        reg.list.model.add_appearance(
+            AppearanceItem::new("Формат количества", "Числовой формат")
+                .with_target("Количество")
+                .with_condition(AppearanceCondition::new(
+                    "Количество",
+                    Comparison::Ge,
+                    Value::Number(0.0),
+                ))
+                .with_format(AppearanceFormat {
+                    format: Some("ЧДЦ=2; ЧРГ=1".into()),
+                    ..Default::default()
+                }),
+        );
+        assert_eq!(reg.cell_display_text(qty, &qty_col), "1 234,50");
     }
 }

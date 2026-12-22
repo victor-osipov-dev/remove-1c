@@ -3267,7 +3267,19 @@ fn report_preview_exports_csv_and_html_to_directory() {
     assert!(html.contains("<table>"));
     assert!(html.contains("<th>"));
     assert!(html.contains("00000001"));
-    assert_eq!(html, table.to_html());
+    assert!(html.contains(&format!("<title>{}</title>", title)));
+    assert!(html.contains(&format!("<h1>{}</h1>", title)));
+    assert!(html.contains("@page{size:A4;margin:12mm}"));
+    assert!(html.contains("thead{display:table-header-group}"));
+    assert!(html.contains("tr{break-inside:avoid;page-break-inside:avoid}"));
+
+    let xml_path = report_ui::save_current_spreadsheet_xml().expect("XML export");
+    assert!(xml_path.starts_with(&dir));
+    assert_eq!(xml_path.extension().and_then(|s| s.to_str()), Some("xml"));
+    let xml = std::fs::read_to_string(&xml_path).unwrap();
+    assert!(xml.contains("<?mso-application progid=\"Excel.Sheet\"?>"));
+    assert!(xml.contains("<Worksheet ss:Name="));
+    assert!(xml.contains("00000001"));
 
     // A second save gets a fresh file name instead of overwriting the first.
     let csv_path2 = report_ui::save_current_csv().expect("second CSV export");
@@ -7440,4 +7452,489 @@ fn report_form_window_shows_form_parameters_and_keeps_context_values() {
         Some(&Value::String("2026".into()))
     );
     assert!(form.open_error.is_none(), "{:?}", form.open_error);
+}
+
+#[test]
+fn report_list_preview_applies_conditional_appearance_visibility_and_text() {
+    use remove_1c::forms::managed::{
+        AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison,
+    };
+    report_ui::close();
+    reset_list_view_store();
+    let mut app = demo_app_with_list("Заказы");
+    {
+        let list = app.session.list.as_mut().unwrap();
+        list.model.add_appearance(
+            AppearanceItem::new("Скрыть проведённые", "Скрыть проведённые")
+                .with_target("Список")
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(true),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+        list.model.add_appearance(
+            AppearanceItem::new("Номер непроведённого", "Номер непроведённого")
+                .with_target("Номер")
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(false),
+                ))
+                .with_format(AppearanceFormat {
+                    text: Some("НЕ ПРОВЕДЕН".into()),
+                    ..Default::default()
+                }),
+        );
+        list.model.add_appearance(
+            AppearanceItem::new("Скрыть колонку Проведен", "")
+                .with_target("Проведен")
+                .with_condition(AppearanceCondition::new(
+                    "Проведен",
+                    Comparison::Eq,
+                    Value::Bool(false),
+                ))
+                .with_format(AppearanceFormat {
+                    visible: Some(false),
+                    ..Default::default()
+                }),
+        );
+    }
+    let (title, table) = app.current_report_table().expect("report table");
+    assert_eq!(title, "Заказы");
+    assert_eq!(table.row_count(), 1, "hidden row must not be printed");
+    let model_columns = list_columns(&app.session.list.as_ref().unwrap().model);
+    assert_eq!(table.columns, model_columns);
+    let num_idx = table
+        .columns
+        .iter()
+        .position(|c| c == "Номер")
+        .expect("Номер column");
+    let posted_idx = table
+        .columns
+        .iter()
+        .position(|c| c == "Проведен")
+        .expect("Проведен column");
+    assert_eq!(table.rows[0][num_idx], "НЕ ПРОВЕДЕН");
+    assert_eq!(table.rows[0][posted_idx], "", "hidden cell must be empty in print");
+    reset_list_view_store();
+    report_ui::close();
+}
+
+#[test]
+fn shift_click_list_headers_adds_secondary_sort_keys() {
+    report_ui::close();
+    reset_list_view_store();
+    let mut app = app_with_layout_list(
+        "Заказы",
+        "Реестр заказов",
+        &[
+            ("Номер", "Номер заказа"),
+            ("Дата", "Дата заказа"),
+            ("Проведен", "Проведён"),
+        ],
+    );
+    let specs = list_column_specs(&app.session.list.as_ref().unwrap().model);
+    let widths = list_column_widths(&specs, 800.0 - 16.0);
+    let center = |idx: usize| {
+        let mut x = 0.0;
+        for w in widths.iter().take(idx) {
+            x += w;
+        }
+        egui::pos2(x + widths[idx] / 2.0, 82.0 + 14.0)
+    };
+    let ctx = egui::Context::default();
+    let draw = |app: &mut App, mods: egui::Modifiers, pos: egui::Pos2| {
+        run_pass_clear(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(900.0, 700.0),
+                )),
+                events: vec![egui::Event::ModifiersChanged(mods)],
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                app.draw_doc_list(
+                    &p,
+                    egui::pos2(0.0, -CONTENT_Y),
+                    800.0,
+                    650.0,
+                    Some(pos),
+                    true,
+                    false,
+                    1.0,
+                );
+            },
+        );
+    };
+    // Plain click: single sort on Номер.
+    draw(&mut app, egui::Modifiers::NONE, center(0));
+    assert_eq!(
+        app.session.list.as_ref().unwrap().sort_keys().len(),
+        1
+    );
+    // Shift-click on Дата appends a secondary ascending sort.
+    draw(&mut app, egui::Modifiers::SHIFT, center(1));
+    let keys = app.session.list.as_ref().unwrap().sort_keys();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].field, "Номер");
+    assert!(keys[0].ascending);
+    assert_eq!(keys[1].field, "Дата");
+    assert!(keys[1].ascending);
+    assert_eq!(
+        app.session.list.as_ref().unwrap().sort_direction("Номер"),
+        Some(true)
+    );
+    assert_eq!(
+        app.session.list.as_ref().unwrap().sort_direction("Дата"),
+        Some(true)
+    );
+    // Shift-click Дата again flips it to descending without dropping Номер.
+    draw(&mut app, egui::Modifiers::SHIFT, center(1));
+    let keys = app.session.list.as_ref().unwrap().sort_keys();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[1].field, "Дата");
+    assert!(!keys[1].ascending);
+    // A plain click replaces the whole sort list again.
+    draw(&mut app, egui::Modifiers::NONE, center(1));
+    let keys = app.session.list.as_ref().unwrap().sort_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].field, "Дата");
+    reset_list_view_store();
+    report_ui::close();
+}
+
+#[test]
+fn register_list_search_filters_rows_and_persists_per_user() {
+    reset_list_view_store();
+    report_ui::close();
+    let mut app = w22_register_app();
+    let ctx = egui::Context::default();
+    let rect = register_list_search_rect(w20_base(), 800.0);
+    w20_draw_register(&mut app, &ctx, Some(rect.center()), true);
+    assert!(app.doc_search_focus, "clicking the register search focuses it");
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![egui::Event::Text("11.01.2026".into())],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 2.0),
+    );
+    assert_eq!(app.doc_search, "11.01.2026");
+    w20_draw_register(&mut app, &ctx, None, false);
+    {
+        let reg = app.register_list.as_ref().unwrap();
+        let rows = reg.list.filtered_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(reg.list.rows[rows[0]].date, "11.01.2026 10:00:00");
+    }
+    let user = app.current_user_key();
+    let stored = stored_list_settings(&user, "ОстаткиТоваров").expect("register search saved");
+    assert_eq!(stored.search, "11.01.2026");
+    // Esc while the search has text clears it and keeps the screen open.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![item_key_event(egui::Key::Escape, false)],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 3.0),
+    );
+    assert!(app.register_list.is_some());
+    assert!(app.doc_search.is_empty());
+    w20_draw_register(&mut app, &ctx, None, false);
+    assert_eq!(
+        app.register_list.as_ref().unwrap().list.filtered_rows(),
+        vec![0, 1]
+    );
+    assert!(stored_list_settings(&user, "ОстаткиТоваров").is_none());
+    // Second Esc closes the register list.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![item_key_event(egui::Key::Escape, false)],
+            ..Default::default()
+        },
+        |ctx| app.handle_keys(ctx, 4.0),
+    );
+    assert!(app.register_list.is_none());
+    reset_list_view_store();
+    report_ui::close();
+}
+
+#[test]
+fn generic_item_reference_fields_and_cells_use_choice_form_dialog() {
+    use remove_1c::meta::{Attribute, AttributeRole, TypeDef};
+    close_choice_dialog();
+    reset_legacy_search();
+    reset_list_view_store();
+    report_ui::close();
+    let mut app = demo_app_with_list("Заказы");
+    let beta = app
+        .session
+        .db
+        .create_catalog_item("Номенклатура", "", "Бета")
+        .unwrap();
+    let alpha = app
+        .session
+        .db
+        .create_catalog_item("Номенклатура", "", "Альфа")
+        .unwrap();
+    if let Some(obj) = app
+        .session
+        .db
+        .config
+        .objects
+        .iter_mut()
+        .find(|o| o.name == "Заказы")
+    {
+        obj.attributes.push(Attribute {
+            name: "Контрагент".into(),
+            synonym: "Контрагент".into(),
+            ty: TypeDef::Ref {
+                object: "Номенклатура".into(),
+            },
+            required: false,
+            role: AttributeRole::Attribute,
+        });
+    }
+    app.create_doc_gui();
+    assert!(app.session.item.is_some(), "new document item open");
+    app.session.item_add_row("Товары").unwrap();
+    let ctx = egui::Context::default();
+    let draw = |app: &mut App,
+                ctx: &egui::Context,
+                pointer: Option<egui::Pos2>,
+                clicked: bool,
+                now: f64| {
+        run_pass_clear(ctx, w20_screen_input(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            app.draw_generic_item(&p, w20_base(), 800.0, pointer, clicked, now);
+        });
+    };
+    draw(&mut app, &ctx, None, false, 1.0);
+    let hits = last_choice_button_hits();
+    let field_hit = hits
+        .iter()
+        .find(|(_, target, object)| {
+            matches!(target, ChoiceTarget::Field(name) if name == "Контрагент")
+                && object == "Номенклатура"
+        })
+        .cloned()
+        .expect("field choice button");
+    let cell_hit = hits
+        .iter()
+        .find(|(_, target, object)| {
+            matches!(
+                target,
+                ChoiceTarget::Cell { section, row, col }
+                    if section == "Товары" && *row == 0 && col == "Номенклатура"
+            ) && object == "Номенклатура"
+        })
+        .cloned()
+        .expect("cell choice button");
+
+    // Click the field picker: dialog opens with the first row preselected.
+    draw(&mut app, &ctx, Some(field_hit.0.center()), true, 2.0);
+    assert!(choice_dialog_is_open());
+    let info = choice_dialog_info().expect("dialog open");
+    assert_eq!(info.target, ChoiceTarget::Field("Контрагент".into()));
+    assert_eq!(info.object, "Номенклатура");
+    assert!(!info.rows.is_empty());
+    assert!(info.selected.is_some());
+    // Search narrows the list live and selects the first match.
+    app.choice_dialog_set_search("Альфа");
+    let info = choice_dialog_info().unwrap();
+    assert_eq!(info.rows.len(), 1);
+    assert_eq!(info.rows[0].1, "Альфа");
+    assert_eq!(info.selected.as_deref(), Some(alpha.key.as_str()));
+    // The egui window draws without closing, then confirm writes a real Ref.
+    run_pass_clear(&ctx, w20_screen_input(), |ctx| {
+        app.draw_choice_dialog(ctx, 3.0)
+    });
+    assert!(choice_dialog_is_open());
+    assert!(app.confirm_choice_dialog(3.5));
+    assert!(!choice_dialog_is_open());
+    {
+        let item = app.session.item.as_ref().unwrap();
+        assert_eq!(item.fields.get("Контрагент"), Some(&Value::Ref(alpha.clone())));
+        assert!(item.dirty);
+    }
+
+    // Cell picker: select by key and confirm writes a Ref into the row.
+    draw(&mut app, &ctx, None, false, 4.0);
+    let hits = last_choice_button_hits();
+    let cell_hit2 = hits
+        .iter()
+        .find(|(_, target, _)| {
+            matches!(
+                target,
+                ChoiceTarget::Cell { section, row, col }
+                    if section == "Товары" && *row == 0 && col == "Номенклатура"
+            )
+        })
+        .cloned()
+        .expect("cell choice button after field edit");
+    let _ = cell_hit;
+    draw(&mut app, &ctx, Some(cell_hit2.0.center()), true, 4.5);
+    assert!(choice_dialog_is_open());
+    assert_eq!(
+        choice_dialog_info().unwrap().target,
+        ChoiceTarget::Cell {
+            section: "Товары".into(),
+            row: 0,
+            col: "Номенклатура".into(),
+        }
+    );
+    assert!(app.choice_dialog_select_key(&beta.key));
+    assert!(app.confirm_choice_dialog(5.0));
+    {
+        let item = app.session.item.as_ref().unwrap();
+        assert_eq!(
+            item.table_rows("Товары")[0].get("Номенклатура"),
+            Some(&Value::Ref(beta.clone()))
+        );
+    }
+
+    // Esc closes the dialog without changing values.
+    draw(&mut app, &ctx, None, false, 6.0);
+    let hits = last_choice_button_hits();
+    let field_hit2 = hits
+        .iter()
+        .find(|(_, target, _)| {
+            matches!(target, ChoiceTarget::Field(name) if name == "Контрагент")
+        })
+        .cloned()
+        .expect("field choice button");
+    draw(&mut app, &ctx, Some(field_hit2.0.center()), true, 6.5);
+    assert!(choice_dialog_is_open());
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![item_key_event(egui::Key::Escape, false)],
+            ..Default::default()
+        },
+        |ctx| app.draw_choice_dialog(ctx, 7.0),
+    );
+    assert!(!choice_dialog_is_open());
+    assert_eq!(
+        app.session
+            .item
+            .as_ref()
+            .unwrap()
+            .fields
+            .get("Контрагент"),
+        Some(&Value::Ref(alpha.clone()))
+    );
+    close_choice_dialog();
+    reset_legacy_search();
+    reset_list_view_store();
+    report_ui::close();
+}
+
+#[test]
+fn legacy_title_search_filters_and_opens_objects() {
+    reset_legacy_search();
+    close_choice_dialog();
+    reset_list_view_store();
+    let mut app = App::blank();
+    app.mode_designer = false;
+    app.session = Session::new();
+    app.session.seed_gui_demo();
+    app.enter_enterprise_mode();
+    assert!(app.enterprise_shell.is_none());
+    let ctx = egui::Context::default();
+    // Ctrl+Shift+F opens the title search.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::F,
+                physical_key: Some(egui::Key::F),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            app.handle_keys(ctx, 1.0);
+        },
+    );
+    assert!(legacy_search_is_active());
+    assert!(legacy_search_query().is_empty());
+    // Typing filters and ranks the commands.
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![egui::Event::Text("ном".into())],
+            ..Default::default()
+        },
+        |ctx| {
+            app.handle_keys(ctx, 2.0);
+        },
+    );
+    assert_eq!(legacy_search_query(), "ном");
+    let hits = legacy_search_hits(&app.enterprise_commands, "ном");
+    assert!(!hits.is_empty());
+    assert_eq!(app.enterprise_commands[hits[0]].name, "Номенклатура");
+    // Draw the popup and click the first result.
+    run_pass_clear(&ctx, w20_screen_input(), |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        assert!(app.draw_legacy_search_popup(
+            &p,
+            egui::pos2(0.0, 0.0),
+            800.0,
+            None,
+            false,
+            3.0
+        ));
+    });
+    let layout = legacy_search_layout().expect("popup layout");
+    assert!(!layout.rows.is_empty());
+    run_pass_clear(&ctx, w20_screen_input(), |ctx| {
+        let p = ctx.layer_painter(egui::LayerId::background());
+        app.draw_legacy_search_popup(
+            &p,
+            egui::pos2(0.0, 0.0),
+            800.0,
+            Some(layout.rows[0].0.center()),
+            true,
+            4.0,
+        );
+    });
+    assert!(!legacy_search_is_active());
+    assert_eq!(
+        app.current_list_object().map(|(name, _)| name),
+        Some("Номенклатура".to_string())
+    );
+    // Esc closes an open search without changing the open screen.
+    app.begin_legacy_search();
+    run_pass_clear(
+        &ctx,
+        egui::RawInput {
+            events: vec![item_key_event(egui::Key::Escape, false)],
+            ..Default::default()
+        },
+        |ctx| {
+            app.handle_keys(ctx, 5.0);
+        },
+    );
+    assert!(!legacy_search_is_active());
+    reset_legacy_search();
+    reset_list_view_store();
+    report_ui::close();
 }

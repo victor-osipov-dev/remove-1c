@@ -140,6 +140,22 @@ pub(super) fn list_cell_text(row: &ListRow, column: &str) -> String {
 
 /// Builds a report table from the given list rows (indices into `list.rows`)
 /// using the list form's real display columns and layout titles.
+/// Extra page-layout CSS appended to the HTML export: A4 page margins, the
+/// table header repeated on every printed page and rows kept intact across
+/// page breaks.
+pub(super) const PRINT_LAYOUT_CSS: &str = "@page{size:A4;margin:12mm}\
+body{padding:12px}\
+thead{display:table-header-group}\
+tr{break-inside:avoid;page-break-inside:avoid}\
+@media print{body{padding:0}}\n";
+
+/// Renders the preview table as a standalone HTML document with `title`
+/// (heading + `<title>`) and print/page-layout CSS for browser printing.
+pub(super) fn html_document(title: &str, table: &ReportTable) -> String {
+    let base = table.to_html_with_title(title);
+    base.replacen("</style>", &format!("{}</style>", PRINT_LAYOUT_CSS), 1)
+}
+
 pub(super) fn table_from_list_rows(list: &ListForm, indices: &[usize]) -> ReportTable {
     let specs = list_column_specs(&list.model);
     let mut table = ReportTable::with_columns(
@@ -148,23 +164,20 @@ pub(super) fn table_from_list_rows(list: &ListForm, indices: &[usize]) -> Report
             .map(|column| column.header().to_string()),
     );
     for &idx in indices {
-        let Some(row) = list.rows.get(idx) else {
+        if list.rows.get(idx).is_none() || !list.row_visible(idx) {
             continue;
-        };
+        }
         table.rows.push(
             specs
                 .iter()
                 .map(|column| {
-                    let mut text = list_cell_text(row, &column.key);
-                    if text.is_empty()
-                        && !column.data_path.eq_ignore_ascii_case(&column.key)
-                    {
-                        text = list_cell_text(row, &column.data_path);
+                    if !list.cell_visible(idx, column) {
+                        return String::new();
                     }
-                    if text.is_empty() && !column.name.eq_ignore_ascii_case(&column.key) {
-                        text = list_cell_text(row, &column.name);
-                    }
-                    text
+                    // Uses the runtime presentation plus conditional appearance
+                    // (`Текст`/`Текст = поле`/`Формат`) so the printed list
+                    // matches the rows and cells shown on screen.
+                    list.cell_display_text(idx, column)
                 })
                 .collect(),
         );
@@ -295,7 +308,20 @@ pub(super) fn write_html(
 ) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = unique_path(dir, &sanitize_file_stem(title), "html");
-    table.save_html(&path)?;
+    std::fs::write(&path, html_document(title, table))?;
+    Ok(path)
+}
+
+/// Writes `table` as a SpreadsheetML 2003 XML workbook (`.xml`) into `dir`
+/// and returns the written path. The sheet name is derived from `title`.
+pub(super) fn write_spreadsheet_xml(
+    dir: &Path,
+    title: &str,
+    table: &ReportTable,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = unique_path(dir, &sanitize_file_stem(title), "xml");
+    table.save_spreadsheet_xml_with_sheet_name(&path, title)?;
     Ok(path)
 }
 
@@ -329,6 +355,21 @@ fn save_state_html(state: &mut ReportPreview) -> Result<PathBuf, String> {
     }
 }
 
+fn save_state_spreadsheet_xml(state: &mut ReportPreview) -> Result<PathBuf, String> {
+    match write_spreadsheet_xml(&state.dir, &state.title, &state.table) {
+        Ok(path) => {
+            let msg = format!("Сохранено: {}", path.display());
+            state.status = Some((false, msg));
+            Ok(path)
+        }
+        Err(e) => {
+            let msg = format!("Не удалось сохранить XML: {}", e);
+            state.status = Some((true, msg.clone()));
+            Err(msg)
+        }
+    }
+}
+
 /// Saves the currently open preview as CSV into its export directory.
 #[allow(dead_code)]
 pub(super) fn save_current_csv() -> Result<PathBuf, String> {
@@ -343,6 +384,15 @@ pub(super) fn save_current_csv() -> Result<PathBuf, String> {
 pub(super) fn save_current_html() -> Result<PathBuf, String> {
     let mut state = take_state().ok_or_else(|| "предпросмотр не открыт".to_string())?;
     let result = save_state_html(&mut state);
+    put_state(state);
+    result
+}
+
+/// Saves the currently open preview as a SpreadsheetML 2003 XML workbook.
+#[allow(dead_code)]
+pub(super) fn save_current_spreadsheet_xml() -> Result<PathBuf, String> {
+    let mut state = take_state().ok_or_else(|| "предпросмотр не открыт".to_string())?;
+    let result = save_state_spreadsheet_xml(&mut state);
     put_state(state);
     result
 }
@@ -403,6 +453,9 @@ pub(super) fn draw(ctx: &egui::Context) {
                 }
                 if ui.button("Сохранить HTML…").clicked() {
                     let _ = save_state_html(&mut state);
+                }
+                if ui.button("Сохранить XML (Excel)…").clicked() {
+                    let _ = save_state_spreadsheet_xml(&mut state);
                 }
                 if ui.button("Закрыть").clicked() {
                     close_clicked = true;

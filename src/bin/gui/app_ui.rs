@@ -33,7 +33,11 @@ impl eframe::App for App {
         // "Еще" menu is a modal overlay: while open, underlying clicks are
         // suppressed and the wheel scrolls the menu content instead.
         let menu_open = self.menu.is_some();
-        let overlay_open = menu_open || self.doc_filter_menu || report_ui::is_open();
+        let overlay_open = menu_open
+            || self.doc_filter_menu
+            || report_ui::is_open()
+            || enterprise::choice_dialog_is_open()
+            || (self.enterprise_shell.is_none() && enterprise::legacy_search_is_active());
         // The designer owns its keys (project menu / path prompt).
         if !self.mode_designer {
             self.handle_keys(&ctx, ui.ctx().input(|i| i.time));
@@ -126,6 +130,7 @@ impl eframe::App for App {
         self.draw_messages_window(&ctx);
         self.draw_module_window(&ctx, now);
         report_ui::draw(&ctx);
+        self.draw_choice_dialog(&ctx, now);
         if self.mode_designer {
             self.draw_designer(&p, rect, &ctx, pointer, clicked, now);
             return;
@@ -157,11 +162,8 @@ impl eframe::App for App {
         text(&p, x + 92.0, y + 7.0, &caption, 14.0, egui::Color32::BLACK);
         // main search box (title bar): right edge at x+w-237, width 298, y+4, h=22
         // (measured live 1920x1080: x=1385..1683, y=4..26)
-        let title_search = egui::Rect::from_min_size(
-            egui::pos2(x + w - 237.0 - 298.0, y + 4.0),
-            egui::vec2(298.0, 22.0),
-        );
-        searchbox_title(&p, title_search);
+        let title_search = enterprise::legacy_title_search_rect(egui::pos2(x, y), w);
+        enterprise::draw_legacy_title_search(&p, title_search);
         // right-side title icons between search box and window buttons:
         // bell, history/clock, star, hamburger (ends at x+w-115, before w-84)
         for (i, glyph) in ["◔", "↺", "☆", "☰"].iter().enumerate() {
@@ -186,6 +188,9 @@ impl eframe::App for App {
                     title_handled = true;
                 } else if btn_min.contains(pos) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    title_handled = true;
+                } else if title_search.contains(pos) {
+                    self.begin_legacy_search();
                     title_handled = true;
                 }
             }
@@ -334,6 +339,20 @@ impl eframe::App for App {
 
         if self.pickall_open {
             self.draw_pickall(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
+        }
+        if self.enterprise_shell.is_none() {
+            self.draw_legacy_search_popup(
+                &p,
+                egui::pos2(x, y),
+                w,
+                pointer,
+                clicked_raw
+                    && self.menu.is_none()
+                    && !self.doc_filter_menu
+                    && !report_ui::is_open()
+                    && !enterprise::choice_dialog_is_open(),
+                now,
+            );
         }
         if self.del_confirm {
             self.draw_delete_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled, now);
