@@ -254,11 +254,15 @@ pub struct ConfigurationRlsTemplate {
 /// are metadata identifiers, so this key cannot collide with an object.
 pub const RLS_TEMPLATES_EXTRAS_KEY: &str = "$rls_templates";
 
+/// Reserved `object_extras` entry holding configuration-level common forms
+/// (`ObjectExtras::common_forms`), decoded from CONFIG metadata class 4.
+pub const COMMON_FORMS_EXTRAS_KEY: &str = "$common_forms";
+
 /// Object-specific metadata decoded from CONFIG beyond the core
 /// [`MetadataObject`] snapshot: commands, templates, functional options,
 /// catalog owners/hierarchy/input fields, based-on links, document movements,
 /// registrars, document journals and exchange plans.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObjectExtras {
     pub commands: Vec<MetaCommand>,
     pub templates: Vec<MetaTemplate>,
@@ -308,6 +312,11 @@ pub struct ObjectExtras {
     /// [`RLS_TEMPLATES_EXTRAS_KEY`] and exposed via
     /// [`Configuration::rls_templates`]; per-object extras leave it empty.
     pub rls_templates: Vec<ConfigurationRlsTemplate>,
+    /// Common forms (общие формы, CONFIG metadata class 4) with their decoded
+    /// module/layout. Only populated on the configuration-level entry
+    /// [`COMMON_FORMS_EXTRAS_KEY`] and exposed via
+    /// [`Configuration::common_forms`]; per-object extras leave it empty.
+    pub common_forms: Vec<CommonFormDef>,
 }
 
 /// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
@@ -373,6 +382,28 @@ pub struct CommonModule {
     /// Return values reuse mode: `0` — off, `1` — during the call,
     /// `2` — during the session.
     pub return_values_reuse: u8,
+}
+
+/// Common form (общая форма, CONFIG metadata class 4) decoded from the
+/// configuration metadata: descriptor (`guid`/`name`/`synonym`), the BSL
+/// module/source decoded from the `<guid>.0` resource or embedded layout, and
+/// the parsed managed-form layout when the resource is a V8 form stream.
+///
+/// `kind` is modeled: CONFIG class 4 headers do not carry an explicit
+/// list/item/choice kind, so it is inferred from the form name with the same
+/// rule as object forms (`ФормаСписка` -> List, `Выбора` -> Choice, else Item).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonFormDef {
+    /// Form descriptor GUID (lower-case).
+    pub guid: String,
+    pub name: String,
+    pub synonym: String,
+    pub kind: FormKind,
+    /// Form module source (BSL) when present, empty otherwise.
+    pub module: String,
+    /// Parsed layout (elements, attributes, commands, module) when the
+    /// `<guid>.0` resource is a decodable V8 form layout.
+    pub layout: Option<crate::meta::form_layout::FormLayout>,
 }
 
 /// One tabular section mapped to its raw sub-table (`Document56_VT57`).
@@ -493,6 +524,41 @@ impl Configuration {
         self.common_modules
             .iter()
             .find(|m| m.name.to_lowercase() == want)
+    }
+    /// Common forms (общие формы, CONFIG metadata class 4) decoded from the
+    /// configuration, in name order (empty for demo/modeled configurations).
+    pub fn common_forms(&self) -> &[CommonFormDef] {
+        self.object_extras
+            .get(COMMON_FORMS_EXTRAS_KEY)
+            .map(|extras| extras.common_forms.as_slice())
+            .unwrap_or(&[])
+    }
+    /// Finds a common form by metadata name (case-insensitive, as in 1C).
+    pub fn common_form(&self, name: &str) -> Option<&CommonFormDef> {
+        let want = name.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        self.common_forms()
+            .iter()
+            .find(|f| f.name.to_lowercase() == want)
+    }
+    /// Replaces the configuration-level common form collection.
+    pub fn set_common_forms(&mut self, forms: Vec<CommonFormDef>) {
+        if forms.is_empty() {
+            if let Some(extras) = self.object_extras.get_mut(COMMON_FORMS_EXTRAS_KEY) {
+                extras.common_forms.clear();
+                if extras == &ObjectExtras::default() {
+                    self.object_extras.remove(COMMON_FORMS_EXTRAS_KEY);
+                }
+            }
+            return;
+        }
+        let extras = self
+            .object_extras
+            .entry(COMMON_FORMS_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.common_forms = forms;
     }
     /// Role RLS access-restriction templates decoded from role rights
     /// resources, preserving the declaring role (empty when none were

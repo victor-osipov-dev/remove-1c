@@ -13,8 +13,10 @@
 //!
 //! * [`CatalogHeader`] — owners (h[12]), based-on (h[32]), hierarchy (h[37]),
 //!   input fields (h[42]);
-//! * [`DocumentHeader`] — based-on (h[22]), registers (h[24]), input fields
-//!   (h[29]);
+//! * [`DocumentHeader`] - posting (h[19]), autonumbering (h[15]), based-on
+//!   (h[22]), registers (h[24]), input fields (h[29]);
+//! * [`CommonFormHeader`] - CONFIG class 4 common forms (wrapped tag 12 and
+//!   direct descriptor shapes; web services sharing class 4 are rejected);
 //! * [`SequenceHeader`] — class 14 (old) and class 6 (new 8.3) sequence
 //!   shapes, descriptor and content (h[6] / h[8]);
 //! * [`Class2Header`] — CONFIG class 2 template `[2,0,desc]`, data
@@ -461,6 +463,94 @@ impl<'a> CatalogHeader<'a> {
     }
 }
 
+/// Typed common-form header (CONFIG metadata class 4).
+///
+/// Observed on `AccBase/1Cv8.1CD` (452 records) in three shapes:
+/// * `{1,[4,{12,<desc>,0,1,{2,...}},[0],[0],1],0}` (240 records) — the
+///   familiar form descriptor record with tag 12 wraps the named descriptor;
+/// * `{1,[4,{1,{0,0,<guid>},"Name",{0},...},0],0}` (193 records) — the named
+///   descriptor is stored directly in `header[1]`;
+/// * `{1,[4,<form record>,...],...,<extra collection>}` (19 records) — same
+///   descriptor position with an extra top-level collection.
+///
+/// Class 13 is *not* a common form in the observed bases: in InfoBaseClone
+/// forms use `{1,{0,{13,<desc>}}}` (object form metadata wrapper) and on
+/// older bases the direct `{1,{13,<desc>},...}` header is an object-form
+/// metadata stream consumed by `form_metadata_desc`. This decoder therefore
+/// accepts only class 4.
+#[derive(Debug, Clone)]
+pub struct CommonFormHeader<'a> {
+    header: ObjectHeader<'a>,
+    desc: NamedDesc,
+    form_tag: Option<i64>,
+}
+
+impl<'a> CommonFormHeader<'a> {
+    pub const CLASS_CODE: i64 = 4;
+
+    /// Decode and validate a CONFIG class 4 common-form metadata record.
+    pub fn decode(value: &'a V8Value) -> Result<Self, HeaderError> {
+        let header = ObjectHeader::decode(value)?;
+        let actual = header.header_code();
+        if actual != Some(Self::CLASS_CODE) {
+            return Err(HeaderError::WrongHeaderClass {
+                expected: Self::CLASS_CODE,
+                actual,
+            });
+        }
+        // Class 4 is shared with web services on real bases
+        // (`{1,[4,"http://...",<desc>,...]}`, 19 records on AccBase); a common
+        // form always stores a list descriptor at `header[1]`.
+        let first = header
+            .field(1)
+            .filter(|field| field.as_list().is_some())
+            .ok_or(HeaderError::UnexpectedFieldShape {
+                field: "common form descriptor",
+            })?;
+        let form_tag = first
+            .as_list()
+            .and_then(|list| list.first())
+            .and_then(V8Value::as_f64)
+            .map(|n| n as i64)
+            .filter(|n| matches!(*n, 12 | 13 | 14));
+        let desc = named_desc(first)
+            .or_else(|| find_named_desc(first))
+            .or_else(|| header.descriptor())
+            .ok_or(HeaderError::MissingDescriptor)?;
+        Ok(Self {
+            header,
+            desc,
+            form_tag,
+        })
+    }
+
+    pub fn raw(&self) -> ObjectHeader<'a> {
+        self.header
+    }
+
+    pub fn descriptor(&self) -> &NamedDesc {
+        &self.desc
+    }
+
+    pub fn guid(&self) -> &str {
+        &self.desc.guid
+    }
+
+    pub fn name(&self) -> &str {
+        &self.desc.name
+    }
+
+    pub fn synonym(&self) -> &str {
+        &self.desc.synonym
+    }
+
+    /// Wrapping form-record tag (`12`, `13`, `14`) when `header[1]` is a form
+    /// descriptor record; `None` when the descriptor is stored directly.
+    pub fn form_tag(&self) -> Option<i64> {
+        self.form_tag
+    }
+}
+
 /// Typed document header (CONFIG class 38/40 family) with the header slots
 /// observed on real configurations.
 #[derive(Debug, Clone, Copy)]
@@ -469,9 +559,40 @@ pub struct DocumentHeader<'a> {
 }
 
 impl<'a> DocumentHeader<'a> {
+    /// Numbering properties, observed on InfoBaseClone/AccBase and verified
+    /// against 1C configurator XML dumps (`DumpConfigToFiles`) by mutating each
+    /// header slot on a temporary base copy:
+    /// * `h[11]` NumberType (`0` Number, `1` String);
+    /// * `h[12]` NumberLength;
+    /// * `h[13]` NumberPeriodicity (`0` Nonperiodical, `1` Year, ...);
+    /// * `h[14]` CheckUnique (`0` false, `1` true);
+    /// * `h[15]` Autonumbering (`0` false, `1` true);
+    /// * `h[44]` NumberAllowedLength (`0` Fixed, `1` Variable).
+    pub const NUMBER_TYPE_INDEX: usize = 11;
+    pub const NUMBER_LENGTH_INDEX: usize = 12;
+    pub const NUMBER_PERIODICITY_INDEX: usize = 13;
+    pub const CHECK_UNIQUE_INDEX: usize = 14;
+    pub const NUMBER_AUTO_INDEX: usize = 15;
+    /// Posting properties: `h[19]` Posting (`0` Allow, `1` Deny),
+    /// `h[20]` RegisterRecordsDeletion (`0` AutoDelete, `2` AutoDeleteOnUnpost),
+    /// `h[21]` RealTimePosting (`0` Allow, `1` Deny).
+    pub const POSTING_INDEX: usize = 19;
+    pub const REGISTER_RECORDS_DELETION_INDEX: usize = 20;
+    pub const REAL_TIME_POSTING_INDEX: usize = 21;
     pub const BASED_ON_INDEX: usize = 22;
+    pub const USE_STANDARD_COMMANDS_INDEX: usize = 23;
     pub const REGISTERS_INDEX: usize = 24;
+    pub const INCLUDE_HELP_IN_CONTENTS_INDEX: usize = 25;
+    pub const SEQUENCE_FILLING_INDEX: usize = 28;
     pub const INPUT_FIELDS_INDEX: usize = 29;
+    pub const DATA_LOCK_CONTROL_MODE_INDEX: usize = 30;
+    pub const FULL_TEXT_SEARCH_INDEX: usize = 31;
+    pub const POST_IN_PRIVILEGED_MODE_INDEX: usize = 33;
+    pub const UNPOST_IN_PRIVILEGED_MODE_INDEX: usize = 34;
+    pub const REGISTER_RECORDS_WRITING_INDEX: usize = 43;
+    pub const NUMBER_ALLOWED_LENGTH_INDEX: usize = 44;
+    pub const CHOICE_HISTORY_ON_INPUT_INDEX: usize = 49;
+    pub const DATA_HISTORY_INDEX: usize = 50;
     /// Document headers are decoded through the «Поле ввода» slot (h[29]).
     pub const MIN_FIELDS: usize = 30;
 
@@ -513,6 +634,40 @@ impl<'a> DocumentHeader<'a> {
     pub fn input_fields(&self) -> Vec<InputFieldDef> {
         self.header
             .input_fields_at(Self::INPUT_FIELDS_INDEX, &ObjectKind::Document)
+    }
+
+    /// Posting allowed (`Проведение`: h[19], `0` Allow / `1` Deny).
+    /// Verified on a temporary InfoBaseClone copy via 1C configurator XML
+    /// dump: flipping h[19] `0 -> 1` changes `<Posting>Allow</Posting>` to
+    /// `<Posting>Deny</Posting>`. AccBase: 234 Allow / 34 Deny.
+    pub fn posting(&self) -> Option<bool> {
+        self.header.bool_at(Self::POSTING_INDEX).map(|deny| !deny)
+    }
+
+    /// Autonumbering (`Автонумерация`: h[15], `0` false / `1` true).
+    /// Verified on a temporary InfoBaseClone copy: flipping h[15] `1 -> 0`
+    /// changes `<Autonumbering>true</Autonumbering>` to `false`.
+    pub fn number_auto(&self) -> Option<bool> {
+        self.header.bool_at(Self::NUMBER_AUTO_INDEX)
+    }
+
+    /// Check number uniqueness (`Контроль уникальности`: h[14]).
+    pub fn check_unique(&self) -> Option<bool> {
+        self.header.bool_at(Self::CHECK_UNIQUE_INDEX)
+    }
+
+    /// Number length (h[12], also mirrored in DBSCHEMA's `Number` field).
+    pub fn number_length(&self) -> Option<u32> {
+        let n = self.header.field(Self::NUMBER_LENGTH_INDEX)?.as_f64()?;
+        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 {
+            return None;
+        }
+        Some(n as u32)
+    }
+
+    /// Number type (h[11]): `true` for String (`1`), `false` for Number (`0`).
+    pub fn number_type_is_string(&self) -> Option<bool> {
+        self.header.bool_at(Self::NUMBER_TYPE_INDEX)
     }
 }
 
@@ -1833,5 +1988,137 @@ mod tests {
         ] {
             assert!(Class2Header::decode(&parse(text)).is_none(), "text: {text}");
         }
+    }
+
+    #[test]
+    fn decodes_document_posting_and_number_auto_flags() {
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let mut header = vec!["0".to_string(); DocumentHeader::MIN_FIELDS];
+        header[0] = "40".into();
+        header[1] = desc_v8(doc_guid, "ДокументТест", "Документ тест");
+        header[DocumentHeader::NUMBER_TYPE_INDEX] = "1".into();
+        header[DocumentHeader::NUMBER_LENGTH_INDEX] = "11".into();
+        header[DocumentHeader::NUMBER_PERIODICITY_INDEX] = "1".into();
+        header[DocumentHeader::CHECK_UNIQUE_INDEX] = "1".into();
+        header[DocumentHeader::NUMBER_AUTO_INDEX] = "1".into();
+        // h[19] = 0 means Posting Allow; h[19] = 1 means Deny (verified on
+        // InfoBaseClone through 1C configurator XML dumps).
+        header[DocumentHeader::POSTING_INDEX] = "0".into();
+        header[DocumentHeader::REGISTER_RECORDS_DELETION_INDEX] = "2".into();
+        header[DocumentHeader::REAL_TIME_POSTING_INDEX] = "0".into();
+        let allowed = parse(&format!("{{1,{{{}}},0}}", header.join(",")));
+        let allowed = DocumentHeader::decode(&allowed).expect("document header");
+        assert_eq!(allowed.posting(), Some(true));
+        assert_eq!(allowed.number_auto(), Some(true));
+        assert_eq!(allowed.check_unique(), Some(true));
+        assert_eq!(allowed.number_length(), Some(11));
+        assert_eq!(allowed.number_type_is_string(), Some(true));
+
+        header[DocumentHeader::NUMBER_TYPE_INDEX] = "0".into();
+        header[DocumentHeader::CHECK_UNIQUE_INDEX] = "0".into();
+        header[DocumentHeader::NUMBER_AUTO_INDEX] = "0".into();
+        header[DocumentHeader::POSTING_INDEX] = "1".into();
+        let denied = parse(&format!("{{1,{{{}}},0}}", header.join(",")));
+        let denied = DocumentHeader::decode(&denied).expect("document header");
+        assert_eq!(denied.posting(), Some(false));
+        assert_eq!(denied.number_auto(), Some(false));
+        assert_eq!(denied.check_unique(), Some(false));
+        assert_eq!(denied.number_type_is_string(), Some(false));
+
+        // Missing/non-numeric flag slots yield None rather than a panic.
+        let mut damaged = vec!["{}".to_string(); DocumentHeader::MIN_FIELDS];
+        damaged[0] = "40".into();
+        damaged[1] = desc_v8(doc_guid, "ДокументТест", "Документ тест");
+        damaged[DocumentHeader::POSTING_INDEX] = "\"yes\"".into();
+        damaged[DocumentHeader::NUMBER_AUTO_INDEX] = "{}".into();
+        damaged[DocumentHeader::NUMBER_LENGTH_INDEX] = "-1".into();
+        let damaged = parse(&format!("{{1,{{{}}},0}}", damaged.join(",")));
+        let damaged = DocumentHeader::decode(&damaged).expect("document header");
+        assert_eq!(damaged.posting(), None);
+        assert_eq!(damaged.number_auto(), None);
+        assert_eq!(damaged.number_length(), None);
+    }
+
+    #[test]
+    fn decodes_common_form_header_shapes_and_rejects_web_services_and_class13() {
+        let wrapped_guid = "10000000-0000-0000-0000-000000000041";
+        let direct_guid = "10000000-0000-0000-0000-000000000042";
+        let desc = |guid: &str, name: &str, syn: &str| {
+            format!(
+                r#"{{1,{{0,0,{guid}}},"{name}",{{1,"ru","{syn}"}},"",0,0}}"#
+            )
+        };
+        // Accounting shape: class 4 with form record tag 12 wrapping the desc.
+        let wrapped = parse(
+            &r##"{1,{4,{12,DESC,0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},{0},{0},1},0}"##
+                .replace(
+                    "DESC",
+                    &desc(
+                        wrapped_guid,
+                        "ДополнительноеОписание",
+                        "Дополнительное описание",
+                    ),
+                ),
+        );
+        let header = CommonFormHeader::decode(&wrapped).expect("wrapped common form");
+        assert_eq!(header.guid(), wrapped_guid);
+        assert_eq!(header.name(), "ДополнительноеОписание");
+        assert_eq!(header.synonym(), "Дополнительное описание");
+        assert_eq!(header.form_tag(), Some(12));
+        assert_eq!(header.raw().len(), 5);
+
+        // Direct descriptor shape ({1,{4,{1,{0,0,guid},...},0},0}).
+        let direct = parse(
+            &r#"{1,{4,DESC,0},0}"#.replace(
+                "DESC",
+                &desc(direct_guid, "ФормаСпискаОтчетов", "Форма списка отчетов"),
+            ),
+        );
+        let header = CommonFormHeader::decode(&direct).expect("direct common form");
+        assert_eq!(header.guid(), direct_guid);
+        assert_eq!(header.name(), "ФормаСпискаОтчетов");
+        assert_eq!(header.synonym(), "Форма списка отчетов");
+        assert_eq!(header.form_tag(), None);
+        assert_eq!(header.raw().len(), 3);
+
+        // Empty/absent synonym falls back to the name (real AccBase shape).
+        let empty_syn = parse(
+            &r#"{1,{4,{1,{0,0,DIRECT},"ФормаБезСинонима",{0},"",0,0},0},0}"#
+                .replace("DIRECT", direct_guid),
+        );
+        let header = CommonFormHeader::decode(&empty_syn).expect("empty synonym");
+        assert_eq!(header.synonym(), "ФормаБезСинонима");
+
+        // Class 4 with a URL string at header[1] is a web service on real
+        // bases, not a common form.
+        let ws_guid = "10000000-0000-0000-0000-000000000043";
+        let web_service = parse(
+            &r#"{1,{4,"http://www.1c.ru/SSL/MessageExchange",DESC,{0,0},"messageexchange.1cws",{0},0,20},1,{36186084-c23a-43bd-876c-a3a8ba1a9622,0}}"#
+                .replace("DESC", &desc(ws_guid, "MessageExchange", "Message exchange")),
+        );
+        assert_eq!(
+            CommonFormHeader::decode(&web_service).unwrap_err(),
+            HeaderError::UnexpectedFieldShape {
+                field: "common form descriptor"
+            }
+        );
+
+        // Direct legacy class 13 is object-form metadata (form_metadata_desc),
+        // not a common form.
+        let direct13 = parse(
+            &r#"{1,{13,{3,{1,0,DIRECT},"ФормаВыбора",{1,"ru","Форма выбора"},"",0,0},0,1},0}"#
+                .replace("DIRECT", direct_guid),
+        );
+        assert!(matches!(
+            CommonFormHeader::decode(&direct13),
+            Err(HeaderError::WrongHeaderClass { expected: 4, .. })
+        ));
+
+        // Class 4 without a descriptor is reported, not silently accepted.
+        let no_desc = parse("{1,{4,{0},0},0}");
+        assert_eq!(
+            CommonFormHeader::decode(&no_desc).unwrap_err(),
+            HeaderError::MissingDescriptor
+        );
     }
 }

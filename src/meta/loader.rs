@@ -46,15 +46,18 @@
 //! with tag 3: `{3,[root item],"#Область ...",[attributes],...}` where the root
 //! item is a single nested record (tag 49) rather than a list of items.
 //!
-//! Modeled/unresolved decisions: module text, posting, `number_auto` and
-//! subsystems are not parsed yet and stay empty/default. No 1C module source was
-//! found in CONFIG: every decoded text payload is a `MOXCEL` template and no
-//! payload contains the language keywords `Процедура`/`Функция`, so
-//! [`MetadataObject::module`] stays empty. Form kind is inferred from the form
-//! name (`ФормаСписка` -> List, `Выбора` -> Choice, else Item); configuration
+//! Modeled/unresolved decisions: form kind is inferred from the form name
+//! (`ФормаСписка` -> List, `Выбора` -> Choice, else Item); configuration
 //! version uses the numeric value from the CONFIG `version` file; document
-//! number length is taken from DBSCHEMA's `Number` field when present. Kinds
-//! without an [`ObjectKind`] variant are reported by [`unmodeled_object_kinds`]
+//! number length is taken from DBSCHEMA's `Number` field when present.
+//! Document `posting`/`number_auto` are decoded from the document metadata
+//! header (`h[19]` Posting Allow/Deny, `h[15]` Autonumbering; verified via
+//! 1C configurator XML dumps, see [`crate::meta::config_headers::DocumentHeader`]).
+//! Common forms are decoded from CONFIG metadata class 4 (`CommonFormDef`,
+//! exposed through [`Configuration::common_forms`]); class 4 also carries web
+//! services (`{1,[4,"http://...",...]}`) which are rejected by the decoder,
+//! and class 13 is object-form metadata, not a common form. Kinds without an
+//! [`ObjectKind`] variant are reported by [`unmodeled_object_kinds`]
 //! and [`db_name_prefixes`] instead of being forced into the model.
 
 use std::collections::{BTreeMap, HashMap};
@@ -62,14 +65,14 @@ use std::path::Path;
 
 use crate::meta::config_headers::{
     collect_all_named_descs, collect_guid_tokens, find_named_desc, is_guid_token, named_desc,
-    value_token, CatalogHeader, Class2Header, DocumentHeader, NamedDesc, ObjectHeader,
-    RoleRightsFile, SequenceHeader,
+    value_token, CatalogHeader, Class2Header, CommonFormHeader, DocumentHeader, NamedDesc,
+    ObjectHeader, RoleRightsFile, SequenceHeader,
 };
 use crate::meta::{
-    Attribute, AttributeRole, CommonModule, Configuration, ConfigurationRlsTemplate, DcsTemplateDef,
-    FormKind, FormMeta, MetaCommand, MetaTemplate, MetadataObject, MetadataRef,
-    ObjectExtras, ObjectKind, RLS_TEMPLATES_EXTRAS_KEY, PrintTemplateDef, RoleRights,
-    Subsystem, TabularSection, TypeDef,
+    Attribute, AttributeRole, CommonFormDef, CommonModule, Configuration,
+    ConfigurationRlsTemplate, DcsTemplateDef, FormKind, FormMeta, MetaCommand, MetaTemplate,
+    MetadataObject, MetadataRef, ObjectExtras, ObjectKind, COMMON_FORMS_EXTRAS_KEY,
+    RLS_TEMPLATES_EXTRAS_KEY, PrintTemplateDef, RoleRights, Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
@@ -3815,6 +3818,63 @@ fn extract_common_modules(
     out.into_iter().map(|(_, module)| module).collect()
 }
 
+/// Extracts common forms (CONFIG metadata class 4) with their decoded module
+/// and managed-form layout from the `<guid>.0` CONFIG resources.
+///
+/// The layout/module are decoded through the same tolerant form-resource path
+/// as object forms (`decode_form_resource`): a V8 form stream is parsed into
+/// [`crate::meta::form_layout::FormLayout`]; a standalone BSL module is kept
+/// verbatim; binary/MOXCEL resources are skipped without failing the load.
+/// The form kind is modeled (inferred from the name) because class 4 headers
+/// carry no explicit kind field.
+fn extract_common_forms(
+    files: &[ConfigFile],
+    resources: Option<&DecodedConfigResources>,
+) -> Vec<CommonFormDef> {
+    let mut out: Vec<(String, String, CommonFormDef)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cf in files {
+        let Ok(header) = CommonFormHeader::decode(&cf.value) else {
+            continue;
+        };
+        let desc = header.descriptor();
+        let guid = desc.guid.to_ascii_lowercase();
+        if !seen.insert(guid.clone()) {
+            continue;
+        }
+        let kind = infer_form_kind(&desc.name);
+        let mut module = String::new();
+        let mut layout = None;
+        if let Some(resource) = resources.and_then(|r| r.form_resources.get(&guid)) {
+            layout = resource.layout.clone();
+            module = resource
+                .standalone_module
+                .clone()
+                .or_else(|| {
+                    resource
+                        .layout
+                        .as_ref()
+                        .map(|layout| layout.module.clone())
+                })
+                .unwrap_or_default();
+        }
+        out.push((
+            desc.name.to_lowercase(),
+            guid.clone(),
+            CommonFormDef {
+                guid,
+                name: desc.name.clone(),
+                synonym: desc.synonym.clone(),
+                kind,
+                module,
+                layout,
+            },
+        ));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter().map(|(_, _, form)| form).collect()
+}
+
 fn build_configuration_from_files(
     files: &[ConfigFile],
     mappings: &[MetaObjectMapping],
@@ -4178,6 +4238,21 @@ fn build_configuration_with_resources(
         } else {
             false
         };
+        // Document posting/autonumbering flags are decoded from the object's
+        // metadata header (`DocumentHeader` h[19]/h[15], verified against 1C
+        // configurator XML dumps on InfoBaseClone; see `config_headers.rs`).
+        // Other kinds keep the documented defaults false.
+        let (posting, number_auto) = if kind == ObjectKind::Document {
+            match DocumentHeader::decode(&draft.value) {
+                Ok(header) => (
+                    header.posting().unwrap_or(false),
+                    header.number_auto().unwrap_or(false),
+                ),
+                Err(_) => (false, false),
+            }
+        } else {
+            (false, false)
+        };
         let object = MetadataObject {
             name: draft.desc.name.clone(),
             synonym: draft.desc.synonym.clone(),
@@ -4186,9 +4261,9 @@ fn build_configuration_with_resources(
             tabular_sections,
             forms,
             module,
-            posting: false,         // modeled: posting property not decoded yet
+            posting,
             number_length,          // from DBSCHEMA Number field when available
-            number_auto: false,     // modeled: numbering mode not decoded yet
+            number_auto,
             periodic,
         };
         Some((key, object, manager_module, record_set_module))
@@ -4322,6 +4397,13 @@ fn build_configuration_with_resources(
     // plus the full GUID-indexed metadata descriptor list for «Общие».
     let (subsystem_defs, metadata_refs) = parse_subsystems_impl(files);
     let common_modules = extract_common_modules(files, object_modules);
+    let common_forms = extract_common_forms(files, resources);
+    if !common_forms.is_empty() {
+        let extras = object_extras
+            .entry(COMMON_FORMS_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.common_forms = common_forms;
+    }
     let mut top_subsystems: Vec<String> = subsystem_defs
         .iter()
         .filter(|s| s.parent.is_none())
@@ -4375,8 +4457,15 @@ fn config_resource_guid_maps(
             let guid = desc.guid.to_ascii_lowercase();
             file_to_guid.insert(key.clone(), guid.clone());
             file_to_guid.insert(guid.clone(), guid.clone());
-            form_file_to_guid.insert(key, guid.clone());
+            form_file_to_guid.insert(key.clone(), guid.clone());
             form_file_to_guid.insert(guid.clone(), guid);
+        }
+        if let Ok(header) = CommonFormHeader::decode(&cf.value) {
+            let guid = header.guid().to_ascii_lowercase();
+            file_to_guid.insert(key.clone(), guid.clone());
+            file_to_guid.insert(guid.clone(), guid.clone());
+            form_file_to_guid.insert(key.clone(), guid.clone());
+            form_file_to_guid.insert(guid.clone(), guid.clone());
         }
     }
     (file_to_guid, form_file_to_guid)
@@ -10490,5 +10579,281 @@ mod tests {
             kind(&with_header(34, 59, 8), 34),
             Some(ObjectKind::ChartOfCharacteristicTypes)
         );
+    }
+
+    fn document_metadata_file(
+        filename: &str,
+        guid: &str,
+        name: &str,
+        posting_allow: bool,
+        number_auto: bool,
+    ) -> ConfigFile {
+        let mut header = vec!["0".to_string(); DocumentHeader::MIN_FIELDS];
+        header[0] = "40".into();
+        header[1] = desc_v8(guid, name, name);
+        header[DocumentHeader::NUMBER_TYPE_INDEX] = "1".into();
+        header[DocumentHeader::NUMBER_LENGTH_INDEX] = "11".into();
+        header[DocumentHeader::NUMBER_PERIODICITY_INDEX] = "1".into();
+        header[DocumentHeader::CHECK_UNIQUE_INDEX] = "1".into();
+        header[DocumentHeader::NUMBER_AUTO_INDEX] = if number_auto { "1" } else { "0" }.into();
+        header[DocumentHeader::POSTING_INDEX] = if posting_allow { "0" } else { "1" }.into();
+        ConfigFile {
+            filename: filename.into(),
+            value: parse_v8_json(&format!("{{1,{{{}}},0}}", header.join(","))).unwrap(),
+            has_config_name: false,
+        }
+    }
+
+    #[test]
+    fn decodes_document_posting_and_number_auto_from_metadata_headers() {
+        let posting_guid = "10000000-0000-0000-0000-000000000101";
+        let denied_guid = "10000000-0000-0000-0000-000000000102";
+        let mut files = vec![
+            document_metadata_file(
+                posting_guid,
+                posting_guid,
+                "ДокументПроводимый",
+                true,
+                true,
+            ),
+            document_metadata_file(
+                denied_guid,
+                denied_guid,
+                "ДокументЗапрещенный",
+                false,
+                false,
+            ),
+        ];
+        // A truncated document header (< DocumentHeader::MIN_FIELDS) still
+        // loads with documented defaults false/false instead of failing.
+        let short_guid = "10000000-0000-0000-0000-000000000103";
+        files.push(ConfigFile {
+            filename: short_guid.into(),
+            value: parse_v8_json(&format!(
+                r#"{{1,{{40,{}}},0}}"#,
+                desc_v8(short_guid, "ДокументКороткий", "Документ короткий")
+            ))
+            .unwrap(),
+            has_config_name: false,
+        });
+        let config = build_configuration_from_files(&files, &[], None).unwrap();
+        let allowed = config.object("ДокументПроводимый").unwrap();
+        assert_eq!(allowed.kind, ObjectKind::Document);
+        assert!(allowed.posting);
+        assert!(allowed.number_auto);
+        let denied = config.object("ДокументЗапрещенный").unwrap();
+        assert_eq!(denied.kind, ObjectKind::Document);
+        assert!(!denied.posting);
+        assert!(!denied.number_auto);
+        let short = config.object("ДокументКороткий").unwrap();
+        assert!(!short.posting);
+        assert!(!short.number_auto);
+        // Non-document kinds keep the defaults.
+        let catalog_guid = "10000000-0000-0000-0000-000000000104";
+        let catalog = ConfigFile {
+            filename: catalog_guid.into(),
+            value: parse_v8_json(&format!(
+                r#"{{1,{{57,{}}},0}}"#,
+                desc_v8(catalog_guid, "СправочникТест", "Справочник тест")
+            ))
+            .unwrap(),
+            has_config_name: false,
+        };
+        let config = build_configuration_from_files(&[catalog], &[], None).unwrap();
+        let cat = config.object("СправочникТест").unwrap();
+        assert_eq!(cat.kind, ObjectKind::Catalog);
+        assert!(!cat.posting);
+        assert!(!cat.number_auto);
+    }
+
+    #[test]
+    fn loads_common_forms_class4_with_layouts_and_rejects_web_services() {
+        let wrapped_guid = "20000000-0000-0000-0000-000000000001";
+        let direct_guid = "20000000-0000-0000-0000-000000000002";
+        let ws_guid = "20000000-0000-0000-0000-000000000003";
+        let class13_guid = "20000000-0000-0000-0000-000000000004";
+        let common_desc = |guid: &str, name: &str, syn: &str| {
+            format!(r#"{{1,{{0,0,{guid}}},"{name}",{{1,"ru","{syn}"}},"",0,0}}"#)
+        };
+        let wrapped_value = parse_v8_json(
+            &r##"{1,{4,{12,DESC,0,1,{2,{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}},{0},{0},1},0}"##
+                .replace(
+                    "DESC",
+                    &common_desc(wrapped_guid, "ФормаНастройки", "Форма настройки"),
+                ),
+        )
+        .unwrap();
+        let direct_value = parse_v8_json(
+            &r#"{1,{4,DESC,0},0}"#.replace(
+                "DESC",
+                &common_desc(direct_guid, "ФормаСпискаОтчетов", "Форма списка отчетов"),
+            ),
+        )
+        .unwrap();
+        let web_service_value = parse_v8_json(
+            &r#"{1,{4,"http://www.1c.ru/SSL/Test",DESC,{0,0},"test.1cws",{0},0,20},1,{36186084-c23a-43bd-876c-a3a8ba1a9622,0}}"#
+                .replace("DESC", &common_desc(ws_guid, "TestService", "Test service")),
+        )
+        .unwrap();
+        let direct13_value = parse_v8_json(
+            &r#"{1,{13,{3,{1,0,GUID},"ФормаВыбора",{1,"ru","Форма выбора"},"",0,0},0,1},0}"#
+                .replace("GUID", class13_guid),
+        )
+        .unwrap();
+        let files = vec![
+            ConfigFile {
+                filename: wrapped_guid.into(),
+                value: wrapped_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: direct_guid.into(),
+                value: direct_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: ws_guid.into(),
+                value: web_service_value,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: class13_guid.into(),
+                value: direct13_value,
+                has_config_name: false,
+            },
+        ];
+        // Resource mapping must associate class-4 common form GUIDs with
+        // their `<guid>.0` resources (the same path used by object forms).
+        let (_, form_file_to_guid) = config_resource_guid_maps(&files);
+        assert_eq!(
+            form_file_to_guid.get(wrapped_guid),
+            Some(&wrapped_guid.to_string())
+        );
+        assert_eq!(
+            form_file_to_guid.get(direct_guid),
+            Some(&direct_guid.to_string())
+        );
+        assert!(!form_file_to_guid.contains_key(ws_guid));
+        // Direct class 13 remains an object-form metadata stream.
+        assert_eq!(
+            form_file_to_guid.get(class13_guid),
+            Some(&class13_guid.to_string())
+        );
+
+        let config = build_configuration_from_files(&files, &[], None).unwrap();
+        // Common forms are not metadata objects.
+        assert!(config.objects.is_empty());
+        let forms = config.common_forms();
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[0].name, "ФормаНастройки");
+        assert_eq!(forms[0].guid, wrapped_guid);
+        assert_eq!(forms[0].synonym, "Форма настройки");
+        assert_eq!(forms[0].kind, FormKind::Item);
+        assert!(forms[0].module.is_empty());
+        assert!(forms[0].layout.is_none());
+        assert_eq!(forms[1].name, "ФормаСпискаОтчетов");
+        assert_eq!(forms[1].guid, direct_guid);
+        assert_eq!(forms[1].kind, FormKind::List);
+        assert_eq!(
+            config.common_form("формаспискаотчетов").map(|f| f.guid.as_str()),
+            Some(direct_guid)
+        );
+        assert!(config.common_form("TestService").is_none());
+        // Common forms are still indexed in metadata_refs for subsystem
+        // content / configuration tree references.
+        assert!(config
+            .metadata_refs
+            .iter()
+            .any(|r| r.name == "ФормаНастройки" && r.kind_code == 4));
+        assert!(config
+            .metadata_refs
+            .iter()
+            .any(|r| r.name == "ФормаСпискаОтчетов" && r.kind_code == 4));
+
+        // Attach decoded resources (standalone module + parsed layout) through
+        // the shared form-resource path.
+        let layout = crate::meta::form_layout::parse_form_layout(
+            &parse_v8_json("{3,{}}").unwrap(),
+        );
+        let mut form_resources = HashMap::new();
+        form_resources.insert(
+            wrapped_guid.to_string(),
+            FormResource {
+                standalone_module: Some("Процедура Тест()\nКонецПроцедуры".into()),
+                layout: Some(layout),
+            },
+        );
+        let resources = DecodedConfigResources {
+            form_resources,
+            ..Default::default()
+        };
+        let config =
+            build_configuration_with_resources(&files, &[], None, Some(&resources)).unwrap();
+        let form = config.common_form("ФормаНастройки").unwrap();
+        assert_eq!(form.module, "Процедура Тест()\nКонецПроцедуры");
+        assert!(form.layout.is_some());
+        assert!(config.common_form("ФормаСпискаОтчетов").unwrap().layout.is_none());
+    }
+
+    #[test]
+    fn w15c_meta_real_base_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        for (path, label) in [
+            (
+                std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD"),
+                "InfoBaseClone",
+            ),
+            (
+                std::path::Path::new(r"C:\Users\victor\Documents\AccBase\1Cv8.1CD"),
+                "AccBase",
+            ),
+        ] {
+            if !path.exists() {
+                continue;
+            }
+            let file = Cd1File::open(path).unwrap();
+            let config = load_configuration(&file).unwrap();
+            let docs: Vec<&MetadataObject> = config
+                .objects
+                .iter()
+                .filter(|o| o.kind == ObjectKind::Document)
+                .collect();
+            let posting_true = docs.iter().filter(|o| o.posting).count();
+            let posting_false = docs.len() - posting_true;
+            let number_auto_true = docs.iter().filter(|o| o.number_auto).count();
+            let number_auto_false = docs.len() - number_auto_true;
+            let forms = config.common_forms();
+            let forms_with_module = forms.iter().filter(|f| !f.module.is_empty()).count();
+            let forms_with_layout = forms.iter().filter(|f| f.layout.is_some()).count();
+            eprintln!(
+                "W15C {}: documents={} posting=true:{} posting=false:{} number_auto=true:{} number_auto=false:{} common_forms={} with_module={} with_layout={}",
+                label,
+                docs.len(),
+                posting_true,
+                posting_false,
+                number_auto_true,
+                number_auto_false,
+                forms.len(),
+                forms_with_module,
+                forms_with_layout
+            );
+            if label == "InfoBaseClone" {
+                assert_eq!(docs.len(), 1);
+                assert_eq!(posting_true, 1);
+                assert_eq!(number_auto_true, 1);
+                // InfoBaseClone stores object forms as class 0 wrappers around
+                // tag 13, not common forms (class 4).
+                assert!(forms.is_empty());
+            } else {
+                assert_eq!(docs.len(), 268);
+                assert_eq!(posting_true, 234);
+                assert_eq!(posting_false, 34);
+                assert_eq!(number_auto_true, 261);
+                assert_eq!(number_auto_false, 7);
+                assert_eq!(forms.len(), 433);
+            }
+        }
     }
 }
