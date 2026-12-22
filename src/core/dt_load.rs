@@ -19,15 +19,19 @@ use super::db::{
     AccountingEntry, CalculationRecord, CatalogItem, Db, DocumentObject, InformationRecord,
     Movement, ObjectItem, SequenceBoundary, TabularRow,
 };
-use super::raw_store::{field_row_width, RawTableCollector};
+use super::raw_store::{field_row_width, RawTableCollector, RawTableStore, RawValue};
 use super::value::{Ref, Value};
 use crate::meta::loader::{
-    ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField,
+    ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField, SchemaIndex,
+    SchemaTable, SchemaType,
 };
 use crate::meta::{
     AttributeRole, Configuration, ObjectKind, ObjectTableMapping, TabularTableMapping,
 };
-use crate::storage::dt::{ticks_to_date, DtReader, DtValue};
+use crate::storage::cd1::{Cd1File, Cd1Value};
+use crate::storage::dt::{
+    date_to_ticks, ticks_to_date, DtDocument, DtEntry, DtReader, DtTable, DtValue,
+};
 
 /// Appends a timing line to `DT_TIMING_LOG` (or `dt_timing.log`) when the
 /// `DT_TIMING` environment variable is set; no-op otherwise.
@@ -1199,6 +1203,282 @@ pub fn flatten_schema_tables(schema: &DbSchema) -> Vec<&str> {
         walk(table, &mut out);
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// `.dt` export (inverse of the DT readers)
+// ---------------------------------------------------------------------------
+
+/// Encodes a [`DbSchema`] into the `DBSchema` value stored in the `DataBase`
+/// section of a `.dt` dump (the inverse of
+/// [`crate::meta::loader::db_schema_from_dt`]).
+///
+/// Follows the DT conventions normalized by the loader: one-character codes
+/// (table kind/category, field type code) are stored as their ASCII numbers
+/// and absent text values (owner, default value, reference table) as `0`.
+pub fn db_schema_to_dt(schema: &DbSchema) -> DtValue {
+    fn code_value(code: &str) -> DtValue {
+        let mut chars = code.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii() && (32..=126).contains(&(c as u32)) => {
+                DtValue::Num(c as i64)
+            }
+            _ if code.is_empty() => DtValue::Num(0),
+            _ => DtValue::Str(code.to_string()),
+        }
+    }
+    fn text_or_zero(text: &str) -> DtValue {
+        if text.is_empty() {
+            DtValue::Num(0)
+        } else {
+            DtValue::Str(text.to_string())
+        }
+    }
+    fn counted(items: Vec<DtValue>) -> DtValue {
+        let mut out = Vec::with_capacity(items.len() + 1);
+        out.push(DtValue::Num(items.len() as i64));
+        out.extend(items);
+        DtValue::List(out)
+    }
+    fn type_to_dt(ty: &SchemaType) -> DtValue {
+        DtValue::List(vec![
+            code_value(&ty.code),
+            DtValue::Num(ty.size_raw as i64),
+            DtValue::Num(ty.precision as i64),
+            text_or_zero(&ty.ref_table),
+            DtValue::Num(ty.ref_kind),
+        ])
+    }
+    fn field_to_dt(field: &SchemaField) -> DtValue {
+        DtValue::List(vec![
+            DtValue::Str(field.name.clone()),
+            DtValue::Num(if field.nullable { 1 } else { 0 }),
+            counted(field.types.iter().map(type_to_dt).collect()),
+            text_or_zero(&field.default_value),
+            DtValue::Num(field.extra),
+        ])
+    }
+    fn index_to_dt(index: &SchemaIndex) -> DtValue {
+        DtValue::List(vec![
+            DtValue::Str(index.name.clone()),
+            DtValue::Num(if index.unique { 1 } else { 0 }),
+            counted(
+                index
+                    .fields
+                    .iter()
+                    .map(|f| DtValue::Str(f.clone()))
+                    .collect(),
+            ),
+        ])
+    }
+    fn table_to_dt(table: &SchemaTable) -> DtValue {
+        DtValue::List(vec![
+            DtValue::Str(table.name.clone()),
+            code_value(&table.kind),
+            DtValue::Num(table.id as i64),
+            text_or_zero(&table.owner),
+            counted(table.fields.iter().map(field_to_dt).collect()),
+            counted(table.sub_tables.iter().map(table_to_dt).collect()),
+            counted(table.indexes.iter().map(index_to_dt).collect()),
+            DtValue::Num(table.flags),
+            code_value(&table.category),
+        ])
+    }
+    let mut tables = Vec::with_capacity(schema.tables.len() + 1);
+    tables.push(DtValue::Num(schema.tables.len() as i64));
+    tables.extend(schema.tables.iter().map(table_to_dt));
+    DtValue::List(vec![DtValue::Num(schema.version), DtValue::List(tables)])
+}
+
+/// Formats a numeric cell for a DT row: integral values use a numeric token,
+/// fractional values a string token (`dt_number` parses both, and DT numeric
+/// tokens are integers only). Precision from the schema type is used when
+/// formatting fractional values.
+fn number_to_dt(number: f64, field: Option<&SchemaField>) -> DtValue {
+    if number.is_finite()
+        && number.fract() == 0.0
+        && number >= i64::MIN as f64
+        && number < i64::MAX as f64
+    {
+        return DtValue::Num(number as i64);
+    }
+    if !number.is_finite() {
+        return DtValue::Str("0".to_string());
+    }
+    let precision = field
+        .and_then(|field| field.types.first())
+        .map(|ty| ty.precision as usize)
+        .unwrap_or(0);
+    if precision > 0 && precision <= 15 {
+        DtValue::Str(format!("{:.*}", precision, number))
+    } else {
+        DtValue::Str(format!("{}", number))
+    }
+}
+
+fn ref_id_to_dt(id: &[u8]) -> DtValue {
+    if id.is_empty() {
+        DtValue::Num(0)
+    } else if id.len() == 16 {
+        let mut guid = [0u8; 16];
+        guid.copy_from_slice(id);
+        DtValue::Guid(guid)
+    } else {
+        DtValue::Bin(id.to_vec())
+    }
+}
+
+/// Converts one [`RawValue`] cell back into a DT field value.
+fn raw_cell_to_dt(cell: &RawValue, field: Option<&SchemaField>) -> Option<DtValue> {
+    match cell {
+        RawValue::Null => None,
+        RawValue::Bool(flag) => Some(DtValue::Num(i64::from(*flag))),
+        RawValue::Number(number) => Some(number_to_dt(*number, field)),
+        RawValue::String(text) => Some(DtValue::Str(text.to_string())),
+        RawValue::Date(text) => Some(
+            date_to_ticks(text)
+                .map(DtValue::Num)
+                .unwrap_or_else(|| DtValue::Str(text.to_string())),
+        ),
+        RawValue::Guid(guid) => Some(DtValue::Guid(*guid)),
+        RawValue::Bytes(bytes) => Some(DtValue::Bin(bytes.to_vec())),
+        RawValue::Ref(reference) => Some(ref_id_to_dt(&reference.id)),
+        RawValue::List(items) => Some(DtValue::List(
+            items
+                .iter()
+                .filter_map(|item| raw_cell_to_dt(item, None))
+                .collect(),
+        )),
+    }
+}
+
+/// Expands one raw schema-field cell into the DT row values it occupies
+/// (`field_row_width` slots for composite multi-type and generic reference
+/// fields). 1CD raw store cells are scalar per schema field, so such a scalar
+/// is placed in the leading slot and the remaining slots are padded with
+/// nulls, keeping the DT row aligned for every following field.
+fn raw_field_slots(cell: &RawValue, field: &SchemaField) -> Vec<Option<DtValue>> {
+    let width = field_row_width(field).max(1);
+    if width == 1 {
+        return vec![raw_cell_to_dt(cell, Some(field))];
+    }
+    match cell {
+        RawValue::List(items) => {
+            let mut slots: Vec<Option<DtValue>> =
+                items.iter().map(|item| raw_cell_to_dt(item, None)).collect();
+            slots.truncate(width);
+            slots.resize(width, None);
+            slots
+        }
+        other => {
+            let mut slots = Vec::with_capacity(width);
+            slots.push(raw_cell_to_dt(other, Some(field)));
+            slots.resize(width, None);
+            slots
+        }
+    }
+}
+
+/// Builds the `DataBase` table row lists for every flattened schema table
+/// (depth-first, each table followed by its sub-tables) from a raw table
+/// store of the same schema. Tables without stored rows become empty lists.
+pub fn raw_tables_to_dt_tables(schema: &DbSchema, store: &RawTableStore) -> Vec<DtTable> {
+    let flat = super::raw_store::flatten_schema_table_refs(schema);
+    flat.iter()
+        .map(|schema_table| {
+            let full_name = if schema_table.kind == "I" && !schema_table.owner.is_empty() {
+                format!("{}_{}", schema_table.owner, schema_table.name)
+            } else {
+                schema_table.name.clone()
+            };
+            let Some(table) = store.table(&full_name) else {
+                return Vec::new();
+            };
+            table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(row_index, cells)| {
+                    let mut row: Vec<Option<DtValue>> = Vec::new();
+                    if let Some(prefix) = table.prefixes.get(row_index) {
+                        for value in prefix {
+                            row.push(raw_cell_to_dt(value, None));
+                        }
+                    }
+                    for (field, cell) in schema_table.fields.iter().zip(cells.iter()) {
+                        row.extend(raw_field_slots(cell, field));
+                    }
+                    row
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Reads the `PARAMS` file store of a 1CD file as `.dt`-style entries
+/// (`FILENAME` + raw `BINARYDATA` bytes, still compressed exactly as stored).
+fn cd1_param_entries(file: &Cd1File) -> Result<Vec<DtEntry>, String> {
+    let Some(table) = file.table("PARAMS") else {
+        return Ok(Vec::new());
+    };
+    let rows = file
+        .table_rows(table)
+        .map_err(|e| format!("PARAMS rows: {}", e))?;
+    let mut out = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        let filename = match file
+            .value(table, row, "FILENAME")
+            .map_err(|e| format!("PARAMS row {} FILENAME: {}", index, e))?
+        {
+            Cd1Value::Text(name) => name,
+            other => {
+                return Err(format!(
+                    "PARAMS row {} FILENAME: expected text, got {:?}",
+                    index, other
+                ))
+            }
+        };
+        let blob = file
+            .value(table, row, "BINARYDATA")
+            .map_err(|e| format!("PARAMS row {} BINARYDATA: {}", index, e))?;
+        let data = match file.resolve_blob(table, &blob) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => return Err(format!("PARAMS row {} BINARYDATA: {}", index, e)),
+            None => Vec::new(),
+        };
+        out.push(DtEntry {
+            name: filename,
+            data,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds a `.dt` document from a `1Cv8.1CD` infobase: the `Config` and
+/// `Params` file stores, the `DBSchema` converted to its DT representation and
+/// every schema table's rows (flattened depth-first) reconstructed from the
+/// typed raw tables of the 1CD file. The source file is only read.
+pub fn dt_document_from_cd1(file: &Cd1File) -> Result<DtDocument, String> {
+    let schema_text = crate::meta::loader::load_dbschema(file)?;
+    let schema = crate::meta::loader::parse_db_schema(&schema_text)?;
+    let config_entries = crate::meta::loader::load_config_entries(file)?;
+    let param_entries = cd1_param_entries(file)?;
+    let raw_store = super::raw_store::raw_tables_from_cd1(file, &schema);
+    let tables = raw_tables_to_dt_tables(&schema, &raw_store);
+    let mut document = DtDocument::new();
+    document.set_folder("Config", config_entries);
+    document.set_folder("Params", param_entries);
+    document.set_database(db_schema_to_dt(&schema), tables);
+    Ok(document)
+}
+
+/// Exports a `1Cv8.1CD` infobase as a `.dt` dump into `out`.
+pub fn export_cd1_to_dt<W: std::io::Write>(file: &Cd1File, out: &mut W) -> Result<(), String> {
+    let document = dt_document_from_cd1(file)?;
+    document.write_to(out)
 }
 
 /// Rows collected for one planned table (field values in schema order).
@@ -4711,5 +4991,516 @@ mod tests {
         assert_eq!(rec.resources.get("Amount"), Some(&Value::Number(5.0)));
         assert!(rec.action_period.is_some());
         assert!(rec.base_period_till.is_some());
+    }
+
+    fn schema_type_full(code: &str, ref_table: &str) -> SchemaType {
+        SchemaType {
+            code: code.into(),
+            size_raw: 0x8000_0000 | 9,
+            length: 9,
+            precision: 2,
+            ref_table: ref_table.into(),
+            ref_kind: 2,
+        }
+    }
+
+    fn schema_field_with(name: &str, types: Vec<SchemaType>) -> SchemaField {
+        SchemaField {
+            name: name.into(),
+            nullable: true,
+            types,
+            default_value: String::new(),
+            extra: 0,
+        }
+    }
+
+    #[test]
+    fn db_schema_encodes_to_dt_and_parses_back() {
+        let schema = DbSchema {
+            version: 1,
+            tables: vec![
+                SchemaTable {
+                    name: "Reference53".into(),
+                    kind: "N".into(),
+                    id: 53,
+                    owner: String::new(),
+                    fields: vec![
+                        schema_field_with("ID", vec![schema_type_full("R", "Reference53")]),
+                        SchemaField {
+                            name: "Code".into(),
+                            nullable: false,
+                            types: vec![SchemaType {
+                                code: "S".into(),
+                                size_raw: 0x8000_0009,
+                                length: 9,
+                                precision: 0,
+                                ref_table: String::new(),
+                                ref_kind: 0,
+                            }],
+                            default_value: "\"\"".into(),
+                            extra: 0,
+                        },
+                        schema_field_with(
+                            "Union",
+                            vec![
+                                schema_type_full("E", ""),
+                                schema_type_full("L", ""),
+                                schema_type_full("N", ""),
+                            ],
+                        ),
+                    ],
+                    sub_tables: vec![SchemaTable {
+                        name: "VT57".into(),
+                        kind: "I".into(),
+                        id: 0,
+                        owner: "Reference53".into(),
+                        fields: vec![
+                            schema_field_with("LineNo58", vec![schema_type_full("N", "")]),
+                            schema_field_with("ID", vec![schema_type_full("R", "Reference53")]),
+                        ],
+                        sub_tables: Vec::new(),
+                        indexes: Vec::new(),
+                        category: "I".into(),
+                        flags: 1,
+                    }],
+                    indexes: vec![SchemaIndex {
+                        name: "IX_Reference53_Code".into(),
+                        unique: true,
+                        fields: vec!["Code".into()],
+                    }],
+                    category: "R".into(),
+                    flags: 1,
+                },
+                SchemaTable {
+                    name: "Document56".into(),
+                    kind: "N".into(),
+                    id: 56,
+                    owner: String::new(),
+                    fields: vec![schema_field_with(
+                        "ID",
+                        vec![schema_type_full("R", "Document56")],
+                    )],
+                    sub_tables: Vec::new(),
+                    indexes: Vec::new(),
+                    category: "R".into(),
+                    flags: 1,
+                },
+            ],
+        };
+        let encoded = db_schema_to_dt(&schema);
+        let DtValue::List(top) = &encoded else {
+            panic!("DBSchema must be a list");
+        };
+        assert_eq!(top[0], DtValue::Num(1));
+        let DtValue::List(body) = &top[1] else {
+            panic!("DBSchema table list must be a list");
+        };
+        assert_eq!(body[0], DtValue::Num(2));
+        let DtValue::List(table0) = &body[1] else {
+            panic!("schema table must be a list");
+        };
+        assert_eq!(table0[0], DtValue::Str("Reference53".into()));
+        assert_eq!(table0[1], DtValue::Num(b'N' as i64));
+        assert_eq!(table0[2], DtValue::Num(53));
+        // Absent owner is numeric zero, not an empty string.
+        assert_eq!(table0[3], DtValue::Num(0));
+        assert_eq!(table0[7], DtValue::Num(1));
+        assert_eq!(table0[8], DtValue::Num(b'R' as i64));
+        let DtValue::List(fields) = &table0[4] else {
+            panic!("fields list");
+        };
+        assert_eq!(fields[0], DtValue::Num(3));
+        let DtValue::List(field0) = &fields[1] else {
+            panic!("field list");
+        };
+        assert_eq!(field0[0], DtValue::Str("ID".into()));
+        assert_eq!(field0[1], DtValue::Num(1));
+        let DtValue::List(types) = &field0[2] else {
+            panic!("types list");
+        };
+        let DtValue::List(type0) = &types[1] else {
+            panic!("type list");
+        };
+        assert_eq!(type0[0], DtValue::Num(b'R' as i64));
+        assert_eq!(type0[1], DtValue::Num(0x8000_0009));
+        assert_eq!(type0[2], DtValue::Num(2));
+        assert_eq!(type0[3], DtValue::Str("Reference53".into()));
+        assert_eq!(type0[4], DtValue::Num(2));
+        let DtValue::List(field1) = &fields[2] else {
+            panic!("field 1 list");
+        };
+        assert_eq!(field1[1], DtValue::Num(0));
+        assert_eq!(field1[3], DtValue::Str("\"\"".into()));
+        let DtValue::List(indexes) = &table0[6] else {
+            panic!("indexes list");
+        };
+        let DtValue::List(index0) = &indexes[1] else {
+            panic!("index list");
+        };
+        assert_eq!(index0[0], DtValue::Str("IX_Reference53_Code".into()));
+        assert_eq!(index0[1], DtValue::Num(1));
+        assert_eq!(
+            index0[2],
+            DtValue::List(vec![DtValue::Num(1), DtValue::Str("Code".into())])
+        );
+
+        let parsed = crate::meta::loader::db_schema_from_dt(&encoded).expect("parse DBSchema");
+        assert_eq!(parsed, schema);
+    }
+
+    #[test]
+    fn raw_tables_convert_to_dt_rows_and_roundtrip() {
+        let composite = schema_field_with(
+            "Union",
+            vec![
+                schema_type_full("E", ""),
+                schema_type_full("L", ""),
+                schema_type_full("N", ""),
+            ],
+        );
+        let fields = vec![
+            schema_field_with("ID", vec![schema_type_full("R", "Reference53")]),
+            schema_field_with("Code", vec![schema_type_full("S", "")]),
+            SchemaField {
+                name: "Amount".into(),
+                nullable: true,
+                types: vec![SchemaType {
+                    code: "N".into(),
+                    size_raw: 11,
+                    length: 11,
+                    precision: 2,
+                    ref_table: String::new(),
+                    ref_kind: 0,
+                }],
+                default_value: String::new(),
+                extra: 0,
+            },
+            schema_field_with("Flag", vec![schema_type_full("L", "")]),
+            schema_field_with("Date", vec![schema_type_full("T", "")]),
+            schema_field_with("Blob", vec![schema_type_full("B", "")]),
+            schema_field_with("Ref", vec![schema_type_full("R", "Reference53")]),
+            composite.clone(),
+        ];
+        let table_schema = SchemaTable {
+            name: "Reference53".into(),
+            kind: "N".into(),
+            id: 53,
+            owner: String::new(),
+            fields: fields.clone(),
+            sub_tables: vec![SchemaTable {
+                name: "VT57".into(),
+                kind: "I".into(),
+                id: 0,
+                owner: "Reference53".into(),
+                fields: vec![
+                    schema_field_with("LineNo58", vec![schema_type_full("N", "")]),
+                    schema_field_with("ID", vec![schema_type_full("R", "Reference53")]),
+                ],
+                sub_tables: Vec::new(),
+                indexes: Vec::new(),
+                category: "I".into(),
+                flags: 1,
+            }],
+            indexes: Vec::new(),
+            category: "R".into(),
+            flags: 1,
+        };
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![table_schema.clone()],
+        };
+        let mut store = RawTableStore::new();
+        let mut table = crate::core::raw_store::RawTable::from_schema(&table_schema);
+        table.rows.push(vec![
+            RawValue::Ref(Box::new(crate::core::raw_store::RawRef {
+                table: "Reference53".into(),
+                id: vec![0x11; 16],
+            })),
+            RawValue::String("001".into()),
+            RawValue::Number(42.0),
+            RawValue::Bool(true),
+            RawValue::Date("15.12.2026 13:19:13".into()),
+            RawValue::Bytes(vec![1, 2, 3].into()),
+            RawValue::Ref(Box::new(crate::core::raw_store::RawRef {
+                table: "Reference53".into(),
+                id: Vec::new(),
+            })),
+            RawValue::List(
+                vec![
+                    RawValue::Number(1.0),
+                    RawValue::Bool(true),
+                    RawValue::Number(9.0),
+                    RawValue::Guid([0x22; 16]),
+                ]
+                .into(),
+            ),
+        ]);
+        table.rows.push(vec![
+            RawValue::Ref(Box::new(crate::core::raw_store::RawRef {
+                table: "Reference53".into(),
+                id: vec![0x33; 16],
+            })),
+            RawValue::String("".into()),
+            RawValue::Number(12.5),
+            RawValue::Bool(false),
+            RawValue::Date("01.01.0001 00:00:00".into()),
+            RawValue::Bytes(Vec::new().into()),
+            RawValue::Ref(Box::new(crate::core::raw_store::RawRef {
+                table: "Reference53".into(),
+                id: vec![0x44; 16],
+            })),
+            RawValue::Number(7.0),
+        ]);
+        store.insert(table);
+        let mut sub = crate::core::raw_store::RawTable::from_schema(&table_schema.sub_tables[0]);
+        sub.prefixes.push(vec![RawValue::Ref(Box::new(
+            crate::core::raw_store::RawRef {
+                table: "Reference53".into(),
+                id: vec![0x11; 16],
+            },
+        ))]);
+        sub.rows
+            .push(vec![RawValue::Number(1.0), RawValue::Number(0.0)]);
+        store.insert(sub);
+
+        let dt_tables = raw_tables_to_dt_tables(&schema, &store);
+        assert_eq!(dt_tables.len(), 2);
+        assert_eq!(dt_tables[0].len(), 2);
+        assert_eq!(dt_tables[1].len(), 1);
+        let ticks = date_to_ticks("15.12.2026 13:19:13").unwrap();
+        assert_eq!(
+            dt_tables[0][0],
+            vec![
+                Some(DtValue::Guid([0x11; 16])),
+                Some(DtValue::Str("001".into())),
+                Some(DtValue::Num(42)),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(ticks)),
+                Some(DtValue::Bin(vec![1, 2, 3])),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(9)),
+                Some(DtValue::Guid([0x22; 16])),
+            ]
+        );
+        assert_eq!(
+            dt_tables[0][1],
+            vec![
+                Some(DtValue::Guid([0x33; 16])),
+                Some(DtValue::Str(String::new())),
+                Some(DtValue::Str("12.50".into())),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Bin(Vec::new())),
+                Some(DtValue::Guid([0x44; 16])),
+                Some(DtValue::Num(7)),
+                None,
+                None,
+                None,
+            ]
+        );
+        assert_eq!(
+            dt_tables[1][0],
+            vec![
+                Some(DtValue::Guid([0x11; 16])),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(0)),
+            ]
+        );
+
+        let mut document = DtDocument::new();
+        document.set_database(db_schema_to_dt(&schema), dt_tables.clone());
+        let dump = document.to_bytes();
+        let sections = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_folders_with_schema(&[])
+            .expect("read schema from exported DT");
+        let schema_after = crate::meta::loader::db_schema_from_dt(
+            sections.database_schema.as_ref().expect("DBSchema"),
+        )
+        .expect("parse exported DBSchema");
+        assert_eq!(schema_after, schema);
+        let mut read_rows: Vec<DtTable> = vec![Vec::new(); 2];
+        let names = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_database(|index, row| {
+                read_rows[index].push(row);
+                Ok(())
+            })
+            .expect("read exported database");
+        // `read_database` names only the top-level schema tables; sub-tables
+        // are visited as extra flattened slots (index 1 is `VT57` here).
+        assert_eq!(names, vec!["Reference53".to_string()]);
+        assert_eq!(read_rows, dt_tables);
+    }
+
+    #[test]
+    fn exports_infobaseclone_cd1_to_dt_and_reads_it_back() {
+        let real = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !real.exists() {
+            return;
+        }
+        // Work on a temporary copy; the original base is only read by `copy`.
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c-dt-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source.1CD");
+        let dt_path = dir.join("export.dt");
+        let outcome: Result<(), String> = (|| {
+            std::fs::copy(real, &source_path).map_err(|e| format!("copy base: {}", e))?;
+            let file = Cd1File::open(&source_path).map_err(|e| e.to_string())?;
+            let schema_text = crate::meta::loader::load_dbschema(&file)?;
+            let schema = crate::meta::loader::parse_db_schema(&schema_text)?;
+            let raw_before = crate::core::raw_store::raw_tables_from_cd1(&file, &schema);
+            let (config_before, db_before) =
+                crate::core::persist::load_from_cd1(&file).map_err(|e| e.to_string())?;
+            let config_entries = crate::meta::loader::load_config_entries(&file)?;
+            let params_expected = file
+                .table("PARAMS")
+                .map(|table| {
+                    file.table_rows(table)
+                        .map(|rows| rows.iter().filter(|row| !row.is_empty()).count())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+
+            let document = dt_document_from_cd1(&file)?;
+            let config_folder = document
+                .folders
+                .iter()
+                .find(|folder| folder.name == "Config")
+                .map(|folder| folder.entries.len())
+                .unwrap_or(0);
+            let params_folder = document
+                .folders
+                .iter()
+                .find(|folder| folder.name == "Params")
+                .map(|folder| folder.entries.len())
+                .unwrap_or(0);
+            assert_eq!(config_folder, config_entries.len());
+            assert_eq!(params_folder, params_expected);
+            document.write_file(&dt_path)?;
+            let bytes = std::fs::read(&dt_path).map_err(|e| e.to_string())?;
+            assert_eq!(&bytes[..9], b"1CIBDmpF3");
+
+            // Folders and DBSchema round-trip exactly through DtReader.
+            let sections = DtReader::new(bytes.as_slice())
+                .map_err(|e| e)?
+                .read_folders_with_schema(&["Config", "Params"])?;
+            assert_eq!(sections.folders["Config"], config_entries);
+            assert_eq!(sections.folders["Params"].len(), params_expected);
+            assert_eq!(sections.database_schema, Some(db_schema_to_dt(&schema)));
+            let schema_after = crate::meta::loader::db_schema_from_dt(
+                sections.database_schema.as_ref().expect("DBSchema"),
+            )?;
+            assert_eq!(schema_after, schema);
+
+            // Configuration read from the exported `.dt`.
+            let config_from_dt = crate::meta::loader::load_configuration_from_dt(bytes.as_slice())?;
+            assert_eq!(config_from_dt.objects.len(), config_before.objects.len());
+            let object_keys = |config: &Configuration| -> Vec<(String, String)> {
+                config
+                    .objects
+                    .iter()
+                    .map(|object| (object.name.clone(), format!("{:?}", object.kind)))
+                    .collect()
+            };
+            assert_eq!(object_keys(&config_from_dt), object_keys(&config_before));
+
+            // Full database read from the exported `.dt`.
+            let mut cursor = std::io::Cursor::new(&bytes);
+            let (config_loaded, db_after, tables_after) =
+                crate::meta::loader::load_dt_database(&mut cursor)?;
+            let plans = crate::meta::loader::load_dt_plans(&mut std::io::Cursor::new(&bytes))?;
+            assert_eq!(plans.schema, schema);
+            assert_eq!(plans.config.objects.len(), config_before.objects.len());
+            assert_eq!(tables_after.len(), plans.tables.len());
+
+            let raw_after = db_after.raw_tables();
+            assert_eq!(raw_after.len(), raw_before.len());
+            assert_eq!(raw_after.total_rows(), raw_before.total_rows());
+            assert_eq!(raw_after.total_cells(), raw_before.total_cells());
+            let table_counts = |store: &RawTableStore| -> Vec<(String, usize)> {
+                store
+                    .iter()
+                    .map(|(name, table)| (name.clone(), table.row_count()))
+                    .collect()
+            };
+            assert_eq!(table_counts(raw_after), table_counts(&raw_before));
+
+            let summarize = |config: &Configuration, db: &crate::core::Db| -> BTreeMap<String, usize> {
+                let mut out = BTreeMap::new();
+                out.insert("objects".to_string(), config.objects.len());
+                for object in &config.objects {
+                    match object.kind {
+                        ObjectKind::Catalog => {
+                            let items = db.catalog_items(&object.name);
+                            out.insert(format!("catalog:{}", object.name), items.len());
+                            out.insert(
+                                format!("catalog_tabular:{}", object.name),
+                                items
+                                    .iter()
+                                    .map(|item| item.tabular.values().map(Vec::len).sum::<usize>())
+                                    .sum(),
+                            );
+                        }
+                        ObjectKind::Document => {
+                            let docs = db.documents(&object.name);
+                            out.insert(format!("document:{}", object.name), docs.len());
+                            out.insert(
+                                format!("document_tabular:{}", object.name),
+                                docs.iter()
+                                    .map(|doc| doc.tabular.values().map(Vec::len).sum::<usize>())
+                                    .sum(),
+                            );
+                        }
+                        ObjectKind::InformationRegister => {
+                            out.insert(
+                                format!("inforeg:{}", object.name),
+                                db.information_records(&object.name).len(),
+                            );
+                        }
+                        ObjectKind::AccumulationRegister => {
+                            out.insert(
+                                format!("accumreg:{}", object.name),
+                                db.register_movements(&object.name).len(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                let constants = db
+                    .constants
+                    .values()
+                    .filter(|value| !matches!(value, Value::Undefined))
+                    .count();
+                out.insert("constants".to_string(), constants);
+                out.insert(
+                    "enumeration_values".to_string(),
+                    db.enumerations.values().map(Vec::len).sum(),
+                );
+                let object_rows: usize = db.object_rows.values().map(Vec::len).sum();
+                out.insert("object_rows".to_string(), object_rows);
+                out
+            };
+            assert_eq!(
+                summarize(&config_loaded, &db_after),
+                summarize(&config_before, &db_before)
+            );
+            assert!(tables_after
+                .iter()
+                .any(|plan| !db_after.catalog_items(&plan.object).is_empty()
+                    || !db_after.documents(&plan.object).is_empty()));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.expect("InfoBaseClone DT export/readback");
     }
 }
