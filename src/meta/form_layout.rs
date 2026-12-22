@@ -457,6 +457,9 @@ pub fn parse_form_layout_text(text: &str) -> Result<FormLayout, String> {
 /// Extracts attributes, commands, parameters, controls, event bindings and
 /// module source from a parsed layout.
 pub fn parse_form_layout(value: &V8Value) -> FormLayout {
+    if ordinary_form_version(value).is_some() {
+        return parse_ordinary_form_layout(value);
+    }
     let mut layout = FormLayout::default();
     let Some(top) = value.as_list() else {
         // A bare root/form item (synthetic layouts start directly with it).
@@ -511,6 +514,1185 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
     let ctx = AttrContext::from_attributes(&layout.attributes);
     let cmds = CommandContext::from_commands(&layout.commands);
     walk(value, &mut layout, None, &ctx, &cmds);
+    layout
+}
+
+const ORDINARY_FORM_CONTAINER_GUID: &str = "09ccdc77-ea1a-4a6d-ab1c-3435eada2433";
+
+/// Recognizes the legacy ordinary-form `form.frm` tree (root version 19..27,
+/// `FormBlock16`/`FormBlock18` at index 1 and its `Container` at index 2).
+fn ordinary_form_version(value: &V8Value) -> Option<i64> {
+    let top = value.as_list()?;
+    if top.len() < 5 {
+        return None;
+    }
+    let version = ordinary_int(top.first()?)?;
+    if !(19..=40).contains(&version) {
+        return None;
+    }
+    let block = top.get(1)?.as_list()?;
+    if !matches!(ordinary_int(block.first()?)?, 16 | 18) {
+        return None;
+    }
+    let container = block.get(2)?.as_list()?;
+    let guid = token(container.first()?)?;
+    if !guid.eq_ignore_ascii_case(ORDINARY_FORM_CONTAINER_GUID) {
+        return None;
+    }
+    // Attributes block `[u0, next_id, list, bindings]` must be present so
+    // unrelated versioned lists are never mistaken for a form layout.
+    let attrs = top.get(2)?.as_list()?;
+    if attrs.len() < 3 {
+        return None;
+    }
+    Some(version)
+}
+
+fn ordinary_int(value: &V8Value) -> Option<i64> {
+    let n = value.as_f64()?;
+    if n.is_finite() && n.fract() == 0.0 {
+        Some(n as i64)
+    } else {
+        None
+    }
+}
+
+fn ordinary_bool(value: &V8Value) -> Option<bool> {
+    match value {
+        V8Value::Bool(b) => Some(*b),
+        V8Value::Num(n) => Some(*n != 0.0),
+        _ => None,
+    }
+}
+
+fn ordinary_first_i64(value: &V8Value) -> Option<i64> {
+    match value {
+        V8Value::Num(_) => ordinary_int(value),
+        V8Value::List(items) => items.first().and_then(ordinary_first_i64),
+        _ => None,
+    }
+}
+
+/// Exact `LocalizedString` shape `{1,N,{lang,text},...}` -> Russian or first
+/// non-empty text.
+fn localized_text(value: &V8Value) -> Option<String> {
+    let list = value.as_list()?;
+    if list.len() < 2 {
+        return None;
+    }
+    if ordinary_int(list.first()?)? != 1 {
+        return None;
+    }
+    let count = ordinary_int(list.get(1)?)?;
+    if count < 0 || list.len() != count as usize + 2 {
+        return None;
+    }
+    let mut first = None;
+    for entry in &list[2..] {
+        let pair = entry.as_list()?;
+        if pair.len() < 2 {
+            return None;
+        }
+        let lang = token(pair.first()?)?;
+        let text = token(pair.get(1)?)?;
+        if lang.eq_ignore_ascii_case("ru") && !text.trim().is_empty() {
+            return Some(text.to_string());
+        }
+        if first.is_none() && !text.trim().is_empty() {
+            first = Some(text.to_string());
+        }
+    }
+    first
+}
+
+/// Common element property block versions `Layout10..Layout16`: first number
+/// is the layout version (10/13/15/16) and the second value is `enabled`.
+fn ordinary_style_enabled(value: &V8Value) -> Option<bool> {
+    let list = value.as_list()?;
+    if !(11..=18).contains(&list.len()) {
+        return None;
+    }
+    let version = ordinary_int(list.first()?)?;
+    if !matches!(version, 10 | 13 | 15 | 16) {
+        return None;
+    }
+    ordinary_bool(list.get(1)?)
+}
+
+fn find_ordinary_style_enabled(value: &V8Value) -> Option<bool> {
+    if let Some(enabled) = ordinary_style_enabled(value) {
+        return Some(enabled);
+    }
+    let list = value.as_list()?;
+    for item in list {
+        if let Some(enabled) = find_ordinary_style_enabled(item) {
+            return Some(enabled);
+        }
+    }
+    None
+}
+
+/// First localized string in an element content block, skipping style blocks
+/// (their tooltips are localized too, but are not the element caption).
+fn find_ordinary_caption(value: &V8Value) -> Option<String> {
+    fn walk(value: &V8Value, out: &mut Option<String>) {
+        if out.is_some() {
+            return;
+        }
+        if ordinary_style_enabled(value).is_some() {
+            return;
+        }
+        if let Some(text) = localized_text(value) {
+            *out = Some(text);
+            return;
+        }
+        if let Some(list) = value.as_list() {
+            for item in list {
+                walk(item, out);
+                if out.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+    let mut out = None;
+    walk(value, &mut out);
+    out
+}
+
+#[derive(Debug, Clone)]
+struct OrdinaryEventRecord {
+    code: i64,
+    mark: String,
+    handler: Option<String>,
+}
+
+fn parse_ordinary_event_list(value: &V8Value) -> Option<Vec<OrdinaryEventRecord>> {
+    let list = value.as_list()?;
+    let count = ordinary_int(list.first()?)?;
+    if count <= 0 || list.len() != count as usize + 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for item in &list[1..] {
+        let rec = item.as_list()?;
+        if rec.len() != 3 {
+            return None;
+        }
+        let code = ordinary_int(rec.first()?)?;
+        let mark = token(rec.get(1)?)?;
+        if !is_guid_like(mark) {
+            return None;
+        }
+        let action = rec.get(2)?.as_list()?;
+        let action_mark = ordinary_int(action.first()?)?;
+        if !matches!(action_mark, 3 | 6) {
+            return None;
+        }
+        let handler = if action_mark == 3 {
+            action
+                .get(1)
+                .and_then(token)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        out.push(OrdinaryEventRecord {
+            code,
+            mark: mark.to_string(),
+            handler,
+        });
+    }
+    Some(out)
+}
+
+fn collect_ordinary_events(value: &V8Value, out: &mut Vec<OrdinaryEventRecord>) {
+    if let Some(records) = parse_ordinary_event_list(value) {
+        out.extend(records);
+        return;
+    }
+    if let Some(list) = value.as_list() {
+        for item in list {
+            collect_ordinary_events(item, out);
+        }
+    }
+}
+
+fn ordinary_form_event_name(code: i64) -> String {
+    match code {
+        70000 => "ПередОткрытием".to_string(),
+        70001 => "ПриОткрытии".to_string(),
+        70002 => "ПередЗакрытием".to_string(),
+        70003 => "ПриЗакрытии".to_string(),
+        70004 => "ОбработкаВыбора".to_string(),
+        70005 => "ОбработкаАктивизацииОбъекта".to_string(),
+        70006 => "ОбработкаЗаписиНовогоОбъекта".to_string(),
+        70007 => "ОбработкаОповещения".to_string(),
+        70008 => "ПриПовторномОткрытии".to_string(),
+        70009 => "ОбновлениеОтображения".to_string(),
+        70010 => "ВнешнееСобытие".to_string(),
+        70011 => "ОтключениеВнешнейКомпонентыПриОшибке".to_string(),
+        70012 => "ОбработкаПроверкиЗаполнения".to_string(),
+        other => format!("Event{}", other),
+    }
+}
+
+fn ordinary_element_event_name(kind: FormLayoutElementKind, code: i64) -> String {
+    if code == i32::MAX as i64 {
+        return "ПриИзменении".to_string();
+    }
+    let name = match kind {
+        FormLayoutElementKind::Button | FormLayoutElementKind::Label | FormLayoutElementKind::Decoration => {
+            match code {
+                0 => "Нажатие",
+                _ => "",
+            }
+        }
+        FormLayoutElementKind::Pages | FormLayoutElementKind::Page => match code {
+            0 => "ПриСменеСтраницы",
+            _ => "",
+        },
+        FormLayoutElementKind::Field => match code {
+            0 => "НачалоВыбора",
+            1 => "НачалоВыбора",
+            2 => "НачалоВыбора",
+            3 => "Очистка",
+            4 => "Регулировка",
+            5 => "Открытие",
+            7 => "ОбработкаВыбора",
+            10 => "ОкончаниеВводаТекста",
+            11 => "АвтоПодборТекста",
+            _ => "",
+        },
+        FormLayoutElementKind::CheckBox => match code {
+            0 => "Нажатие",
+            _ => "",
+        },
+        FormLayoutElementKind::Table => match code {
+            34 => "Выбор",
+            35 => "ПриАктивизацииСтроки",
+            36 => "ПриАктивизацииКолонки",
+            37 => "ПриАктивизацииЯчейки",
+            40 => "ПередДобавлениемСтроки",
+            41 => "ПередИзменениемСтроки",
+            42 => "ПередУдалениемСтроки",
+            43 => "ПриНачалеРедактирования",
+            44 => "ПередОкончаниемРедактирования",
+            45 => "ПриИзмененииФлажка",
+            46 => "ПриСменеРодителя",
+            47 => "ПриВыводеСтроки",
+            48 => "ВыборЗначения",
+            49 => "ОкончаниеРедактирования",
+            50 => "ОбработкаЗаписиНовогоОбъекта",
+            51 => "ПослеУдаленияСтроки",
+            52 => "ОбработкаВыбора",
+            53 => "ПриПолученииДанных",
+            _ => "",
+        },
+        _ => "",
+    };
+    if name.is_empty() {
+        format!("Event{}", code)
+    } else {
+        name.to_string()
+    }
+}
+
+fn push_ordinary_event(list: &mut Vec<FormEventBinding>, binding: FormEventBinding) {
+    if !list.iter().any(|existing| {
+        existing.event == binding.event
+            && existing.handler_guid.eq_ignore_ascii_case(&binding.handler_guid)
+            && existing.handler_name == binding.handler_name
+    }) {
+        list.push(binding);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OrdinaryPathStep {
+    Attribute(i64),
+    Field(String),
+}
+
+fn parse_ordinary_bindings(value: &V8Value) -> std::collections::HashMap<i64, Vec<OrdinaryPathStep>> {
+    let mut out = std::collections::HashMap::new();
+    let Some(list) = value.as_list() else {
+        return out;
+    };
+    let Some(count) = list.first().and_then(ordinary_int) else {
+        return out;
+    };
+    for entry in list.iter().skip(1).take(count.max(0) as usize) {
+        let Some(entry) = entry.as_list() else {
+            continue;
+        };
+        let Some(raw_index) = entry.first().and_then(ordinary_int) else {
+            continue;
+        };
+        let Some(path) = entry.get(1).and_then(|v| v.as_list()) else {
+            continue;
+        };
+        let Some(step_count) = path.first().and_then(ordinary_int) else {
+            continue;
+        };
+        let mut steps = Vec::new();
+        for step in path.iter().skip(1).take(step_count.max(0) as usize) {
+            let Some(step_list) = step.as_list() else {
+                continue;
+            };
+            let Some(code) = step_list.first().and_then(ordinary_int) else {
+                continue;
+            };
+            if step_list.len() == 1 {
+                if code >= 0 {
+                    steps.push(OrdinaryPathStep::Attribute(code));
+                }
+            } else if code == 0 {
+                let guid = step_list.get(1).and_then(|v| {
+                    token(v)
+                        .filter(|s| is_guid_like(s))
+                        .map(str::to_string)
+                        .or_else(|| {
+                            v.as_list().and_then(|l| {
+                                l.iter()
+                                    .filter_map(token)
+                                    .find(|s| is_guid_like(s))
+                                    .map(str::to_string)
+                            })
+                        })
+                });
+                if let Some(guid) = guid {
+                    steps.push(OrdinaryPathStep::Field(guid));
+                }
+            } else if code > 0 {
+                steps.push(OrdinaryPathStep::Attribute(code));
+            }
+        }
+        if !steps.is_empty() {
+            out.insert(raw_index, steps);
+        }
+    }
+    out
+}
+
+fn ordinary_type_hint(pattern: &V8Value) -> Option<String> {
+    if let Some(hint) = describe_type_pattern(pattern) {
+        return Some(hint);
+    }
+    let list = pattern.as_list()?;
+    if list.first().and_then(token) != Some("Pattern") {
+        return None;
+    }
+    for block in list.iter().skip(1) {
+        if let Some(hint) = describe_type_pattern(block) {
+            return Some(hint);
+        }
+        if let Some(blocks) = block.as_list() {
+            for item in blocks {
+                if let Some(hint) = describe_type_pattern(item) {
+                    return Some(hint);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ordinary_attributes(
+    top: &[V8Value],
+) -> (Vec<FormLayoutAttribute>, std::collections::HashMap<i64, String>) {
+    let mut out = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    let Some(attrs) = top.get(2).and_then(|v| v.as_list()) else {
+        return (out, names);
+    };
+    let main_id = attrs.first().and_then(ordinary_first_i64);
+    let Some(list) = attrs.get(2).and_then(|v| v.as_list()) else {
+        return (out, names);
+    };
+    let Some(count) = list.first().and_then(ordinary_int) else {
+        return (out, names);
+    };
+    for item in list.iter().skip(1).take(count.max(0) as usize) {
+        let Some(rec) = item.as_list() else {
+            continue;
+        };
+        let Some(id) = rec.first().and_then(ordinary_first_i64) else {
+            continue;
+        };
+        let pattern_idx = rec.iter().rposition(|v| {
+            v.as_list()
+                .map(|l| l.first().and_then(token) == Some("Pattern"))
+                .unwrap_or(false)
+        });
+        let pattern = pattern_idx.map(|idx| &rec[idx]);
+        let name = (1..pattern_idx.unwrap_or(rec.len()))
+            .rev()
+            .find_map(|idx| {
+                let text = as_text(rec.get(idx)?)?;
+                if text.is_empty()
+                    || text == "Pattern"
+                    || text == "ru"
+                    || text == "en"
+                    || is_guid_like(text)
+                    || text.starts_with("#base64:")
+                {
+                    None
+                } else {
+                    Some(text.to_string())
+                }
+            });
+        let Some(name) = name else {
+            continue;
+        };
+        let ty_hint = pattern.and_then(ordinary_type_hint);
+        names.insert(id, name.clone());
+        out.push(FormLayoutAttribute {
+            id,
+            name,
+            title: None,
+            ty_hint,
+            main: main_id == Some(id),
+            columns: Vec::new(),
+        });
+    }
+    (out, names)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct OrdinaryCoords {
+    geometry: Option<(f64, f64, f64, f64)>,
+    visible: Option<bool>,
+    page: i64,
+}
+
+fn parse_ordinary_coords(value: Option<&V8Value>) -> OrdinaryCoords {
+    let Some(list) = value.and_then(|v| v.as_list()) else {
+        return OrdinaryCoords::default();
+    };
+    let num = |idx: usize| list.get(idx).and_then(|v| v.as_f64());
+    let (x, y, right, bottom) = (num(1), num(2), num(3), num(4));
+    let geometry = match (x, y, right, bottom) {
+        (Some(x), Some(y), Some(right), Some(bottom)) if right > x && bottom > y => {
+            Some((x, y, right - x, bottom - y))
+        }
+        _ => None,
+    };
+    let visible = list.get(5).and_then(ordinary_bool);
+    let mut page = 0i64;
+    if list.len() > 12 {
+        let mut pos = 12usize;
+        let mut valid = true;
+        for _ in 0..6 {
+            let Some(count) = list.get(pos).and_then(ordinary_int) else {
+                valid = false;
+                break;
+            };
+            if count < 0 {
+                valid = false;
+                break;
+            }
+            match pos.checked_add(1 + count as usize) {
+                Some(next) if next <= list.len() => pos = next,
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            if let Some(page_num) = list.get(pos).and_then(ordinary_int) {
+                page = page_num;
+            }
+        }
+    }
+    OrdinaryCoords {
+        geometry,
+        visible,
+        page,
+    }
+}
+
+fn ordinary_element_kind(guid: &str) -> FormLayoutElementKind {
+    match guid {
+        "0fc7e20d-f241-460c-bdf4-5ad88e5474a5" => FormLayoutElementKind::Label,
+        "381ed624-9217-4e63-85db-c4c3cb87daae" => FormLayoutElementKind::Field,
+        "35af3d93-d7c7-4a2e-a8eb-bac87a1a3f26" => FormLayoutElementKind::CheckBox,
+        "6ff79819-710e-4145-97cd-1618da79e3e2" => FormLayoutElementKind::Button,
+        "e69bf21d-97b2-4f37-86db-675aea9ec2cb" => FormLayoutElementKind::CommandBar,
+        "ea83fe3a-ac3c-4cce-8045-3dddf35b28b1" => FormLayoutElementKind::Table,
+        "09ccdc77-ea1a-4a6d-ab1c-3435eada2433" => FormLayoutElementKind::Group,
+        "90db814a-c75f-4b54-bc96-df62e554d67d" => FormLayoutElementKind::Group,
+        "236a17b3-7f44-46d9-a907-75f9cdc61ab5" => FormLayoutElementKind::Field,
+        "64483e7f-3833-48e2-8c75-2c31aac49f6e" => FormLayoutElementKind::Field,
+        "151ef23e-6bb2-4681-83d0-35bc2217230c" => FormLayoutElementKind::Decoration,
+        "36e52348-5d60-4770-8e89-a16ed50a2006" => FormLayoutElementKind::Decoration,
+        "782e569a-79a7-4a4f-a936-b48d013936ec" => FormLayoutElementKind::CheckBox,
+        "19f8b798-314e-4b4e-8121-905b2a7a03f5" => FormLayoutElementKind::Field,
+        "d92a805c-98ae-4750-9158-d9ce7cec2f20" => FormLayoutElementKind::Field,
+        "14c4a229-bfc3-42fe-9ce1-2da049fd0109" => FormLayoutElementKind::Field,
+        "b1db1f86-abbb-4cf0-8852-fe6ae21650c2" => FormLayoutElementKind::Field,
+        "a8b97779-1a4b-4059-b09c-807f86d2a461" => FormLayoutElementKind::Decoration,
+        "6c06cd5d-8481-4b6f-a90a-7a97a8bb8bef" => FormLayoutElementKind::Field,
+        "e3c063d8-ef92-41be-9c89-b70290b5368b" => FormLayoutElementKind::Field,
+        "e5fdc112-5c84-4a16-9728-72b85692b6e2" => FormLayoutElementKind::Decoration,
+        "ad37194e-555e-4305-b718-5dca84baf145" => FormLayoutElementKind::Field,
+        "42248403-7748-49da-b782-e4438fd7bff3" => FormLayoutElementKind::Field,
+        "984981b1-622d-4ebc-94f7-885f0cdfb59a" => FormLayoutElementKind::Decoration,
+        "a26da99e-184a-4823-b0d6-62816d38dc4e" => FormLayoutElementKind::Decoration,
+        "48537cf6-4901-4b8f-9869-e4b1564af79c" => FormLayoutElementKind::Field,
+        _ => FormLayoutElementKind::Unknown,
+    }
+}
+
+fn ordinary_element_indices(record: &[V8Value], kind: FormLayoutElementKind, guid: &str) -> (usize, usize, usize) {
+    let special = record.len() >= 7
+        || (kind == FormLayoutElementKind::Decoration
+            && matches!(
+                guid,
+                "a8b97779-1a4b-4059-b09c-807f86d2a461"
+                    | "e5fdc112-5c84-4a16-9728-72b85692b6e2"
+                    | "984981b1-622d-4ebc-94f7-885f0cdfb59a"
+                    | "a26da99e-184a-4823-b0d6-62816d38dc4e"
+                    | "ad37194e-555e-4305-b718-5dca84baf145"
+            ));
+    if special {
+        (4, 5, 6)
+    } else {
+        (3, 4, 5)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct OrdinaryCommandAction {
+    handler: Option<String>,
+    title: Option<String>,
+    name: Option<String>,
+    tooltip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OrdinaryPageInfo {
+    name: String,
+    title: Option<String>,
+    visible: Option<bool>,
+    enabled: Option<bool>,
+}
+
+struct OrdinaryDecoder {
+    attr_names: std::collections::HashMap<i64, String>,
+    bindings: std::collections::HashMap<i64, Vec<OrdinaryPathStep>>,
+    next_command_id: i64,
+}
+
+impl OrdinaryDecoder {
+    fn resolve_data_path(&self, raw_index: Option<i64>, field_name: &str) -> Option<String> {
+        let raw_index = raw_index?;
+        let steps = self.bindings.get(&raw_index)?;
+        let mut parts: Vec<String> = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            match step {
+                OrdinaryPathStep::Attribute(id) => {
+                    if let Some(name) = self.attr_names.get(id) {
+                        parts.push(name.clone());
+                    } else if *id >= 0 {
+                        parts.push(id.to_string());
+                    }
+                }
+                OrdinaryPathStep::Field(guid) => {
+                    if index + 1 == steps.len() && !field_name.is_empty() {
+                        parts.push(field_name.to_string());
+                    } else {
+                        parts.push(guid.clone());
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let path = parts.join(".");
+        if path.trim().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+
+    fn register_command(
+        &mut self,
+        layout: &mut FormLayout,
+        name: &str,
+        title: Option<String>,
+        tooltip: Option<String>,
+        action: Option<String>,
+        enabled: Option<bool>,
+    ) {
+        if name.trim().is_empty()
+            || layout
+                .commands
+                .iter()
+                .any(|command| command.name == name)
+        {
+            return;
+        }
+        let title = title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| name.to_string());
+        layout.commands.push(FormLayoutCommand {
+            id: self.next_command_id,
+            name: name.to_string(),
+            title,
+            tooltip,
+            action,
+            visible: None,
+            enabled,
+        });
+        self.next_command_id += 1;
+    }
+}
+
+fn ordinary_panel_pages(content: &V8Value) -> Vec<OrdinaryPageInfo> {
+    let Some(content_list) = content.as_list() else {
+        return Vec::new();
+    };
+    let Some(body) = content_list.get(1).and_then(|v| v.as_list()) else {
+        return Vec::new();
+    };
+    if body.len() < 4 {
+        return Vec::new();
+    }
+    let mut pos = 2usize;
+    for _ in 0..6 {
+        let Some(count) = body.get(pos).and_then(ordinary_int) else {
+            return Vec::new();
+        };
+        if count < 0 {
+            return Vec::new();
+        }
+        match pos.checked_add(1 + count as usize) {
+            Some(next) if next <= body.len() => pos = next,
+            _ => return Vec::new(),
+        }
+    }
+    let Some(pages_node) = body.get(pos + 3) else {
+        return Vec::new();
+    };
+    let Some(pages) = pages_node.as_list() else {
+        return Vec::new();
+    };
+    if pages.len() < 2 || pages.first().and_then(ordinary_int) != Some(1) {
+        return Vec::new();
+    }
+    let Some(count) = pages.get(1).and_then(ordinary_int) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in pages.iter().skip(2).take(count.max(0) as usize) {
+        let Some(page) = item.as_list() else {
+            continue;
+        };
+        let name = page
+            .get(6)
+            .and_then(as_text)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(OrdinaryPageInfo {
+            name,
+            title: page.get(1).and_then(localized_text),
+            visible: page.get(4).and_then(ordinary_bool),
+            enabled: page.get(5).and_then(ordinary_bool),
+        });
+    }
+    out
+}
+
+fn ordinary_column_head(column: &[V8Value]) -> Option<&[V8Value]> {
+    if let Some(u1) = column.get(1).and_then(|v| v.as_list()) {
+        if let Some(mid) = u1.get(1).and_then(|v| v.as_list()) {
+            if let Some(head) = mid.get(1).and_then(|v| v.as_list()) {
+                if head.len() >= 36 {
+                    return Some(head);
+                }
+            }
+        }
+    }
+    fn find<'a>(value: &'a V8Value, depth: usize) -> Option<&'a [V8Value]> {
+        if depth > 8 {
+            return None;
+        }
+        let list = value.as_list()?;
+        if list.len() >= 36 {
+            let has_name = list.get(30).and_then(as_text).is_some();
+            let has_pattern = list
+                .get(35)
+                .and_then(|v| v.as_list())
+                .map(|l| l.first().and_then(token) == Some("Pattern"))
+                .unwrap_or(false);
+            if has_name || has_pattern {
+                return Some(list);
+            }
+        }
+        for item in list {
+            if let Some(found) = find(item, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    for item in column {
+        if let Some(found) = find(item, 0) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn decode_ordinary_table_columns(table_idx: usize, content: &V8Value, layout: &mut FormLayout) {
+    let Some(content_list) = content.as_list() else {
+        return;
+    };
+    let Some(options) = content_list
+        .get(2)
+        .and_then(|v| v.as_list())
+        .and_then(|u2| u2.get(1))
+        .and_then(|v| v.as_list())
+    else {
+        return;
+    };
+    let Some(columns) = options.get(23).and_then(|v| v.as_list()) else {
+        return;
+    };
+    let Some(count) = columns.first().and_then(ordinary_int) else {
+        return;
+    };
+    for (position, column) in columns.iter().skip(1).take(count.max(0) as usize).enumerate() {
+        let Some(column) = column.as_list() else {
+            continue;
+        };
+        let Some(head) = ordinary_column_head(column) else {
+            continue;
+        };
+        let name = head
+            .get(30)
+            .and_then(as_text)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| head.get(1).and_then(localized_text))
+            .unwrap_or_else(|| format!("Колонка{}", position + 1));
+        let title = head.get(1).and_then(localized_text);
+        let flags = head.get(9).and_then(ordinary_int).unwrap_or(0);
+        let width = head
+            .get(4)
+            .and_then(|v| v.as_f64())
+            .filter(|w| *w > 0.0);
+        let control_type = token(head.get(38).unwrap_or(&V8Value::Num(0.0)))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut element = FormLayoutElement::new(0, name.clone());
+        element.kind = if control_type == "35af3d93-d7c7-4a2e-a8eb-bac87a1a3f26" {
+            FormLayoutElementKind::CheckBox
+        } else {
+            FormLayoutElementKind::Field
+        };
+        element.parent = Some(table_idx);
+        element.title = title;
+        element.data_path = Some(name);
+        element.visible = Some((flags & 0x400) != 0);
+        element.enabled = Some((flags & 0x200) != 0);
+        if let Some(width) = width {
+            element.geometry = Some((0.0, 0.0, width, 19.0));
+        }
+        layout.elements.push(element);
+    }
+}
+
+fn decode_ordinary_command_bar(
+    cb_idx: usize,
+    content: &V8Value,
+    layout: &mut FormLayout,
+    decoder: &mut OrdinaryDecoder,
+) {
+    let Some(content_list) = content.as_list() else {
+        return;
+    };
+    let Some(body) = content_list.get(1).and_then(|v| v.as_list()) else {
+        return;
+    };
+    let Some(actions_node) = body.get(7).and_then(|v| v.as_list()) else {
+        return;
+    };
+    if actions_node.first().and_then(ordinary_int) != Some(5) {
+        return;
+    }
+    let Some(action_count) = actions_node.get(4).and_then(ordinary_int) else {
+        return;
+    };
+    let mut pos = 5usize;
+    let mut actions: std::collections::HashMap<String, OrdinaryCommandAction> =
+        std::collections::HashMap::new();
+    for _ in 0..action_count.max(0) as usize {
+        let Some(rec) = actions_node.get(pos).and_then(|v| v.as_list()) else {
+            break;
+        };
+        let Some(mark) = rec.first().and_then(ordinary_int) else {
+            break;
+        };
+        let Some(id) = rec.get(1).and_then(token) else {
+            break;
+        };
+        let kind = rec.get(3).and_then(token).unwrap_or("").to_ascii_lowercase();
+        let mut action = OrdinaryCommandAction::default();
+        if let Some(spec) = rec.get(4).and_then(|v| v.as_list()) {
+            if spec.first().and_then(ordinary_int) == Some(3) {
+                action.handler = spec
+                    .get(1)
+                    .and_then(token)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(desc) = spec.get(2).and_then(|v| v.as_list()) {
+                    action.name = desc
+                        .get(1)
+                        .and_then(token)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
+                    action.title = desc.get(2).and_then(localized_text);
+                }
+            }
+        }
+        if !kind.is_empty() && kind != "e1692cc2-605b-4535-84dd-28440238746c" {
+            // Non-module actions (standard action or reference) have no
+            // module handler.
+            action.handler = action.handler.filter(|_| false);
+        }
+        let flags = rec.get(5).and_then(ordinary_int).unwrap_or(0) as u64;
+        let mut extra_pos = 6usize;
+        if flags & 0x2 != 0 {
+            if let Some(block) = rec.get(extra_pos) {
+                action.tooltip = localized_text(block);
+            }
+            extra_pos += 1;
+        }
+        if flags & 0x4 != 0 {
+            if action.title.is_none() {
+                if let Some(block) = rec.get(extra_pos) {
+                    action.title = localized_text(block);
+                }
+            }
+            extra_pos += 1;
+        }
+        if flags & 0x1 != 0 {
+            extra_pos += 1;
+        }
+        if flags & 0x8 != 0 {
+            extra_pos += 1;
+        }
+        let _ = extra_pos;
+        let extra_count = flags.count_ones() as usize;
+        actions.insert(id.to_ascii_lowercase(), action);
+        let _ = (mark, extra_count);
+        pos += 1;
+    }
+    let Some(set_count) = actions_node.get(pos).and_then(ordinary_int) else {
+        return;
+    };
+    pos += 1;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for _ in 0..set_count.max(0) as usize {
+        let Some(set) = actions_node.get(pos).and_then(|v| v.as_list()) else {
+            break;
+        };
+        if set.first().and_then(ordinary_int) != Some(5) {
+            break;
+        }
+        let Some(button_count) = set.get(4).and_then(ordinary_int) else {
+            break;
+        };
+        let button_count = button_count.max(0) as usize;
+        for button_index in 0..button_count {
+            let Some(id_value) = set.get(5 + button_index * 2) else {
+                break;
+            };
+            let Some(button) = set.get(6 + button_index * 2).and_then(|v| v.as_list()) else {
+                break;
+            };
+            let id = token(id_value).unwrap_or("").to_ascii_lowercase();
+            let name = button
+                .get(1)
+                .and_then(as_text)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let Some(name) = name else {
+                continue;
+            };
+            let key = if id.is_empty() {
+                name.to_ascii_lowercase()
+            } else {
+                id.clone()
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            let button_type = button.get(9).and_then(ordinary_int).unwrap_or(0);
+            if button_type == 2 {
+                // Separator button: present in the ordinary layout but not an
+                // actionable command.
+                continue;
+            }
+            let action = actions.get(&id);
+            let text = button.get(4).and_then(localized_text);
+            let title = text
+                .or_else(|| action.and_then(|a| a.title.clone()))
+                .or_else(|| action.and_then(|a| a.name.clone()))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| name.clone());
+            let enabled = button.get(11).and_then(ordinary_bool);
+            decoder.register_command(
+                layout,
+                &name,
+                Some(title.clone()),
+                action.and_then(|a| a.tooltip.clone()),
+                action.and_then(|a| a.handler.clone()),
+                enabled,
+            );
+            let mut element = FormLayoutElement::new(0, name.clone());
+            element.kind = FormLayoutElementKind::Button;
+            element.parent = Some(cb_idx);
+            element.title = Some(title);
+            element.command = Some(name);
+            element.enabled = enabled;
+            layout.elements.push(element);
+        }
+        pos += 1;
+    }
+}
+
+fn decode_ordinary_elements_node(
+    node: &V8Value,
+    parent: Option<usize>,
+    layout: &mut FormLayout,
+    decoder: &mut OrdinaryDecoder,
+) {
+    let Some(list) = node.as_list() else {
+        return;
+    };
+    let Some(count) = list.first().and_then(ordinary_int) else {
+        return;
+    };
+    for item in list.iter().skip(1).take(count.max(0) as usize) {
+        if let Some(record) = item.as_list() {
+            decode_ordinary_element_record(record, parent, layout, decoder);
+        }
+    }
+}
+
+fn decode_ordinary_element_record(
+    record: &[V8Value],
+    parent: Option<usize>,
+    layout: &mut FormLayout,
+    decoder: &mut OrdinaryDecoder,
+) {
+    if record.len() < 5 {
+        return;
+    }
+    let guid = token(record.first().unwrap_or(&V8Value::Num(0.0)))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = ordinary_element_kind(&guid);
+    let (coords_idx, name_idx, elements_idx) = ordinary_element_indices(record, kind, &guid);
+    let raw_index = record.get(1).and_then(ordinary_int);
+    let content = record
+        .get(2)
+        .cloned()
+        .unwrap_or(V8Value::Num(0.0));
+    let coords = parse_ordinary_coords(record.get(coords_idx));
+    let Some(name) = record
+        .get(name_idx)
+        .and_then(|v| v.as_list())
+        .and_then(|block| block.get(1))
+        .and_then(as_text)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let mut element = FormLayoutElement::new(0, name.clone());
+    element.kind = kind;
+    element.parent = parent;
+    element.geometry = coords.geometry;
+    element.visible = coords.visible;
+    element.enabled = if guid == "236a17b3-7f44-46d9-a907-75f9cdc61ab5" {
+        content
+            .as_list()
+            .and_then(|list| list.get(8))
+            .and_then(ordinary_bool)
+    } else {
+        find_ordinary_style_enabled(&content)
+    };
+    element.data_path = decoder.resolve_data_path(raw_index, &name);
+    element.title = match kind {
+        FormLayoutElementKind::Label
+        | FormLayoutElementKind::Button
+        | FormLayoutElementKind::CheckBox => find_ordinary_caption(&content),
+        _ => None,
+    };
+    let mut event_records = Vec::new();
+    collect_ordinary_events(&content, &mut event_records);
+    for record in event_records {
+        let event = ordinary_element_event_name(kind, record.code);
+        push_ordinary_event(
+            &mut element.events,
+            FormEventBinding {
+                event,
+                handler_guid: record.mark,
+                handler_name: record.handler,
+            },
+        );
+    }
+    if kind == FormLayoutElementKind::Button {
+        if let Some(handler) = element
+            .events
+            .iter()
+            .find_map(|binding| binding.handler_name.clone())
+        {
+            decoder.register_command(
+                layout,
+                &name,
+                element.title.clone(),
+                None,
+                Some(handler),
+                element.enabled,
+            );
+            element.command = Some(name.clone());
+        }
+    }
+    let idx = layout.elements.len();
+    let element_events = element.events.clone();
+    layout.elements.push(element);
+    layout.events.extend(element_events);
+    let is_panel = guid == ORDINARY_FORM_CONTAINER_GUID;
+    if is_panel {
+        let pages = ordinary_panel_pages(&content);
+        if pages.len() > 1 {
+            layout.elements[idx].kind = FormLayoutElementKind::Pages;
+            let mut page_indices = Vec::with_capacity(pages.len());
+            for page in pages {
+                let page_idx = layout.elements.len();
+                let mut page_element = FormLayoutElement::new(0, page.name);
+                page_element.kind = FormLayoutElementKind::Page;
+                page_element.parent = Some(idx);
+                page_element.title = page.title;
+                page_element.visible = page.visible;
+                page_element.enabled = page.enabled;
+                layout.elements.push(page_element);
+                page_indices.push(page_idx);
+            }
+            if let Some(child_node) = record.get(elements_idx).and_then(|v| v.as_list()) {
+                if let Some(count) = child_node.first().and_then(ordinary_int) {
+                    for item in child_node.iter().skip(1).take(count.max(0) as usize) {
+                        let Some(child) = item.as_list() else {
+                            continue;
+                        };
+                        let (child_coords_idx, _, _) = ordinary_element_indices(
+                            child,
+                            ordinary_element_kind(
+                                &token(child.first().unwrap_or(&V8Value::Num(0.0)))
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase(),
+                            ),
+                            &token(child.first().unwrap_or(&V8Value::Num(0.0)))
+                                .unwrap_or("")
+                                .to_ascii_lowercase(),
+                        );
+                        let child_page = parse_ordinary_coords(child.get(child_coords_idx)).page;
+                        let child_parent = page_indices
+                            .get(child_page.max(0) as usize)
+                            .copied()
+                            .unwrap_or(idx);
+                        decode_ordinary_element_record(child, Some(child_parent), layout, decoder);
+                    }
+                }
+            }
+        } else if let Some(child_node) = record.get(elements_idx) {
+            decode_ordinary_elements_node(child_node, Some(idx), layout, decoder);
+        }
+        return;
+    }
+    if kind == FormLayoutElementKind::CommandBar {
+        decode_ordinary_command_bar(idx, &content, layout, decoder);
+        if let Some(child_node) = record.get(elements_idx) {
+            decode_ordinary_elements_node(child_node, Some(idx), layout, decoder);
+        }
+        return;
+    }
+    if kind == FormLayoutElementKind::Table {
+        decode_ordinary_table_columns(idx, &content, layout);
+        if let Some(child_node) = record.get(elements_idx) {
+            decode_ordinary_elements_node(child_node, Some(idx), layout, decoder);
+        }
+        return;
+    }
+    if let Some(child_node) = record.get(elements_idx) {
+        decode_ordinary_elements_node(child_node, Some(idx), layout, decoder);
+    }
+}
+
+fn parse_ordinary_form_layout(value: &V8Value) -> FormLayout {
+    let mut layout = FormLayout::default();
+    let Some(top) = value.as_list() else {
+        return layout;
+    };
+    let Some(form_block) = top.get(1).and_then(|v| v.as_list()) else {
+        return layout;
+    };
+    layout.title = form_block
+        .get(1)
+        .and_then(|v| v.as_list())
+        .and_then(|title| title.first())
+        .and_then(localized_text);
+    let (attributes, attr_names) = parse_ordinary_attributes(top);
+    let bindings = top
+        .get(2)
+        .and_then(|v| v.as_list())
+        .and_then(|attrs| attrs.get(3))
+        .map(parse_ordinary_bindings)
+        .unwrap_or_default();
+    layout.attributes = attributes;
+    let mut decoder = OrdinaryDecoder {
+        attr_names,
+        bindings,
+        next_command_id: 1,
+    };
+    if let Some(events) = top.get(4) {
+        let mut records = Vec::new();
+        if let Some(parsed) = parse_ordinary_event_list(events) {
+            records.extend(parsed);
+        } else {
+            collect_ordinary_events(events, &mut records);
+        }
+        for record in records {
+            let binding = FormEventBinding {
+                event: ordinary_form_event_name(record.code),
+                handler_guid: record.mark,
+                handler_name: record.handler,
+            };
+            push_ordinary_event(&mut layout.events, binding);
+        }
+    }
+    if let Some(elements_node) = form_block
+        .get(2)
+        .and_then(|v| v.as_list())
+        .and_then(|container| container.get(2))
+    {
+        decode_ordinary_elements_node(elements_node, None, &mut layout, &mut decoder);
+    }
     layout
 }
 
@@ -656,7 +1838,7 @@ fn describe_type_pattern(value: &V8Value) -> Option<String> {
             } else if guid == "00000000-0000-0000-0000-000000000000" {
                 Some("Object".to_string())
             } else {
-                Some(format!("#{}", guid))
+                Some(format!("#{}", guid.to_ascii_lowercase()))
             }
         }
         "S" => {
@@ -2351,4 +3533,491 @@ mod tests {
         assert_eq!(layout.commands[0].title, "Сформировать");
         assert_eq!(layout.commands[0].action.as_deref(), Some("Печать"));
     }
+
+    #[test]
+    fn parses_ordinary_v25_layout_attributes_commands_and_events() {
+        let text = r##"{25,
+            {16,
+                {{1,1,{"ru","Тестовая форма"}},2,4294967295},
+                {09ccdc77-ea1a-4a6d-ab1c-3435eada2433,
+                    {1,{0},{0}},
+                    {2,
+                        {35af3d93-d7c7-4a2e-a8eb-bac87a1a3f26,1,
+                            {1,{1,1,{"ru","Флажок"}},
+                                {1,{2147483647,e1692cc2-605b-4535-84dd-28440238746c,{3,"ФлажокПриИзменении",{1,0}}}}},
+                            {8,10,20,110,40,1},
+                            {14,"Флажок",4294967295,0,0,0},
+                            {0}},
+                        {e69bf21d-97b2-4f37-86db-675aea9ec2cb,2,
+                            {2,
+                                {{0},8,0,1,0,1,1,
+                                    {5,e4c0b02e-a9cb-49c5-bd66-6d673e917938,10,1,
+                                        1,
+                                        {6,11111111-1111-1111-1111-111111111111,1,e1692cc2-605b-4535-84dd-28440238746c,{3,"Действие",{1,0}},0},
+                                        1,
+                                        {5,b78f2e80-ec68-11d4-9dcf-0050bae2bc79,4,0,
+                                            1,
+                                            11111111-1111-1111-1111-111111111111,
+                                            {7,"Кнопка1",0,1,{1,1,{"ru","Кнопка"}},1,e4c0b02e-a9cb-49c5-bd66-6d673e917938,1,100,0,0,1,0},
+                                            {2,0,{0}}},
+                                        {0}
+                                    },
+                                    {0}}},
+                            {8,0,0,500,25,1},
+                            {14,"ПанельДействий",0,0,0,0},
+                            {0}}
+                    }},
+                500,300,1,0,1,4,4,10},
+            {{1},2,
+                {2,
+                    {{1},0,1,"Список",{"Pattern",{"#",9e78fac9-d57c-43c2-9c8e-727cab869b25}}},
+                    {{2},0,1,"Флажок",{"Pattern",{"B"}}}
+                },
+                {1,{1,{1,{1}}}}},
+            {8d9c2110-ed81-11d5-b9b6-0050bae0a95d,0},
+            {1,{70001,e1692cc2-605b-4535-84dd-28440238746c,{3,"ПриОткрытии",{1,0}}}},
+            1,0,1,0,0,0,{0},{0},{3,0,{0},"",-1,-1,1,0},1,2,0,0}"##;
+        let layout = parse_form_layout_text(text).expect("ordinary layout");
+        assert_eq!(layout.title.as_deref(), Some("Тестовая форма"));
+        assert_eq!(layout.attributes.len(), 2);
+        let main_attr = layout
+            .attributes
+            .iter()
+            .find(|a| a.id == 1)
+            .expect("main attr");
+        assert_eq!(main_attr.name, "Список");
+        assert!(main_attr.main);
+        assert_eq!(
+            main_attr.ty_hint.as_deref(),
+            Some("#9e78fac9-d57c-43c2-9c8e-727cab869b25")
+        );
+        let bool_attr = layout
+            .attributes
+            .iter()
+            .find(|a| a.id == 2)
+            .expect("bool attr");
+        assert_eq!(bool_attr.name, "Флажок");
+        assert_eq!(bool_attr.ty_hint.as_deref(), Some("Boolean"));
+        assert!(!bool_attr.main);
+
+        let checkbox = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "Флажок")
+            .expect("checkbox");
+        assert_eq!(checkbox.kind, FormLayoutElementKind::CheckBox);
+        assert_eq!(checkbox.title.as_deref(), Some("Флажок"));
+        assert_eq!(checkbox.data_path.as_deref(), Some("Список"));
+        assert_eq!(checkbox.geometry, Some((10.0, 20.0, 100.0, 20.0)));
+        assert_eq!(checkbox.visible, Some(true));
+        assert_eq!(checkbox.events.len(), 1);
+        assert_eq!(checkbox.events[0].event, "ПриИзменении");
+        assert_eq!(
+            checkbox.events[0].handler_name.as_deref(),
+            Some("ФлажокПриИзменении")
+        );
+
+        assert_eq!(layout.commands.len(), 1);
+        let command = &layout.commands[0];
+        assert_eq!(command.name, "Кнопка1");
+        assert_eq!(command.title, "Кнопка");
+        assert_eq!(command.action.as_deref(), Some("Действие"));
+        let button = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "Кнопка1" && e.kind == FormLayoutElementKind::Button)
+            .expect("command bar button");
+        assert_eq!(button.command.as_deref(), Some("Кнопка1"));
+        assert_eq!(button.title.as_deref(), Some("Кнопка"));
+        assert_eq!(button.enabled, Some(true));
+        let command_bar = layout
+            .elements
+            .iter()
+            .find(|e| e.kind == FormLayoutElementKind::CommandBar)
+            .expect("command bar");
+        let bar_index = layout
+            .elements
+            .iter()
+            .position(|e| e.kind == FormLayoutElementKind::CommandBar)
+            .unwrap();
+        assert_eq!(button.parent, Some(bar_index));
+        assert_eq!(command_bar.name, "ПанельДействий");
+
+        assert_eq!(layout.events.len(), 2);
+        assert!(layout
+            .events
+            .iter()
+            .any(|e| e.event == "ПриОткрытии" && e.handler_name.as_deref() == Some("ПриОткрытии")));
+    }
+
+    #[test]
+    fn parses_ordinary_v27_panel_pages_attributes_and_button_commands() {
+        let text = r##"{27,
+            {16,
+                {{1,1,{"ru","4а-ФСС"}},1,4294967295},
+                {09ccdc77-ea1a-4a6d-ab1c-3435eada2433,
+                    {1,{0},{0}},
+                    {2,
+                        {09ccdc77-ea1a-4a6d-ab1c-3435eada2433,24,
+                            {1,
+                                {{0},10,0,0,0,0,0,0,{0},0,1,
+                                    {1,2,
+                                        {3,{1,1,{"ru","Страница1"}},{0},-1,1,1,"Страница1",1},
+                                        {3,{1,1,{"ru","Страница два"}},{0},-1,1,1,"Страница2",1}},
+                                    0,0,0},
+                                {0}},
+                            {8,8,10,660,420,1},
+                            {14,"ОсновнаяПанель",0,0,0,0},
+                            {2,
+                                {381ed624-9217-4e63-85db-c4c3cb87daae,22,
+                                    {9,{0}},
+                                    {8,0,5,220,24,1},
+                                    {14,"Поле1",0,0,0,0},
+                                    {0}},
+                                {381ed624-9217-4e63-85db-c4c3cb87daae,31,
+                                    {9,{0}},
+                                    {8,0,5,220,24,1,{0},{0},{0},{0},{0},{0},0,0,0,0,0,0,1,0,1,0,0},
+                                    {14,"Поле2",0,0,0,0},
+                                    {0}}}},
+                        {6ff79819-710e-4145-97cd-1618da79e3e2,5,
+                            {1,{1,1,{"ru","Кнопка"}},
+                                {1,{0,e1692cc2-605b-4535-84dd-28440238746c,{3,"КнопкаНажатие",{1,0}}}}},
+                            {8,10,10,110,40,1},
+                            {14,"Кнопка1",0,0,0,0},
+                            {0}}}},
+                660,421,1,0,1,4,4,10},
+            {{19},20,
+                {1,
+                    {{19},0,0,1,"ОбработкаОбъект",{"Pattern",{"#",aabad9f0-de52-47aa-bc7a-a32065d13f32}}}
+                },
+                {1,{22,{2,{19},{0,218f7530-e0ae-40b9-99d6-fa0940878b61}}}}},
+            {343b4e00-29f0-11d6-a3c7-0050bae0a776,1},
+            {1,{70001,e1692cc2-605b-4535-84dd-28440238746c,{3,"ПриОткрытии",{1,0}}}},
+            1,0,1,0,0,0,{0},{0},{0},1,2,0,0}"##;
+        let layout = parse_form_layout_text(text).expect("ordinary v27 layout");
+        assert_eq!(layout.title.as_deref(), Some("4а-ФСС"));
+        assert_eq!(layout.attributes.len(), 1);
+        let attr = &layout.attributes[0];
+        assert_eq!(attr.id, 19);
+        assert_eq!(attr.name, "ОбработкаОбъект");
+        assert!(attr.main);
+        assert_eq!(
+            attr.ty_hint.as_deref(),
+            Some("#aabad9f0-de52-47aa-bc7a-a32065d13f32")
+        );
+
+        let panel_index = layout
+            .elements
+            .iter()
+            .position(|e| e.name == "ОсновнаяПанель")
+            .unwrap();
+        assert_eq!(layout.elements[panel_index].kind, FormLayoutElementKind::Pages);
+        let page1 = layout
+            .elements
+            .iter()
+            .position(|e| e.name == "Страница1")
+            .unwrap();
+        let page2 = layout
+            .elements
+            .iter()
+            .position(|e| e.name == "Страница2")
+            .unwrap();
+        assert_eq!(layout.elements[page1].kind, FormLayoutElementKind::Page);
+        assert_eq!(layout.elements[page1].parent, Some(panel_index));
+        assert_eq!(layout.elements[page2].kind, FormLayoutElementKind::Page);
+        assert_eq!(
+            layout.elements[page2].title.as_deref(),
+            Some("Страница два")
+        );
+        let field1 = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "Поле1")
+            .expect("field on page 1");
+        assert_eq!(field1.kind, FormLayoutElementKind::Field);
+        assert_eq!(field1.parent, Some(page1));
+        assert_eq!(field1.data_path.as_deref(), Some("ОбработкаОбъект.Поле1"));
+        let field2 = layout
+            .elements
+            .iter()
+            .find(|e| e.name == "Поле2")
+            .expect("field on page 2");
+        assert_eq!(field2.parent, Some(page2));
+
+        let button_index = layout
+            .elements
+            .iter()
+            .position(|e| e.name == "Кнопка1")
+            .unwrap();
+        assert_eq!(layout.elements[button_index].kind, FormLayoutElementKind::Button);
+        assert_eq!(
+            layout.elements[button_index].title.as_deref(),
+            Some("Кнопка")
+        );
+        assert_eq!(
+            layout.elements[button_index].command.as_deref(),
+            Some("Кнопка1")
+        );
+        assert_eq!(layout.commands.len(), 1);
+        assert_eq!(layout.commands[0].name, "Кнопка1");
+        assert_eq!(layout.commands[0].action.as_deref(), Some("КнопкаНажатие"));
+        assert_eq!(layout.events.len(), 2);
+        assert!(layout
+            .events
+            .iter()
+            .any(|e| e.event == "Нажатие" && e.handler_name.as_deref() == Some("КнопкаНажатие")));
+        assert!(layout
+            .events
+            .iter()
+            .any(|e| e.event == "ПриОткрытии" && e.handler_name.as_deref() == Some("ПриОткрытии")));
+    }
+
+    #[test]
+    fn parses_ordinary_tablebox_columns() {
+        let num = |n: f64| V8Value::Num(n);
+        let text = |s: &str| V8Value::Str(s.to_string());
+        let atom = |s: &str| V8Value::Atom(s.to_string());
+        let list = |items: Vec<V8Value>| V8Value::List(items);
+        let localized = |s: &str| {
+            list(vec![
+                num(1.0),
+                num(1.0),
+                list(vec![text("ru"), text(s)]),
+            ])
+        };
+        let mut head = vec![V8Value::Num(0.0); 39];
+        head[0] = num(16.0);
+        head[1] = localized("Дата документа");
+        head[2] = list(vec![num(1.0), num(0.0)]);
+        head[3] = list(vec![num(1.0), num(0.0)]);
+        head[4] = num(80.0);
+        head[9] = num(1536.0); // visible (0x400) + enabled (0x200)
+        head[30] = text("Дата");
+        head[35] = list(vec![
+            text("Pattern"),
+            list(vec![text("D")]),
+        ]);
+        head[38] = atom("00000000-0000-0000-0000-000000000000");
+        let column = list(vec![
+            atom("48a6ebc3-fcc8-4f8f-b399-459fb32aa46b"),
+            list(vec![
+                num(4.0),
+                list(vec![
+                    num(8.0),
+                    list(head),
+                    list(vec![num(-1.0)]),
+                    list(vec![num(-1.0)]),
+                    list(vec![num(-1.0)]),
+                ]),
+                num(1.0),
+            ]),
+        ]);
+        let mut options = vec![V8Value::Num(0.0); 24];
+        options[23] = list(vec![num(1.0), column]);
+        let content = list(vec![
+            num(5.0),
+            list(vec![
+                text("Pattern"),
+                list(vec![text("#"), atom("9e78fac9-d57c-43c2-9c8e-727cab869b25")]),
+            ]),
+            list(vec![list(vec![]), list(options)]),
+            list(vec![]),
+            list(vec![num(0.0)]),
+        ]);
+        let table = list(vec![
+            atom("ea83fe3a-ac3c-4cce-8045-3dddf35b28b1"),
+            num(1.0),
+            content,
+            list(vec![
+                num(8.0),
+                num(8.0),
+                num(33.0),
+                num(652.0),
+                num(413.0),
+                num(1.0),
+            ]),
+            list(vec![
+                num(14.0),
+                text("ДокументСписок"),
+                num(4294967295.0),
+                num(0.0),
+                num(0.0),
+                num(0.0),
+            ]),
+            list(vec![num(0.0)]),
+        ]);
+        let title = list(vec![
+            localized("Документ"),
+            num(1.0),
+            num(4294967295.0),
+        ]);
+        let container = list(vec![
+            atom("09ccdc77-ea1a-4a6d-ab1c-3435eada2433"),
+            list(vec![
+                num(1.0),
+                list(vec![num(0.0)]),
+                list(vec![num(0.0)]),
+            ]),
+            list(vec![num(1.0), table]),
+        ]);
+        let block = list(vec![
+            num(16.0),
+            title,
+            container,
+            num(660.0),
+            num(421.0),
+            num(1.0),
+            num(0.0),
+            num(1.0),
+            num(4.0),
+            num(4.0),
+            num(1.0),
+        ]);
+        let attrs = list(vec![
+            list(vec![num(1.0)]),
+            num(2.0),
+            list(vec![
+                num(1.0),
+                list(vec![
+                    list(vec![num(1.0)]),
+                    num(0.0),
+                    num(1.0),
+                    text("ДокументСписок"),
+                    list(vec![
+                        text("Pattern"),
+                        list(vec![text("#"), atom("9e78fac9-d57c-43c2-9c8e-727cab869b25")]),
+                    ]),
+                ]),
+            ]),
+            list(vec![
+                num(1.0),
+                list(vec![
+                    num(1.0),
+                    list(vec![num(1.0), list(vec![num(1.0)])]),
+                ]),
+            ]),
+        ]);
+        let top = list(vec![
+            num(25.0),
+            block,
+            attrs,
+            list(vec![atom("8d9c2110-ed81-11d5-b9b6-0050bae0a95d"), num(0.0)]),
+            list(vec![num(0.0)]),
+        ]);
+        let layout = parse_form_layout(&top);
+        assert_eq!(layout.title.as_deref(), Some("Документ"));
+        assert_eq!(layout.attributes.len(), 1);
+        assert!(layout.attributes[0].main);
+        assert_eq!(layout.elements.len(), 2);
+        let table = &layout.elements[0];
+        assert_eq!(table.kind, FormLayoutElementKind::Table);
+        assert_eq!(table.name, "ДокументСписок");
+        assert_eq!(table.data_path.as_deref(), Some("ДокументСписок"));
+        let column = &layout.elements[1];
+        assert_eq!(column.kind, FormLayoutElementKind::Field);
+        assert_eq!(column.name, "Дата");
+        assert_eq!(column.title.as_deref(), Some("Дата документа"));
+        assert_eq!(column.parent, Some(0));
+        assert_eq!(column.data_path.as_deref(), Some("Дата"));
+        assert_eq!(column.geometry, Some((0.0, 0.0, 80.0, 19.0)));
+        assert_eq!(column.visible, Some(true));
+        assert_eq!(column.enabled, Some(true));
+    }
+
+
+    fn find_config_file(dir: &std::path::Path, filename: &str) -> Option<std::path::PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(filename) {
+                return Some(path);
+            }
+            if path.is_dir() {
+                if let Some(found) = find_config_file(&path, filename) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn decodes_real_ordinary_form_layouts_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let root = std::path::Path::new(r"C:\Users\victor\Desktop\Projects\1c\configs");
+        let cases = [
+            ("UATProf_2.2.31.1.cf", false),
+            ("HRM_3_1_40_24_cf.cf", false),
+            ("Enterprise_1_3_290_1_cf.cf", true),
+        ];
+        for (filename, expect_ordinary) in cases {
+            let Some(path) = find_config_file(root, filename) else {
+                continue;
+            };
+            let config =
+                crate::meta::loader::load_configuration_from_cf(&path).expect("load real cf");
+            let mut ordinary_layouts = 0usize;
+            let mut ordinary_elements = 0usize;
+            let mut ordinary_attributes = 0usize;
+            let mut ordinary_commands = 0usize;
+            let mut ordinary_events = 0usize;
+            let mut forms_with_layout = 0usize;
+            let mut inspect_layout = |layout: &FormLayout| {
+                forms_with_layout += 1;
+                if !layout.elements.iter().any(|element| element.tag == 0) {
+                    return;
+                }
+                ordinary_layouts += 1;
+                ordinary_elements += layout.elements.len();
+                ordinary_attributes += layout.attributes.len();
+                ordinary_commands += layout.commands.len();
+                ordinary_events += layout.events.len();
+                assert!(
+                    layout.attributes.iter().filter(|attr| attr.main).count() <= 1,
+                    "at most one main attribute"
+                );
+                assert!(layout
+                    .elements
+                    .iter()
+                    .all(|element| element.parent.map_or(true, |parent| {
+                        parent < layout.elements.len()
+                    })));
+            };
+            for object in &config.objects {
+                for form in &object.forms {
+                    if let Some(layout) = form.layout.as_ref() {
+                        inspect_layout(layout);
+                    }
+                }
+            }
+            for form in config.common_forms() {
+                if let Some(layout) = form.layout.as_ref() {
+                    inspect_layout(layout);
+                }
+            }
+            assert!(forms_with_layout > 0);
+            if expect_ordinary {
+                assert!(ordinary_layouts > 0, "expected ordinary layouts in {}", filename);
+                assert!(ordinary_attributes > 0);
+                assert!(ordinary_elements > 0);
+                assert!(ordinary_commands > 0);
+                assert!(ordinary_events > 0);
+            } else {
+                assert_eq!(ordinary_layouts, 0, "no ordinary layouts in {}", filename);
+            }
+            eprintln!(
+                "{}: layouts={} ordinary_layouts={} elements={} attributes={} commands={} events={}",
+                filename,
+                forms_with_layout,
+                ordinary_layouts,
+                ordinary_elements,
+                ordinary_attributes,
+                ordinary_commands,
+                ordinary_events
+            );
+        }
+    }
+
 }
