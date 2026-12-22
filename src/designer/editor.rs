@@ -14,8 +14,8 @@
 //! [`set_form_module`] when the user applies it.
 
 use super::model::{
-    AttrDef, ConfigModel, FormDef, FormElementDef, FormKind, ModelError, ObjectRef,
-    PreservedObject, TabularDef, TypeDef,
+    AttrDef, ConfigModel, FormAttrDef, FormCommandDef, FormDef, FormElementDef, FormKind,
+    ModelError, ObjectRef, PreservedObject, TabularDef, TypeDef,
 };
 use super::project::Project;
 
@@ -1016,6 +1016,64 @@ pub fn set_form_module(
     Ok(())
 }
 
+/// Replace all form attributes after validating their names for emptiness and
+/// uniqueness. On error neither the model nor the dirty flag changes.
+pub fn set_form_attributes(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    attributes: Vec<FormAttrDef>,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_form_attributes(object, form, attributes)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+/// Replace all form commands after validating their names for emptiness and
+/// uniqueness.
+pub fn set_form_commands(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    commands: Vec<FormCommandDef>,
+) -> Result<(), ModelError> {
+    project.model.set_form_commands(object, form, commands)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+/// Replace all form elements after validating their names. Data paths that do
+/// not resolve to an object attribute or tabular section are stored (as with
+/// [`set_form_element_data_path`]) and reported in [`EditOutcome::warnings`].
+pub fn set_form_elements(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    elements: Vec<FormElementDef>,
+) -> Result<EditOutcome, ModelError> {
+    let (attributes, sections) = object_data(&project.model, object)?;
+    let warnings = elements
+        .iter()
+        .filter_map(|element| {
+            let path = element.data_path.as_deref()?;
+            if path.trim().is_empty() || data_path_resolves(path, attributes, sections) {
+                None
+            } else {
+                Some(format!(
+                    "Элемент «{}»: {}",
+                    element.name,
+                    data_path_warning(path, object)
+                ))
+            }
+        })
+        .collect();
+    project.model.set_form_elements(object, form, elements)?;
+    project.mark_dirty();
+    Ok(EditOutcome { warnings })
+}
+
 /// Object module source of a catalog or document.
 pub fn object_module<'a>(
     model: &'a ConfigModel,
@@ -1680,5 +1738,85 @@ mod tests {
         assert!(set_attribute_required(&mut project, &catalog(), "Нет", true).is_err());
         assert_eq!(project.model, before);
         assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_attributes_commands_and_elements_validates() {
+        let mut project = project_with_form();
+        set_form_attributes(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            vec![FormAttrDef::new("Объект", "Объект")],
+        )
+        .unwrap();
+        assert!(project.is_dirty());
+        let form = &project.model.catalog("Номенклатура").unwrap().forms[0];
+        assert_eq!(form.attributes.len(), 1);
+
+        let before = project.model.clone();
+        let result = set_form_attributes(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            vec![
+                FormAttrDef::new("А", "А"),
+                FormAttrDef::new("А", "Б"),
+            ],
+        );
+        assert!(matches!(result, Err(ModelError::DuplicateName { .. })));
+        assert_eq!(project.model, before);
+
+        set_form_commands(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            vec![FormCommandDef::new("Записать", "Записать")],
+        )
+        .unwrap();
+        let form = &project.model.catalog("Номенклатура").unwrap().forms[0];
+        assert_eq!(form.commands.len(), 1);
+
+        let before = project.model.clone();
+        let result = set_form_commands(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            vec![
+                FormCommandDef::new("К", "К"),
+                FormCommandDef::new("К", "К2"),
+            ],
+        );
+        assert!(result.is_err());
+        assert_eq!(project.model, before);
+
+        let mut good = FormElementDef::new("Наименование", "field");
+        good.data_path = Some("Наименование".into());
+        let mut unknown = FormElementDef::new("Поле", "field");
+        unknown.data_path = Some("НетТакого".into());
+        let outcome = set_form_elements(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            vec![good, unknown],
+        )
+        .unwrap();
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(outcome.warnings[0].contains("НетТакого"), "{:?}", outcome.warnings);
+        let form = &project.model.catalog("Номенклатура").unwrap().forms[0];
+        assert_eq!(form.elements.len(), 2);
+
+        let before = project.model.clone();
+        let result = set_form_elements(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            vec![
+                FormElementDef::new("Э", "field"),
+                FormElementDef::new("Э", "button"),
+            ],
+        );
+        assert!(result.is_err());
+        assert_eq!(project.model, before);
     }
 }

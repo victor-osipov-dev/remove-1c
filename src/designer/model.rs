@@ -30,6 +30,13 @@
 //!     synonym Форма списка
 //!     kind list
 //!     module &НаСервере\\n...
+//!     form_attribute Объект
+//!       title Объект
+//!       type_hint СправочникСсылка.Номенклатура
+//!       main true
+//!     form_command Записать
+//!       title Записать
+//!       action ЗаписатьОбработка
 //!     element Список
 //!       kind table
 //!       data_path Список
@@ -73,7 +80,12 @@
 //! line is `<keyword> <value>`. Names, synonyms, modules, titles and data paths
 //! keep the rest of the line verbatim (so spaces are fine) and use `\\`, `\n`
 //! and `\r` escapes. Blank lines and `#` comments are ignored. Order of
-//! objects, attributes, tabular sections, forms and form elements is preserved.
+//! objects, attributes, tabular sections, forms, form attributes, form
+//! commands and form elements is preserved. Form attributes (`form_attribute`
+//! with `title`, `type_hint`, `main`) and form commands (`form_command` with
+//! `title`, `action`) are model/project data: `meta::Configuration` has no
+//! round-trip fields for them, so CONFIG write-back only transfers form name,
+//! synonym, kind and module.
 //! Files saved before forms and modules existed still load: those sections are
 //! simply absent and default to empty. The same holds for the numbering lines
 //! (`code_length`, `number_length`, `number_auto`, `number_periodicity`): an
@@ -183,6 +195,47 @@ impl FormElementDef {
     }
 }
 
+/// Attribute (form item) declared on a form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormAttrDef {
+    pub name: String,
+    pub title: String,
+    /// Optional type hint as text (for example `Строка` or `Число(15,2)`).
+    pub ty_hint: Option<String>,
+    /// Marks the main form attribute (1C "Основной реквизит").
+    pub main: bool,
+}
+
+impl FormAttrDef {
+    pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
+        FormAttrDef {
+            name: name.into(),
+            title: title.into(),
+            ty_hint: None,
+            main: false,
+        }
+    }
+}
+
+/// Command declared on a form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormCommandDef {
+    pub name: String,
+    pub title: String,
+    /// Optional handler procedure name.
+    pub action: Option<String>,
+}
+
+impl FormCommandDef {
+    pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
+        FormCommandDef {
+            name: name.into(),
+            title: title.into(),
+            action: None,
+        }
+    }
+}
+
 /// Form of a catalog or document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormDef {
@@ -191,6 +244,10 @@ pub struct FormDef {
     pub kind: FormKind,
     /// Source text of the form module (empty if none).
     pub module: String,
+    /// Form attributes (items) declared by the form.
+    pub attributes: Vec<FormAttrDef>,
+    /// Form commands declared by the form.
+    pub commands: Vec<FormCommandDef>,
     pub elements: Vec<FormElementDef>,
 }
 
@@ -201,6 +258,8 @@ impl FormDef {
             synonym: synonym.into(),
             kind,
             module: String::new(),
+            attributes: Vec::new(),
+            commands: Vec::new(),
             elements: Vec::new(),
         }
     }
@@ -2245,6 +2304,8 @@ impl ConfigModel {
     /// within the form.
     pub fn add_form(&mut self, object: &ObjectRef, form: FormDef) -> Result<(), ModelError> {
         check_name(&form.name)?;
+        Self::check_form_attr_names(&form.attributes)?;
+        Self::check_form_command_names(&form.commands)?;
         for (index, element) in form.elements.iter().enumerate() {
             check_name(&element.name)?;
             ensure_unique(
@@ -2292,6 +2353,303 @@ impl ConfigModel {
         module: impl Into<String>,
     ) -> Result<(), ModelError> {
         find_form_mut(self.object_mut(object)?.forms_mut(), form)?.module = module.into();
+        Ok(())
+    }
+
+    /// Set the synonym (presentation) of a form.
+    pub fn set_form_synonym(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        synonym: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        find_form_mut(self.object_mut(object)?.forms_mut(), form)?.synonym = synonym.into();
+        Ok(())
+    }
+
+    /// Change the kind of a form.
+    pub fn set_form_kind(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        kind: FormKind,
+    ) -> Result<(), ModelError> {
+        find_form_mut(self.object_mut(object)?.forms_mut(), form)?.kind = kind;
+        Ok(())
+    }
+
+    // -- form attributes -----------------------------------------------------
+
+    fn check_form_attr_names(attributes: &[FormAttrDef]) -> Result<(), ModelError> {
+        for (index, attribute) in attributes.iter().enumerate() {
+            check_name(&attribute.name)?;
+            ensure_unique(
+                attributes[..index].iter().map(|a| a.name.as_str()),
+                &attribute.name,
+                "form attribute",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn add_form_attribute(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        attribute: FormAttrDef,
+    ) -> Result<(), ModelError> {
+        check_name(&attribute.name)?;
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        ensure_unique(
+            form.attributes.iter().map(|a| a.name.as_str()),
+            &attribute.name,
+            "form attribute",
+        )?;
+        form.attributes.push(attribute);
+        Ok(())
+    }
+
+    pub fn remove_form_attribute(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        attribute: &str,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let pos = form
+            .attributes
+            .iter()
+            .position(|a| a.name == attribute)
+            .ok_or_else(|| ModelError::not_found("form attribute", attribute))?;
+        form.attributes.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_form_attribute(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        if old != new {
+            ensure_unique(
+                form.attributes.iter().map(|a| a.name.as_str()),
+                new,
+                "form attribute",
+            )?;
+        }
+        let target = form
+            .attributes
+            .iter_mut()
+            .find(|a| a.name == old)
+            .ok_or_else(|| ModelError::not_found("form attribute", old))?;
+        target.name = new.to_string();
+        Ok(())
+    }
+
+    pub fn set_form_attribute_title(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        attribute: &str,
+        title: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let target = form
+            .attributes
+            .iter_mut()
+            .find(|a| a.name == attribute)
+            .ok_or_else(|| ModelError::not_found("form attribute", attribute))?;
+        target.title = title.into();
+        Ok(())
+    }
+
+    pub fn set_form_attribute_type_hint(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        attribute: &str,
+        ty_hint: Option<String>,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let target = form
+            .attributes
+            .iter_mut()
+            .find(|a| a.name == attribute)
+            .ok_or_else(|| ModelError::not_found("form attribute", attribute))?;
+        target.ty_hint = ty_hint;
+        Ok(())
+    }
+
+    pub fn set_form_attribute_main(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        attribute: &str,
+        main: bool,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let target = form
+            .attributes
+            .iter_mut()
+            .find(|a| a.name == attribute)
+            .ok_or_else(|| ModelError::not_found("form attribute", attribute))?;
+        target.main = main;
+        Ok(())
+    }
+
+    /// Replace the form attributes after validating every name for emptiness
+    /// and uniqueness.
+    pub fn set_form_attributes(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        attributes: Vec<FormAttrDef>,
+    ) -> Result<(), ModelError> {
+        Self::check_form_attr_names(&attributes)?;
+        find_form_mut(self.object_mut(object)?.forms_mut(), form)?.attributes = attributes;
+        Ok(())
+    }
+
+    // -- form commands -------------------------------------------------------
+
+    fn check_form_command_names(commands: &[FormCommandDef]) -> Result<(), ModelError> {
+        for (index, command) in commands.iter().enumerate() {
+            check_name(&command.name)?;
+            ensure_unique(
+                commands[..index].iter().map(|c| c.name.as_str()),
+                &command.name,
+                "form command",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn add_form_command(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        command: FormCommandDef,
+    ) -> Result<(), ModelError> {
+        check_name(&command.name)?;
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        ensure_unique(
+            form.commands.iter().map(|c| c.name.as_str()),
+            &command.name,
+            "form command",
+        )?;
+        form.commands.push(command);
+        Ok(())
+    }
+
+    pub fn remove_form_command(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        command: &str,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let pos = form
+            .commands
+            .iter()
+            .position(|c| c.name == command)
+            .ok_or_else(|| ModelError::not_found("form command", command))?;
+        form.commands.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_form_command(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        if old != new {
+            ensure_unique(
+                form.commands.iter().map(|c| c.name.as_str()),
+                new,
+                "form command",
+            )?;
+        }
+        let target = form
+            .commands
+            .iter_mut()
+            .find(|c| c.name == old)
+            .ok_or_else(|| ModelError::not_found("form command", old))?;
+        target.name = new.to_string();
+        Ok(())
+    }
+
+    pub fn set_form_command_title(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        command: &str,
+        title: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let target = form
+            .commands
+            .iter_mut()
+            .find(|c| c.name == command)
+            .ok_or_else(|| ModelError::not_found("form command", command))?;
+        target.title = title.into();
+        Ok(())
+    }
+
+    pub fn set_form_command_action(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        command: &str,
+        action: Option<String>,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let target = form
+            .commands
+            .iter_mut()
+            .find(|c| c.name == command)
+            .ok_or_else(|| ModelError::not_found("form command", command))?;
+        target.action = action;
+        Ok(())
+    }
+
+    /// Replace the form commands after validating every name for emptiness and
+    /// uniqueness.
+    pub fn set_form_commands(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        commands: Vec<FormCommandDef>,
+    ) -> Result<(), ModelError> {
+        Self::check_form_command_names(&commands)?;
+        find_form_mut(self.object_mut(object)?.forms_mut(), form)?.commands = commands;
+        Ok(())
+    }
+
+    /// Replace the form elements after validating every name for emptiness and
+    /// uniqueness.
+    pub fn set_form_elements(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        elements: Vec<FormElementDef>,
+    ) -> Result<(), ModelError> {
+        for (index, element) in elements.iter().enumerate() {
+            check_name(&element.name)?;
+            ensure_unique(
+                elements[..index].iter().map(|e| e.name.as_str()),
+                &element.name,
+                "form element",
+            )?;
+        }
+        find_form_mut(self.object_mut(object)?.forms_mut(), form)?.elements = elements;
         Ok(())
     }
 
@@ -3646,6 +4004,8 @@ fn form_from_meta(form: &meta::FormMeta) -> FormDef {
         synonym: String::new(),
         kind: form_kind_from_meta(form.kind),
         module: form.module.clone(),
+        attributes: Vec::new(),
+        commands: Vec::new(),
         elements: Vec::new(),
     }
 }
@@ -3888,6 +4248,29 @@ fn write_form(out: &mut String, indent: &str, form: &FormDef) {
         form_kind_to_text(&form.kind)
     ));
     write_module(out, &format!("{indent}  "), &form.module);
+    for attribute in &form.attributes {
+        out.push_str(&format!(
+            "{indent}  form_attribute {}\n",
+            escape(&attribute.name)
+        ));
+        out.push_str(&format!("{indent}    title {}\n", escape(&attribute.title)));
+        if let Some(ty_hint) = &attribute.ty_hint {
+            out.push_str(&format!("{indent}    type_hint {}\n", escape(ty_hint)));
+        }
+        if attribute.main {
+            out.push_str(&format!("{indent}    main true\n"));
+        }
+    }
+    for command in &form.commands {
+        out.push_str(&format!(
+            "{indent}  form_command {}\n",
+            escape(&command.name)
+        ));
+        out.push_str(&format!("{indent}    title {}\n", escape(&command.title)));
+        if let Some(action) = &command.action {
+            out.push_str(&format!("{indent}    action {}\n", escape(action)));
+        }
+    }
     for element in &form.elements {
         out.push_str(&format!("{indent}  element {}\n", escape(&element.name)));
         out.push_str(&format!("{indent}    kind {}\n", escape(&element.kind)));
@@ -4040,6 +4423,18 @@ enum Ctx {
         form: usize,
         element: usize,
     },
+    FormAttr {
+        catalog: bool,
+        object: usize,
+        form: usize,
+        attr: usize,
+    },
+    FormCommand {
+        catalog: bool,
+        object: usize,
+        form: usize,
+        command: usize,
+    },
     AccumulationRegister {
         register: usize,
     },
@@ -4079,7 +4474,9 @@ impl Ctx {
             | Ctx::Tabular { catalog, object, .. }
             | Ctx::TabularAttr { catalog, object, .. }
             | Ctx::Form { catalog, object, .. }
-            | Ctx::FormElement { catalog, object, .. } => Some((catalog, object)),
+            | Ctx::FormElement { catalog, object, .. }
+            | Ctx::FormAttr { catalog, object, .. }
+            | Ctx::FormCommand { catalog, object, .. } => Some((catalog, object)),
             Ctx::Root
             | Ctx::AccumulationRegister { .. }
             | Ctx::AccumulationField { .. }
@@ -4119,6 +4516,18 @@ impl Ctx {
                 form,
             }
             | Ctx::FormElement {
+                catalog,
+                object,
+                form,
+                ..
+            }
+            | Ctx::FormAttr {
+                catalog,
+                object,
+                form,
+                ..
+            }
+            | Ctx::FormCommand {
                 catalog,
                 object,
                 form,
@@ -4249,10 +4658,15 @@ impl Parser {
             "attribute" => self.push_attribute(value, line)?,
             "tabular" => self.push_tabular(value, line)?,
             "form" => self.push_form(value, line)?,
+            "form_attribute" => self.push_form_attribute(value, line)?,
+            "form_command" => self.push_form_command(value, line)?,
             "element" => self.push_element(value, line)?,
             "kind" => self.set_kind(value, line)?,
             "data_path" => self.set_data_path(value, line)?,
             "title" => self.set_title(value, line)?,
+            "type_hint" => self.set_type_hint(value, line)?,
+            "main" => self.set_form_attr_main(value, line)?,
+            "action" => self.set_form_command_action(value, line)?,
             "type" => self.set_type(value, line)?,
             "required" => self.set_required(value, line)?,
             other => {
@@ -4298,6 +4712,12 @@ impl Parser {
                 return Err(line_error(
                     line,
                     "'synonym' is not allowed inside a form element",
+                ));
+            }
+            Ctx::FormAttr { .. } | Ctx::FormCommand { .. } => {
+                return Err(line_error(
+                    line,
+                    "'synonym' is not allowed inside a form attribute or command",
                 ));
             }
             Ctx::AccumulationRegister { register } => {
@@ -4822,6 +5242,12 @@ impl Parser {
     }
 
     fn set_posting(&mut self, value: &str, line: usize) -> Result<(), String> {
+        if self.ctx.current_form().is_some() {
+            return Err(line_error(
+                line,
+                "'posting' is only allowed inside a document",
+            ));
+        }
         match self.ctx.current_object() {
             Some((false, object)) if self.ctx.current_section().is_none() => {
                 self.model.documents[object].posting = parse_bool(value, line)?;
@@ -4904,6 +5330,12 @@ impl Parser {
 
     fn push_attribute(&mut self, value: &str, line: usize) -> Result<(), String> {
         let name = parse_name(value, line, "attribute")?;
+        if self.ctx.current_form().is_some() {
+            return Err(line_error(
+                line,
+                "'attribute' is not allowed inside a form; use 'form_attribute'",
+            ));
+        }
         if let Some((catalog, object, section)) = self.ctx.current_section() {
             let tabular = tabular_at(&mut self.model, catalog, object, section);
             parse_unique(
@@ -4984,10 +5416,10 @@ impl Parser {
             Ctx::CommonModule { module: index } => {
                 self.model.common_modules[index].module = module
             }
-            Ctx::FormElement { .. } => {
+            Ctx::FormElement { .. } | Ctx::FormAttr { .. } | Ctx::FormCommand { .. } => {
                 return Err(line_error(
                     line,
-                    "'module' is not allowed inside a form element",
+                    "'module' is not allowed inside a form element, attribute or command",
                 ));
             }
             _ => match self.ctx.current_object() {
@@ -5021,6 +5453,121 @@ impl Parser {
                 Ok(())
             }
             None => Err(line_error(line, "'form' is only allowed inside an object")),
+        }
+    }
+
+    fn push_form_attribute(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let name = parse_name(value, line, "form attribute")?;
+        match self.ctx.current_form() {
+            Some((catalog, object, form_index)) => {
+                let form = form_at(&mut self.model, catalog, object, form_index);
+                parse_unique(
+                    form.attributes.iter().map(|a| a.name.as_str()),
+                    &name,
+                    "form attribute",
+                    line,
+                )?;
+                form.attributes.push(FormAttrDef::new(name, ""));
+                let attr = form.attributes.len() - 1;
+                self.ctx = Ctx::FormAttr {
+                    catalog,
+                    object,
+                    form: form_index,
+                    attr,
+                };
+                Ok(())
+            }
+            None => Err(line_error(
+                line,
+                "'form_attribute' is only allowed inside a form",
+            )),
+        }
+    }
+
+    fn push_form_command(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let name = parse_name(value, line, "form command")?;
+        match self.ctx.current_form() {
+            Some((catalog, object, form_index)) => {
+                let form = form_at(&mut self.model, catalog, object, form_index);
+                parse_unique(
+                    form.commands.iter().map(|c| c.name.as_str()),
+                    &name,
+                    "form command",
+                    line,
+                )?;
+                form.commands.push(FormCommandDef::new(name, ""));
+                let command = form.commands.len() - 1;
+                self.ctx = Ctx::FormCommand {
+                    catalog,
+                    object,
+                    form: form_index,
+                    command,
+                };
+                Ok(())
+            }
+            None => Err(line_error(
+                line,
+                "'form_command' is only allowed inside a form",
+            )),
+        }
+    }
+
+    fn set_type_hint(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let hint = unescape(value, line)?;
+        match self.ctx {
+            Ctx::FormAttr {
+                catalog,
+                object,
+                form,
+                attr,
+            } => {
+                form_at(&mut self.model, catalog, object, form).attributes[attr].ty_hint =
+                    Some(hint);
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'type_hint' is only allowed inside a form attribute",
+            )),
+        }
+    }
+
+    fn set_form_attr_main(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let main = parse_bool(value, line)?;
+        match self.ctx {
+            Ctx::FormAttr {
+                catalog,
+                object,
+                form,
+                attr,
+            } => {
+                form_at(&mut self.model, catalog, object, form).attributes[attr].main = main;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'main' is only allowed inside a form attribute",
+            )),
+        }
+    }
+
+    fn set_form_command_action(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let action = unescape(value, line)?;
+        match self.ctx {
+            Ctx::FormCommand {
+                catalog,
+                object,
+                form,
+                command,
+            } => {
+                form_at(&mut self.model, catalog, object, form).commands[command].action =
+                    Some(action);
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'action' is only allowed inside a form command",
+            )),
         }
     }
 
@@ -5114,10 +5661,26 @@ impl Parser {
             } => {
                 element_at(&mut self.model, catalog, object, form, element).title = Some(title);
             }
+            Ctx::FormAttr {
+                catalog,
+                object,
+                form,
+                attr,
+            } => {
+                form_at(&mut self.model, catalog, object, form).attributes[attr].title = title;
+            }
+            Ctx::FormCommand {
+                catalog,
+                object,
+                form,
+                command,
+            } => {
+                form_at(&mut self.model, catalog, object, form).commands[command].title = title;
+            }
             _ => {
                 return Err(line_error(
                     line,
-                    "'title' is only allowed inside a form element",
+                    "'title' is only allowed inside a form element, attribute or command",
                 ));
             }
         }
@@ -6592,6 +7155,178 @@ mod tests {
             let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
             assert_eq!(loaded, model);
         }
+    }
+
+    #[test]
+    fn form_attributes_and_commands_round_trip() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "С").unwrap();
+        let object = ObjectRef::catalog("С");
+        let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
+        form.attributes.push(FormAttrDef {
+            name: "Объект".into(),
+            title: "Объект".into(),
+            ty_hint: Some("СправочникСсылка.С".into()),
+            main: true,
+        });
+        form.attributes.push(FormAttrDef::new("Заголовок", "Заголовок"));
+        form.commands.push(FormCommandDef {
+            name: "Записать".into(),
+            title: "Записать".into(),
+            action: Some("ЗаписатьОбработка".into()),
+        });
+        form.commands.push(FormCommandDef::new("Закрыть", "Закрыть"));
+        form.elements.push(FormElementDef {
+            name: "ПолеЗаголовок".into(),
+            kind: "field".into(),
+            data_path: Some("Заголовок".into()),
+            title: Some("Заголовок".into()),
+        });
+        model.add_form(&object, form).unwrap();
+
+        let text = model.save_to_str();
+        assert!(text.contains("form_attribute Объект"), "{}", text);
+        assert!(text.contains("type_hint СправочникСсылка.С"), "{}", text);
+        assert!(text.contains("main true"), "{}", text);
+        assert!(text.contains("form_command Записать"), "{}", text);
+        assert!(text.contains("action ЗаписатьОбработка"), "{}", text);
+        let loaded = ConfigModel::load_from_str(&text).unwrap();
+        assert_eq!(loaded, model);
+        let form = &loaded.catalog("С").unwrap().forms[0];
+        assert_eq!(form.attributes.len(), 2);
+        assert_eq!(form.attributes[0].ty_hint.as_deref(), Some("СправочникСсылка.С"));
+        assert!(form.attributes[0].main);
+        assert_eq!(form.commands.len(), 2);
+        assert_eq!(form.commands[0].action.as_deref(), Some("ЗаписатьОбработка"));
+    }
+
+    #[test]
+    fn form_attribute_and_command_editing_validates_names() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        let object = ObjectRef::catalog("С");
+        model
+            .add_form(&object, FormDef::new("Ф", "", FormKind::Item))
+            .unwrap();
+        model
+            .add_form_attribute(&object, "Ф", FormAttrDef::new("Объект", "Объект"))
+            .unwrap();
+        assert!(model
+            .add_form_attribute(&object, "Ф", FormAttrDef::new("Объект", "Дубль"))
+            .is_err());
+        assert!(model
+            .add_form_attribute(&object, "Ф", FormAttrDef::new("  ", "Пусто"))
+            .is_err());
+        model
+            .set_form_attribute_title(&object, "Ф", "Объект", "Данные")
+            .unwrap();
+        model
+            .set_form_attribute_type_hint(&object, "Ф", "Объект", Some("Строка".into()))
+            .unwrap();
+        model
+            .set_form_attribute_main(&object, "Ф", "Объект", true)
+            .unwrap();
+        model
+            .rename_form_attribute(&object, "Ф", "Объект", "Данные")
+            .unwrap();
+        assert!(model
+            .rename_form_attribute(&object, "Ф", "Данные", "Данные")
+            .is_ok());
+        assert!(model
+            .set_form_attributes(
+                &object,
+                "Ф",
+                vec![
+                    FormAttrDef::new("А", "А"),
+                    FormAttrDef::new("А", "Б"),
+                ]
+            )
+            .is_err());
+        let form = &model.catalog("С").unwrap().forms[0];
+        assert_eq!(form.attributes.len(), 1);
+        assert_eq!(form.attributes[0].name, "Данные");
+        assert_eq!(form.attributes[0].title, "Данные");
+        assert_eq!(form.attributes[0].ty_hint.as_deref(), Some("Строка"));
+        assert!(form.attributes[0].main);
+
+        model
+            .add_form_command(&object, "Ф", FormCommandDef::new("Записать", "Записать"))
+            .unwrap();
+        assert!(model
+            .add_form_command(&object, "Ф", FormCommandDef::new("Записать", "Дубль"))
+            .is_err());
+        model
+            .set_form_command_title(&object, "Ф", "Записать", "Сохранить")
+            .unwrap();
+        model
+            .set_form_command_action(&object, "Ф", "Записать", Some("Обработка".into()))
+            .unwrap();
+        model
+            .rename_form_command(&object, "Ф", "Записать", "Сохранить")
+            .unwrap();
+        assert!(model
+            .set_form_commands(
+                &object,
+                "Ф",
+                vec![
+                    FormCommandDef::new("К", "К"),
+                    FormCommandDef::new("К", "К2"),
+                ]
+            )
+            .is_err());
+        model
+            .remove_form_command(&object, "Ф", "Сохранить")
+            .unwrap();
+        model.remove_form_attribute(&object, "Ф", "Данные").unwrap();
+        let form = &model.catalog("С").unwrap().forms[0];
+        assert!(form.attributes.is_empty());
+        assert!(form.commands.is_empty());
+    }
+
+    #[test]
+    fn load_rejects_malformed_form_attribute_and_command_lines() {
+        let err = ConfigModel::load_from_str(
+            "remove1c-config 1\ncatalog А\n  form Ф\n    form_attribute Р\n    form_attribute Р\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 5"), "{}", err);
+        assert!(err.contains("duplicate form attribute"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "remove1c-config 1\ncatalog А\n  form Ф\n    form_command К\n    form_command К\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 5"), "{}", err);
+        assert!(err.contains("duplicate form command"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "remove1c-config 1\ncatalog А\n  form_attribute Р\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("only allowed inside a form"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "remove1c-config 1\ncatalog А\n  form Ф\n    form_attribute Р\n      main да\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 5"), "{}", err);
+        assert!(err.contains("true or false"), "{}", err);
+    }
+
+    #[test]
+    fn attribute_line_inside_form_is_rejected() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        model
+            .add_form(&ObjectRef::catalog("С"), FormDef::new("Ф", "", FormKind::Item))
+            .unwrap();
+        assert!(ConfigModel::load_from_str(
+            "remove1c-config 1\ncatalog С\n  form Ф\n    attribute Р\n"
+        )
+        .is_err());
+        // The model's form attributes are independent from object attributes.
+        assert!(model.catalog("С").unwrap().attributes.is_empty());
     }
 
     #[test]

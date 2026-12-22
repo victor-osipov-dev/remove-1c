@@ -227,6 +227,8 @@ fn model_error(err: ModelError) -> String {
             "attribute" => "реквизит",
             "tabular section" => "табличная часть",
             "form" => "форма",
+            "form attribute" => "реквизит формы",
+            "form command" => "команда формы",
             "form element" => "элемент формы",
             "dimension" => "измерение",
             "resource" => "ресурс",
@@ -2560,6 +2562,198 @@ pub fn set_form_kind(
 }
 
 // ---------------------------------------------------------------------------
+// Form editor (draft, apply, validation)
+// ---------------------------------------------------------------------------
+
+/// User-facing label of a model form kind.
+pub fn form_kind_label(kind: &FormKind) -> String {
+    model_form_kind_label(kind)
+}
+
+/// Names of the model forms of a catalog or document, in model order.
+pub fn form_list(project: &Project, object: &str) -> Vec<String> {
+    let Ok(target) = require_name(object) else {
+        return Vec::new();
+    };
+    match tag_of(project, target) {
+        Ok(Tag::Catalog) => project
+            .model
+            .catalog(target)
+            .map(|c| c.forms.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default(),
+        Ok(Tag::Document) => project
+            .model
+            .document(target)
+            .map(|d| d.forms.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Load a model catalog/document form as an editable draft.
+pub fn form_draft(project: &Project, object: &str, form: &str) -> Option<FormDef> {
+    let target = require_name(object).ok()?;
+    match tag_of(project, target).ok()? {
+        Tag::Catalog => project
+            .model
+            .catalog(target)?
+            .forms
+            .iter()
+            .find(|f| f.name == form)
+            .cloned(),
+        Tag::Document => project
+            .model
+            .document(target)?
+            .forms
+            .iter()
+            .find(|f| f.name == form)
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn normalize_opt(value: &mut Option<String>) {
+    if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
+        *value = None;
+    }
+}
+
+/// Normalize an edited form draft before comparing or applying it: empty
+/// optional strings mean "no value".
+pub fn normalize_form_draft(form: &mut FormDef) {
+    for attribute in &mut form.attributes {
+        normalize_opt(&mut attribute.ty_hint);
+    }
+    for command in &mut form.commands {
+        normalize_opt(&mut command.action);
+    }
+    for element in &mut form.elements {
+        normalize_opt(&mut element.data_path);
+        normalize_opt(&mut element.title);
+    }
+}
+
+/// Apply an edited form draft to a model catalog/document form atomically.
+///
+/// All model checks (name validity/uniqueness, duplicate form attributes,
+/// commands or elements) run before the project is left changed: on error the
+/// model and dirty flag are restored. Returns data-path warnings for form
+/// elements whose path does not resolve to object data (the path is still
+/// stored, matching [`editor::set_form_element_data_path`]).
+pub fn apply_form_draft(
+    project: &mut Project,
+    object: &str,
+    orig_name: &str,
+    draft: &FormDef,
+) -> Result<Vec<String>, String> {
+    let target = require_name(object)?.to_string();
+    let tag = tag_of(project, &target)?;
+    let object_ref = match tag {
+        Tag::Catalog => ObjectRef::catalog(&target),
+        Tag::Document => ObjectRef::document(&target),
+        Tag::Preserved => {
+            return Err(format!(
+                "Форма «{}» сохранённого объекта «{}» не редактируется в редакторе форм",
+                orig_name, target
+            ))
+        }
+        Tag::Acc | Tag::Info => {
+            return Err("Формы регистров не поддерживаются моделью".to_string())
+        }
+    };
+    let mut form = draft.clone();
+    normalize_form_draft(&mut form);
+    let current = form_draft(project, &target, orig_name)
+        .ok_or_else(|| format!("Форма «{}» не найдена у объекта «{}»", orig_name, target))?;
+    if form == current {
+        return Ok(Vec::new());
+    }
+    let before_model = project.model.clone();
+    let before_dirty = project.dirty;
+    let result = (|| -> Result<Vec<String>, String> {
+        if orig_name != form.name {
+            editor::rename_form(project, &object_ref, orig_name, &form.name)
+                .map_err(model_error)?;
+        }
+        editor::set_form_synonym(project, &object_ref, &form.name, &form.synonym)
+            .map_err(model_error)?;
+        editor::set_form_kind(project, &object_ref, &form.name, form.kind.clone())
+            .map_err(model_error)?;
+        editor::set_form_module(project, &object_ref, &form.name, &form.module)
+            .map_err(model_error)?;
+        editor::set_form_attributes(
+            project,
+            &object_ref,
+            &form.name,
+            form.attributes.clone(),
+        )
+        .map_err(model_error)?;
+        editor::set_form_commands(project, &object_ref, &form.name, form.commands.clone())
+            .map_err(model_error)?;
+        let outcome = editor::set_form_elements(
+            project,
+            &object_ref,
+            &form.name,
+            form.elements.clone(),
+        )
+        .map_err(model_error)?;
+        Ok(outcome.warnings)
+    })();
+    match result {
+        Ok(warnings) => {
+            project.mark_dirty();
+            Ok(warnings)
+        }
+        Err(error) => {
+            project.model = before_model;
+            project.dirty = before_dirty;
+            Err(error)
+        }
+    }
+}
+
+/// Validate a form draft without mutating the project: returns model errors
+/// (empty/duplicate names, missing form) and issues of
+/// [`crate::designer::check::check_model`] attributed to this form (module
+/// syntax errors and unresolved element data paths).
+pub fn check_form_draft(
+    project: &Project,
+    object: &str,
+    orig_name: &str,
+    draft: &FormDef,
+) -> Vec<String> {
+    let mut clone = project.clone();
+    let mut form = draft.clone();
+    normalize_form_draft(&mut form);
+    if let Err(error) = apply_form_draft(&mut clone, object, orig_name, &form) {
+        return vec![error];
+    }
+    let object_name = require_name(object)
+        .map(str::to_string)
+        .unwrap_or_else(|_| object.to_string());
+    let mut out = Vec::new();
+    for issue in crate::designer::check::check_model(&clone.model) {
+        if issue.object != object_name {
+            continue;
+        }
+        if issue.field.as_deref() != Some(form.name.as_str()) {
+            continue;
+        }
+        let kind = if issue.severity == crate::designer::check::CheckSeverity::Error {
+            "Ошибка"
+        } else {
+            "Предупреждение"
+        };
+        let line = issue
+            .line
+            .map(|line| format!(" (строка {})", line))
+            .unwrap_or_default();
+        out.push(format!("{}: {}{}", kind, issue.message, line));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Mutations: register dimensions and resources
 // ---------------------------------------------------------------------------
 
@@ -2841,7 +3035,7 @@ pub fn set_tab_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::designer::model::ConfigModel;
+    use crate::designer::model::{ConfigModel, FormAttrDef};
     use crate::meta::demo::demo_configuration;
 
     fn demo_project() -> Project {
@@ -4168,5 +4362,185 @@ mod tests {
         assert!(supported_actions(&project, "Номенклатура", ObjTabId::Commands).is_empty());
         assert!(supported_actions(&project, "ОстаткиТоваров", ObjTabId::Forms).is_empty());
         assert!(ObjAction::AddAttribute.label().contains("реквизит"));
+    }
+
+    // -- form editor draft / apply / validation -------------------------------
+
+    #[test]
+    fn form_draft_round_trips_project_file_and_apply() {
+        use crate::designer::model::{FormCommandDef, FormElementDef};
+
+        let mut project = demo_project();
+        let forms = form_list(&project, "Номенклатура");
+        assert_eq!(forms.len(), 2);
+        assert!(forms.iter().any(|name| name == "ФормаЭлемента"));
+        assert!(form_list(&project, "Заказы").contains(&"ФормаДокумента".to_string()));
+        assert!(form_list(&project, "ОстаткиТоваров").is_empty());
+
+        let mut draft = form_draft(&project, "Номенклатура", "ФормаЭлемента").unwrap();
+        draft.name = "ФормаКарточки".into();
+        draft.synonym = "Карточка номенклатуры".into();
+        draft.kind = FormKind::List;
+        draft.module = "&НаКлиенте\nПроцедура ПриОткрытии()\nКонецПроцедуры".into();
+        let mut main_attr = FormAttrDef::new("Объект", "Объект");
+        main_attr.ty_hint = Some("СправочникСсылка.Номенклатура".into());
+        main_attr.main = true;
+        draft.attributes.push(main_attr);
+        let mut command = FormCommandDef::new("Записать", "Записать");
+        command.action = Some("ЗаписатьОбработка".into());
+        draft.commands.push(command);
+        let mut element = FormElementDef::new("ПолеНаименование", "field");
+        element.data_path = Some("Наименование".into());
+        element.title = Some("Наименование".into());
+        draft.elements.push(element);
+        let mut empty_hint = FormElementDef::new("Группа", "group");
+        empty_hint.data_path = Some("   ".into());
+        draft.elements.push(empty_hint);
+
+        let warnings =
+            apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).unwrap();
+        assert!(warnings.is_empty(), "{:?}", warnings);
+        assert!(project.is_dirty());
+        let saved = form_draft(&project, "Номенклатура", "ФормаКарточки").unwrap();
+        assert_eq!(saved.kind, FormKind::List);
+        assert_eq!(saved.synonym, "Карточка номенклатуры");
+        assert_eq!(saved.attributes.len(), 1);
+        assert!(saved.attributes[0].main);
+        assert_eq!(saved.commands.len(), 1);
+        assert_eq!(saved.commands[0].action.as_deref(), Some("ЗаписатьОбработка"));
+        assert_eq!(saved.elements.len(), 2);
+        assert_eq!(saved.elements[0].data_path.as_deref(), Some("Наименование"));
+        assert_eq!(saved.elements[1].data_path, None);
+        assert!(form_draft(&project, "Номенклатура", "ФормаЭлемента").is_none());
+
+        // The project text format keeps the form layout data.
+        let dir = std::env::temp_dir().join(format!("remove1c-form-editor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.txt");
+        project.save_as(&path).unwrap();
+        let reopened = Project::open(&path).unwrap();
+        let reopened_form = form_draft(&reopened, "Номенклатура", "ФормаКарточки").unwrap();
+        assert_eq!(reopened_form, saved);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Applying the unchanged draft is a no-op that does not dirty the project.
+        project.dirty = false;
+        let before = project.model.clone();
+        let warnings =
+            apply_form_draft(&mut project, "Номенклатура", "ФормаКарточки", &saved).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn form_draft_apply_is_atomic_on_errors() {
+        use crate::designer::model::FormElementDef;
+
+        let mut project = demo_project();
+        project.dirty = false;
+        let before = project.model.clone();
+        let mut draft = form_draft(&project, "Номенклатура", "ФормаЭлемента").unwrap();
+
+        // Empty form name.
+        let original = draft.clone();
+        draft.name = "   ".into();
+        assert!(apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+
+        // Duplicate form rename.
+        draft = original.clone();
+        draft.name = "ФормаСписка".into();
+        assert!(apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+
+        // Duplicate form attribute names after a valid rename/synonym change:
+        // the whole edit rolls back.
+        draft = original.clone();
+        draft.name = "НоваяФорма".into();
+        draft.synonym = "Новый синоним".into();
+        draft.attributes = vec![
+            FormAttrDef::new("А", "А"),
+            FormAttrDef::new("А", "Б"),
+        ];
+        assert!(apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.dirty);
+
+        // Duplicate/empty element names and commands are rejected too.
+        draft = original.clone();
+        draft.elements = vec![
+            FormElementDef::new("Э", "field"),
+            FormElementDef::new("Э", "button"),
+        ];
+        assert!(apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).is_err());
+        draft = original.clone();
+        draft.elements = vec![FormElementDef::new("  ", "field")];
+        assert!(apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).is_err());
+        draft = original.clone();
+        draft.commands = vec![
+            crate::designer::model::FormCommandDef::new("К", "К"),
+            crate::designer::model::FormCommandDef::new("К", "К2"),
+        ];
+        assert!(apply_form_draft(&mut project, "Номенклатура", "ФормаЭлемента", &draft).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+
+        // Preserved objects and missing forms are rejected without mutation.
+        let mut project = project_with_preserved();
+        project.dirty = false;
+        let preserved = project.model.preserved_object("ВидыЦен").unwrap().name.clone();
+        let before = project.model.clone();
+        let mut preserved_draft = FormDef::new("ФормаСписка", "", FormKind::List);
+        preserved_draft.module = "Процедура А()\nКонецПроцедуры".into();
+        assert!(apply_form_draft(&mut project, &preserved, "ФормаСписка", &preserved_draft).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+        assert!(apply_form_draft(&mut project, "Номенклатура", "НетТакой", &original).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn form_draft_validation_reports_module_and_data_path_issues() {
+        use crate::designer::model::FormElementDef;
+
+        let mut project = demo_project();
+        let before = project.model.clone();
+        let mut draft = form_draft(&project, "Номенклатура", "ФормаЭлемента").unwrap();
+        assert!(check_form_draft(&project, "Номенклатура", "ФормаЭлемента", &draft).is_empty());
+
+        draft.module = "Процедура Тест()\n\t? = ;\nКонецПроцедуры".into();
+        let mut element = FormElementDef::new("ПолеСсылка", "field");
+        element.data_path = Some("НесуществующийРеквизит".into());
+        draft.elements.push(element);
+        let issues = check_form_draft(&project, "Номенклатура", "ФормаЭлемента", &draft);
+        assert!(
+            issues.iter().any(|issue| issue.contains("Ошибка")),
+            "{:?}",
+            issues
+        );
+        assert!(
+            issues.iter().any(|issue| {
+                issue.contains("Предупреждение") && issue.contains("НесуществующийРеквизит")
+            }),
+            "{:?}",
+            issues
+        );
+        // Validation never mutates the project.
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+
+        // Invalid draft names are reported as model errors.
+        let mut duplicate = draft.clone();
+        duplicate.module.clear();
+        duplicate.elements.clear();
+        duplicate.attributes.push(FormAttrDef::new("Объект", "А"));
+        duplicate.attributes.push(FormAttrDef::new("Объект", "Б"));
+        let issues = check_form_draft(&project, "Номенклатура", "ФормаЭлемента", &duplicate);
+        assert_eq!(issues.len(), 1, "{:?}", issues);
+        assert!(issues[0].contains("уже занято"), "{:?}", issues);
     }
 }

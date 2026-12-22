@@ -350,11 +350,20 @@ impl App {
                     .session
                     .preview_configuration_apply(&project.model, self.apply_mode)
                 {
-                    Ok(diff) => ApplyPreview {
-                        summary: diff.summary(),
-                        destructive: diff.has_destructive_changes(&self.session.db),
-                        error: None,
-                    },
+                    Ok(diff) => {
+                        let mut summary = diff.summary();
+                        if let Some(notice) = form_layout_apply_notice(&project.model) {
+                            if !summary.is_empty() {
+                                summary.push('\n');
+                            }
+                            summary.push_str(&notice);
+                        }
+                        ApplyPreview {
+                            summary,
+                            destructive: diff.has_destructive_changes(&self.session.db),
+                            error: None,
+                        }
+                    }
                     Err(e) => ApplyPreview {
                         summary: String::new(),
                         destructive: false,
@@ -393,7 +402,10 @@ impl App {
         match outcome {
             Ok(report) => {
                 let mut project = project;
-                let summary = apply_summary(&report);
+                let summary = match form_layout_apply_notice(&project.model) {
+                    Some(notice) => format!("{}\n{}", apply_summary(&report), notice),
+                    None => apply_summary(&report),
+                };
                 if save_project_after_apply(&project) {
                     if let Err(e) = project.save() {
                         self.notify(format!("Не удалось сохранить проект: {}", e), now);
@@ -661,4 +673,79 @@ impl App {
         out
     }
 
+}
+
+/// Explicit warning shown in the apply confirmation and result toast when the
+/// model carries form layout data (attributes, commands or elements) that
+/// CONFIG write-back does not store yet.
+fn form_layout_apply_notice(model: &ConfigModel) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for catalog in &model.catalogs {
+        for form in &catalog.forms {
+            if !form.attributes.is_empty()
+                || !form.commands.is_empty()
+                || !form.elements.is_empty()
+            {
+                names.push(format!("{}.{}", catalog.name, form.name));
+            }
+        }
+    }
+    for document in &model.documents {
+        for form in &document.forms {
+            if !form.attributes.is_empty()
+                || !form.commands.is_empty()
+                || !form.elements.is_empty()
+            {
+                names.push(format!("{}.{}", document.name, form.name));
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let shown = if names.len() > 3 {
+        format!("{} и ещё {}", names[..3].join(", "), names.len() - 3)
+    } else {
+        names.join(", ")
+    };
+    Some(format!(
+        "Внимание: реквизиты/команды/элементы форм ({}) сохранены в project.txt и модели, \
+         но в CONFIG не записываются — W25-CFG переносит только имя, синоним, вид и модуль формы",
+        shown
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remove_1c::designer::model::{FormDef, FormElementDef, FormKind};
+
+    #[test]
+    fn apply_notice_is_absent_without_form_layout_data() {
+        let mut model = ConfigModel::new("Тест", "Тест");
+        model.add_catalog("Номенклатура", "Номенклатура").unwrap();
+        let object = remove_1c::designer::model::ObjectRef::catalog("Номенклатура");
+        model
+            .add_form(
+                &object,
+                FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item),
+            )
+            .unwrap();
+        assert!(form_layout_apply_notice(&model).is_none());
+    }
+
+    #[test]
+    fn apply_notice_lists_forms_with_layout_data() {
+        let mut model = ConfigModel::new("Тест", "Тест");
+        model.add_catalog("Номенклатура", "Номенклатура").unwrap();
+        let object = remove_1c::designer::model::ObjectRef::catalog("Номенклатура");
+        let mut form = FormDef::new("ФормаЭлемента", "Форма элемента", FormKind::Item);
+        form.elements
+            .push(FormElementDef::new("ПолеНаименование", "field"));
+        model.add_form(&object, form).unwrap();
+        let notice = form_layout_apply_notice(&model).expect("notice");
+        assert!(notice.contains("Номенклатура.ФормаЭлемента"));
+        assert!(notice.contains("CONFIG"));
+        assert!(notice.contains("не записываются"));
+    }
 }

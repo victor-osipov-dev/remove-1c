@@ -604,7 +604,37 @@ impl App {
                 }
                 _ => {}
             }
-            let toolbar_h = if toolbar.is_empty() { 0.0 } else { 32.0 };
+            let model_form_names: Vec<String> = self
+                .project
+                .as_ref()
+                .map(|project| obj_editor::form_list(project, &object))
+                .unwrap_or_default();
+            let form_editor_target: Option<String> = if page_tab.id == ObjTabId::Forms {
+                content
+                    .sections
+                    .iter()
+                    .find(|s| s.title == "Формы")
+                    .and_then(|s| {
+                        self.editor_sel.and_then(|(si, ri)| {
+                            if content.sections.get(si).map(|sec| sec.title.as_str())
+                                == Some("Формы")
+                            {
+                                s.rows.get(ri).map(|row| row.id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .filter(|name| model_form_names.iter().any(|known| known == name))
+                    .or_else(|| model_form_names.first().cloned())
+            } else {
+                None
+            };
+            let toolbar_h = if toolbar.is_empty() && form_editor_target.is_none() {
+                0.0
+            } else {
+                32.0
+            };
             let mut total_h = 10.0 + toolbar_h;
             for sec in &content.sections {
                 total_h += 22.0;
@@ -629,7 +659,7 @@ impl App {
             let left = pane.left() + 16.0;
             let right = pane.right() - 12.0;
             let mut y = pane.top() + 8.0 - self.editor_scroll;
-            if !toolbar.is_empty() {
+            if !toolbar.is_empty() || form_editor_target.is_some() {
                 let mut bx = left;
                 for (action, label) in &toolbar {
                     let w = (label.chars().count() as f32 * 7.2 + 22.0).max(70.0);
@@ -639,6 +669,19 @@ impl App {
                         hit.add_buttons.push((r, action.clone()));
                     }
                     bx += w + 8.0;
+                }
+                if let Some(target_form) = &form_editor_target {
+                    let label = "Редактор формы";
+                    let w = (label.chars().count() as f32 * 7.2 + 22.0).max(90.0);
+                    let r = egui::Rect::from_min_size(egui::pos2(bx, y), egui::vec2(w, 22.0));
+                    if r.bottom() > pane.top() && r.top() < pane.bottom() {
+                        draw_ed_button(&cp, r, label, true, false, false, pointer);
+                        if pressed && pointer.is_some_and(|pt| r.contains(pt)) {
+                            if self.try_commit_focus(now) {
+                                self.open_form_editor(ctx, &object, target_form);
+                            }
+                        }
+                    }
                 }
                 y += toolbar_h;
             }
