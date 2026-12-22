@@ -9,11 +9,22 @@
 //! that has at least one row, with every row decoded into a typed
 //! [`RawValue`] aligned to the schema fields.
 //!
-//! Layout:
+//! Memory layout (W27-3):
 //!
-//! * [`RawValue`] is a compact enum (24 bytes on 64-bit): strings/dates use
-//!   `Box<str>`, bytes use `Box<[u8]>`, references box their table name + raw
-//!   id, and GUIDs are stored inline as their raw 16 bytes.
+//! * [`RawValue`] stays a compact enum (24 bytes on 64-bit): repeated text
+//!   cells share one [`SharedStr`] (`Arc<str>`), repeated binary payloads
+//!   share one [`SharedBytes`] (`Arc<[u8]>`), references store an interned
+//!   table-name id ([`InternedName`], 4 bytes) instead of a heap `String`, and
+//!   GUIDs are stored inline as their raw 16 bytes.
+//! * [`RawTableStore`] stores tables in a **compact encoded form** by default
+//!   ([`RawStoreMode::Compact`]): cells are encoded into one byte stream per
+//!   table with column-independent tags, varint string/bytes/reference-id pool
+//!   ids and a global interned table-name id. Repeated strings, dates, binary
+//!   versions and reference ids are stored once per table. A table is
+//!   materialized into the public [`RawTable`] representation on first access
+//!   (`table`/`iter`/`table_mut`/`remove`), and the compact bytes are then
+//!   released. `REMOVE1C_RAW_MODE=full` keeps the eager materialized
+//!   representation instead (same public values).
 //! * [`RawTable`] stores one table with its schema metadata (fields, type
 //!   labels, kind, owner) and rows aligned to the schema fields. Composite
 //!   fields (several schema types) and generic references (`R` without a target
@@ -32,9 +43,10 @@
 //! the raw dump is never duplicated unless it is explicitly mutated
 //! (copy-on-write via `Arc::make_mut`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use super::dt_load::{dt_number, dt_text, timing_log};
@@ -44,11 +56,266 @@ use crate::meta::loader::{
 use crate::storage::cd1::{Cd1Field, Cd1File, Cd1Table, Cd1Value};
 use crate::storage::dt::{ticks_to_date, DtReader, DtValue};
 
+/// Lossless shared text cell (`String`/`Date`). Cloning is an `Arc` clone, so
+/// repeated strings/dates stored in a materialized [`RawTable`] share one
+/// allocation.
+#[derive(Clone)]
+pub struct SharedStr(Arc<str>);
+
+impl SharedStr {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(value: &str) -> Self {
+        SharedStr(Arc::from(value))
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(value: String) -> Self {
+        SharedStr(Arc::from(value))
+    }
+}
+
+impl From<Box<str>> for SharedStr {
+    fn from(value: Box<str>) -> Self {
+        SharedStr(Arc::from(value))
+    }
+}
+
+impl std::ops::Deref for SharedStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SharedStr {}
+
+impl fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lossless shared binary cell (`Bytes`). Cloning is an `Arc` clone.
+#[derive(Clone)]
+pub struct SharedBytes(Arc<[u8]>);
+
+impl From<&[u8]> for SharedBytes {
+    fn from(value: &[u8]) -> Self {
+        SharedBytes(Arc::from(value))
+    }
+}
+
+impl From<Vec<u8>> for SharedBytes {
+    fn from(value: Vec<u8>) -> Self {
+        SharedBytes(Arc::from(value.into_boxed_slice()))
+    }
+}
+
+impl From<Box<[u8]>> for SharedBytes {
+    fn from(value: Box<[u8]>) -> Self {
+        SharedBytes(Arc::from(value))
+    }
+}
+
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for SharedBytes {}
+
+impl fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_ref(), f)
+    }
+}
+
+/// Interned reference-table hint name (`Reference53`, `Document56_VT57`,
+/// ...). The string pool is process-global and append-only; it only ever holds
+/// distinct schema table names (empty names map to id 0), so the footprint is
+/// bounded and saves one heap allocation per reference cell.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InternedName(u32);
+
+struct NamePool {
+    names: Vec<&'static str>,
+    index: HashMap<&'static str, u32>,
+}
+
+fn name_pool() -> &'static RwLock<NamePool> {
+    static POOL: OnceLock<RwLock<NamePool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut index = HashMap::new();
+        index.insert("", 0u32);
+        RwLock::new(NamePool {
+            names: vec![""],
+            index,
+        })
+    })
+}
+
+impl InternedName {
+    pub fn empty() -> Self {
+        InternedName(0)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.0
+    }
+
+    /// Reconstructs a name id previously produced by [`InternedName::id`].
+    /// Used by the compact table decoder; ids in compact data always come from
+    /// this process' pool.
+    fn from_raw_id(id: u32) -> Self {
+        debug_assert!(
+            id == 0
+                || name_pool()
+                    .read()
+                    .map(|p| (id as usize) < p.names.len())
+                    .unwrap_or(true)
+        );
+        InternedName(id)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        if self.0 == 0 {
+            return "";
+        }
+        let pool = name_pool().read().unwrap_or_else(|e| e.into_inner());
+        pool.names
+            .get(self.0 as usize)
+            .copied()
+            .unwrap_or("")
+    }
+}
+
+impl From<&str> for InternedName {
+    fn from(value: &str) -> Self {
+        if value.is_empty() {
+            return InternedName::empty();
+        }
+        {
+            let pool = name_pool().read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&id) = pool.index.get(value) {
+                return InternedName(id);
+            }
+        }
+        let mut pool = name_pool().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = pool.index.get(value) {
+            return InternedName(id);
+        }
+        let leaked: &'static str = Box::leak(value.to_string().into_boxed_str());
+        let id = pool.names.len() as u32;
+        pool.names.push(leaked);
+        pool.index.insert(leaked, id);
+        InternedName(id)
+    }
+}
+
+impl From<String> for InternedName {
+    fn from(value: String) -> Self {
+        InternedName::from(value.as_str())
+    }
+}
+
+impl From<&String> for InternedName {
+    fn from(value: &String) -> Self {
+        InternedName::from(value.as_str())
+    }
+}
+
+impl Default for InternedName {
+    fn default() -> Self {
+        InternedName::empty()
+    }
+}
+
+impl std::ops::Deref for InternedName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for InternedName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for InternedName {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for InternedName {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for InternedName {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl fmt::Debug for InternedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for InternedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A reference value: the hint table from `SchemaType.ref_table` (empty when
 /// the schema does not name a target table) and the raw object id bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawRef {
-    pub table: String,
+    pub table: InternedName,
     pub id: Vec<u8>,
 }
 
@@ -70,10 +337,10 @@ pub enum RawValue {
     Null,
     Bool(bool),
     Number(f64),
-    String(Box<str>),
-    Date(Box<str>),
+    String(SharedStr),
+    Date(SharedStr),
     Guid([u8; 16]),
-    Bytes(Box<[u8]>),
+    Bytes(SharedBytes),
     Ref(Box<RawRef>),
     List(Box<[RawValue]>),
 }
@@ -155,14 +422,14 @@ impl RawValue {
     }
 
     /// Heap bytes owned by this value (excluding the inline `RawValue` size).
+    /// For shared strings/bytes this counts the content once per value; use
+    /// [`RawTable::approx_bytes`] for a table-wide estimate with sharing.
     pub fn heap_bytes(&self) -> usize {
         match self {
             RawValue::Null | RawValue::Bool(_) | RawValue::Number(_) | RawValue::Guid(_) => 0,
             RawValue::String(s) | RawValue::Date(s) => s.len(),
             RawValue::Bytes(b) => b.len(),
-            RawValue::Ref(r) => {
-                std::mem::size_of::<RawRef>() + r.table.len() + r.id.capacity()
-            }
+            RawValue::Ref(r) => std::mem::size_of::<RawRef>() + r.id.capacity(),
             RawValue::List(items) => items
                 .iter()
                 .map(|v| std::mem::size_of::<RawValue>() + v.heap_bytes())
@@ -260,11 +527,7 @@ pub struct RawTable {
 impl RawTable {
     /// Builds an empty table description from its schema.
     pub fn from_schema(schema: &SchemaTable) -> RawTable {
-        let name = if schema.kind == "I" && !schema.owner.is_empty() {
-            format!("{}_{}", schema.owner, schema.name)
-        } else {
-            schema.name.clone()
-        };
+        let name = table_full_name(schema);
         RawTable {
             name,
             schema_name: schema.name.clone(),
@@ -318,7 +581,8 @@ impl RawTable {
             .unwrap_or(&[])
     }
 
-    /// Approximate heap + inline memory used by this table.
+    /// Approximate heap + inline memory used by this table. Shared strings and
+    /// byte payloads are counted once per distinct allocation.
     pub fn approx_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<RawTable>()
             + self.name.len()
@@ -332,26 +596,902 @@ impl RawTable {
             bytes += types.capacity() * std::mem::size_of::<String>()
                 + types.iter().map(String::len).sum::<usize>();
         }
+        let mut seen_str: HashSet<usize> = HashSet::new();
+        let mut seen_bytes: HashSet<usize> = HashSet::new();
         bytes += self.rows.capacity() * std::mem::size_of::<Vec<RawValue>>();
         for row in &self.rows {
             bytes += row.capacity() * std::mem::size_of::<RawValue>();
-            bytes += row.iter().map(RawValue::heap_bytes).sum::<usize>();
+            bytes += row
+                .iter()
+                .map(|v| value_heap_bytes_shared(v, &mut seen_str, &mut seen_bytes))
+                .sum::<usize>();
         }
         if !self.prefixes.is_empty() {
             bytes += self.prefixes.capacity() * std::mem::size_of::<Vec<RawValue>>();
             for prefix in &self.prefixes {
                 bytes += prefix.capacity() * std::mem::size_of::<RawValue>();
-                bytes += prefix.iter().map(RawValue::heap_bytes).sum::<usize>();
+                bytes += prefix
+                    .iter()
+                    .map(|v| value_heap_bytes_shared(v, &mut seen_str, &mut seen_bytes))
+                    .sum::<usize>();
             }
         }
         bytes
     }
 }
 
+/// Heap bytes of one cell, counting shared string/bytes allocations once per
+/// table (keyed by their heap data pointer).
+fn value_heap_bytes_shared(
+    value: &RawValue,
+    seen_str: &mut HashSet<usize>,
+    seen_bytes: &mut HashSet<usize>,
+) -> usize {
+    match value {
+        RawValue::Null | RawValue::Bool(_) | RawValue::Number(_) | RawValue::Guid(_) => 0,
+        RawValue::String(s) | RawValue::Date(s) => {
+            let key = s.as_ptr() as usize;
+            if seen_str.insert(key) {
+                // `Arc<str>` header (two refcounts) + text bytes.
+                2 * std::mem::size_of::<usize>() + s.len()
+            } else {
+                0
+            }
+        }
+        RawValue::Bytes(b) => {
+            let key = b.as_ptr() as usize;
+            if seen_bytes.insert(key) {
+                2 * std::mem::size_of::<usize>() + b.len()
+            } else {
+                0
+            }
+        }
+        RawValue::Ref(r) => std::mem::size_of::<RawRef>() + r.id.capacity(),
+        RawValue::List(items) => items
+            .iter()
+            .map(|v| std::mem::size_of::<RawValue>() + value_heap_bytes_shared(v, seen_str, seen_bytes))
+            .sum(),
+    }
+}
+
+/// Storage policy for the raw table store (W27-3).
+///
+/// * `Compact` (default; also accepts `compact`/`lazy` in the environment):
+///   rows are encoded into a compact byte stream with pooled strings, byte
+///   payloads and reference ids; a table is materialized on demand.
+/// * `Full`: the legacy eager [`RawTable`] representation (every row is a
+///   `Vec<RawValue>`), still with shared strings and interned reference table
+///   names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawStoreMode {
+    Compact,
+    Full,
+}
+
+impl RawStoreMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RawStoreMode::Compact => "compact",
+            RawStoreMode::Full => "full",
+        }
+    }
+
+    pub fn parse(value: &str) -> RawStoreMode {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full" | "eager" => RawStoreMode::Full,
+            _ => RawStoreMode::Compact,
+        }
+    }
+
+    /// Reads `REMOVE1C_RAW_MODE` (`full` or `compact`/`lazy`, default
+    /// `compact`).
+    pub fn from_env() -> RawStoreMode {
+        match std::env::var("REMOVE1C_RAW_MODE") {
+            Ok(value) => RawStoreMode::parse(&value),
+            Err(_) => RawStoreMode::Compact,
+        }
+    }
+}
+
+fn table_full_name(schema: &SchemaTable) -> String {
+    if schema.kind == "I" && !schema.owner.is_empty() {
+        format!("{}_{}", schema.owner, schema.name)
+    } else {
+        schema.name.clone()
+    }
+}
+
+// ---- Compact raw table representation --------------------------------
+
+const TAG_NULL: u8 = 0;
+const TAG_FALSE: u8 = 1;
+const TAG_TRUE: u8 = 2;
+const TAG_NUMBER: u8 = 3;
+const TAG_STRING: u8 = 4;
+const TAG_DATE: u8 = 5;
+const TAG_GUID: u8 = 6;
+const TAG_BYTES: u8 = 7;
+const TAG_REF: u8 = 8;
+const TAG_LIST: u8 = 9;
+
+fn write_varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> u32 {
+    let mut value = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let byte = *data
+            .get(*pos)
+            .expect("compact raw table: varint past end of data");
+        *pos += 1;
+        value |= ((byte & 0x7f) as u32) << shift;
+        if byte & 0x80 == 0 || shift >= 28 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// Compact encoded table: metadata plus a self-delimiting cell stream.
+/// Strings (String/Date), binary payloads and reference ids are interned in
+/// per-table pools; reference table names use the global [`InternedName`] id.
+struct CompactRawTable {
+    name: String,
+    schema_name: String,
+    kind: String,
+    owner: String,
+    fields: Vec<String>,
+    field_types: Vec<Vec<String>>,
+    strings: Vec<Box<str>>,
+    bytes: Vec<Box<[u8]>>,
+    ref_ids: Vec<Box<[u8]>>,
+    data: Vec<u8>,
+    row_count: usize,
+    has_prefixes: bool,
+}
+
+impl CompactRawTable {
+    fn approx_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<CompactRawTable>()
+            + self.name.len()
+            + self.schema_name.len()
+            + self.kind.len()
+            + self.owner.len();
+        bytes += self.fields.capacity() * std::mem::size_of::<String>()
+            + self.fields.iter().map(String::len).sum::<usize>();
+        bytes += self.field_types.capacity() * std::mem::size_of::<Vec<String>>();
+        for types in &self.field_types {
+            bytes += types.capacity() * std::mem::size_of::<String>()
+                + types.iter().map(String::len).sum::<usize>();
+        }
+        bytes += self.strings.capacity() * std::mem::size_of::<Box<str>>()
+            + self.strings.iter().map(|s| s.len()).sum::<usize>();
+        bytes += self.bytes.capacity() * std::mem::size_of::<Box<[u8]>>()
+            + self.bytes.iter().map(|b| b.len()).sum::<usize>();
+        bytes += self.ref_ids.capacity() * std::mem::size_of::<Box<[u8]>>()
+            + self.ref_ids.iter().map(|b| b.len()).sum::<usize>();
+        bytes += self.data.capacity();
+        bytes
+    }
+
+    fn materialize(&self) -> RawTable {
+        let strings: Vec<SharedStr> = self
+            .strings
+            .iter()
+            .map(|s| SharedStr::from(s.as_ref()))
+            .collect();
+        let bytes: Vec<SharedBytes> = self
+            .bytes
+            .iter()
+            .map(|b| SharedBytes::from(b.as_ref()))
+            .collect();
+        let mut decoder = CompactDecoder {
+            strings: &strings,
+            bytes: &bytes,
+            ref_ids: &self.ref_ids,
+            data: &self.data,
+            pos: 0,
+        };
+        let columns = self.fields.len();
+        let mut rows = Vec::with_capacity(self.row_count);
+        let mut prefixes = if self.has_prefixes {
+            Vec::with_capacity(self.row_count)
+        } else {
+            Vec::new()
+        };
+        for _ in 0..self.row_count {
+            let prefix_len = read_varint(decoder.data, &mut decoder.pos) as usize;
+            if self.has_prefixes {
+                let mut prefix = Vec::with_capacity(prefix_len);
+                for _ in 0..prefix_len {
+                    prefix.push(decoder.cell());
+                }
+                prefixes.push(prefix);
+            }
+            let mut row = Vec::with_capacity(columns);
+            for _ in 0..columns {
+                row.push(decoder.cell());
+            }
+            rows.push(row);
+        }
+        RawTable {
+            name: self.name.clone(),
+            schema_name: self.schema_name.clone(),
+            kind: self.kind.clone(),
+            owner: self.owner.clone(),
+            fields: self.fields.clone(),
+            field_types: self.field_types.clone(),
+            rows,
+            prefixes,
+        }
+    }
+}
+
+struct CompactDecoder<'a> {
+    strings: &'a [SharedStr],
+    bytes: &'a [SharedBytes],
+    ref_ids: &'a [Box<[u8]>],
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CompactDecoder<'a> {
+    fn cell(&mut self) -> RawValue {
+        let tag = *self
+            .data
+            .get(self.pos)
+            .expect("compact raw table: cell tag past end of data");
+        self.pos += 1;
+        match tag {
+            TAG_NULL => RawValue::Null,
+            TAG_FALSE => RawValue::Bool(false),
+            TAG_TRUE => RawValue::Bool(true),
+            TAG_NUMBER => {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(
+                    self.data
+                        .get(self.pos..self.pos + 8)
+                        .expect("compact raw table: truncated number"),
+                );
+                self.pos += 8;
+                RawValue::Number(f64::from_le_bytes(raw))
+            }
+            TAG_STRING => {
+                let id = read_varint(self.data, &mut self.pos) as usize;
+                RawValue::String(self.strings[id].clone())
+            }
+            TAG_DATE => {
+                let id = read_varint(self.data, &mut self.pos) as usize;
+                RawValue::Date(self.strings[id].clone())
+            }
+            TAG_GUID => {
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(
+                    self.data
+                        .get(self.pos..self.pos + 16)
+                        .expect("compact raw table: truncated guid"),
+                );
+                self.pos += 16;
+                RawValue::Guid(guid)
+            }
+            TAG_BYTES => {
+                let id = read_varint(self.data, &mut self.pos) as usize;
+                RawValue::Bytes(self.bytes[id].clone())
+            }
+            TAG_REF => {
+                let table_id = read_varint(self.data, &mut self.pos);
+                let id_id = read_varint(self.data, &mut self.pos) as usize;
+                let source = &self.ref_ids[id_id];
+                let id = if source.is_empty() {
+                    Vec::new()
+                } else {
+                    source.to_vec()
+                };
+                RawValue::Ref(Box::new(RawRef {
+                    table: InternedName::from_raw_id(table_id),
+                    id,
+                }))
+            }
+            TAG_LIST => {
+                let len = read_varint(self.data, &mut self.pos) as usize;
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(self.cell());
+                }
+                RawValue::List(items.into_boxed_slice())
+            }
+            other => panic!("compact raw table: unknown cell tag {}", other),
+        }
+    }
+}
+
+struct CompactTableBuilder {
+    name: String,
+    schema_name: String,
+    kind: String,
+    owner: String,
+    fields: Vec<String>,
+    field_types: Vec<Vec<String>>,
+    field_hints: Vec<Option<InternedName>>,
+    owner_name: InternedName,
+    strings: HashMap<Box<str>, u32>,
+    bytes: HashMap<Box<[u8]>, u32>,
+    ref_ids: HashMap<Box<[u8]>, u32>,
+    data: Vec<u8>,
+    row_count: usize,
+    has_prefixes: bool,
+}
+
+impl CompactTableBuilder {
+    fn new(schema: &SchemaTable) -> CompactTableBuilder {
+        let name = table_full_name(schema);
+        let fields: Vec<String> = schema.fields.iter().map(|f| f.name.clone()).collect();
+        let field_types: Vec<Vec<String>> = schema
+            .fields
+            .iter()
+            .map(|f| f.types.iter().map(type_label).collect())
+            .collect();
+        let field_hints = schema
+            .fields
+            .iter()
+            .map(|f| ref_hint(f).map(InternedName::from))
+            .collect();
+        let mut strings: HashMap<Box<str>, u32> = HashMap::new();
+        strings.insert(Box::from(""), 0);
+        let mut bytes: HashMap<Box<[u8]>, u32> = HashMap::new();
+        bytes.insert(Vec::new().into_boxed_slice(), 0);
+        let mut ref_ids: HashMap<Box<[u8]>, u32> = HashMap::new();
+        ref_ids.insert(Vec::new().into_boxed_slice(), 0);
+        let capacity = fields.len() * 8;
+        CompactTableBuilder {
+            name,
+            schema_name: schema.name.clone(),
+            kind: schema.kind.clone(),
+            owner: schema.owner.clone(),
+            fields,
+            field_types,
+            field_hints,
+            owner_name: InternedName::from(schema.owner.as_str()),
+            strings,
+            bytes,
+            ref_ids,
+            data: Vec::with_capacity(capacity),
+            row_count: 0,
+            has_prefixes: false,
+        }
+    }
+
+    fn field_hint(&self, index: usize) -> Option<InternedName> {
+        self.field_hints.get(index).copied().flatten()
+    }
+
+    fn string_id(&mut self, value: &str) -> u32 {
+        if let Some(&id) = self.strings.get(value) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.insert(Box::from(value), id);
+        id
+    }
+
+    fn bytes_id(&mut self, value: &[u8]) -> u32 {
+        if let Some(&id) = self.bytes.get(value) {
+            return id;
+        }
+        let id = self.bytes.len() as u32;
+        self.bytes.insert(value.to_vec().into_boxed_slice(), id);
+        id
+    }
+
+    fn ref_id(&mut self, value: &[u8]) -> u32 {
+        if let Some(&id) = self.ref_ids.get(value) {
+            return id;
+        }
+        let id = self.ref_ids.len() as u32;
+        self.ref_ids.insert(value.to_vec().into_boxed_slice(), id);
+        id
+    }
+
+    fn push_null(&mut self) {
+        self.data.push(TAG_NULL);
+    }
+
+    fn push_bool(&mut self, value: bool) {
+        self.data.push(if value { TAG_TRUE } else { TAG_FALSE });
+    }
+
+    fn push_number(&mut self, value: f64) {
+        self.data.push(TAG_NUMBER);
+        self.data.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_string(&mut self, value: &str) {
+        let id = self.string_id(value);
+        self.data.push(TAG_STRING);
+        write_varint(&mut self.data, id);
+    }
+
+    fn push_date(&mut self, value: &str) {
+        let id = self.string_id(value);
+        self.data.push(TAG_DATE);
+        write_varint(&mut self.data, id);
+    }
+
+    fn push_guid(&mut self, value: [u8; 16]) {
+        self.data.push(TAG_GUID);
+        self.data.extend_from_slice(&value);
+    }
+
+    fn push_bytes(&mut self, value: &[u8]) {
+        let id = self.bytes_id(value);
+        self.data.push(TAG_BYTES);
+        write_varint(&mut self.data, id);
+    }
+
+    fn push_ref(&mut self, table: InternedName, id: &[u8]) {
+        self.data.push(TAG_REF);
+        write_varint(&mut self.data, table.id());
+        let id_id = self.ref_id(id);
+        write_varint(&mut self.data, id_id);
+    }
+
+    fn push_list_header(&mut self, len: usize) {
+        self.data.push(TAG_LIST);
+        write_varint(&mut self.data, len as u32);
+    }
+
+    fn push_value(&mut self, value: &RawValue) {
+        match value {
+            RawValue::Null => self.push_null(),
+            RawValue::Bool(flag) => self.push_bool(*flag),
+            RawValue::Number(number) => self.push_number(*number),
+            RawValue::String(text) => self.push_string(text),
+            RawValue::Date(text) => self.push_date(text),
+            RawValue::Guid(guid) => self.push_guid(*guid),
+            RawValue::Bytes(bytes) => self.push_bytes(bytes),
+            RawValue::Ref(reference) => self.push_ref(reference.table, &reference.id),
+            RawValue::List(items) => {
+                self.push_list_header(items.len());
+                for item in items.iter() {
+                    self.push_value(item);
+                }
+            }
+        }
+    }
+
+    /// Encodes one loose DT value the same way [`decode_loose_value`] does.
+    fn push_loose_dt(&mut self, value: Option<&DtValue>) {
+        match value {
+            None => self.push_null(),
+            Some(DtValue::Num(n)) => self.push_number(*n as f64),
+            Some(DtValue::Str(s)) => self.push_string(s.as_str()),
+            Some(DtValue::Bin(bytes)) => self.push_bytes(bytes),
+            Some(DtValue::Guid(g)) => self.push_guid(*g),
+            Some(DtValue::List(items)) => {
+                self.push_list_header(items.len());
+                for item in items {
+                    self.push_loose_dt(Some(item));
+                }
+            }
+        }
+    }
+
+    fn write_prefix_len(&mut self, len: usize) {
+        write_varint(&mut self.data, len as u32);
+    }
+
+    /// Appends one row from already decoded cells (used for 1CD).
+    fn push_row_values(&mut self, prefix: &[RawValue], cells: &[RawValue]) {
+        write_varint(&mut self.data, prefix.len() as u32);
+        if !prefix.is_empty() {
+            self.has_prefixes = true;
+            for value in prefix {
+                self.push_value(value);
+            }
+        }
+        for value in cells {
+            self.push_value(value);
+        }
+        self.row_count += 1;
+    }
+
+    fn finish(self) -> CompactRawTable {
+        let mut strings = vec![Box::<str>::from(""); self.strings.len()];
+        for (value, id) in self.strings {
+            strings[id as usize] = value;
+        }
+        let mut bytes = vec![Vec::new().into_boxed_slice(); self.bytes.len()];
+        for (value, id) in self.bytes {
+            bytes[id as usize] = value;
+        }
+        let mut ref_ids = vec![Vec::new().into_boxed_slice(); self.ref_ids.len()];
+        for (value, id) in self.ref_ids {
+            ref_ids[id as usize] = value;
+        }
+        CompactRawTable {
+            name: self.name,
+            schema_name: self.schema_name,
+            kind: self.kind,
+            owner: self.owner,
+            fields: self.fields,
+            field_types: self.field_types,
+            strings,
+            bytes,
+            ref_ids,
+            data: self.data,
+            row_count: self.row_count,
+            has_prefixes: self.has_prefixes,
+        }
+    }
+}
+
+/// Direct DT -> compact encoder for scalar single-type fields (the common
+/// path, avoids allocating a temporary `RawValue` per cell). Mirrors
+/// [`decode_typed_value`] branch for branch.
+fn encode_typed_scalar_dt(
+    out: &mut CompactTableBuilder,
+    code: Option<&str>,
+    hint: Option<InternedName>,
+    value: Option<&DtValue>,
+) {
+    let Some(value) = value else {
+        out.push_null();
+        return;
+    };
+    match value {
+        DtValue::Num(n) => match code {
+            Some("T") => {
+                let text = ticks_to_date(*n);
+                out.push_date(&text);
+            }
+            Some("L") => out.push_bool(*n != 0),
+            Some("N") => out.push_number(*n as f64),
+            Some("S") if *n == 0 => out.push_string(""),
+            Some("S") => {
+                let text = dt_text(value);
+                out.push_string(&text);
+            }
+            Some("R") | Some("E") | Some("B") if *n == 0 => {
+                if code == Some("B") && hint.is_none() {
+                    out.push_bytes(&[]);
+                } else {
+                    out.push_ref(hint.unwrap_or_else(InternedName::empty), &[]);
+                }
+            }
+            Some("V") if *n == 0 => out.push_bytes(&[]),
+            _ => out.push_number(*n as f64),
+        },
+        DtValue::Str(s) => match code {
+            Some("N") => out.push_number(dt_number(value)),
+            Some("T") => out.push_date(s.as_str()),
+            _ => out.push_string(s.as_str()),
+        },
+        DtValue::Bin(bytes) => {
+            if let Some(table) = hint {
+                out.push_ref(table, bytes);
+            } else if code == Some("S") {
+                let text = dt_text(value);
+                out.push_string(&text);
+            } else {
+                out.push_bytes(bytes);
+            }
+        }
+        DtValue::Guid(g) => {
+            if let Some(table) = hint {
+                out.push_ref(table, &g[..]);
+            } else {
+                out.push_guid(*g);
+            }
+        }
+        DtValue::List(items) => {
+            out.push_list_header(items.len());
+            for item in items {
+                out.push_loose_dt(Some(item));
+            }
+        }
+    }
+}
+
+/// Direct encoder for a generic two-slot reference (mirrors
+/// [`decode_generic_reference_cell`]).
+fn encode_generic_ref_dt(out: &mut CompactTableBuilder, values: &[Option<DtValue>]) {
+    if values.iter().all(|v| v.is_none()) {
+        out.push_null();
+        return;
+    }
+    let mut id: Option<&[u8]> = None;
+    let mut numeric_only = true;
+    for value in values {
+        match value {
+            None => {}
+            Some(DtValue::Guid(g)) => {
+                id = Some(&g[..]);
+                break;
+            }
+            Some(DtValue::Bin(b)) if !b.is_empty() => {
+                id = Some(b.as_slice());
+                break;
+            }
+            Some(DtValue::Num(_)) => {}
+            Some(_) => numeric_only = false,
+        }
+    }
+    match id {
+        Some(id) => out.push_ref(InternedName::empty(), id),
+        None if numeric_only => out.push_ref(InternedName::empty(), &[]),
+        None => {
+            out.push_list_header(values.len());
+            for value in values {
+                out.push_loose_dt(value.as_ref());
+            }
+        }
+    }
+}
+
+fn encode_prefix_dt(
+    out: &mut CompactTableBuilder,
+    table: &SchemaTable,
+    prefix: &[Option<DtValue>],
+) {
+    for (index, value) in prefix.iter().enumerate() {
+        match value {
+            Some(DtValue::Guid(g)) if index == 0 && !table.owner.is_empty() => {
+                out.push_ref(out.owner_name, &g[..]);
+            }
+            Some(DtValue::Bin(b)) if index == 0 && !table.owner.is_empty() => {
+                out.push_ref(out.owner_name, b);
+            }
+            other => out.push_loose_dt(other.as_ref()),
+        }
+    }
+}
+
+/// Direct encoder for schema-aligned fields (mirrors [`decode_fields_aligned`]).
+fn encode_fields_aligned_dt(
+    out: &mut CompactTableBuilder,
+    fields: &[SchemaField],
+    values: &[Option<DtValue>],
+    skip_marked: bool,
+) {
+    let mut pos = 0usize;
+    for (index, field) in fields.iter().enumerate() {
+        if skip_marked && field.name.eq_ignore_ascii_case("Marked") {
+            out.push_null();
+            continue;
+        }
+        let width = field_row_width(field);
+        if pos >= values.len() {
+            out.push_null();
+        } else {
+            let end = (pos + width).min(values.len());
+            let slice = &values[pos..end];
+            if field.types.len() > 1 {
+                let decoded = decode_union_cell(field, slice);
+                out.push_value(&decoded);
+            } else if width > 1 {
+                encode_generic_ref_dt(out, slice);
+            } else {
+                let hint = out.field_hint(index);
+                encode_typed_scalar_dt(
+                    out,
+                    field_code(field),
+                    hint,
+                    slice.first().and_then(|v| v.as_ref()),
+                );
+            }
+        }
+        pos += width;
+    }
+}
+
+/// Direct row encoder with the same alignment rules as
+/// [`decode_raw_row_with_prefix`].
+fn encode_row_dt(out: &mut CompactTableBuilder, table: &SchemaTable, row: &[Option<DtValue>]) {
+    let fields = &table.fields;
+    let has_marked = fields
+        .iter()
+        .any(|f| f.name.eq_ignore_ascii_case("Marked"));
+    let width_all: usize = fields.iter().map(field_row_width).sum();
+    let width_no_marked: usize = fields
+        .iter()
+        .filter(|f| !f.name.eq_ignore_ascii_case("Marked"))
+        .map(field_row_width)
+        .sum();
+    let empty: &[Option<DtValue>] = &[];
+    let (prefix, aligned, skip_marked) = if table.kind == "I" && row.len() > width_all {
+        let offset = row.len() - width_all;
+        (&row[..offset], &row[offset..], false)
+    } else if row.len() == width_all {
+        (empty, row, false)
+    } else if has_marked && row.len() == width_no_marked {
+        (empty, row, true)
+    } else if row.len() > width_all {
+        let offset = row.len() - width_all;
+        (&row[..offset], &row[offset..], false)
+    } else {
+        let skip_marked = has_marked && row.len() <= width_no_marked;
+        (empty, row, skip_marked)
+    };
+    out.write_prefix_len(prefix.len());
+    if !prefix.is_empty() {
+        out.has_prefixes = true;
+        encode_prefix_dt(out, table, prefix);
+    }
+    encode_fields_aligned_dt(out, fields, aligned, skip_marked);
+    out.row_count += 1;
+}
+
 /// Name-indexed collection of raw tables (only tables that have rows).
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// Tables loaded from `.dt`/1CD are kept in the compact encoded form until
+/// they are accessed (see [`RawStoreMode`]); tables inserted explicitly via
+/// [`RawTableStore::insert`] are kept materialized.
 pub struct RawTableStore {
-    tables: BTreeMap<String, RawTable>,
+    tables: BTreeMap<String, RawTableEntry>,
+}
+
+struct RawTableEntry {
+    schema_name: String,
+    row_count: usize,
+    cells_count: usize,
+    /// Compact bytes that have not been materialized yet; taken (and released)
+    /// by the first `materialize()` call.
+    compact: Mutex<Option<Arc<CompactRawTable>>>,
+    materialized: OnceLock<RawTable>,
+}
+
+impl RawTableEntry {
+    fn from_raw(table: RawTable) -> RawTableEntry {
+        let schema_name = table.schema_name.clone();
+        let row_count = table.row_count();
+        let cells_count = table.rows.iter().map(Vec::len).sum();
+        let materialized = OnceLock::new();
+        let _ = materialized.set(table);
+        RawTableEntry {
+            schema_name,
+            row_count,
+            cells_count,
+            compact: Mutex::new(None),
+            materialized,
+        }
+    }
+
+    fn from_compact(table: CompactRawTable) -> RawTableEntry {
+        let schema_name = table.schema_name.clone();
+        let row_count = table.row_count;
+        let cells_count = row_count * table.fields.len();
+        RawTableEntry {
+            schema_name,
+            row_count,
+            cells_count,
+            compact: Mutex::new(Some(Arc::new(table))),
+            materialized: OnceLock::new(),
+        }
+    }
+
+    fn materialize(&self) -> &RawTable {
+        self.materialized.get_or_init(|| {
+            let compact = self
+                .compact
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("raw table: compact data missing");
+            compact.materialize()
+        })
+    }
+
+    fn materialize_mut(&mut self) -> &mut RawTable {
+        if self.materialized.get().is_none() {
+            let compact = self
+                .compact
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("raw table: compact data missing");
+            let _ = self.materialized.set(compact.materialize());
+        }
+        self.materialized
+            .get_mut()
+            .expect("raw table: materialization failed")
+    }
+
+    fn into_raw(self) -> RawTable {
+        if let Some(table) = self.materialized.into_inner() {
+            return table;
+        }
+        let compact = self
+            .compact
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("raw table: compact data missing");
+        compact.materialize()
+    }
+
+    fn approx_bytes(&self) -> usize {
+        if let Some(table) = self.materialized.get() {
+            table.approx_bytes()
+        } else {
+            self.compact
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|c| c.approx_bytes())
+                .unwrap_or(0)
+        }
+    }
+}
+
+impl fmt::Debug for RawTableStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawTableStore")
+            .field("tables", &self.tables.keys().collect::<Vec<_>>())
+            .field("rows", &self.total_rows())
+            .finish()
+    }
+}
+
+impl Clone for RawTableStore {
+    fn clone(&self) -> Self {
+        let tables = self
+            .tables
+            .iter()
+            .map(|(name, entry)| {
+                let compact = Mutex::new(
+                    entry
+                        .compact
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(Arc::clone),
+                );
+                let materialized = OnceLock::new();
+                if let Some(table) = entry.materialized.get() {
+                    let _ = materialized.set(table.clone());
+                }
+                (
+                    name.clone(),
+                    RawTableEntry {
+                        schema_name: entry.schema_name.clone(),
+                        row_count: entry.row_count,
+                        cells_count: entry.cells_count,
+                        compact,
+                        materialized,
+                    },
+                )
+            })
+            .collect();
+        RawTableStore { tables }
+    }
+}
+
+impl PartialEq for RawTableStore {
+    fn eq(&self, other: &Self) -> bool {
+        if self.tables.len() != other.tables.len() {
+            return false;
+        }
+        self.tables.iter().all(|(name, left)| {
+            other
+                .tables
+                .get(name)
+                .map(|right| left.materialize() == right.materialize())
+                .unwrap_or(false)
+        })
+    }
+}
+
+impl Default for RawTableStore {
+    fn default() -> Self {
+        RawTableStore {
+            tables: BTreeMap::new(),
+        }
+    }
 }
 
 impl RawTableStore {
@@ -359,21 +1499,32 @@ impl RawTableStore {
         RawTableStore::default()
     }
 
-    /// Insert (or replace) a table. Empty tables are kept if inserted
-    /// explicitly; the streaming collector skips them.
+    /// Insert (or replace) a table in materialized form. Empty tables are kept
+    /// if inserted explicitly; the streaming collector skips them.
     pub fn insert(&mut self, table: RawTable) -> Option<RawTable> {
-        self.tables.insert(table.name.clone(), table)
+        let name = table.name.clone();
+        self.tables
+            .insert(name, RawTableEntry::from_raw(table))
+            .map(RawTableEntry::into_raw)
+    }
+
+    fn insert_compact(&mut self, table: CompactRawTable) -> Option<RawTable> {
+        let name = table.name.clone();
+        self.tables
+            .insert(name, RawTableEntry::from_compact(table))
+            .map(RawTableEntry::into_raw)
     }
 
     /// Table by full name (`Reference53`, `Document56_VT57`) or by the short
-    /// schema name of a sub-table (`VT57`).
+    /// schema name of a sub-table (`VT57`). Materializes the table on demand.
     pub fn table(&self, name: &str) -> Option<&RawTable> {
-        if let Some(table) = self.tables.get(name) {
-            return Some(table);
+        if let Some(entry) = self.tables.get(name) {
+            return Some(entry.materialize());
         }
         self.tables
             .values()
-            .find(|t| t.schema_name.eq_ignore_ascii_case(name))
+            .find(|entry| entry.schema_name.eq_ignore_ascii_case(name))
+            .map(RawTableEntry::materialize)
     }
 
     pub fn table_mut(&mut self, name: &str) -> Option<&mut RawTable> {
@@ -381,23 +1532,29 @@ impl RawTableStore {
             let key = self
                 .tables
                 .values()
-                .find(|t| t.schema_name.eq_ignore_ascii_case(name))
-                .map(|t| t.name.clone())?;
-            return self.tables.get_mut(&key);
+                .find(|entry| entry.schema_name.eq_ignore_ascii_case(name))
+                .map(|entry| entry.schema_name.clone())?;
+            // Locate by schema name in the map keys.
+            let full_key = self
+                .tables
+                .iter()
+                .find(|(_, entry)| entry.schema_name == key)
+                .map(|(k, _)| k.clone())?;
+            return self.tables.get_mut(&full_key).map(|e| e.materialize_mut());
         }
-        self.tables.get_mut(name)
+        self.tables.get_mut(name).map(RawTableEntry::materialize_mut)
     }
 
     pub fn remove(&mut self, name: &str) -> Option<RawTable> {
-        if let Some(table) = self.tables.remove(name) {
-            return Some(table);
+        if let Some(entry) = self.tables.remove(name) {
+            return Some(entry.into_raw());
         }
         let key = self
             .tables
-            .values()
-            .find(|t| t.schema_name.eq_ignore_ascii_case(name))
-            .map(|t| t.name.clone())?;
-        self.tables.remove(&key)
+            .iter()
+            .find(|(_, entry)| entry.schema_name.eq_ignore_ascii_case(name))
+            .map(|(key, _)| key.clone())?;
+        self.tables.remove(&key).map(RawTableEntry::into_raw)
     }
 
     /// Names of the stored tables (sorted).
@@ -406,7 +1563,7 @@ impl RawTableStore {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &RawTable)> {
-        self.tables.iter()
+        self.tables.iter().map(|(name, entry)| (name, entry.materialize()))
     }
 
     /// Number of stored tables (tables with rows).
@@ -419,37 +1576,38 @@ impl RawTableStore {
     }
 
     pub fn total_rows(&self) -> usize {
-        self.tables.values().map(RawTable::row_count).sum()
+        self.tables.values().map(|entry| entry.row_count).sum()
     }
 
     pub fn total_cells(&self) -> usize {
-        self.tables
-            .values()
-            .map(|t| t.rows.iter().map(Vec::len).sum::<usize>())
-            .sum()
+        self.tables.values().map(|entry| entry.cells_count).sum()
     }
 
-    /// Approximate memory footprint of all stored tables in bytes.
+    /// Approximate memory footprint of all stored tables in bytes (compact
+    /// encoded size for tables that have not been materialized yet).
     pub fn approx_bytes(&self) -> usize {
         std::mem::size_of::<RawTableStore>()
-            + self.tables.len() * std::mem::size_of::<(String, RawTable)>()
+            + self.tables.len() * std::mem::size_of::<(String, RawTableEntry)>()
             + self
                 .tables
-                .values()
-                .map(|t| t.name.len() + t.approx_bytes())
+                .iter()
+                .map(|(name, entry)| name.len() + entry.approx_bytes())
                 .sum::<usize>()
     }
 
     /// The `n` tables with the most rows (descending row count, then name).
     pub fn top_tables(&self, n: usize) -> Vec<&RawTable> {
-        let mut tables: Vec<&RawTable> = self.tables.values().collect();
-        tables.sort_by(|a, b| {
-            b.row_count()
-                .cmp(&a.row_count())
-                .then_with(|| a.name.cmp(&b.name))
+        let mut tables: Vec<(&String, &RawTableEntry)> = self.tables.iter().collect();
+        tables.sort_by(|(a_name, a), (b_name, b)| {
+            b.row_count
+                .cmp(&a.row_count)
+                .then_with(|| a_name.cmp(b_name))
         });
         tables.truncate(n);
         tables
+            .into_iter()
+            .map(|(_, entry)| entry.materialize())
+            .collect()
     }
 
     pub fn clear(&mut self) {
@@ -558,23 +1716,23 @@ fn decode_typed_value(
     };
     match value {
         DtValue::Num(n) => match code {
-            Some("T") => RawValue::Date(ticks_to_date(*n).into_boxed_str()),
+            Some("T") => RawValue::Date(ticks_to_date(*n).into()),
             Some("L") => RawValue::Bool(*n != 0),
             Some("N") => RawValue::Number(*n as f64),
             Some("S") if *n == 0 => RawValue::String("".into()),
-            Some("S") => RawValue::String(dt_text(value).into_boxed_str()),
+            Some("S") => RawValue::String(dt_text(value).into()),
             Some("R") | Some("E") | Some("B") if *n == 0 => {
                 if code == Some("B") && hint.is_none() {
                     // Binary zero of a plain binary field.
-                    RawValue::Bytes(Vec::new().into_boxed_slice())
+                    RawValue::Bytes(Vec::new().into())
                 } else {
                     RawValue::Ref(Box::new(RawRef {
-                        table: hint.unwrap_or("").to_string(),
+                        table: InternedName::from(hint.unwrap_or("")),
                         id: Vec::new(),
                     }))
                 }
             }
-            Some("V") if *n == 0 => RawValue::Bytes(Vec::new().into_boxed_slice()),
+            Some("V") if *n == 0 => RawValue::Bytes(Vec::new().into()),
             _ => RawValue::Number(*n as f64),
         },
         DtValue::Str(s) => match code {
@@ -585,11 +1743,11 @@ fn decode_typed_value(
         DtValue::Bin(bytes) => {
             if let Some(table) = hint {
                 RawValue::Ref(Box::new(RawRef {
-                    table: table.to_string(),
+                    table: InternedName::from(table),
                     id: bytes.clone(),
                 }))
             } else if code == Some("S") {
-                RawValue::String(dt_text(value).into_boxed_str())
+                RawValue::String(dt_text(value).into())
             } else {
                 RawValue::Bytes(bytes.as_slice().into())
             }
@@ -597,7 +1755,7 @@ fn decode_typed_value(
         DtValue::Guid(g) => {
             if let Some(table) = hint {
                 RawValue::Ref(Box::new(RawRef {
-                    table: table.to_string(),
+                    table: InternedName::from(table),
                     id: g.to_vec(),
                 }))
             } else {
@@ -624,13 +1782,13 @@ fn decode_prefix(table: &SchemaTable, prefix: &[Option<DtValue>]) -> Vec<RawValu
         let decoded = match value {
             Some(DtValue::Guid(g)) if index == 0 && !table.owner.is_empty() => {
                 RawValue::Ref(Box::new(RawRef {
-                    table: table.owner.clone(),
+                    table: InternedName::from(table.owner.as_str()),
                     id: g.to_vec(),
                 }))
             }
             Some(DtValue::Bin(b)) if index == 0 && !table.owner.is_empty() => {
                 RawValue::Ref(Box::new(RawRef {
-                    table: table.owner.clone(),
+                    table: InternedName::from(table.owner.as_str()),
                     id: b.clone(),
                 }))
             }
@@ -678,11 +1836,11 @@ fn decode_generic_reference_cell(values: &[Option<DtValue>]) -> RawValue {
     }
     match id {
         Some(id) => RawValue::Ref(Box::new(RawRef {
-            table: String::new(),
+            table: InternedName::empty(),
             id,
         })),
         None if numeric_only => RawValue::Ref(Box::new(RawRef {
-            table: String::new(),
+            table: InternedName::empty(),
             id: Vec::new(),
         })),
         None => loose_slots(values),
@@ -890,15 +2048,13 @@ pub fn flatten_schema_table_refs(schema: &DbSchema) -> Vec<&SchemaTable> {
 }
 
 struct RawTableBuilder<'a> {
-    index: usize,
     schema: &'a SchemaTable,
     table: RawTable,
 }
 
 impl<'a> RawTableBuilder<'a> {
-    fn new(index: usize, schema: &'a SchemaTable) -> Self {
+    fn new(schema: &'a SchemaTable) -> Self {
         RawTableBuilder {
-            index,
             schema,
             table: RawTable::from_schema(schema),
         }
@@ -920,6 +2076,27 @@ impl<'a> RawTableBuilder<'a> {
     }
 }
 
+enum CurrentTableBuilder<'a> {
+    Compact {
+        index: usize,
+        schema: &'a SchemaTable,
+        table: CompactTableBuilder,
+    },
+    Full {
+        index: usize,
+        builder: RawTableBuilder<'a>,
+    },
+}
+
+impl<'a> CurrentTableBuilder<'a> {
+    fn index(&self) -> usize {
+        match self {
+            CurrentTableBuilder::Compact { index, .. } => *index,
+            CurrentTableBuilder::Full { index, .. } => *index,
+        }
+    }
+}
+
 /// Streaming collector for all tables of a `.dt` dump.
 ///
 /// Feed rows in `DataBase` order via [`RawTableCollector::push_row`] with the
@@ -929,26 +2106,57 @@ impl<'a> RawTableBuilder<'a> {
 pub struct RawTableCollector<'a> {
     flat: Vec<&'a SchemaTable>,
     store: RawTableStore,
-    current: Option<RawTableBuilder<'a>>,
+    mode: RawStoreMode,
+    current: Option<CurrentTableBuilder<'a>>,
     row_count: usize,
     unknown_rows: usize,
 }
 
 impl<'a> RawTableCollector<'a> {
     pub fn new(schema: &'a DbSchema) -> Self {
+        RawTableCollector::with_mode(schema, RawStoreMode::from_env())
+    }
+
+    /// Creates a collector with an explicit storage policy.
+    pub fn with_mode(schema: &'a DbSchema, mode: RawStoreMode) -> Self {
         RawTableCollector {
             flat: flatten_schema_table_refs(schema),
             store: RawTableStore::default(),
+            mode,
             current: None,
             row_count: 0,
             unknown_rows: 0,
         }
     }
 
+    fn start_table(&mut self, index: usize, schema: &'a SchemaTable) {
+        let builder = match self.mode {
+            RawStoreMode::Compact => CurrentTableBuilder::Compact {
+                index,
+                schema,
+                table: CompactTableBuilder::new(schema),
+            },
+            RawStoreMode::Full => CurrentTableBuilder::Full {
+                index,
+                builder: RawTableBuilder::new(schema),
+            },
+        };
+        self.current = Some(builder);
+    }
+
     fn flush(&mut self) {
         if let Some(builder) = self.current.take() {
-            if !builder.table.rows.is_empty() {
-                self.store.insert(builder.table);
+            match builder {
+                CurrentTableBuilder::Compact { table, .. } => {
+                    if table.row_count > 0 {
+                        self.store.insert_compact(table.finish());
+                    }
+                }
+                CurrentTableBuilder::Full { builder, .. } => {
+                    if !builder.table.rows.is_empty() {
+                        self.store.insert(builder.table);
+                    }
+                }
             }
         }
     }
@@ -956,10 +2164,13 @@ impl<'a> RawTableCollector<'a> {
     /// Adds one decoded dump row for the table at `index` in flattened schema
     /// order.
     pub fn push_row(&mut self, index: usize, row: &[Option<DtValue>]) {
-        if self.current.as_ref().map(|b| b.index) != Some(index) {
+        if self.current.as_ref().map(|b| b.index()) != Some(index) {
             self.flush();
             match self.flat.get(index) {
-                Some(schema) => self.current = Some(RawTableBuilder::new(index, schema)),
+                Some(schema) => {
+                    let schema: &'a SchemaTable = schema;
+                    self.start_table(index, schema);
+                }
                 None => {
                     self.unknown_rows += 1;
                     return;
@@ -967,7 +2178,12 @@ impl<'a> RawTableCollector<'a> {
             }
         }
         if let Some(builder) = self.current.as_mut() {
-            builder.push(row);
+            match builder {
+                CurrentTableBuilder::Compact {
+                    schema, table, ..
+                } => encode_row_dt(table, schema, row),
+                CurrentTableBuilder::Full { builder, .. } => builder.push(row),
+            }
             self.row_count += 1;
         }
     }
@@ -995,6 +2211,7 @@ impl<'a> RawTableCollector<'a> {
 /// The schema must be the same `DBSchema` the dump was created with (see
 /// [`super::dt_load::flatten_schema_tables`] for the table order). All tables
 /// are decoded, including registers and object kinds that are not modeled.
+/// The storage policy follows `REMOVE1C_RAW_MODE` (default `compact`).
 pub fn load_raw_tables<R: Read>(src: R, schema: &DbSchema) -> Result<RawTableStore, String> {
     let started = Instant::now();
     let mut collector = RawTableCollector::new(schema);
@@ -1005,13 +2222,14 @@ pub fn load_raw_tables<R: Read>(src: R, schema: &DbSchema) -> Result<RawTableSto
     let unknown_rows = collector.unknown_rows();
     let store = collector.finish();
     timing_log(&format!(
-        "timing raw read_database: {:.2}s (tables={} rows={} cells={} approx={} bytes unknown_rows={})",
+        "timing raw read_database: {:.2}s (tables={} rows={} cells={} approx={} bytes unknown_rows={} mode={})",
         started.elapsed().as_secs_f64(),
         store.len(),
         store.total_rows(),
         store.total_cells(),
         store.approx_bytes(),
-        unknown_rows
+        unknown_rows,
+        RawStoreMode::from_env().as_str()
     ));
     Ok(store)
 }
@@ -1042,6 +2260,7 @@ pub fn load_raw_tables<R: Read>(src: R, schema: &DbSchema) -> Result<RawTableSto
 /// Tables with zero rows are not inserted (same as [`RawTableCollector`]).
 pub fn raw_tables_from_cd1(file: &Cd1File, schema: &DbSchema) -> RawTableStore {
     let started = Instant::now();
+    let mode = RawStoreMode::from_env();
     let mut store = RawTableStore::default();
     for schema_table in flatten_schema_table_refs(schema) {
         let Some(table) = file.table(&schema_table.physical_name()) else {
@@ -1065,50 +2284,85 @@ pub fn raw_tables_from_cd1(file: &Cd1File, schema: &DbSchema) -> RawTableStore {
         } else {
             Vec::new()
         };
-        let mut raw = RawTable::from_schema(schema_table);
-        for row in rows.iter().filter(|row| !row.is_empty()) {
-            let mut cells = Vec::with_capacity(schema_table.fields.len());
-            for (field, column) in schema_table.fields.iter().zip(&columns) {
-                let value = column
-                    .as_ref()
-                    .and_then(|name| file.value(table, row, name).ok());
-                cells.push(match value {
-                    Some(value) => raw_cd1_value(file, table, Some(field), &value),
-                    None => RawValue::Null,
-                });
-            }
-            if !prefix_fields.is_empty() {
-                let mut prefix = Vec::with_capacity(prefix_fields.len());
-                for (index, field) in prefix_fields.iter().enumerate() {
-                    let value = file.value(table, row, &field.name).ok();
-                    prefix.push(raw_cd1_prefix_value(
-                        file,
-                        table,
-                        schema_table,
-                        index,
-                        value,
-                    ));
+        match mode {
+            RawStoreMode::Compact => {
+                let mut builder = CompactTableBuilder::new(schema_table);
+                for row in rows.iter().filter(|row| !row.is_empty()) {
+                    let mut cells = Vec::with_capacity(schema_table.fields.len());
+                    for (field, column) in schema_table.fields.iter().zip(&columns) {
+                        let value = column
+                            .as_ref()
+                            .and_then(|name| file.value(table, row, name).ok());
+                        cells.push(match value {
+                            Some(value) => raw_cd1_value(file, table, Some(field), &value),
+                            None => RawValue::Null,
+                        });
+                    }
+                    let mut prefix = Vec::with_capacity(prefix_fields.len());
+                    for (index, field) in prefix_fields.iter().enumerate() {
+                        let value = file.value(table, row, &field.name).ok();
+                        prefix.push(raw_cd1_prefix_value(
+                            file,
+                            table,
+                            schema_table,
+                            index,
+                            value,
+                        ));
+                    }
+                    builder.push_row_values(&prefix, &cells);
                 }
-                if raw.prefixes.is_empty() {
-                    raw.prefixes.resize_with(raw.rows.len(), Vec::new);
+                if builder.row_count > 0 {
+                    store.insert_compact(builder.finish());
                 }
-                raw.prefixes.push(prefix);
-            } else if !raw.prefixes.is_empty() {
-                raw.prefixes.push(Vec::new());
             }
-            raw.rows.push(cells);
-        }
-        if !raw.rows.is_empty() {
-            store.insert(raw);
+            RawStoreMode::Full => {
+                let mut raw = RawTable::from_schema(schema_table);
+                for row in rows.iter().filter(|row| !row.is_empty()) {
+                    let mut cells = Vec::with_capacity(schema_table.fields.len());
+                    for (field, column) in schema_table.fields.iter().zip(&columns) {
+                        let value = column
+                            .as_ref()
+                            .and_then(|name| file.value(table, row, name).ok());
+                        cells.push(match value {
+                            Some(value) => raw_cd1_value(file, table, Some(field), &value),
+                            None => RawValue::Null,
+                        });
+                    }
+                    if !prefix_fields.is_empty() {
+                        let mut prefix = Vec::with_capacity(prefix_fields.len());
+                        for (index, field) in prefix_fields.iter().enumerate() {
+                            let value = file.value(table, row, &field.name).ok();
+                            prefix.push(raw_cd1_prefix_value(
+                                file,
+                                table,
+                                schema_table,
+                                index,
+                                value,
+                            ));
+                        }
+                        if raw.prefixes.is_empty() {
+                            raw.prefixes.resize_with(raw.rows.len(), Vec::new);
+                        }
+                        raw.prefixes.push(prefix);
+                    } else if !raw.prefixes.is_empty() {
+                        raw.prefixes.push(Vec::new());
+                    }
+                    raw.rows.push(cells);
+                }
+                if !raw.rows.is_empty() {
+                    store.insert(raw);
+                }
+            }
         }
     }
     timing_log(&format!(
-        "timing raw read_cd1: {:.2}s (tables={} rows={} cells={} approx={} bytes)",
+        "timing raw read_cd1: {:.2}s (tables={} rows={} cells={} approx={} bytes mode={})",
         started.elapsed().as_secs_f64(),
         store.len(),
         store.total_rows(),
         store.total_cells(),
-        store.approx_bytes()
+        store.approx_bytes(),
+        mode.as_str()
     ));
     store
 }
@@ -1131,11 +2385,11 @@ fn raw_cd1_value(
             _ => RawValue::Number(*n),
         },
         Cd1Value::Text(s) => RawValue::String(s.as_str().into()),
-        Cd1Value::DateTime(d) => RawValue::Date(d.to_string().into_boxed_str()),
-        Cd1Value::Version(v) => RawValue::Bytes(v.as_bytes().to_vec().into_boxed_slice()),
+        Cd1Value::DateTime(d) => RawValue::Date(d.to_string().into()),
+        Cd1Value::Version(v) => RawValue::Bytes(v.as_bytes().to_vec().into()),
         Cd1Value::Binary(bytes) => match hint {
             Some(target) => RawValue::Ref(Box::new(RawRef {
-                table: target.to_string(),
+                table: InternedName::from(target),
                 id: bytes.clone(),
             })),
             None => RawValue::Bytes(bytes.as_slice().into()),
@@ -1147,9 +2401,9 @@ fn raw_cd1_value(
                         .chunks_exact(2)
                         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                         .collect();
-                    RawValue::String(String::from_utf16_lossy(&units).into_boxed_str())
+                    RawValue::String(String::from_utf16_lossy(&units).into())
                 } else {
-                    RawValue::Bytes(bytes.into_boxed_slice())
+                    RawValue::Bytes(bytes.into())
                 }
             }
             Some(Err(_)) | None => RawValue::Null,
@@ -1172,7 +2426,7 @@ fn raw_cd1_prefix_value(
         None => RawValue::Null,
         Some(Cd1Value::Binary(bytes)) if index == 0 && !schema_table.owner.is_empty() => {
             RawValue::Ref(Box::new(RawRef {
-                table: schema_table.owner.clone(),
+                table: InternedName::from(schema_table.owner.as_str()),
                 id: bytes,
             }))
         }
@@ -1430,11 +2684,11 @@ mod tests {
             ),
             (
                 schema_type("V", ""),
-                RawValue::Bytes(Vec::new().into_boxed_slice()),
+                RawValue::Bytes(Vec::new().into()),
             ),
             (
                 schema_type("B", ""),
-                RawValue::Bytes(Vec::new().into_boxed_slice()),
+                RawValue::Bytes(Vec::new().into()),
             ),
             (
                 schema_type("R", "Reference53"),
@@ -1508,7 +2762,7 @@ mod tests {
         assert_eq!(
             cells[1],
             RawValue::Ref(Box::new(RawRef {
-                table: String::new(),
+                table: "".into(),
                 id: recorder_id.to_vec(),
             }))
         );
@@ -1639,7 +2893,7 @@ mod tests {
         assert_eq!(
             cells[0],
             RawValue::Ref(Box::new(RawRef {
-                table: String::new(),
+                table: "".into(),
                 id: id.to_vec(),
             }))
         );
@@ -1658,7 +2912,7 @@ mod tests {
         assert_eq!(
             cells[0],
             RawValue::Ref(Box::new(RawRef {
-                table: String::new(),
+                table: "".into(),
                 id: Vec::new(),
             }))
         );
@@ -2398,5 +3652,215 @@ mod tests {
                 started.elapsed().as_secs_f64()
             );
         }
+    }
+
+    #[test]
+    fn raw_value_layout_is_compact_and_shared_cells_dedupe() {
+        assert!(
+            std::mem::size_of::<RawValue>() <= 24,
+            "RawValue must stay at most 24 bytes, got {}",
+            std::mem::size_of::<RawValue>()
+        );
+        assert!(
+            std::mem::size_of::<RawRef>() <= 32,
+            "RawRef must stay at most 32 bytes, got {}",
+            std::mem::size_of::<RawRef>()
+        );
+        assert_eq!(std::mem::size_of::<InternedName>(), 4);
+        let a: SharedStr = "повтор".into();
+        let b: SharedStr = "повтор".into();
+        let c = a.clone();
+        assert_eq!(a, b);
+        assert!(Arc::ptr_eq(&a.0, &c.0));
+        let name = InternedName::from("Reference53");
+        let same = InternedName::from("Reference53".to_string());
+        assert_eq!(name, same);
+        assert_eq!(name.id(), same.id());
+        assert_eq!(name, "Reference53");
+        assert_eq!(name.to_string(), "Reference53");
+        assert_eq!(InternedName::from("").id(), 0);
+        let bytes: SharedBytes = vec![1u8, 2, 3].into();
+        assert_eq!(bytes.as_ref(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn store_mode_names_parse_compact_and_full() {
+        assert_eq!(RawStoreMode::parse("full"), RawStoreMode::Full);
+        assert_eq!(RawStoreMode::parse(" EAGER "), RawStoreMode::Full);
+        assert_eq!(RawStoreMode::parse("compact"), RawStoreMode::Compact);
+        assert_eq!(RawStoreMode::parse("lazy"), RawStoreMode::Compact);
+        assert_eq!(RawStoreMode::parse(""), RawStoreMode::Compact);
+        assert_eq!(RawStoreMode::Compact.as_str(), "compact");
+        assert_eq!(RawStoreMode::Full.as_str(), "full");
+    }
+
+    #[test]
+    fn compact_store_roundtrips_all_values_and_materializes_on_demand() {
+        let schema = sample_schema();
+        let date_ticks = 719_162 * 86_400 * 10_000;
+        let id = [0x11u8; 16];
+        let repeated_ref = [0x22u8; 16];
+        let reference_row = vec![
+            Some(DtValue::Guid(id)),
+            Some(DtValue::Bin(vec![1, 2, 3, 4])),
+            Some(DtValue::Str("001".into())),
+            Some(DtValue::Str("Повторяющееся описание".into())),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(date_ticks)),
+            Some(DtValue::Num(42)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Bin(b"abc".to_vec())),
+            Some(DtValue::Guid(repeated_ref)),
+        ];
+        let vt_row = vec![
+            Some(DtValue::Guid(repeated_ref)),
+            Some(DtValue::Num(9)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Guid([0x44; 16])),
+            Some(DtValue::Str("ячейка".into())),
+        ];
+        let rows_per_table = vec![
+            vec![reference_row.clone(); 64],
+            vec![],
+            vec![vt_row.clone(); 16],
+        ];
+
+        let mut compact_collector =
+            RawTableCollector::with_mode(&schema, RawStoreMode::Compact);
+        let mut full_collector = RawTableCollector::with_mode(&schema, RawStoreMode::Full);
+        for (index, rows) in rows_per_table.iter().enumerate() {
+            for row in rows {
+                compact_collector.push_row(index, row);
+                full_collector.push_row(index, row);
+            }
+        }
+        let compact_store = compact_collector.finish();
+        let full_store = full_collector.finish();
+        // Compact encoded footprint is much smaller before materialization.
+        assert!(
+            compact_store.approx_bytes() < full_store.approx_bytes(),
+            "compact={} full={}",
+            compact_store.approx_bytes(),
+            full_store.approx_bytes()
+        );
+        assert_eq!(compact_store.total_rows(), full_store.total_rows());
+        assert_eq!(compact_store.total_cells(), full_store.total_cells());
+        assert_eq!(compact_store.table_names(), full_store.table_names());
+
+        // On-demand materialization produces identical tables (including VT
+        // prefixes, union/generic cells and repeated values).
+        let compact_ref = compact_store.table("Reference53").unwrap();
+        let full_ref = full_store.table("Reference53").unwrap();
+        assert_eq!(compact_ref, full_ref);
+        assert_eq!(
+            compact_ref.field_value(0, "Code"),
+            Some(&RawValue::String("001".into()))
+        );
+        assert_eq!(
+            compact_ref.field_value(0, "Date"),
+            Some(&RawValue::Date("01.01.1970 00:00:00".into()))
+        );
+        assert!(is_ref(
+            compact_ref.field_value(0, "Ref").unwrap(),
+            "Reference53",
+            &repeated_ref
+        ));
+        let compact_vt = compact_store.table("VT57").unwrap();
+        let full_vt = full_store.table("VT57").unwrap();
+        assert_eq!(compact_vt, full_vt);
+        assert_eq!(compact_vt.prefix(0).len(), 2);
+        assert!(is_ref(&compact_vt.prefix(0)[0], "Document56", &repeated_ref));
+        assert_eq!(compact_store, full_store);
+
+        // Explicit insert, clone, mutation and removal keep working on a
+        // compact store.
+        let mut store = compact_store.clone();
+        store.insert(compact_ref.clone());
+        let cloned_pre = store.clone();
+        store.table_mut("Reference53").unwrap().rows[0][2] =
+            RawValue::String("changed".into());
+        assert_eq!(
+            store.table("Reference53").unwrap().value(0, 2),
+            Some(&RawValue::String("changed".into()))
+        );
+        assert_eq!(
+            cloned_pre.table("Reference53").unwrap().value(0, 2),
+            Some(&RawValue::String("001".into()))
+        );
+        assert!(store.remove("Reference53").is_some());
+        assert!(store.table("Reference53").is_none());
+        assert_eq!(store.top_tables(1)[0].name, "Document56_VT57");
+    }
+
+    #[test]
+    fn compact_store_matches_full_mode_for_real_decoding_rules_in_small_schema() {
+        // Union + generic reference + long row with prefix + short/trailing
+        // rows: both modes must decode/encode identically.
+        let table = schema_table(
+            "Reference94",
+            "N",
+            "",
+            vec![
+                field("ID", vec![schema_type("R", "Reference94")]),
+                field("Marked", vec![schema_type("L", "")]),
+                field(
+                    "Union",
+                    vec![
+                        schema_type("E", ""),
+                        schema_type("L", ""),
+                        schema_type("N", ""),
+                        schema_type("R", "Reference94"),
+                    ],
+                ),
+                field("Recorder", vec![schema_type("R", "")]),
+                field("Tail", vec![schema_type("S", "")]),
+            ],
+            vec![],
+        );
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![table],
+        };
+        let row_ref = vec![
+            Some(DtValue::Guid([1; 16])),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(8)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Guid([9; 16])),
+            Some(DtValue::Num(53)),
+            Some(DtValue::Guid([8; 16])),
+            Some(DtValue::Str("tail".into())),
+        ];
+        let row_num = vec![
+            Some(DtValue::Guid([2; 16])),
+            Some(DtValue::Num(3)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(7)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(0)),
+        ];
+        let row_short = vec![Some(DtValue::Guid([3; 16]))];
+        let mut compact = RawTableCollector::with_mode(&schema, RawStoreMode::Compact);
+        let mut full = RawTableCollector::with_mode(&schema, RawStoreMode::Full);
+        for row in [&row_ref, &row_num, &row_short] {
+            compact.push_row(0, row);
+            full.push_row(0, row);
+        }
+        let compact_store = compact.finish();
+        let full_store = full.finish();
+        let a = compact_store.table("Reference94").unwrap();
+        let b = full_store.table("Reference94").unwrap();
+        assert_eq!(a, b);
+        assert!(is_ref(a.field_value(0, "Union").unwrap(), "Reference94", &[9; 16]));
+        assert_eq!(a.field_value(1, "Union"), Some(&RawValue::Number(7.0)));
+        assert_eq!(
+            a.field_value(2, "Union"),
+            Some(&RawValue::Null),
+            "short row fills missing union cell with Null"
+        );
+        assert_eq!(a.field_value(2, "Tail"), Some(&RawValue::Null));
     }
 }
