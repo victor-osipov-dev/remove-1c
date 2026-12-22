@@ -299,8 +299,9 @@ pub struct Db {
     /// state and are not persisted into snapshots/project files.
     session_parameters: BTreeMap<String, Value>,
     /// RLS access-restriction templates (`#Имя(...)`) available for expanding
-    /// template scripts during RLS evaluation. Empty by default (unknown
-    /// templates stay fail-closed).
+    /// template scripts during RLS evaluation. Populated automatically by
+    /// [`Db::new`] from the configuration's decoded role templates; empty when
+    /// the configuration carries none (unknown templates stay fail-closed).
     rls_templates: Vec<RlsTemplate>,
     /// Object module source (1C built-in language) per document type.
     /// Attached programmatically via [`Db::set_document_module`]; the real
@@ -377,6 +378,7 @@ fn document_fields(doc_type: &str, doc: &DocumentObject) -> BTreeMap<String, Val
 impl Db {
     pub fn new(config: Configuration) -> Db {
         let rights = RightsManager::from_configuration(&config);
+        let rls_templates = crate::meta::rights::rls_templates_from_configuration(&config);
         let mut db = Db {
             config,
             catalogs: BTreeMap::new(),
@@ -392,7 +394,7 @@ impl Db {
             session_user: String::new(),
             session_date: String::new(),
             session_parameters: BTreeMap::new(),
-            rls_templates: Vec::new(),
+            rls_templates,
             document_modules: BTreeMap::new(),
             module_depth: 0,
             next_catalog_code: BTreeMap::new(),
@@ -437,14 +439,17 @@ impl Db {
     }
 
     /// Builds a database from a loaded configuration, auto-wiring the rights
-    /// model (roles, object rights and decoded row-level restrictions) via
-    /// [`RightsManager::from_configuration`]. Equivalent to [`Db::new`].
+    /// model (roles, object rights, decoded row-level restrictions and role
+    /// RLS template definitions) via [`RightsManager::from_configuration`] and
+    /// [`crate::meta::rights::rls_templates_from_configuration`]. Equivalent
+    /// to [`Db::new`].
     pub fn from_configuration(config: Configuration) -> Db {
         Db::new(config)
     }
 
-    /// Like [`Db::from_configuration`], additionally registering RLS
-    /// access-restriction templates decoded from the base's role resources.
+    /// Like [`Db::from_configuration`], additionally registering/replacing
+    /// RLS access-restriction templates supplied by the caller (after the
+    /// templates auto-wired from the configuration).
     pub fn from_configuration_with_templates(
         config: Configuration,
         templates: impl IntoIterator<Item = RlsTemplate>,
@@ -2703,5 +2708,120 @@ mod tests {
             .unwrap();
         plain.authenticate("Петров").unwrap();
         assert_eq!(plain.visible_catalog_items("Номенклатура").len(), 1);
+    }
+
+    #[test]
+    fn db_new_copies_configuration_role_rls_templates_and_applies_conflict_rule() {
+        use crate::meta::rights::{RlsTemplate, User, RIGHT_GUID_READ};
+        use crate::meta::{ConfigurationRlsTemplate, MetadataRef, ObjectExtras, RoleRights};
+        use std::collections::HashMap;
+
+        let role_template = |role_guid: &str, role_name: &str, name: &str, params: &[&str], body: &str| {
+            ConfigurationRlsTemplate {
+                role_guid: role_guid.into(),
+                role_name: role_name.into(),
+                signature: if params.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}({})", name, params.join(","))
+                },
+                name: name.to_string(),
+                params: params.iter().map(|p| p.to_string()).collect(),
+                body: body.to_string(),
+            }
+        };
+        let config_with = |templates: Vec<ConfigurationRlsTemplate>| {
+            let mut config = demo_configuration();
+            config.metadata_refs.push(MetadataRef {
+                guid: "role-manager".into(),
+                kind_code: 6,
+                name: "Менеджер".into(),
+                synonym: "Менеджер".into(),
+            });
+            let mut restrictions = BTreeMap::new();
+            restrictions.insert(
+                "Менеджер".to_string(),
+                vec!["#ДляОбъекта(\"Наименование\")".to_string()],
+            );
+            let mut extras = HashMap::new();
+            extras.insert(
+                "Номенклатура".to_string(),
+                ObjectExtras {
+                    rights: vec![RoleRights {
+                        role_guid: "role-manager".into(),
+                        role_name: "Менеджер".into(),
+                        granted_rights: vec![RIGHT_GUID_READ.into()],
+                    }],
+                    row_restrictions: restrictions,
+                    ..Default::default()
+                },
+            );
+            config.object_extras = extras;
+            config.set_rls_templates(templates);
+            config
+        };
+
+        // Configuration-level templates are copied by Db::new/from_configuration
+        // without any manual set_rls_templates call.
+        let config = config_with(vec![role_template(
+            "role-manager",
+            "Менеджер",
+            "ДляОбъекта",
+            &["ПолеОбъекта"],
+            "ГДЕ #ПолеОбъекта = &ТекущийПользователь",
+        )]);
+        let mut db = Db::from_configuration(config.clone());
+        assert_eq!(
+            db.rls_templates(),
+            &[RlsTemplate::new(
+                "ДляОбъекта",
+                vec!["ПолеОбъекта".to_string()],
+                "ГДЕ #ПолеОбъекта = &ТекущийПользователь"
+            )]
+        );
+        db.create_catalog_item("Номенклатура", "", "Иванов").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Петров").unwrap();
+        db.rights_mut()
+            .add_user(User::new("Иванов").with_role("Менеджер"))
+            .unwrap();
+        db.authenticate("Иванов").unwrap();
+        let names: Vec<&str> = db
+            .visible_catalog_items("Номенклатура")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(names, vec!["Иванов"]);
+        let mut row = BTreeMap::new();
+        row.insert("наименование".to_string(), Value::String("Иванов".into()));
+        assert!(db.row_allowed("Номенклатура", &row));
+        row.insert("наименование".to_string(), Value::String("Петров".into()));
+        assert!(!db.row_allowed("Номенклатура", &row));
+
+        // Clearing templates on a constructed db stays possible and is not
+        // undone by later Db construction from the same configuration.
+        let mut cleared = Db::new(config.clone());
+        cleared.clear_rls_templates();
+        assert!(cleared.rls_templates().is_empty());
+        assert_eq!(Db::new(config).rls_templates().len(), 1);
+
+        // Ambiguous same-named declarations (different bodies) are omitted;
+        // identical duplicates are kept.
+        let conflicting = config_with(vec![
+            role_template("role-a", "РольА", "ДляОбъекта", &["ПолеОбъекта"], "ГДЕ ЛОЖЬ"),
+            role_template(
+                "role-b",
+                "РольБ",
+                "ДляОбъекта",
+                &["ПолеОбъекта"],
+                "ГДЕ Истина",
+            ),
+            role_template("role-a", "РольА", "Другой", &[], "ГДЕ Истина"),
+            role_template("role-b", "РольБ", "Другой", &[], "ГДЕ Истина"),
+        ]);
+        let conflict_db = Db::new(conflicting);
+        assert_eq!(
+            conflict_db.rls_templates(),
+            &[RlsTemplate::new("Другой", Vec::new(), "ГДЕ Истина")]
+        );
     }
 }

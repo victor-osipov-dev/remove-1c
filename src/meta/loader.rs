@@ -66,9 +66,10 @@ use crate::meta::config_headers::{
     RoleRightsFile, SequenceHeader,
 };
 use crate::meta::{
-    Attribute, AttributeRole, CommonModule, Configuration, DcsTemplateDef, FormKind, FormMeta,
-    MetaCommand, MetaTemplate, MetadataObject, MetadataRef, ObjectExtras, ObjectKind,
-    PrintTemplateDef, RoleRights, Subsystem, TabularSection, TypeDef,
+    Attribute, AttributeRole, CommonModule, Configuration, ConfigurationRlsTemplate, DcsTemplateDef,
+    FormKind, FormMeta, MetaCommand, MetaTemplate, MetadataObject, MetadataRef,
+    ObjectExtras, ObjectKind, RLS_TEMPLATES_EXTRAS_KEY, PrintTemplateDef, RoleRights,
+    Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
@@ -2461,6 +2462,7 @@ fn collect_object_extras(
     let mut rights_by_object: HashMap<String, Vec<RoleRights>> = HashMap::new();
     let mut row_restrictions_by_object: HashMap<String, BTreeMap<String, Vec<String>>> =
         HashMap::new();
+    let mut rls_templates: Vec<ConfigurationRlsTemplate> = Vec::new();
     for cf in files {
         let Some((base, suffix)) = cf.filename.rsplit_once('.') else {
             continue;
@@ -2507,6 +2509,22 @@ fn collect_object_extras(
                 expressions.push(restriction.expression.clone());
             }
         }
+        // Access-restriction templates declared by the role resource: keep
+        // them (with the declaring role) on the configuration-level entry so
+        // Db::new can register them for RLS expansion for every loading path.
+        for template in rights_file.templates() {
+            let entry = ConfigurationRlsTemplate {
+                role_guid: role_guid.clone(),
+                role_name: role_name.clone(),
+                signature: template.signature.clone(),
+                name: template.name.clone(),
+                params: template.params.clone(),
+                body: template.body.clone(),
+            };
+            if !rls_templates.iter().any(|existing| existing == &entry) {
+                rls_templates.push(entry);
+            }
+        }
     }
     let mut rights_objects: Vec<(String, Vec<RoleRights>)> = rights_by_object.into_iter().collect();
     rights_objects.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2537,6 +2555,21 @@ fn collect_object_extras(
                 }
             }
         }
+    }
+
+    if !rls_templates.is_empty() {
+        rls_templates.sort_by(|a, b| {
+            a.role_name
+                .cmp(&b.role_name)
+                .then_with(|| a.role_guid.cmp(&b.role_guid))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.signature.cmp(&b.signature))
+                .then_with(|| a.body.cmp(&b.body))
+        });
+        let entry = extras
+            .entry(RLS_TEMPLATES_EXTRAS_KEY.to_string())
+            .or_default();
+        entry.rls_templates = rls_templates;
     }
 
     // Exchange plans (class 35 in some bases, 36 in the new numbering): the
@@ -9213,6 +9246,318 @@ mod tests {
         assert!(extras.values().all(|e| !e.row_restrictions.contains_key("ДругаяРоль")));
     }
 
+    fn v8_quoted(text: &str) -> String {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    }
+
+    fn role_rights_value_with_templates(
+        doc_guid: &str,
+        rights_group: &str,
+        right_read: &str,
+        rls_read: &str,
+        expression: &str,
+        templates: &[(&str, &str)],
+    ) -> V8Value {
+        let templates_json = if templates.is_empty() {
+            "{0}".to_string()
+        } else {
+            let items: Vec<String> = templates
+                .iter()
+                .map(|(signature, body)| {
+                    format!("{{{},{}}}", v8_quoted(signature), v8_quoted(body))
+                })
+                .collect();
+            format!("{{{},{}}}", templates.len(), items.join(","))
+        };
+        let text = format!(
+            r#"{{10,{{1,{{{{1,{doc_guid},0,0}},{{1,2,{rights_group},1,{right_read},1,1,{{ {rls_read},{{1,{{1,{expr},0}}}} }} }}}}}},{tpls},4294967295,1,0,4294967295}}"#,
+            doc_guid = doc_guid,
+            rights_group = rights_group,
+            right_read = right_read,
+            rls_read = rls_read,
+            expr = v8_quoted(expression),
+            tpls = templates_json,
+        );
+        parse_v8_json(&text).unwrap_or_else(|e| panic!("bad fixture: {}\n{}", e, text))
+    }
+
+    fn role_metadata_file(guid: &str, name: &str, synonym: &str) -> ConfigFile {
+        let value = parse_v8_json(&format!(
+            r#"{{1,{{6,{}}},0}}"#,
+            desc_v8(guid, name, synonym)
+        ))
+        .unwrap();
+        ConfigFile {
+            filename: guid.into(),
+            value,
+            has_config_name: false,
+        }
+    }
+
+    #[test]
+    fn w26_10_configuration_extracts_role_rls_templates_with_role_association_and_conflict_rule() {
+        use crate::meta::rights::RlsTemplate;
+        let doc_guid = "10000000-0000-0000-0000-000000000004";
+        let role_a_guid = "10000000-0000-0000-0000-00000000000a";
+        let role_b_guid = "10000000-0000-0000-0000-00000000000b";
+        let rights_group = "30000000-0000-0000-0000-000000000001";
+        let right_read = "20000000-0000-0000-0000-000000000001";
+        let rls_read = "1c87578f-9e09-4ec0-a991-5629c87b1588";
+        let doc_value =
+            parse_v8_json(&format!(r#"{{1,{{40,{}}},0}}"#, desc_v8(doc_guid, "ДокументТест", "Документ тест")))
+                .unwrap();
+        let expression = "#ДляОбъекта(\"Наименование\")";
+        let role_a_rights = role_rights_value_with_templates(
+            doc_guid,
+            rights_group,
+            right_read,
+            rls_read,
+            expression,
+            &[
+                (
+                    "ДляОбъекта(ПолеОбъекта)",
+                    "ГДЕ #ПолеОбъекта = &ТекущийПользователь",
+                ),
+                ("ПоЗначениям", "ГДЕ Наименование = &Значение"),
+            ],
+        );
+        // Same-named template with a DIFFERENT body: ambiguous across roles.
+        // Same-named template with the SAME body: duplicate, not ambiguous.
+        let role_b_rights = role_rights_value_with_templates(
+            doc_guid,
+            rights_group,
+            right_read,
+            rls_read,
+            expression,
+            &[
+                ("ДляОбъекта(ПолеОбъекта)", "ГДЕ ЛОЖЬ"),
+                ("ПоЗначениям", "ГДЕ Наименование = &Значение"),
+                ("ОбщийШаблон", "ГДЕ Истина"),
+            ],
+        );
+        let files = vec![
+            ConfigFile {
+                filename: "doc".into(),
+                value: doc_value,
+                has_config_name: false,
+            },
+            role_metadata_file(role_a_guid, "РольА", "Роль А"),
+            role_metadata_file(role_b_guid, "РольБ", "Роль Б"),
+            ConfigFile {
+                filename: format!("{role_a_guid}.0"),
+                value: role_a_rights,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: format!("{role_b_guid}.0"),
+                value: role_b_rights,
+                has_config_name: false,
+            },
+        ];
+        let config = build_configuration_from_files(&files, &[], None).unwrap();
+        // Template declarations are preserved with the declaring role.
+        let declarations = config.rls_templates();
+        assert_eq!(declarations.len(), 5);
+        let found: Vec<(&str, &str, &str)> = declarations
+            .iter()
+            .map(|t| (t.role_name.as_str(), t.name.as_str(), t.body.as_str()))
+            .collect();
+        assert!(found.contains(&("РольА", "ДляОбъекта", "ГДЕ #ПолеОбъекта = &ТекущийПользователь")));
+        assert!(found.contains(&("РольА", "ПоЗначениям", "ГДЕ Наименование = &Значение")));
+        assert!(found.contains(&("РольБ", "ДляОбъекта", "ГДЕ ЛОЖЬ")));
+        assert!(found.contains(&("РольБ", "ПоЗначениям", "ГДЕ Наименование = &Значение")));
+        assert!(found.contains(&("РольБ", "ОбщийШаблон", "ГДЕ Истина")));
+        let a = declarations
+            .iter()
+            .find(|t| t.role_guid == role_a_guid && t.name == "ДляОбъекта")
+            .unwrap();
+        assert_eq!(a.signature, "ДляОбъекта(ПолеОбъекта)");
+        assert_eq!(a.params, vec!["ПолеОбъекта".to_string()]);
+
+        // Effective templates follow the W26-4 conflict rule: the ambiguous
+        // `ДляОбъекта` is dropped (fail-closed), identical duplicates stay.
+        let mut effective = config.effective_rls_templates();
+        effective.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            effective,
+            vec![
+                RlsTemplate::new("ОбщийШаблон", Vec::new(), "ГДЕ Истина"),
+                RlsTemplate::new(
+                    "ПоЗначениям",
+                    Vec::new(),
+                    "ГДЕ Наименование = &Значение"
+                ),
+            ]
+        );
+
+        // Db::new/from_configuration copy the effective templates automatically.
+        let db = crate::core::Db::new(config.clone());
+        assert_eq!(db.rls_templates(), effective.as_slice());
+        let plain = crate::core::Db::from_configuration(config);
+        assert_eq!(plain.rls_templates(), effective.as_slice());
+    }
+
+    #[test]
+    fn w26_10_loaded_configuration_templates_work_in_db_new_row_allowed_and_query() {
+        use crate::meta::rights::User;
+        use std::collections::BTreeMap;
+        let catalog_guid = "11111111-1111-1111-1111-111111111111";
+        let role_guid = "10000000-0000-0000-0000-00000000000a";
+        let rights_group = "30000000-0000-0000-0000-000000000001";
+        let right_read = "20000000-0000-0000-0000-000000000001";
+        let rls_read = "1c87578f-9e09-4ec0-a991-5629c87b1588";
+        let mut files = sample_config_files();
+        let mappings = parse_name_mapping("mapping.si", &files[4].value);
+        files.push(role_metadata_file(role_guid, "РольОграничений", "Роль ограничений"));
+        files.push(ConfigFile {
+            filename: format!("{role_guid}.0"),
+            value: role_rights_value_with_templates(
+                catalog_guid,
+                rights_group,
+                right_read,
+                rls_read,
+                "#ДляОбъекта(\"Наименование\")",
+                &[(
+                    "ДляОбъекта(ПолеОбъекта)",
+                    "ГДЕ #ПолеОбъекта = &ТекущийПользователь",
+                )],
+            ),
+            has_config_name: false,
+        });
+        let config = build_configuration_from_files(&files, &mappings, None).unwrap();
+        assert_eq!(config.rls_templates().len(), 1);
+        assert_eq!(config.rls_templates()[0].role_name, "РольОграничений");
+        assert_eq!(config.rls_templates()[0].name, "ДляОбъекта");
+
+        // No manual set_rls_templates: Db::new picks them up from Configuration.
+        let mut db = crate::core::Db::new(config);
+        assert_eq!(db.rls_templates().len(), 1);
+        assert_eq!(db.rls_templates()[0].name, "ДляОбъекта");
+        db.create_catalog_item("ТоварыТест", "001", "Иванов").unwrap();
+        db.create_catalog_item("ТоварыТест", "002", "Петров").unwrap();
+        db.rights_mut()
+            .add_user(User::new("Иванов").with_role("РольОграничений"))
+            .unwrap();
+        db.authenticate("Иванов").unwrap();
+
+        let mut row = BTreeMap::new();
+        row.insert("наименование".to_string(), crate::core::Value::String("Иванов".into()));
+        assert!(db.row_allowed("ТоварыТест", &row));
+        row.insert("наименование".to_string(), crate::core::Value::String("Петров".into()));
+        assert!(!db.row_allowed("ТоварыТест", &row));
+
+        let result = crate::query::execute(
+            &db,
+            "ВЫБРАТЬ Наименование ИЗ Справочник.ТоварыТест",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let names: Vec<String> = result
+            .rows
+            .iter()
+            .map(|r| match r.first() {
+                Some(crate::core::Value::String(s)) => s.clone(),
+                other => panic!("unexpected name value: {:?}", other),
+            })
+            .collect();
+        assert_eq!(names, vec!["Иванов".to_string()]);
+    }
+
+    fn w26_10_real_base_summary(path: &std::path::Path, tag: &str) {
+        if !path.exists() {
+            println!("w26-10 real base [{}]: {} not present, skipped", tag, path.display());
+            return;
+        }
+        let started = std::time::Instant::now();
+        let file = Cd1File::open(path).expect("open base");
+        let config = load_configuration(&file).expect("load configuration");
+        let load_seconds = started.elapsed().as_secs_f64();
+        let declarations = config.rls_templates();
+        let effective = config.effective_rls_templates();
+        let db = crate::core::Db::new(config.clone());
+        assert_eq!(
+            db.rls_templates(),
+            effective.as_slice(),
+            "{}: Db::new must auto-register the configuration templates",
+            tag
+        );
+        let mut rows: Vec<(&str, &str)> = Vec::new();
+        let mut distinct_expressions: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for (object, extras) in &config.object_extras {
+            for expressions in extras.row_restrictions.values() {
+                for expression in expressions {
+                    rows.push((object.as_str(), expression.as_str()));
+                    distinct_expressions.insert(expression.as_str());
+                }
+            }
+        }
+        let count_parseable = |params: &BTreeMap<String, crate::core::Value>,
+                               templates: &[crate::meta::rights::RlsTemplate]|
+         -> usize {
+            rows.iter()
+                .filter(|(object, expression)| {
+                    let context =
+                        crate::meta::rights::RlsExpansionContext::with_table_name(object);
+                    crate::meta::rights::CompiledRestriction::parse_with_context_names(
+                        expression, params, templates, &context,
+                    )
+                    .is_ok()
+                })
+                .count()
+        };
+        let empty = BTreeMap::new();
+        let parseable_before = count_parseable(&empty, &[]);
+        let parseable_after = count_parseable(&empty, &effective);
+        let mut scenario = BTreeMap::new();
+        scenario.insert(
+            "ограничениедоступанауровнезаписейуниверсально".to_string(),
+            crate::core::Value::Bool(false),
+        );
+        scenario.insert(
+            "ограничениедоступанауровнезаписейвключено".to_string(),
+            crate::core::Value::Bool(false),
+        );
+        let scenario_before = count_parseable(&scenario, &[]);
+        let scenario_after = count_parseable(&scenario, &effective);
+        let roles: std::collections::BTreeSet<&str> = declarations
+            .iter()
+            .map(|t| t.role_name.as_str())
+            .collect();
+        println!(
+            "w26-10 real base [{}]: load={:.2}s templates_declared={} ({} distinct roles) effective_templates={} ({:?}) restriction_rows={} distinct_expressions={} empty_params_parseable_without_templates={} empty_params_parseable_with_templates={} scenario_params_parseable_without_templates={} scenario_params_parseable_with_templates={} db_templates={}",
+            tag,
+            load_seconds,
+            declarations.len(),
+            roles.len(),
+            effective.len(),
+            effective.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            rows.len(),
+            distinct_expressions.len(),
+            parseable_before,
+            parseable_after,
+            scenario_before,
+            scenario_after,
+            db.rls_templates().len()
+        );
+    }
+
+    #[test]
+    fn w26_10_real_base_role_rls_templates_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        // READ-ONLY real bases; AccBase is ~1.1 GB and takes minutes.
+        w26_10_real_base_summary(
+            std::path::Path::new(r"C:\Users\victor\Documents\AccBase\1Cv8.1CD"),
+            "AccBase",
+        );
+        w26_10_real_base_summary(
+            std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD"),
+            "InfoBaseClone",
+        );
+    }
+
     fn print_config_summary(tag: &str, config: &Configuration) {
         use std::collections::BTreeMap;
         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -9661,8 +10006,14 @@ mod tests {
         assert_eq!(config.subsystem_defs.len(), 274);
         assert_eq!(config.subsystems.len(), 18);
         assert_eq!(config.metadata_refs.len(), 10211);
-        // Objects with any decoded extras, including role RLS-only extras.
-        assert_eq!(config.object_extras.len(), 1756);
+        // Objects with any decoded extras, including role RLS-only extras
+        // (the configuration-level role template entry is not an object).
+        let object_extras_count = config
+            .object_extras
+            .keys()
+            .filter(|key| key.as_str() != crate::meta::RLS_TEMPLATES_EXTRAS_KEY)
+            .count();
+        assert_eq!(object_extras_count, 1756);
         let rights_objs = config.object_extras.values().filter(|e| !e.rights.is_empty()).count();
         let rights_pairs: usize = config.object_extras.values().map(|e| e.rights.len()).sum();
         let rights_total: usize = config

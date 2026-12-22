@@ -527,32 +527,64 @@ fn is_guid_file_base(text: &str) -> bool {
     true
 }
 
+fn merge_named_role_rls_template(
+    by_name: &mut BTreeMap<String, Option<RlsTemplate>>,
+    converted: RlsTemplate,
+) {
+    let key = converted.name.trim().to_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    match by_name.get_mut(&key) {
+        None => {
+            by_name.insert(key, Some(converted));
+        }
+        Some(slot) => {
+            if let Some(existing) = slot {
+                if existing.params != converted.params || existing.body != converted.body {
+                    // Same-named templates with different bodies are ambiguous:
+                    // drop the name so expansion stays fail-closed.
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
 fn merge_role_rls_templates(
     by_name: &mut BTreeMap<String, Option<RlsTemplate>>,
     templates: &[super::config_headers::RoleRlsTemplate],
 ) {
     for template in templates {
-        let name = template.name.trim();
-        if name.is_empty() {
+        if template.name.trim().is_empty() {
             continue;
         }
-        let converted = RlsTemplate::from_role_template(template);
-        let key = name.to_lowercase();
-        match by_name.get_mut(&key) {
-            None => {
-                by_name.insert(key, Some(converted));
-            }
-            Some(slot) => {
-                if let Some(existing) = slot {
-                    if existing.params != converted.params || existing.body != converted.body {
-                        // Same-named templates with different bodies are ambiguous:
-                        // drop the name so expansion stays fail-closed.
-                        *slot = None;
-                    }
-                }
-            }
-        }
+        merge_named_role_rls_template(by_name, RlsTemplate::from_role_template(template));
     }
+}
+
+/// Builds the effective RLS templates from the role template declarations
+/// stored in a loaded configuration ([`Configuration::rls_templates`]).
+///
+/// Applies the same ambiguity rule as [`rls_templates_from_role_resources`]:
+/// same-named templates (case-insensitive) with different parameters or
+/// bodies are omitted so expansion can never pick an arbitrary definition.
+pub fn rls_templates_from_configuration(config: &Configuration) -> Vec<RlsTemplate> {
+    let mut by_name: BTreeMap<String, Option<RlsTemplate>> = BTreeMap::new();
+    for template in config.rls_templates() {
+        if template.name.trim().is_empty() {
+            continue;
+        }
+        merge_named_role_rls_template(
+            &mut by_name,
+            RlsTemplate::new(
+                template.name.clone(),
+                template.params.clone(),
+                template.body.clone(),
+            ),
+        );
+    }
+    by_name.into_values().flatten().collect()
 }
 
 /// Extracts RLS access-restriction templates from decoded CONFIG role
