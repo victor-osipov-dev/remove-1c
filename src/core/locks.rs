@@ -205,6 +205,22 @@ impl LockManager {
             .unwrap_or_default()
     }
 
+    /// Every held lock in key order with its holders (for inspection/API).
+    pub fn all_locks(&self) -> Vec<(LockKey, Vec<(String, LockMode)>)> {
+        self.locks
+            .iter()
+            .map(|(key, holders)| {
+                (
+                    key.clone(),
+                    holders
+                        .iter()
+                        .map(|h| (h.owner.clone(), h.mode))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// `true` when any owner holds a lock on `key`.
     pub fn is_locked(&self, key: &LockKey) -> bool {
         self.locks.get(key).map_or(false, |h| !h.is_empty())
@@ -322,5 +338,21 @@ mod tests {
         assert_eq!(manager.release_all("b"), 2);
         assert!(manager.is_empty());
         assert_eq!(manager.release_all("b"), 0);
+    }
+
+    #[test]
+    fn all_locks_lists_held_keys_and_holders() {
+        let mut manager = LockManager::new("base");
+        let record = LockKey::record("Заказы", "00000001");
+        shared(&mut manager, "a", record.clone()).unwrap();
+        shared(&mut manager, "b", record.clone()).unwrap();
+        exclusive(&mut manager, "a", LockKey::object("Склад")).unwrap();
+        let all = manager.all_locks();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.iter().find(|(k, _)| *k == record).unwrap().1.len(), 2);
+        assert_eq!(
+            all.iter().find(|(k, _)| k.object == "Склад").unwrap().1,
+            vec![("a".to_string(), LockMode::Exclusive)]
+        );
     }
 }

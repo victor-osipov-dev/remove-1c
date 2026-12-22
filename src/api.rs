@@ -1267,6 +1267,933 @@ fn object_change_detail(base: &MetadataObject, target: &MetadataObject) -> Optio
     None
 }
 
+// ---- JSON / enterprise API helpers ----------------------------------------
+
+/// JSON number without the display rounding of [`num`] (keeps full precision,
+/// non-finite values become `null`).
+pub fn json_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
+    if value == value.trunc() && value.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{}", value)
+    }
+}
+
+/// JSON encoding of a runtime [`Value`]. References are objects
+/// (`{"type":"ref","object":...,"key":...}`), arrays/structures keep their
+/// shape; opaque interpreter values fall back to their 1C presentation.
+pub fn value_json(value: &Value) -> String {
+    match value {
+        Value::Undefined | Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => json_number(*n),
+        Value::String(s) | Value::Date(s) => jesc(s),
+        Value::Ref(r) => format!(
+            "{{\"type\":\"ref\",\"object\":{},\"key\":{}}}",
+            jesc(&r.object),
+            jesc(&r.key)
+        ),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(value_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        Value::Structure(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}:{}", jesc(k), value_json(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Map(pairs) => {
+            let parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("[{},{}]", value_json(k), value_json(v)))
+                .collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => jesc(&other.to_1c_string()),
+    }
+}
+
+fn attrs_json(attrs: &BTreeMap<String, Value>) -> String {
+    let parts: Vec<String> = attrs
+        .iter()
+        .map(|(k, v)| format!("{}:{}", jesc(k), value_json(v)))
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn rows_json(rows: &[TabularRow]) -> String {
+    let parts: Vec<String> = rows.iter().map(attrs_json).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn tabular_json(tabular: &BTreeMap<String, Vec<TabularRow>>) -> String {
+    let parts: Vec<String> = tabular
+        .iter()
+        .map(|(section, rows)| format!("{}:{}", jesc(section), rows_json(rows)))
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn kind_name(kind: &ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Catalog => "Catalog",
+        ObjectKind::Document => "Document",
+        ObjectKind::DocumentJournal => "DocumentJournal",
+        ObjectKind::BusinessProcess => "BusinessProcess",
+        ObjectKind::Task => "Task",
+        ObjectKind::Enumeration => "Enumeration",
+        ObjectKind::AccumulationRegister => "AccumulationRegister",
+        ObjectKind::InformationRegister => "InformationRegister",
+        ObjectKind::Report => "Report",
+        ObjectKind::DataProcessor => "DataProcessor",
+        ObjectKind::Constant => "Constant",
+        ObjectKind::ChartOfAccounts => "ChartOfAccounts",
+        ObjectKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+        ObjectKind::ChartOfCalculationTypes => "ChartOfCalculationTypes",
+        ObjectKind::AccountingRegister => "AccountingRegister",
+        ObjectKind::CalculationRegister => "CalculationRegister",
+        ObjectKind::ExchangePlan => "ExchangePlan",
+        ObjectKind::FilterCriterion => "FilterCriterion",
+        ObjectKind::Sequence => "Sequence",
+        ObjectKind::ExternalDataSource => "ExternalDataSource",
+    }
+}
+
+fn form_kind_name(kind: &crate::meta::FormKind) -> &'static str {
+    match kind {
+        crate::meta::FormKind::List => "list",
+        crate::meta::FormKind::Item => "item",
+        crate::meta::FormKind::Choice => "choice",
+    }
+}
+
+fn type_json(ty: &crate::meta::TypeDef) -> String {
+    match ty {
+        crate::meta::TypeDef::String { length } => {
+            format!("{{\"kind\":\"string\",\"length\":{}}}", length)
+        }
+        crate::meta::TypeDef::Number { length, precision } => format!(
+            "{{\"kind\":\"number\",\"length\":{},\"precision\":{}}}",
+            length, precision
+        ),
+        crate::meta::TypeDef::Date => "{\"kind\":\"date\"}".to_string(),
+        crate::meta::TypeDef::Boolean => "{\"kind\":\"boolean\"}".to_string(),
+        crate::meta::TypeDef::Ref { object } => {
+            format!("{{\"kind\":\"ref\",\"object\":{}}}", jesc(object))
+        }
+        crate::meta::TypeDef::Any => "{\"kind\":\"any\"}".to_string(),
+    }
+}
+
+fn attributes_json(attributes: &[crate::meta::Attribute]) -> String {
+    let parts: Vec<String> = attributes
+        .iter()
+        .map(|a| {
+            format!(
+                "{{\"name\":{},\"synonym\":{},\"type\":{}}}",
+                jesc(&a.name),
+                jesc(&a.synonym),
+                type_json(&a.ty)
+            )
+        })
+        .collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn catalog_item_json(item: &crate::core::CatalogItem) -> String {
+    format!(
+        "{{\"key\":{},\"code\":{},\"description\":{},\"marked\":{},\"attrs\":{},\"tabular\":{}}}",
+        jesc(&item.code),
+        jesc(&item.code),
+        jesc(&item.description),
+        item.marked,
+        attrs_json(&item.attrs),
+        tabular_json(&item.tabular)
+    )
+}
+
+fn document_json(doc: &DocumentObject) -> String {
+    format!(
+        "{{\"key\":{},\"number\":{},\"date\":{},\"posted\":{},\"written\":{},\"marked\":{},\"attrs\":{},\"tabular\":{}}}",
+        jesc(&doc.number),
+        jesc(&doc.number),
+        jesc(&doc.date),
+        doc.posted,
+        doc.written,
+        doc.marked,
+        attrs_json(&doc.attrs),
+        tabular_json(&doc.tabular)
+    )
+}
+
+impl Session {
+    /// Metadata objects available to the current user (objects without the
+    /// `Read` right are hidden), with attributes, tabular sections and forms.
+    pub fn metadata_json(&self) -> String {
+        let mut objects = Vec::new();
+        for obj in &self.db.config.objects {
+            if !self.db.has_right(&obj.name, Right::Read) {
+                continue;
+            }
+            let attributes = attributes_json(&obj.attributes);
+            let sections: Vec<String> = obj
+                .tabular_sections
+                .iter()
+                .map(|section| {
+                    format!(
+                        "{{\"name\":{},\"synonym\":{},\"attributes\":{}}}",
+                        jesc(&section.name),
+                        jesc(&section.synonym),
+                        attributes_json(&section.attributes)
+                    )
+                })
+                .collect();
+            let forms: Vec<String> = obj
+                .forms
+                .iter()
+                .map(|form| {
+                    format!(
+                        "{{\"name\":{},\"kind\":{}}}",
+                        jesc(&form.name),
+                        jesc(form_kind_name(&form.kind))
+                    )
+                })
+                .collect();
+            objects.push(format!(
+                "{{\"name\":{},\"synonym\":{},\"kind\":{},\"posting\":{},\"numberLength\":{},\"numberAuto\":{},\"periodic\":{},\"attributes\":{},\"tabularSections\":[{}],\"forms\":[{}]}}",
+                jesc(&obj.name),
+                jesc(&obj.synonym),
+                jesc(kind_name(&obj.kind)),
+                obj.posting,
+                obj.number_length,
+                obj.number_auto,
+                obj.periodic,
+                attributes,
+                sections.join(","),
+                forms.join(",")
+            ));
+        }
+        format!(
+            "{{\"ok\":true,\"configuration\":{{\"name\":{},\"synonym\":{},\"version\":{}}},\"objects\":[{}]}}",
+            jesc(&self.db.config.name),
+            jesc(&self.db.config.synonym),
+            jesc(&self.db.config.version),
+            objects.join(",")
+        )
+    }
+
+    /// Available forms of one object (or of every readable object), including
+    /// the generated default list/item forms for catalogs and documents.
+    pub fn forms_json(&self, object: Option<&str>) -> Result<String, String> {
+        let mut entries = Vec::new();
+        for obj in &self.db.config.objects {
+            if let Some(wanted) = object {
+                if !obj.name.eq_ignore_ascii_case(wanted) {
+                    continue;
+                }
+            }
+            if !self.db.has_right(&obj.name, Right::Read) {
+                if object.is_some() {
+                    return Err(format!(
+                        "user has no right Read on '{}'",
+                        obj.name
+                    ));
+                }
+                continue;
+            }
+            for form in &obj.forms {
+                entries.push(format!(
+                    "{{\"object\":{},\"name\":{},\"kind\":{},\"configured\":true}}",
+                    jesc(&obj.name),
+                    jesc(&form.name),
+                    jesc(form_kind_name(&form.kind))
+                ));
+            }
+            if matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+                entries.push(format!(
+                    "{{\"object\":{},\"name\":\"\",\"kind\":\"list\",\"configured\":false}}",
+                    jesc(&obj.name)
+                ));
+                entries.push(format!(
+                    "{{\"object\":{},\"name\":\"\",\"kind\":\"item\",\"configured\":false}}",
+                    jesc(&obj.name)
+                ));
+            }
+        }
+        if let Some(wanted) = object {
+            if self.db.config.object(wanted).is_none()
+                && !self
+                    .db
+                    .config
+                    .objects
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(wanted))
+            {
+                return Err(format!("object not found: {}", wanted));
+            }
+        }
+        Ok(format!(
+            "{{\"ok\":true,\"forms\":[{}]}}",
+            entries.join(",")
+        ))
+    }
+
+    /// Opens a catalog/document list form in this session.
+    pub fn open_list_form(&mut self, object: &str) -> Result<(), String> {
+        let meta = self
+            .db
+            .config
+            .object(object)
+            .ok_or_else(|| format!("object not found: {}", object))?;
+        if !matches!(meta.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            return Err(format!("object '{}' has no list form", object));
+        }
+        let is_doc = meta.kind == ObjectKind::Document;
+        let mut list = ListForm::open(&self.db, object).map_err(|e| e.to_string())?;
+        // `ListForm::refresh` lists raw storage rows; enforce the session's
+        // row-level restrictions before exposing the list through the API.
+        if let Some(allowed) = self.visible_list_keys(&list) {
+            list.rows.retain(|row| allowed.contains(&row.key));
+        }
+        self.item = None;
+        self.list = Some(list);
+        self.sel_tab = 1;
+        self.kind = if is_doc { "docList" } else { "catalogList" }.to_string();
+        self.title = object.to_string();
+        Ok(())
+    }
+
+    /// Keys of the rows visible to the current session user for an open list
+    /// (`None` means unrestricted: no users or an administrator).
+    fn visible_list_keys(
+        &self,
+        list: &ListForm,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        if !self.db.rights().has_users() || self.db.is_admin_session() {
+            return None;
+        }
+        match list.object_kind {
+            ObjectKind::Catalog => Some(
+                self.db
+                    .visible_catalog_items(&list.object)
+                    .iter()
+                    .map(|item| item.code.clone())
+                    .collect(),
+            ),
+            ObjectKind::Document => Some(
+                self.db
+                    .visible_documents(&list.object)
+                    .iter()
+                    .map(|doc| doc.number.clone())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Opens an item form for `object`: an existing item when `key` is
+    /// non-empty, otherwise a new item.
+    pub fn open_item_form(&mut self, object: &str, key: Option<&str>) -> Result<(), String> {
+        let meta = self
+            .db
+            .config
+            .object(object)
+            .ok_or_else(|| format!("object not found: {}", object))?;
+        let key = key.map(str::trim).filter(|k| !k.is_empty());
+        // Existing items are opened only when the current user may read the
+        // object and row-level restrictions allow that row.
+        if let Some(key) = key {
+            self.db
+                .check_right(object, Right::Read)
+                .map_err(|e| e.to_string())?;
+            let visible = match meta.kind {
+                ObjectKind::Catalog => self
+                    .db
+                    .visible_catalog_items(object)
+                    .iter()
+                    .any(|i| i.code == key),
+                ObjectKind::Document => self
+                    .db
+                    .visible_documents(object)
+                    .iter()
+                    .any(|d| d.number == key),
+                _ => false,
+            };
+            if !visible {
+                return Err(format!("object not found: {}.{}", object, key));
+            }
+        }
+        let item = match meta.kind {
+            ObjectKind::Catalog => match key {
+                Some(code) => ItemForm::open_catalog(&self.db, object, code),
+                None => ItemForm::new_catalog(&self.db, object),
+            },
+            ObjectKind::Document => match key {
+                Some(number) => ItemForm::open_document(&self.db, object, number),
+                None => ItemForm::new_document(&self.db, object),
+            },
+            _ => return Err(format!("object '{}' is not a catalog or document", object)),
+        }
+        .map_err(|e| e.to_string())?;
+        self.kind = if meta.kind == ObjectKind::Document {
+            "docItem"
+        } else {
+            "catalogItem"
+        }
+        .to_string();
+        self.title = object.to_string();
+        self.item = Some(item);
+        Ok(())
+    }
+
+    /// JSON of the currently open list form.
+    pub fn list_json(&self) -> Result<String, String> {
+        let list = self
+            .list
+            .as_ref()
+            .ok_or_else(|| "no open list form".to_string())?;
+        let cols: Vec<String> = list
+            .model
+            .list_columns()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"name\":{},\"key\":{},\"title\":{},\"visible\":{}}}",
+                    jesc(&c.name),
+                    jesc(&c.key),
+                    jesc(c.header()),
+                    c.visible
+                )
+            })
+            .collect();
+        let allowed = self.visible_list_keys(list);
+        let mut rows = Vec::new();
+        for (i, row) in list.rows.iter().enumerate() {
+            if let Some(allowed) = &allowed {
+                if !allowed.contains(&row.key) {
+                    continue;
+                }
+            }
+            let selected = list.selected == Some(i);
+            rows.push(format!(
+                "{{\"index\":{},\"key\":{},\"number\":{},\"date\":{},\"posted\":{},\"description\":{},\"marked\":{},\"selected\":{},\"values\":{}}}",
+                rows.len(),
+                jesc(&row.key),
+                jesc(&row.key),
+                jesc(&row.date),
+                row.posted,
+                jesc(&row.description),
+                row.marked,
+                selected,
+                attrs_json(&row.values)
+            ));
+        }
+        let selected = list
+            .selected
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        Ok(format!(
+            "{{\"ok\":true,\"object\":{},\"title\":{},\"kind\":{},\"columns\":[{}],\"rows\":[{}],\"count\":{},\"selected\":{}}}",
+            jesc(&list.object),
+            jesc(&self.title),
+            jesc(&self.kind()),
+            cols.join(","),
+            rows.join(","),
+            rows.len(),
+            selected
+        ))
+    }
+
+    /// JSON of the currently open item form.
+    pub fn item_json(&self) -> Result<String, String> {
+        let item = self
+            .item
+            .as_ref()
+            .ok_or_else(|| "no open item form".to_string())?;
+        let iso_doc = item.model.object_kind == ObjectKind::Document;
+        Ok(format!(
+            "{{\"ok\":true,\"object\":{},\"kind\":{},\"title\":{},\"isNew\":{},\"number\":{},\"date\":{},\"posted\":{},\"written\":{},\"dirty\":{},\"fields\":{},\"tabular\":{}}}",
+            jesc(&item.object),
+            if iso_doc { "\"docItem\"" } else { "\"catalogItem\"" },
+            jesc(&item.title()),
+            item.is_new,
+            jesc(&item.number),
+            jesc(&item.date),
+            item.posted,
+            !item.is_new,
+            item.dirty,
+            attrs_json(&item.fields),
+            tabular_json(&item.tables)
+        ))
+    }
+
+    /// Visible (rights + RLS checked) catalog items as JSON.
+    pub fn catalog_items_json(&self, catalog: &str) -> Result<String, String> {
+        let meta = self
+            .db
+            .config
+            .object(catalog)
+            .ok_or_else(|| format!("object not found: {}", catalog))?;
+        if meta.kind != ObjectKind::Catalog {
+            return Err(format!("not a catalog: {}", catalog));
+        }
+        self.db
+            .check_right(catalog, Right::Read)
+            .map_err(|e| e.to_string())?;
+        let items: Vec<String> = self
+            .db
+            .visible_catalog_items(catalog)
+            .into_iter()
+            .map(catalog_item_json)
+            .collect();
+        Ok(format!(
+            "{{\"ok\":true,\"catalog\":{},\"items\":[{}],\"count\":{}}}",
+            jesc(catalog),
+            items.join(","),
+            items.len()
+        ))
+    }
+
+    /// One visible catalog item as JSON.
+    pub fn catalog_item_json(&self, catalog: &str, key: &str) -> Result<String, String> {
+        let meta = self
+            .db
+            .config
+            .object(catalog)
+            .ok_or_else(|| format!("object not found: {}", catalog))?;
+        if meta.kind != ObjectKind::Catalog {
+            return Err(format!("not a catalog: {}", catalog));
+        }
+        self.db
+            .check_right(catalog, Right::Read)
+            .map_err(|e| e.to_string())?;
+        let item = self
+            .db
+            .visible_catalog_items(catalog)
+            .into_iter()
+            .find(|i| i.code == key)
+            .ok_or_else(|| format!("object not found: {}.{}", catalog, key))?;
+        Ok(format!(
+            "{{\"ok\":true,\"catalog\":{},\"item\":{}}}",
+            jesc(catalog),
+            catalog_item_json(item)
+        ))
+    }
+
+    /// Visible (rights + RLS checked) documents of one type as JSON.
+    pub fn documents_json(&self, doc_type: &str) -> Result<String, String> {
+        let meta = self
+            .db
+            .config
+            .object(doc_type)
+            .ok_or_else(|| format!("object not found: {}", doc_type))?;
+        if meta.kind != ObjectKind::Document {
+            return Err(format!("not a document: {}", doc_type));
+        }
+        self.db
+            .check_right(doc_type, Right::Read)
+            .map_err(|e| e.to_string())?;
+        let docs: Vec<String> = self
+            .db
+            .visible_documents(doc_type)
+            .into_iter()
+            .map(document_json)
+            .collect();
+        Ok(format!(
+            "{{\"ok\":true,\"document\":{},\"documents\":[{}],\"count\":{}}}",
+            jesc(doc_type),
+            docs.join(","),
+            docs.len()
+        ))
+    }
+
+    /// One visible document as JSON.
+    pub fn document_json(&self, doc_type: &str, number: &str) -> Result<String, String> {
+        let meta = self
+            .db
+            .config
+            .object(doc_type)
+            .ok_or_else(|| format!("object not found: {}", doc_type))?;
+        if meta.kind != ObjectKind::Document {
+            return Err(format!("not a document: {}", doc_type));
+        }
+        self.db
+            .check_right(doc_type, Right::Read)
+            .map_err(|e| e.to_string())?;
+        let doc = self
+            .db
+            .visible_documents(doc_type)
+            .into_iter()
+            .find(|d| d.number == number)
+            .ok_or_else(|| format!("object not found: {}.{}", doc_type, number))?;
+        Ok(format!(
+            "{{\"ok\":true,\"document\":{},\"item\":{}}}",
+            jesc(doc_type),
+            document_json(doc)
+        ))
+    }
+
+    /// Direct catalog item creation with attributes; returns the new code.
+    pub fn create_catalog_item(
+        &mut self,
+        catalog: &str,
+        code: &str,
+        description: &str,
+        attrs: &BTreeMap<String, Value>,
+    ) -> Result<String, String> {
+        let reference = self
+            .db
+            .create_catalog_item(catalog, code.trim(), description)
+            .map_err(|e| e.to_string())?;
+        if let Some(item) = self.db.catalog_item_mut(catalog, &reference.key) {
+            item.attrs = attrs.clone();
+        }
+        Ok(reference.key)
+    }
+
+    /// Direct catalog item update (description and/or attributes).
+    pub fn update_catalog_item(
+        &mut self,
+        catalog: &str,
+        key: &str,
+        description: Option<&str>,
+        attrs: Option<&BTreeMap<String, Value>>,
+    ) -> Result<(), String> {
+        let meta = self
+            .db
+            .config
+            .object(catalog)
+            .ok_or_else(|| format!("object not found: {}", catalog))?;
+        if meta.kind != ObjectKind::Catalog {
+            return Err(format!("not a catalog: {}", catalog));
+        }
+        self.db
+            .check_right(catalog, Right::Update)
+            .map_err(|e| e.to_string())?;
+        let item = self
+            .db
+            .catalog_item_mut(catalog, key)
+            .ok_or_else(|| format!("object not found: {}.{}", catalog, key))?;
+        if let Some(description) = description {
+            item.description = description.to_string();
+        }
+        if let Some(attrs) = attrs {
+            for (k, v) in attrs {
+                item.attrs.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct catalog item deletion.
+    pub fn delete_catalog_item(&mut self, catalog: &str, key: &str) -> Result<(), String> {
+        self.db
+            .delete_catalog_item(catalog, key)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Save (insert/update) a document from fields; returns its number.
+    pub fn save_document_data(
+        &mut self,
+        doc_type: &str,
+        number: Option<&str>,
+        date: Option<&str>,
+        attrs: Option<&BTreeMap<String, Value>>,
+        tabular: Option<&BTreeMap<String, Vec<TabularRow>>>,
+    ) -> Result<String, String> {
+        let meta = self
+            .db
+            .config
+            .object(doc_type)
+            .ok_or_else(|| format!("object not found: {}", doc_type))?;
+        if meta.kind != ObjectKind::Document {
+            return Err(format!("not a document: {}", doc_type));
+        }
+        let number = number.map(str::trim).unwrap_or("");
+        let mut doc = if !number.is_empty() {
+            match self.db.document(doc_type, number) {
+                Some(existing) => existing.clone(),
+                None => DocumentObject {
+                    number: number.to_string(),
+                    date: date.map(str::to_string).unwrap_or_else(crate::app::now_date),
+                    ..Default::default()
+                },
+            }
+        } else {
+            let date = date
+                .map(str::to_string)
+                .unwrap_or_else(crate::app::now_date);
+            DocumentObject {
+                date,
+                ..Default::default()
+            }
+        };
+        if let Some(date) = date {
+            doc.date = date.to_string();
+        }
+        if let Some(attrs) = attrs {
+            for (k, v) in attrs {
+                doc.attrs.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(tabular) = tabular {
+            for (section, rows) in tabular {
+                doc.tabular.insert(section.clone(), rows.clone());
+            }
+        }
+        self.db.save_document(doc_type, doc).map_err(|e| e.to_string())
+    }
+
+    /// Post a saved document by number.
+    pub fn post_document_by_number(&mut self, doc_type: &str, number: &str) -> Result<(), String> {
+        self.db
+            .post_document(doc_type, number)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Unpost a document by number.
+    pub fn unpost_document_by_number(
+        &mut self,
+        doc_type: &str,
+        number: &str,
+    ) -> Result<(), String> {
+        self.db
+            .unpost_document(doc_type, number)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Register view JSON: accumulation movements/balances, information records,
+    /// accounting entries or calculation records, according to the register
+    /// kind and optional `view`.
+    pub fn register_json(&self, name: &str, view: Option<&str>) -> Result<String, String> {
+        let meta = self
+            .db
+            .config
+            .object(name)
+            .ok_or_else(|| format!("object not found: {}", name))?;
+        self.db
+            .check_right(name, Right::Read)
+            .map_err(|e| e.to_string())?;
+        let normalize = |v: &str| v.trim().to_lowercase();
+        let requested = view.map(normalize).filter(|v| !v.is_empty());
+        let unsupported = |kind: &str| format!("register '{}' has no '{}' view ({})", name, view.unwrap_or(""), kind);
+        match meta.kind {
+            ObjectKind::AccumulationRegister => {
+                let which = requested.as_deref().unwrap_or("movements");
+                match which {
+                    "movements" | "movement" => {
+                        let rows: Vec<String> = self
+                            .db
+                            .register_movements(name)
+                            .iter()
+                            .map(|m| {
+                                let resources: BTreeMap<String, Value> = m
+                                    .resources
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), Value::Number(*v)))
+                                    .collect();
+                                format!(
+                                    "{{\"registrar\":{{\"object\":{},\"key\":{}}},\"dims\":{},\"resources\":{},\"recordKind\":{},\"expense\":{}}}",
+                                    jesc(&m.registrar.object),
+                                    jesc(&m.registrar.key),
+                                    attrs_json(&m.dims),
+                                    attrs_json(&resources),
+                                    json_number(m.record_kind),
+                                    m.is_expense()
+                                )
+                            })
+                            .collect();
+                        Ok(format!(
+                            "{{\"ok\":true,\"register\":{},\"kind\":\"AccumulationRegister\",\"view\":\"movements\",\"rows\":[{}],\"count\":{}}}",
+                            jesc(name),
+                            rows.join(","),
+                            rows.len()
+                        ))
+                    }
+                    "balances" | "balance" => {
+                        let dims: Vec<String> = meta
+                            .attributes
+                            .iter()
+                            .filter(|a| !matches!(a.ty, crate::meta::TypeDef::Number { .. }))
+                            .map(|a| a.name.clone())
+                            .collect();
+                        let balances = self.db.register_balance(name).map_err(|e| e.to_string())?;
+                        let rows: Vec<String> = balances
+                            .iter()
+                            .map(|(values, sum)| {
+                                let mut map = BTreeMap::new();
+                                for (i, dim) in dims.iter().enumerate() {
+                                    map.insert(dim.clone(), values.get(i).cloned().unwrap_or(Value::Undefined));
+                                }
+                                format!(
+                                    "{{\"dims\":{},\"balance\":{}}}",
+                                    attrs_json(&map),
+                                    json_number(*sum)
+                                )
+                            })
+                            .collect();
+                        Ok(format!(
+                            "{{\"ok\":true,\"register\":{},\"kind\":\"AccumulationRegister\",\"view\":\"balances\",\"rows\":[{}],\"count\":{}}}",
+                            jesc(name),
+                            rows.join(","),
+                            rows.len()
+                        ))
+                    }
+                    other => Err(format!(
+                        "unknown register view '{}': expected movements or balances",
+                        other
+                    )),
+                }
+            }
+            ObjectKind::InformationRegister => {
+                let which = requested.as_deref().unwrap_or("records");
+                if !matches!(which, "records" | "record" | "movements") {
+                    return Err(unsupported("expected records"));
+                }
+                let rows: Vec<String> = self
+                    .db
+                    .information_records(name)
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{{\"period\":{},\"dims\":{},\"resources\":{}}}",
+                            r.period.as_deref().map(jesc).unwrap_or_else(|| "null".to_string()),
+                            attrs_json(&r.dims),
+                            attrs_json(&r.resources)
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{\"ok\":true,\"register\":{},\"kind\":\"InformationRegister\",\"view\":\"records\",\"rows\":[{}],\"count\":{}}}",
+                    jesc(name),
+                    rows.join(","),
+                    rows.len()
+                ))
+            }
+            ObjectKind::AccountingRegister => {
+                let which = requested.as_deref().unwrap_or("entries");
+                if !matches!(which, "entries" | "records") {
+                    return Err(unsupported("expected entries"));
+                }
+                let rows: Vec<String> = self
+                    .db
+                    .accounting_entries(name)
+                    .iter()
+                    .map(|e| {
+                        let subconto = |items: &[Value]| {
+                            format!(
+                                "[{}]",
+                                items.iter().map(value_json).collect::<Vec<_>>().join(",")
+                            )
+                        };
+                        format!(
+                            "{{\"recorder\":{},\"lineNo\":{},\"period\":{},\"debitAccount\":{},\"creditAccount\":{},\"debitSubconto\":{},\"creditSubconto\":{},\"dims\":{},\"resources\":{}}}",
+                            e.recorder
+                                .as_ref()
+                                .map(|r| format!(
+                                    "{{\"object\":{},\"key\":{}}}",
+                                    jesc(&r.object),
+                                    jesc(&r.key)
+                                ))
+                                .unwrap_or_else(|| "null".to_string()),
+                            e.line_no,
+                            e.period.as_deref().map(jesc).unwrap_or_else(|| "null".to_string()),
+                            value_json(&e.debit_account),
+                            value_json(&e.credit_account),
+                            subconto(&e.debit_subconto),
+                            subconto(&e.credit_subconto),
+                            attrs_json(&e.dims),
+                            attrs_json(&e.resources)
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{\"ok\":true,\"register\":{},\"kind\":\"AccountingRegister\",\"view\":\"entries\",\"rows\":[{}],\"count\":{}}}",
+                    jesc(name),
+                    rows.join(","),
+                    rows.len()
+                ))
+            }
+            ObjectKind::CalculationRegister => {
+                let which = requested.as_deref().unwrap_or("calculation");
+                if !matches!(which, "calculation" | "records") {
+                    return Err(unsupported("expected calculation"));
+                }
+                let rows: Vec<String> = self
+                    .db
+                    .calculation_records(name)
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{{\"recorder\":{},\"lineNo\":{},\"period\":{},\"calcKind\":{},\"active\":{},\"storno\":{},\"dims\":{},\"resources\":{}}}",
+                            r.recorder
+                                .as_ref()
+                                .map(|r| format!(
+                                    "{{\"object\":{},\"key\":{}}}",
+                                    jesc(&r.object),
+                                    jesc(&r.key)
+                                ))
+                                .unwrap_or_else(|| "null".to_string()),
+                            r.line_no,
+                            r.period.as_deref().map(jesc).unwrap_or_else(|| "null".to_string()),
+                            value_json(&r.calc_kind),
+                            r.active,
+                            r.storno,
+                            attrs_json(&r.dims),
+                            attrs_json(&r.resources)
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{\"ok\":true,\"register\":{},\"kind\":\"CalculationRegister\",\"view\":\"calculation\",\"rows\":[{}],\"count\":{}}}",
+                    jesc(name),
+                    rows.join(","),
+                    rows.len()
+                ))
+            }
+            _ => Err(format!("not a register: {}", name)),
+        }
+    }
+
+    /// Execute a 1C query against this session's database (rights/RLS aware).
+    pub fn execute_query(
+        &self,
+        query: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<crate::query::QueryResult, String> {
+        crate::query::execute(&self.db, query, params).map_err(|e| e.to_string())
+    }
+
+    /// Execute a data composition schema (СКД) of `object`.
+    pub fn execute_data_composition(
+        &self,
+        object: &str,
+        template: Option<&str>,
+        params: &BTreeMap<String, Value>,
+        variant: Option<usize>,
+    ) -> Result<crate::query::dcs::CompositionResult, String> {
+        self.db
+            .config
+            .execute_data_composition(object, template, &self.db, params, variant)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Session parameter values as a JSON object.
+    pub fn session_parameters_json(&self) -> String {
+        let parts: Vec<String> = self
+            .session_parameters()
+            .iter()
+            .map(|(k, v)| format!("{}:{}", jesc(k), value_json(v)))
+            .collect();
+        format!("{{\"ok\":true,\"parameters\":{{{}}}}}", parts.join(","))
+    }
+}
+
 /// `/state` JSON; `None` mirrors legacy `enterprise:null`.
 pub fn state_json(session: Option<&Session>) -> String {
     match session {
@@ -2671,5 +3598,136 @@ mod tests {
             Some(Value::String("Иванов".into()))
         );
         assert_eq!(restored.db.rls_templates(), &[template]);
+    }
+
+    #[test]
+    fn session_api_views_crud_document_posting_register_and_query() {
+        let mut s = Session::new();
+
+        // Metadata and forms.
+        let metadata = s.metadata_json();
+        assert!(metadata.contains("\"name\":\"Номенклатура\""));
+        assert!(metadata.contains("\"kind\":\"Catalog\""));
+        assert!(metadata.contains("\"name\":\"Товары\""));
+        let forms = s.forms_json(Some("Заказы")).unwrap();
+        assert!(forms.contains("\"kind\":\"list\""));
+        assert!(forms.contains("\"kind\":\"item\""));
+        assert!(s.forms_json(Some("НетSuch")).unwrap_err().contains("not found"));
+
+        // Catalog CRUD through the Session wrapper.
+        let mut attrs = BTreeMap::new();
+        attrs.insert("Цена".to_string(), Value::Number(100.0));
+        let code = s
+            .create_catalog_item("Номенклатура", "", "Товар", &attrs)
+            .unwrap();
+        let items = s.catalog_items_json("Номенклатура").unwrap();
+        assert!(items.contains("\"key\":\"000000001\""));
+        assert!(items.contains("\"Цена\":100"));
+        let item = s.catalog_item_json("Номенклатура", &code).unwrap();
+        assert!(item.contains("\"description\":\"Товар\""));
+        let mut patch = BTreeMap::new();
+        patch.insert("Цена".to_string(), Value::Number(250.0));
+        s.update_catalog_item("Номенклатура", &code, Some("Товар-2"), Some(&patch))
+            .unwrap();
+        let item = s.catalog_item_json("Номенклатура", &code).unwrap();
+        assert!(item.contains("\"description\":\"Товар-2\""));
+        assert!(item.contains("\"Цена\":250"));
+
+        // List and item forms JSON, write and post.
+        s.open_list_form("Номенклатура").unwrap();
+        let list = s.list_json().unwrap();
+        assert!(list.contains("\"object\":\"Номенклатура\""));
+        assert!(list.contains("\"description\":\"Товар-2\""));
+        s.open_item_form("Заказы", None).unwrap();
+        assert!(s.item_json().unwrap().contains("\"isNew\":true"));
+        s.item_set_field("Комментарий", Value::String("Тест".into()))
+            .unwrap();
+        s.item_add_row("Товары").unwrap();
+        s.item_set_cell(
+            "Товары",
+            0,
+            "Номенклатура",
+            Value::Ref(crate::core::Ref::new("Номенклатура", &code)),
+        )
+        .unwrap();
+        s.item_set_cell("Товары", 0, "Количество", Value::Number(2.0))
+            .unwrap();
+        s.post_item().unwrap();
+        let number = s.item_number();
+        assert!(!number.is_empty());
+        let posted_item = s.item_json().unwrap();
+        assert!(posted_item.contains("\"posted\":true"));
+        assert!(posted_item.contains("\"Комментарий\":\"Тест\""));
+
+        // Document view, register views (movement and balance) after posting.
+        let doc = s.document_json("Заказы", &number).unwrap();
+        assert!(doc.contains("\"posted\":true"));
+        assert!(s.documents_json("Заказы").unwrap().contains("\"count\":1"));
+        let movements = s.register_json("ОстаткиТоваров", None).unwrap();
+        assert!(movements.contains("\"view\":\"movements\""));
+        assert!(movements.contains("\"count\":1"));
+        let balances = s.register_json("ОстаткиТоваров", Some("balances")).unwrap();
+        assert!(balances.contains("\"view\":\"balances\""));
+        assert!(balances.contains("\"balance\":2"));
+        assert!(s
+            .register_json("Заказы", None)
+            .unwrap_err()
+            .contains("not a register"));
+
+        // Unpost clears register movements; post again restores them.
+        s.unpost_document_by_number("Заказы", &number).unwrap();
+        assert!(s
+            .register_json("ОстаткиТоваров", None)
+            .unwrap()
+            .contains("\"count\":0"));
+        s.post_document_by_number("Заказы", &number).unwrap();
+        assert!(s
+            .register_json("ОстаткиТоваров", None)
+            .unwrap()
+            .contains("\"count\":1"));
+
+        // Direct document save and query execution.
+        let saved = s
+            .save_document_data(
+                "Заказы",
+                None,
+                Some("01.01.2026 10:00:00"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved.len(), 8);
+        let query = s
+            .execute_query(
+                "ВЫБРАТЬ Количество ИЗ РегистрНакопления.ОстаткиТоваров",
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(query.columns.len(), 1);
+        assert!(!query.rows.is_empty());
+        let query_with_param = s.execute_query(
+            "ВЫБРАТЬ Наименование ИЗ Справочник.Номенклатура ГДЕ Цена = &Цена",
+            &BTreeMap::from([("Цена".to_string(), Value::Number(250.0))]),
+        );
+        assert!(query_with_param.is_ok());
+
+        // Session parameters JSON and value encoding.
+        s.set_session_parameter("Фильтр", Value::String("A\"B".into()));
+        let params = s.session_parameters_json();
+        assert!(params.contains("\"фильтр\":\"A\\\"B\""));
+        assert_eq!(
+            value_json(&Value::Ref(crate::core::Ref::new("Номенклатура", "001"))),
+            "{\"type\":\"ref\",\"object\":\"Номенклатура\",\"key\":\"001\"}"
+        );
+        assert_eq!(value_json(&Value::Number(1.5)), "1.5");
+        assert_eq!(value_json(&Value::Bool(true)), "true");
+        assert_eq!(value_json(&Value::Null), "null");
+
+        // Delete removes the item from JSON views.
+        s.delete_catalog_item("Номенклатура", &code).unwrap();
+        assert!(s
+            .catalog_items_json("Номенклатура")
+            .unwrap()
+            .contains("\"count\":0"));
     }
 }
