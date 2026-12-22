@@ -4030,10 +4030,36 @@ fn parse_appearance_node(node: &XmlNode) -> Appearance {
                 appearance.vertical_align = Some(trimmed.to_string());
             }
             "видимость" | "visible" => {
-                if trimmed.eq_ignore_ascii_case("false") {
+                if trimmed.eq_ignore_ascii_case("false")
+                    || trimmed.eq_ignore_ascii_case("ложь")
+                {
                     appearance.hidden = Some(true);
-                } else if trimmed.eq_ignore_ascii_case("true") {
+                } else if trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.eq_ignore_ascii_case("истина")
+                {
                     appearance.hidden = Some(false);
+                }
+            }
+            "жирный" | "bold" => {
+                if trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.eq_ignore_ascii_case("истина")
+                {
+                    appearance.bold = Some(true);
+                } else if trimmed.eq_ignore_ascii_case("false")
+                    || trimmed.eq_ignore_ascii_case("ложь")
+                {
+                    appearance.bold = Some(false);
+                }
+            }
+            "курсив" | "italic" => {
+                if trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.eq_ignore_ascii_case("истина")
+                {
+                    appearance.italic = Some(true);
+                } else if trimmed.eq_ignore_ascii_case("false")
+                    || trimmed.eq_ignore_ascii_case("ложь")
+                {
+                    appearance.italic = Some(false);
                 }
             }
             _ => {}
@@ -5478,6 +5504,25 @@ impl DcsReport {
         params: &BTreeMap<String, Value>,
         variant: Option<usize>,
     ) -> Result<CompositionResult, DcsError> {
+        self.execute_and_settings(db, params, variant)
+            .map(|(result, _)| result)
+    }
+
+    /// Executes a settings variant and also returns the effective composition
+    /// [`Settings`] applied to it (selection, filter, order, grouping,
+    /// aggregates, merged parameters and the unconditional/conditional
+    /// appearance rules), so callers can resolve the DCS appearance into a
+    /// `StyledReportTable`.
+    ///
+    /// The standard single-level composition goes through
+    /// [`DcsSchema::execute_with_settings`]; multi-level grouped variants keep
+    /// the hierarchy composition path.
+    pub fn execute_and_settings(
+        &self,
+        db: &Db,
+        params: &BTreeMap<String, Value>,
+        variant: Option<usize>,
+    ) -> Result<(CompositionResult, Settings), DcsError> {
         let (composition, parsed) = self.composition(variant)?;
         let mut merged = self.schema.default_parameters();
         for (name, value) in &parsed.data_parameters {
@@ -5492,20 +5537,20 @@ impl DcsReport {
                 "data composition schema has no data set".to_string(),
             ));
         };
-        let nodes = self.schema.schema_query_set_nodes();
-        let component = self.schema.execution_component_indices();
-        let data = execute_query_set_nodes(
-            db,
-            &nodes,
-            primary_index,
-            &component,
-            &self.schema.relations,
-            &merged,
-        )?;
         let mut settings_owned = composition.settings.clone();
-        settings_owned.parameters = merged.clone();
+        settings_owned.parameters = merged;
         let settings = &settings_owned;
         if parsed.group_levels.len() > 1 {
+            let nodes = self.schema.schema_query_set_nodes();
+            let component = self.schema.execution_component_indices();
+            let data = execute_query_set_nodes(
+                db,
+                &nodes,
+                primary_index,
+                &component,
+                &self.schema.relations,
+                &settings.parameters,
+            )?;
             let extended = extend(&data, &settings.calculated_fields, &settings.parameters);
             let rows: Vec<Vec<Value>> = extended
                 .rows
@@ -5542,9 +5587,12 @@ impl DcsReport {
                         .collect()
                 })
                 .collect();
-            Ok(CompositionResult { columns, rows })
+            Ok((CompositionResult { columns, rows }, settings_owned))
         } else {
-            Ok(compose(&data, settings))
+            let result = self
+                .schema
+                .execute_with_settings(db, params, settings)?;
+            Ok((result, settings_owned))
         }
     }
 }
@@ -7017,6 +7065,14 @@ mod tests {
           <dcscor:parameter>ГоризонтальноеПоложение</dcscor:parameter>
           <dcscor:value xsi:type="xs:string">Right</dcscor:value>
         </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Жирный</dcscor:parameter>
+          <dcscor:value xsi:type="xs:boolean">true</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Курсив</dcscor:parameter>
+          <dcscor:value xsi:type="xs:boolean">true</dcscor:value>
+        </dcscor:item>
       </appearance>
     </item>
     <item>
@@ -7050,6 +7106,8 @@ mod tests {
         assert_eq!(rule.appearance.color.as_deref(), Some("#FF0000"));
         assert_eq!(rule.appearance.text.as_deref(), Some("дешево"));
         assert_eq!(rule.appearance.horizontal_align.as_deref(), Some("Right"));
+        assert_eq!(rule.appearance.bold, Some(true));
+        assert_eq!(rule.appearance.italic, Some(true));
         let Some(FilterTree::Leaf(filter)) = &rule.filter else {
             panic!("expected comparison filter, got {:?}", rule.filter);
         };

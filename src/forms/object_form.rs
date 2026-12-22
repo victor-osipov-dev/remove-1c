@@ -29,7 +29,7 @@ use super::{ElementKind, FormAttribute, FormCommand, FormElement, FormModel};
 use crate::core::{Db, DbError, Value};
 use crate::lang::{FormEvent, RunResult};
 use crate::meta::{FormKind, FormMeta, MetadataObject, ObjectKind};
-use crate::report::ReportTable;
+use crate::report::{ReportTable, StyledReportTable};
 use std::collections::BTreeMap;
 
 /// Prefix emitted by the generated epilogue for serialized value tables.
@@ -102,6 +102,10 @@ pub struct ObjectForm {
     /// Table result of the last run: the most result-looking table attribute
     /// (`ТабличныйДокумент` or `ТаблицаЗначений`).
     pub result_table: Option<ReportTable>,
+    /// Styled result of the last DCS run (СКД appearance: visible rows/columns,
+    /// colors/background, bold/italic, alignment, formats, replacement text)
+    /// used by the GUI preview and the styled HTML/CSV/SpreadsheetML exports.
+    pub result_styled: Option<StyledReportTable>,
     /// Attribute that produced [`Self::result_table`].
     pub result_source: Option<String>,
     /// Selected settings variant index per DCS template name (GUI state).
@@ -549,6 +553,7 @@ impl ObjectForm {
             cancelled: false,
             closed: false,
             result_table: None,
+            result_styled: None,
             result_source: None,
             dcs_selected_variants: BTreeMap::new(),
             dcs_parameter_inputs: BTreeMap::new(),
@@ -598,6 +603,7 @@ impl ObjectForm {
             cancelled: false,
             closed: false,
             result_table: None,
+            result_styled: None,
             result_source: None,
             dcs_selected_variants: BTreeMap::new(),
             dcs_parameter_inputs: BTreeMap::new(),
@@ -1044,8 +1050,9 @@ impl ObjectForm {
             }
             Err(error) => return Err(error),
         };
-        match report.execute(db, params, variant) {
-            Ok(result) => {
+        match report.execute_and_settings(db, params, variant) {
+            Ok((result, settings)) => {
+                let styled = StyledReportTable::from_composition(&result, &settings);
                 let table = ReportTable::from_composition(&result);
                 let cols = table.columns.len();
                 let rows = table.rows.len();
@@ -1058,6 +1065,7 @@ impl ObjectForm {
                 }
                 self.messages.push(message);
                 self.result_table = Some(table);
+                self.result_styled = Some(styled);
                 self.result_source = Some(format!("СКД «{}»", report.name));
                 self.last_error = None;
                 Ok(())
@@ -1068,6 +1076,61 @@ impl ObjectForm {
                 self.messages.push(message.clone());
                 Err(FormError::Module(message))
             }
+        }
+    }
+
+    /// Styled DCS result of the last run: replacement/formatted texts and the
+    /// resolved per-cell appearance grid (colors, background, bold/italic,
+    /// alignment, hidden rows/columns/cells). `None` when the last result did
+    /// not come from a DCS variant.
+    pub fn styled_result(&self) -> Option<&StyledReportTable> {
+        self.result_styled.as_ref()
+    }
+
+    /// Plain table of the visible rows and columns for previews: hidden rows
+    /// and columns of a styled DCS result are removed and hidden cells are
+    /// blanked (replacement/format texts applied); falls back to
+    /// [`Self::result_table`] for non-DCS results.
+    pub fn visible_result_table(&self) -> Option<ReportTable> {
+        if let Some(styled) = &self.result_styled {
+            return Some(styled.visible_table());
+        }
+        self.result_table.clone()
+    }
+
+    /// CSV export of the last result: visible rows/columns with replacement
+    /// and formatted texts for DCS results, plain table otherwise.
+    pub fn result_export_csv(&self) -> Option<String> {
+        if let Some(styled) = &self.result_styled {
+            Some(styled.to_csv())
+        } else {
+            self.result_table.as_ref().map(|table| table.to_csv())
+        }
+    }
+
+    /// HTML export of the last result with a document title: DCS results use
+    /// the styled variant (inline colors/background, bold/italic, alignment,
+    /// hidden rows/columns and hidden cells honored).
+    pub fn result_export_html(&self, title: &str) -> Option<String> {
+        if let Some(styled) = &self.result_styled {
+            Some(styled.to_html_with_title(title))
+        } else {
+            self.result_table
+                .as_ref()
+                .map(|table| table.to_html_with_title(title))
+        }
+    }
+
+    /// SpreadsheetML 2003 XML export of the last result: DCS results use the
+    /// styled variant (one style per distinct cell appearance, hidden
+    /// rows/columns omitted).
+    pub fn result_export_spreadsheet_xml(&self, sheet_name: &str) -> Option<String> {
+        if let Some(styled) = &self.result_styled {
+            Some(styled.to_spreadsheet_xml_with_sheet_name(sheet_name))
+        } else {
+            self.result_table
+                .as_ref()
+                .map(|table| table.to_spreadsheet_xml_with_sheet_name(sheet_name))
         }
     }
 
@@ -1631,10 +1694,12 @@ impl ObjectForm {
         match choose_result(&self.attribute_tables) {
             Some(name) => {
                 self.result_table = self.attribute_tables.get(&name).cloned();
+                self.result_styled = None;
                 self.result_source = Some(name);
             }
             None => {
                 self.result_table = None;
+                self.result_styled = None;
                 self.result_source = None;
             }
         }
@@ -3386,5 +3451,216 @@ mod tests {
         assert_eq!(table.rows, vec![vec!["Номер=7".to_string()]]);
         // Object-module exported procedure can also be run directly.
         form.run_procedure(&mut db, "СлужебныйТекст").unwrap();
+    }
+
+    #[test]
+    fn report_form_dcs_variant_produces_styled_result_and_styled_exports() {
+        let schema_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">
+    <dataSet xsi:type="DataSetQuery">
+      <name>НаборДанных1</name>
+      <field xsi:type="DataSetFieldField"><dataPath>Наименование</dataPath><field>Наименование</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Цена</dataPath><field>Цена</field></field>
+      <field xsi:type="DataSetFieldField"><dataPath>Артикул</dataPath><field>Артикул</field></field>
+      <query>ВЫБРАТЬ Наименование, Цена, Артикул ИЗ Номенклатура</query>
+    </dataSet>
+    <settingsVariant><name>Основной</name></settingsVariant>
+  </dataCompositionSchema>
+</SchemaFile>"#;
+        let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <appearance>
+    <dcscor:item xsi:type="SettingsParameterValue">
+      <dcscor:parameter>ЦветФона</dcscor:parameter>
+      <dcscor:value xsi:type="xs:string">#F0F0F0</dcscor:value>
+    </dcscor:item>
+  </appearance>
+  <conditionalAppearance>
+    <item>
+      <use>true</use>
+      <selection><item><field>Цена</field></item></selection>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Цена</left>
+          <comparisonType>GreaterOrEqual</comparisonType>
+          <right xsi:type="xs:decimal">100</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ЦветТекста</dcscor:parameter>
+          <dcscor:value xsi:type="v8ui:Color">#FF0000</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ЦветФона</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">#FFFF00</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Жирный</dcscor:parameter>
+          <dcscor:value xsi:type="xs:boolean">true</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Курсив</dcscor:parameter>
+          <dcscor:value xsi:type="xs:boolean">true</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>ГоризонтальноеПоложение</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">Right</dcscor:value>
+        </dcscor:item>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Формат</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">ЧДЦ=2</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>true</use>
+      <selection><item><field>Цена</field></item></selection>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Цена</left>
+          <comparisonType>Less</comparisonType>
+          <right xsi:type="xs:decimal">100</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Текст</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">дешево</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>true</use>
+      <selection/>
+      <filter>
+        <item xsi:type="FilterItemComparison">
+          <left xsi:type="dcscor:Field">Наименование</left>
+          <comparisonType>Equal</comparisonType>
+          <right xsi:type="xs:string">Скрытая</right>
+        </item>
+      </filter>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Видимость</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">false</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+    <item>
+      <use>true</use>
+      <selection><item><field>Артикул</field></item></selection>
+      <filter/>
+      <appearance>
+        <dcscor:item xsi:type="SettingsParameterValue">
+          <dcscor:parameter>Видимость</dcscor:parameter>
+          <dcscor:value xsi:type="xs:string">false</dcscor:value>
+        </dcscor:item>
+      </appearance>
+    </item>
+  </conditionalAppearance>
+  <selection>
+    <item xsi:type="SelectedItemField"><field>Наименование</field></item>
+    <item xsi:type="SelectedItemField"><field>Цена</field></item>
+    <item xsi:type="SelectedItemField"><field>Артикул</field></item>
+  </selection>
+</Settings>"#;
+        let mut config = crate::meta::demo::demo_configuration();
+        config.objects.push(MetadataObject {
+            name: "ОтчетСтиль".into(),
+            synonym: "Отчёт со стилем".into(),
+            kind: ObjectKind::Report,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        });
+        config.object_extras.insert(
+            "ОтчетСтиль".into(),
+            crate::meta::ObjectExtras {
+                dcs_templates: vec![crate::meta::DcsTemplateDef {
+                    guid: "eeeeeeee-0000-0000-0000-000000000013".into(),
+                    name: "СхемаСоСтилем".into(),
+                    synonym: "Схема со стилем".into(),
+                    schema_xml: Some(schema_xml.into()),
+                    settings_xml: vec![settings_xml.into()],
+                }],
+                ..Default::default()
+            },
+        );
+        let mut db = db_with(config);
+        for (name, price, article) in [
+            ("Товар", 200.0, "A-1"),
+            ("Дешёвый", 60.0, "A-2"),
+            ("Скрытая", 300.0, "A-3"),
+        ] {
+            let item = db.create_catalog_item("Номенклатура", "", name).unwrap();
+            let attrs = &mut db.catalog_item_mut("Номенклатура", &item.key).unwrap().attrs;
+            attrs.insert("Цена".into(), Value::Number(price));
+            attrs.insert("Артикул".into(), Value::String(article.into()));
+        }
+        let mut form = ObjectForm::open(&mut db, "ОтчетСтиль", None).expect("open report form");
+        form.run_data_composition(&mut db).expect("run styled DCS");
+
+        let styled = form.styled_result().expect("styled DCS result");
+        assert!(styled.appearance.is_column_hidden(2));
+        assert_eq!(
+            styled.appearance.hidden_rows.iter().filter(|hidden| **hidden).count(),
+            1
+        );
+        let visible = form.visible_result_table().expect("visible table");
+        assert_eq!(visible.columns, vec!["Наименование", "Цена"]);
+        assert!(visible.rows.iter().any(|row| row == &vec!["Товар".to_string(), "200.00".to_string()]));
+        assert!(visible.rows.iter().any(|row| row == &vec!["Дешёвый".to_string(), "дешево".to_string()]));
+        assert!(visible.rows.iter().all(|row| !row.iter().any(|cell| cell == "Скрытая")));
+        let price_row = styled
+            .table
+            .rows
+            .iter()
+            .position(|row| row.first().map(String::as_str) == Some("Товар"))
+            .expect("Товар row");
+        let price_cell = styled.appearance.cell(price_row, 1).expect("price cell");
+        assert_eq!(price_cell.color.as_deref(), Some("#FF0000"));
+        assert_eq!(price_cell.background.as_deref(), Some("#FFFF00"));
+        assert_eq!(price_cell.bold, Some(true));
+        assert_eq!(price_cell.italic, Some(true));
+        assert_eq!(price_cell.horizontal_align.as_deref(), Some("Right"));
+        assert_eq!(price_cell.format.as_deref(), Some("ЧДЦ=2"));
+
+        let html = form.result_export_html("Отчёт СКД").expect("HTML export");
+        assert!(html.contains("color:#FF0000"), "{}", html);
+        assert!(html.contains("background-color:#FFFF00"));
+        assert!(html.contains("font-weight:bold"));
+        assert!(html.contains("font-style:italic"));
+        assert!(html.contains("text-align:right"));
+        assert!(html.contains(">200.00</td>"));
+        assert!(html.contains(">дешево</td>"));
+        assert!(!html.contains("<th>Артикул</th>"));
+        assert!(!html.contains("Скрытая"));
+
+        let csv = form.result_export_csv().expect("CSV export");
+        assert!(csv.starts_with("\u{feff}Наименование,Цена\r\n"), "{:?}", csv);
+        assert!(csv.contains("Товар,200.00"));
+        assert!(csv.contains("Дешёвый,дешево"));
+        assert!(!csv.contains("Артикул"));
+        assert!(!csv.contains("Скрытая"));
+
+        let xml = form
+            .result_export_spreadsheet_xml("Отчёт СКД")
+            .expect("SpreadsheetML export");
+        assert!(xml.contains("ss:Color=\"#FF0000\""), "{}", xml);
+        assert!(xml.contains("ss:Color=\"#FFFF00\""));
+        assert!(xml.contains("ss:Bold=\"1\""));
+        assert!(xml.contains("ss:Italic=\"1\""));
+        assert!(xml.contains("ss:Horizontal=\"Right\""));
+        assert!(xml.contains(">200.00</Data>"));
+        assert!(xml.contains(">дешево</Data>"));
+        assert!(!xml.contains("Артикул"));
+        assert!(!xml.contains("Скрытая"));
     }
 }
