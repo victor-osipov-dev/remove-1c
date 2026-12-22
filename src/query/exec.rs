@@ -4247,11 +4247,14 @@ fn apply_rls_filter(db: &Db, source: &mut SourceData, names: &[String]) {
         source.rows.clear();
         return;
     };
-    let mut expressions: Vec<String> = Vec::new();
+    let mut expressions: Vec<(String, String)> = Vec::new();
     for name in names {
         for expression in db.rights.row_restrictions_for(user, name) {
-            if !expressions.iter().any(|existing| existing == &expression) {
-                expressions.push(expression);
+            if !expressions
+                .iter()
+                .any(|(existing_name, existing)| existing_name == name && existing == &expression)
+            {
+                expressions.push((name.clone(), expression));
             }
         }
     }
@@ -4262,8 +4265,16 @@ fn apply_rls_filter(db: &Db, source: &mut SourceData, names: &[String]) {
     let templates = db.rls_templates();
     let compiled: Vec<CompiledRestriction> = expressions
         .iter()
-        .filter_map(|expression| {
-            CompiledRestriction::parse_with_context(expression, session_params, templates).ok()
+        .filter_map(|(name, expression)| {
+            let context =
+                crate::meta::rights::RlsExpansionContext::with_table_name(name.as_str());
+            CompiledRestriction::parse_with_context_names(
+                expression,
+                session_params,
+                templates,
+                &context,
+            )
+            .ok()
         })
         .collect();
     if compiled.is_empty() {
@@ -8031,5 +8042,112 @@ mod rls_tests {
         db.set_session_parameter("Флаг", Value::Bool(true));
         let unknown = crate::query::execute(&db, sql, &params()).unwrap();
         assert!(unknown.rows.is_empty());
+    }
+
+    #[test]
+    fn rls_auto_wired_configuration_templates_and_session_user_apply_in_queries() {
+        use crate::meta::rights::{RlsTemplate, RIGHT_GUID_READ};
+        use crate::meta::{MetadataRef, ObjectExtras, RoleRights};
+        use std::collections::HashMap;
+
+        let mut config = demo_configuration();
+        config.metadata_refs.push(MetadataRef {
+            guid: "role-manager".into(),
+            kind_code: 6,
+            name: "Менеджер".into(),
+            synonym: "Менеджер".into(),
+        });
+        config.metadata_refs.push(MetadataRef {
+            guid: "role-store".into(),
+            kind_code: 6,
+            name: "Склад".into(),
+            synonym: "Склад".into(),
+        });
+        let mut extras = HashMap::new();
+        let mut manager_restrictions = BTreeMap::new();
+        manager_restrictions.insert(
+            "Менеджер".to_string(),
+            vec!["#ДляОбъекта(\"Наименование\")".to_string()],
+        );
+        extras.insert(
+            "Номенклатура".to_string(),
+            ObjectExtras {
+                rights: vec![RoleRights {
+                    role_guid: "role-manager".into(),
+                    role_name: "Менеджер".into(),
+                    granted_rights: vec![RIGHT_GUID_READ.into()],
+                }],
+                row_restrictions: manager_restrictions,
+                ..Default::default()
+            },
+        );
+        let mut store_restrictions = BTreeMap::new();
+        store_restrictions.insert(
+            "Склад".to_string(),
+            vec!["#ДляРегистра(\"Регистр\", \"Code\", \"\", \"\", \"\", \"\")".to_string()],
+        );
+        extras.insert(
+            "Reference53".to_string(),
+            ObjectExtras {
+                rights: vec![RoleRights {
+                    role_guid: "role-store".into(),
+                    role_name: "Склад".into(),
+                    granted_rights: vec![RIGHT_GUID_READ.into()],
+                }],
+                row_restrictions: store_restrictions,
+                ..Default::default()
+            },
+        );
+        config.object_extras = extras;
+
+        let templates = [
+            RlsTemplate::from_signature(
+                "ДляОбъекта(ПолеОбъекта)",
+                "#Если &Флаг #Тогда ГДЕ #ПолеОбъекта = &ТекущийПользователь #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+            RlsTemplate::from_signature(
+                "ДляРегистра(Регистр,Поле1,Поле2,Поле3,Поле4,Поле5)",
+                "#Если #ИмяТекущейТаблицы = \"Reference53\" #Тогда ГДЕ #Поле1 = &Код #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+            ),
+        ];
+        let mut db = Db::from_configuration_with_templates(config, templates);
+        db.create_catalog_item("Номенклатура", "", "Иванов").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Петров").unwrap();
+        let mut store = RawTableStore::new();
+        store.insert(raw_table(
+            "Reference53",
+            &["ID", "Code", "Description", "Amount"],
+            vec![
+                raw_row("001", "A", 10.0),
+                raw_row("002", "B", 20.0),
+            ],
+        ));
+        db.set_raw_tables(store);
+        db.rights_mut()
+            .add_user_with_roles("Иванов", ["Менеджер"])
+            .unwrap();
+        db.rights_mut()
+            .add_user_with_roles("Петров", ["Склад"])
+            .unwrap();
+
+        // Typed catalog query: restriction and template came from the
+        // configuration; &ТекущийПользователь comes from login.
+        db.authenticate("Иванов").unwrap();
+        let catalog_sql = "ВЫБРАТЬ Наименование ИЗ Справочник.Номенклатура";
+        let no_flag = crate::query::execute(&db, catalog_sql, &params()).unwrap();
+        assert!(no_flag.rows.is_empty());
+        db.set_session_parameter("Флаг", Value::Bool(true));
+        let visible = crate::query::execute(&db, catalog_sql, &params()).unwrap();
+        assert_eq!(column_strings(&visible, "Наименование"), vec!["Иванов"]);
+
+        // Raw table query: table-name context placeholder and session param.
+        db.logout();
+        db.authenticate("Петров").unwrap();
+        let raw_sql = "ВЫБРАТЬ Code ИЗ Reference53 УПОРЯДОЧИТЬ ПО Code";
+        let missing = crate::query::execute(&db, raw_sql, &params()).unwrap();
+        assert!(missing.rows.is_empty());
+        db.set_session_parameter("Код", Value::String("002".into()));
+        let one = crate::query::execute(&db, raw_sql, &params()).unwrap();
+        assert_eq!(column_strings(&one, "Code"), vec!["002"]);
     }
 }

@@ -156,10 +156,42 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Decodes RLS access-restriction templates from the loaded base's role
+/// resources and attaches them to the database automatically.
+fn attach_rls_templates_from_cd1(file: &Cd1File, db: &mut Db) {
+    let Ok(entries) = crate::meta::loader::load_config_entries(file) else {
+        return;
+    };
+    attach_rls_templates_from_entries(db, &entries);
+}
+
+fn attach_rls_templates_from_entries(db: &mut Db, entries: &[crate::storage::dt::DtEntry]) {
+    let role_guids = crate::meta::rights::role_guids_from_configuration(&db.config);
+    db.apply_rls_templates_from_entries(entries, &role_guids);
+}
+
+fn dt_config_entries(path: &Path) -> Result<Vec<crate::storage::dt::DtEntry>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    let sections = crate::storage::dt::DtReader::new(file)?
+        .read_folders_with_schema(&["Config"])?;
+    Ok(sections
+        .folders
+        .get("Config")
+        .cloned()
+        .unwrap_or_default())
+}
+
 impl Session {
     /// Fresh session on the modeled demo configuration.
     pub fn new() -> Session {
         Session::with_db(Db::new(demo_configuration()))
+    }
+
+    /// Session over a loaded configuration (roles, object rights and decoded
+    /// RLS restrictions are wired automatically by [`Db::new`]).
+    pub fn from_configuration(config: crate::meta::Configuration) -> Session {
+        Session::with_db(Db::new(config))
     }
 
     /// Session over an existing `Db` (for example loaded from a real 1CD).
@@ -422,8 +454,9 @@ impl Session {
     /// can be written back to a copy with [`Session::save_to`].
     pub fn open_base(path: &Path) -> Result<Session, String> {
         let file = Cd1File::open(path).map_err(|e| e.to_string())?;
-        let (_config, db) =
+        let (_config, mut db) =
             crate::core::persist::load_from_cd1(&file).map_err(|e| e.to_string())?;
+        attach_rls_templates_from_cd1(&file, &mut db);
         let mut session = Session::with_db(db);
         session.source_base = Some(
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
@@ -437,7 +470,9 @@ impl Session {
     pub fn open_base_config(path: &Path) -> Result<Session, String> {
         let file = Cd1File::open(path).map_err(|e| e.to_string())?;
         let config = crate::meta::loader::load_configuration(&file)?;
-        let mut session = Session::with_db(Db::new(config));
+        let mut db = Db::new(config);
+        attach_rls_templates_from_cd1(&file, &mut db);
+        let mut session = Session::with_db(db);
         session.source_base = Some(
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
         );
@@ -448,7 +483,10 @@ impl Session {
     pub fn open_dt(path: &Path) -> Result<Session, String> {
         let mut file = std::fs::File::open(path)
             .map_err(|e| format!("{}: {}", path.display(), e))?;
-        let (_config, db, _tables) = crate::meta::loader::load_dt_database(&mut file)?;
+        let (_config, mut db, _tables) = crate::meta::loader::load_dt_database(&mut file)?;
+        if let Ok(entries) = dt_config_entries(path) {
+            attach_rls_templates_from_entries(&mut db, &entries);
+        }
         Ok(Session::with_db(db))
     }
 
@@ -459,14 +497,26 @@ impl Session {
         let mut file = std::fs::File::open(path)
             .map_err(|e| format!("{}: {}", path.display(), e))?;
         let plans = crate::meta::loader::load_dt_plans(&mut file)?;
-        Ok(Session::with_db(Db::new(plans.config)))
+        let mut db = Db::new(plans.config);
+        if let Ok(entries) = dt_config_entries(path) {
+            attach_rls_templates_from_entries(&mut db, &entries);
+        }
+        Ok(Session::with_db(db))
     }
 
     /// Loads a `.cf` configuration file (configuration metadata only; `.cf`
     /// does not contain infobase rows) into a session with empty data.
     pub fn open_cf(path: &Path) -> Result<Session, String> {
         let config = crate::meta::loader::load_configuration_from_cf(path)?;
-        Ok(Session::with_db(Db::new(config)))
+        let mut db = Db::new(config);
+        if let Ok(entries) = crate::meta::loader::load_cf_entries(path) {
+            let entries: Vec<crate::storage::dt::DtEntry> = entries
+                .into_iter()
+                .map(|(name, data)| crate::storage::dt::DtEntry { name, data })
+                .collect();
+            attach_rls_templates_from_entries(&mut db, &entries);
+        }
+        Ok(Session::with_db(db))
     }
 
     /// Alias for [`Session::open_cf`]: open a `.cf` file as configuration
@@ -2552,5 +2602,74 @@ mod tests {
         assert_eq!(s.session_parameter("a"), Some(Value::Number(1.0)));
         s.clear_session_parameters();
         assert!(s.session_parameters().is_empty());
+    }
+
+    #[test]
+    fn session_from_configuration_auto_wires_rls_login_params_and_snapshot() {
+        use crate::meta::rights::{RlsTemplate, User, RIGHT_GUID_READ};
+        use crate::meta::{MetadataRef, ObjectExtras, RoleRights};
+        use std::collections::HashMap;
+
+        let mut config = demo_configuration();
+        config.metadata_refs.push(MetadataRef {
+            guid: "role-reader".into(),
+            kind_code: 6,
+            name: "Читатель".into(),
+            synonym: "Читатель".into(),
+        });
+        let mut restrictions = BTreeMap::new();
+        restrictions.insert(
+            "Читатель".to_string(),
+            vec!["ГДЕ Наименование = &ТекущийПользователь".to_string()],
+        );
+        let mut extras = HashMap::new();
+        extras.insert(
+            "Номенклатура".to_string(),
+            ObjectExtras {
+                rights: vec![RoleRights {
+                    role_guid: "role-reader".into(),
+                    role_name: "Читатель".into(),
+                    granted_rights: vec![RIGHT_GUID_READ.into()],
+                }],
+                row_restrictions: restrictions,
+                ..Default::default()
+            },
+        );
+        config.object_extras = extras;
+
+        let mut s = Session::from_configuration(config);
+        s.db.create_catalog_item("Номенклатура", "", "Иванов").unwrap();
+        s.db.create_catalog_item("Номенклатура", "", "Петров").unwrap();
+        s.db.rights_mut()
+            .add_user(User::new("Иванов").with_role("Читатель"))
+            .unwrap();
+        assert!(s.visible_catalog_items("Номенклатура").is_empty());
+        s.login("Иванов").unwrap();
+        assert_eq!(
+            s.session_parameter("ТекущийПользователь"),
+            Some(Value::String("Иванов".into()))
+        );
+        let names: Vec<&str> = s
+            .visible_catalog_items("Номенклатура")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(names, vec!["Иванов"]);
+        assert_eq!(s.row_restrictions("Номенклатура").len(), 1);
+
+        // Runtime RLS state survives a data snapshot round trip.
+        let template = RlsTemplate::from_signature(
+            "ДляОбъекта(ПолеОбъекта)",
+            "ГДЕ #ПолеОбъекта = &ТекущийПользователь",
+        );
+        s.db.set_rls_template(template.clone());
+        let snapshot = s.data_snapshot().unwrap();
+        let mut restored = Session::new();
+        restored.load_data_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            restored.session_parameter("ТекущийПользователь"),
+            Some(Value::String("Иванов".into()))
+        );
+        assert_eq!(restored.db.rls_templates(), &[template]);
     }
 }

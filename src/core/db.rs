@@ -436,6 +436,48 @@ impl Db {
         db
     }
 
+    /// Builds a database from a loaded configuration, auto-wiring the rights
+    /// model (roles, object rights and decoded row-level restrictions) via
+    /// [`RightsManager::from_configuration`]. Equivalent to [`Db::new`].
+    pub fn from_configuration(config: Configuration) -> Db {
+        Db::new(config)
+    }
+
+    /// Like [`Db::from_configuration`], additionally registering RLS
+    /// access-restriction templates decoded from the base's role resources.
+    pub fn from_configuration_with_templates(
+        config: Configuration,
+        templates: impl IntoIterator<Item = RlsTemplate>,
+    ) -> Db {
+        let mut db = Db::new(config);
+        db.set_rls_templates(templates);
+        db
+    }
+
+    /// Replaces the RLS templates (used by snapshot restore and base loading).
+    pub(crate) fn replace_rls_templates(&mut self, templates: Vec<RlsTemplate>) {
+        self.rls_templates = templates;
+    }
+
+    /// Replaces the session parameter map (used by snapshot restore).
+    pub(crate) fn replace_session_parameters(&mut self, params: BTreeMap<String, Value>) {
+        self.session_parameters = params;
+    }
+
+    /// Installs RLS templates decoded from raw CONFIG entries of a loaded
+    /// base, keeping any templates already registered when the base exposes
+    /// none (for synthetically constructed databases).
+    pub fn apply_rls_templates_from_entries(
+        &mut self,
+        entries: &[crate::storage::dt::DtEntry],
+        role_guids: &[String],
+    ) {
+        let templates = crate::meta::rights::rls_templates_from_config_entries(entries, role_guids);
+        if !templates.is_empty() {
+            self.set_rls_templates(templates);
+        }
+    }
+
     /// Attach the object modules declared by `self.config` to the runtime:
     /// every document with a non-empty module gets it registered for
     /// [`Db::save_document`]/[`Db::post_document`], modules of documents that
@@ -600,6 +642,7 @@ impl Db {
         }
         if !self.rights.has_users() {
             self.session_user = name.to_string();
+            self.sync_user_session_parameters();
             return Ok(self.session_user.clone());
         }
         let Some(candidate) = self.rights.user(name).cloned() else {
@@ -624,11 +667,27 @@ impl Db {
         }
         let canonical = candidate.name.clone();
         self.session_user = canonical.clone();
+        self.sync_user_session_parameters();
         Ok(canonical)
+    }
+
+    /// Standard 1C session parameters derived from the logged-in user, used by
+    /// real role RLS expressions such as `ГДЕ Пользователь = &ТекущийПользователь`.
+    fn sync_user_session_parameters(&mut self) {
+        let user = self.session_user.clone();
+        if user.is_empty() {
+            return;
+        }
+        self.session_parameters
+            .insert("текущийпользователь".to_string(), Value::String(user.clone()));
+        self.session_parameters
+            .insert("авторизованныйпользователь".to_string(), Value::String(user));
     }
 
     pub fn logout(&mut self) {
         self.session_user.clear();
+        self.session_parameters.remove("текущийпользователь");
+        self.session_parameters.remove("авторизованныйпользователь");
     }
 
     /// `true` when the session user may perform `right` on `object`.
@@ -724,12 +783,14 @@ impl Db {
         if expressions.is_empty() {
             return true;
         }
+        let context = crate::meta::rights::RlsExpansionContext::with_table_name(object);
         expressions.iter().any(|expression| {
-            crate::meta::rights::row_matches_restriction_with_context(
+            crate::meta::rights::row_matches_restriction_with_context_names(
                 expression,
                 fields,
                 &self.session_parameters,
                 &self.rls_templates,
+                &context,
             )
         })
     }
@@ -2511,5 +2572,136 @@ mod tests {
             );
         db.clear_rls_templates();
         assert_eq!(db.visible_catalog_items("Номенклатура").len(), 0);
+    }
+
+    #[test]
+    fn db_auto_wires_config_roles_restrictions_templates_and_user_params() {
+        use crate::meta::rights::{RlsTemplate, User, RIGHT_GUID_READ};
+        use crate::meta::{MetadataRef, ObjectExtras, RoleRights};
+        use std::collections::HashMap;
+
+        let mut config = demo_configuration();
+        config.metadata_refs.push(MetadataRef {
+            guid: "role-manager".into(),
+            kind_code: 6,
+            name: "Менеджер".into(),
+            synonym: "Менеджер".into(),
+        });
+        config.metadata_refs.push(MetadataRef {
+            guid: "role-reader".into(),
+            kind_code: 6,
+            name: "Читатель".into(),
+            synonym: "Читатель".into(),
+        });
+        let mut extras = HashMap::new();
+        let mut restrictions = BTreeMap::new();
+        restrictions.insert(
+            "Менеджер".to_string(),
+            vec!["#ДляОбъекта(\"Наименование\")".to_string()],
+        );
+        restrictions.insert(
+            "Читатель".to_string(),
+            vec!["ГДЕ Наименование = &ТекущийПользователь".to_string()],
+        );
+        extras.insert(
+            "Номенклатура".to_string(),
+            ObjectExtras {
+                rights: vec![
+                    RoleRights {
+                        role_guid: "role-manager".into(),
+                        role_name: "Менеджер".into(),
+                        granted_rights: vec![RIGHT_GUID_READ.into()],
+                    },
+                    RoleRights {
+                        role_guid: "role-reader".into(),
+                        role_name: "Читатель".into(),
+                        granted_rights: vec![RIGHT_GUID_READ.into()],
+                    },
+                ],
+                row_restrictions: restrictions,
+                ..Default::default()
+            },
+        );
+        config.object_extras = extras;
+
+        // Restrictions are wired by Db::new/from_configuration automatically;
+        // templates are supplied through from_configuration_with_templates.
+        let templates = [RlsTemplate::from_signature(
+            "ДляОбъекта(ПолеОбъекта)",
+            "#Если &Флаг #Тогда ГДЕ #ПолеОбъекта = &ТекущийПользователь #Иначе ГДЕ ЛОЖЬ #КонецЕсли",
+        )];
+        let mut db = Db::from_configuration_with_templates(config.clone(), templates.clone());
+        assert_eq!(db.rls_templates().len(), 1);
+        assert_eq!(
+            db.rights().row_restrictions_for_role("Менеджер", "Номенклатура"),
+            vec!["#ДляОбъекта(\"Наименование\")".to_string()]
+        );
+        db.create_catalog_item("Номенклатура", "", "Иванов").unwrap();
+        db.create_catalog_item("Номенклатура", "", "Петров").unwrap();
+        db.rights_mut()
+            .add_user(User::new("Иванов").with_role("Менеджер"))
+            .unwrap();
+        db.rights_mut()
+            .add_user(User::new("Петров").with_role("Читатель"))
+            .unwrap();
+
+        // Login publishes the standard user session parameters.
+        db.authenticate("Иванов").unwrap();
+        assert_eq!(
+            db.session_parameter("&ТекущийПользователь"),
+            Some(Value::String("Иванов".into()))
+        );
+        assert_eq!(
+            db.session_parameter("АвторизованныйПользователь"),
+            Some(Value::String("Иванов".into()))
+        );
+        // Template condition parameter is missing -> fail-closed.
+        assert!(db.visible_catalog_items("Номенклатура").is_empty());
+        db.set_session_parameter("Флаг", Value::Bool(true));
+        let names: Vec<&str> = db
+            .visible_catalog_items("Номенклатура")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(names, vec!["Иванов"]);
+        db.set_session_parameter("Флаг", Value::Bool(false));
+        assert!(db.visible_catalog_items("Номенклатура").is_empty());
+        db.set_session_parameter("Флаг", Value::Bool(true));
+
+        // Plain restriction in another role uses &ТекущийПользователь directly.
+        db.logout();
+        assert_eq!(db.session_parameter("ТекущийПользователь"), None);
+        db.authenticate("Петров").unwrap();
+        assert_eq!(
+            db.session_parameter("ТекущийПользователь"),
+            Some(Value::String("Петров".into()))
+        );
+        let names: Vec<&str> = db
+            .visible_catalog_items("Номенклатура")
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(names, vec!["Петров"]);
+        // row_allowed API sees the same restriction.
+        let mut fields = BTreeMap::new();
+        fields.insert("наименование".to_string(), Value::String("Петров".into()));
+        assert!(db.row_allowed("Номенклатура", &fields));
+        fields.insert("наименование".to_string(), Value::String("Иванов".into()));
+        assert!(!db.row_allowed("Номенклатура", &fields));
+
+        // from_configuration keeps the same auto-wired restrictions (without
+        // templates the template call stays fail-closed).
+        let mut plain = Db::from_configuration(config);
+        assert_eq!(
+            plain.rights().row_restrictions_for_role("Читатель", "Номенклатура"),
+            vec!["ГДЕ Наименование = &ТекущийПользователь".to_string()]
+        );
+        plain.create_catalog_item("Номенклатура", "", "Петров").unwrap();
+        plain
+            .rights_mut()
+            .add_user(User::new("Петров").with_role("Читатель"))
+            .unwrap();
+        plain.authenticate("Петров").unwrap();
+        assert_eq!(plain.visible_catalog_items("Номенклатура").len(), 1);
     }
 }
