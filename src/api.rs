@@ -37,6 +37,19 @@ pub struct Session {
     /// Source infobase file when the session was opened from a real base
     /// (`Session::open_base`, i.e. `REMOVE1C_BASE`). Needed for write-back.
     source_base: Option<PathBuf>,
+    /// When `true`, `db.config` is a placeholder and the real configuration
+    /// is leased from an external owner (the HTTP server's shared base) for
+    /// the duration of each operation. See [`Session::with_shared_db`].
+    shared_config: bool,
+    /// Original configuration parked here when a shared-config session
+    /// replaces or mutates its configuration (copy-on-write detach).
+    stashed_config: Option<crate::meta::Configuration>,
+}
+
+/// An empty configuration used as a placeholder while a configuration is
+/// moved out of a [`Db`] or leased from a shared base.
+pub fn placeholder_configuration() -> crate::meta::Configuration {
+    crate::lang::interp::empty_configuration()
 }
 
 /// How a designer configuration is applied to a session.
@@ -114,6 +127,13 @@ fn ensure_posting_rule(db: &mut Db) {
     if !exists {
         db.add_posting_rule(posting_rule());
     }
+}
+
+/// Prepare a base database once before sharing it across sessions: ensures
+/// the modeled demo posting rule is wired exactly like [`Session::with_db`].
+pub fn prepare_shared_base(mut db: Db) -> Db {
+    ensure_posting_rule(&mut db);
+    db
 }
 
 fn same_posting_rule_key(a: &PostingRule, b: &PostingRule) -> bool {
@@ -206,7 +226,85 @@ impl Session {
             kind: String::new(),
             title: String::new(),
             source_base: None,
+            shared_config: false,
+            stashed_config: None,
         }
+    }
+
+    /// Session over a forked [`Db`] whose configuration may be leased from a
+    /// shared base: the caller must install a real configuration before using
+    /// methods that need metadata and take it back afterwards (the HTTP
+    /// server does this around every request).
+    ///
+    /// Unlike [`Session::with_db`] no posting rule is added here, because the
+    /// shared base is expected to have been prepared once via
+    /// [`prepare_shared_base`].
+    pub fn with_shared_db(db: Db) -> Session {
+        Session {
+            db,
+            list: None,
+            item: None,
+            sel_tab: 0,
+            sections: DEFAULT_SECTIONS.iter().map(|s| s.to_string()).collect(),
+            kind: String::new(),
+            title: String::new(),
+            source_base: None,
+            shared_config: true,
+            stashed_config: None,
+        }
+    }
+
+    /// Whether this session participates in external/shared configuration
+    /// leasing (installed by the HTTP server's base).
+    pub fn uses_shared_config(&self) -> bool {
+        self.shared_config
+    }
+
+    /// Install an externally owned configuration into this session's database
+    /// (the configuration is moved in; see [`Session::take_shared_config`]).
+    pub fn install_shared_config(&mut self, config: crate::meta::Configuration) {
+        self.db.config = config;
+    }
+
+    /// Move the currently installed configuration out of the session,
+    /// leaving [`placeholder_configuration`] in `db.config`.
+    pub fn take_shared_config(&mut self) -> crate::meta::Configuration {
+        std::mem::replace(&mut self.db.config, placeholder_configuration())
+    }
+
+    /// Park the original configuration before a shared-config session mutates
+    /// or replaces it. The server restores the parked original into the
+    /// shared base, while this session keeps its own copy.
+    fn detach_shared_config(&mut self) {
+        if self.shared_config && self.stashed_config.is_none() {
+            let working = self.db.config.clone();
+            let original = std::mem::replace(&mut self.db.config, working);
+            self.stashed_config = Some(original);
+            self.shared_config = false;
+        }
+    }
+
+    /// Marks the session as the owner of its current configuration (stops
+    /// external configuration leasing). Used when a session forks its own
+    /// configuration from a shared base.
+    pub fn mark_config_owned(&mut self) {
+        self.shared_config = false;
+        self.stashed_config = None;
+    }
+
+    /// Original configuration parked when the session detached from the
+    /// shared config, if any. The server consumes it to restore the shared
+    /// base; the session keeps its own configuration.
+    pub fn take_stashed_config(&mut self) -> Option<crate::meta::Configuration> {
+        self.stashed_config.take()
+    }
+
+    /// Rough memory footprint attributable to this session right now
+    /// (copy-on-write maps that were already copied for this session plus its
+    /// own configuration, rights and runtime state). Shared base data is not
+    /// counted; a placeholder config contributes 0.
+    pub fn estimated_memory_bytes(&self) -> u64 {
+        self.db.estimated_exclusive_bytes()
     }
 
     /// Session for running the enterprise client with a designer
@@ -314,6 +412,7 @@ impl Session {
         &mut self,
         model: &ConfigModel,
     ) -> Result<ApplyReport, ApplyError> {
+        self.detach_shared_config();
         let posting_rules = std::mem::take(&mut self.db.posting_rules);
         match apply_config::apply_to_db(model, &mut self.db) {
             Ok(report) => {
@@ -352,6 +451,7 @@ impl Session {
         &mut self,
         model: &ConfigModel,
     ) -> Result<ApplyReport, String> {
+        self.detach_shared_config();
         let posting_rules = std::mem::take(&mut self.db.posting_rules);
         match apply_config::apply_model_merged(model, &mut self.db) {
             Ok(report) => {
@@ -845,7 +945,12 @@ impl Session {
     pub fn apply_op(&mut self, op: &str, text: &str, path: &str) -> (bool, String) {
         match op {
             "enterprise.open" => {
-                *self = Session::new();
+                let mut fresh = Session::new();
+                if self.shared_config {
+                    fresh.stashed_config =
+                        Some(std::mem::replace(&mut self.db.config, placeholder_configuration()));
+                }
+                *self = fresh;
                 (true, "enterprise-opened".into())
             }
             "enterprise.openSection" => {
@@ -3724,5 +3829,123 @@ mod tests {
             .catalog_items_json("Номенклатура")
             .unwrap()
             .contains("\"count\":0"));
+    }
+
+    #[test]
+    fn shared_base_sessions_use_cow_and_isolate_until_flatten() {
+        let mut base = Db::new(demo_configuration());
+        base.create_catalog_item("Номенклатура", "001", "Base item").unwrap();
+        let base = std::sync::Arc::new(base);
+
+        let mut a = Session::with_db((*base).clone());
+        let b = Session::with_db((*base).clone());
+        // Forked sessions share the immutable collections behind Arc.
+        assert!(a.db.catalogs.ptr_eq(&b.db.catalogs));
+        assert!(a.db.documents.ptr_eq(&b.db.documents));
+        assert!(std::sync::Arc::ptr_eq(
+            &a.db.raw_tables,
+            &b.db.raw_tables
+        ));
+        assert_eq!(base.catalog_items("Номенклатура").len(), 1);
+
+        // Session A's delta is not visible in B, the shared base or snapshots.
+        a.db.create_catalog_item("Номенклатура", "002", "A only item")
+            .unwrap();
+        assert_eq!(a.db.catalog_items("Номенклатура").len(), 2);
+        assert_eq!(b.db.catalog_items("Номенклатура").len(), 1);
+        assert!(b
+            .catalog_items_json("Номенклатура")
+            .unwrap()
+            .contains("\"count\":1"));
+        assert!(!b
+            .catalog_items_json("Номенклатура")
+            .unwrap()
+            .contains("A only item"));
+        assert_eq!(base.catalog_items("Номенклатура").len(), 1);
+        assert!(!b.data_snapshot().unwrap().contains("A only item"));
+
+        // Flattening A (its snapshot) includes base + A's delta and round-trips
+        // into a fresh session; B and the base stay untouched.
+        let a_snapshot = a.data_snapshot().unwrap();
+        assert!(a_snapshot.contains("A only item"));
+        let mut restored = Session::new();
+        restored.load_data_snapshot(&a_snapshot).unwrap();
+        assert_eq!(restored.db.catalog_items("Номенклатура").len(), 2);
+        assert_eq!(base.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(b.db.catalog_items("Номенклатура").len(), 1);
+
+        // Restoring B's snapshot into A discards A's delta atomically; its own
+        // subsequent change is again invisible to restored/B.
+        let b_snapshot = b.data_snapshot().unwrap();
+        a.load_data_snapshot(&b_snapshot).unwrap();
+        assert_eq!(a.db.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(restored.db.catalog_items("Номенклатура").len(), 2);
+        a.db
+            .create_catalog_item("Номенклатура", "003", "After restore")
+            .unwrap();
+        assert_eq!(b.db.catalog_items("Номенклатура").len(), 1);
+        assert!(!b.data_snapshot().unwrap().contains("After restore"));
+
+        // A broken snapshot leaves the session unchanged.
+        assert!(a.load_data_snapshot("not a snapshot").is_err());
+        assert_eq!(a.db.catalog_items("Номенклатура").len(), 2);
+    }
+
+    #[test]
+    fn shared_config_session_detaches_a_private_copy_on_config_apply() {
+        let mut base = prepare_shared_base(Db::new(demo_configuration()));
+        let shared = std::mem::replace(&mut base.config, placeholder_configuration());
+        let original_objects = shared.objects.len();
+        let mut session = Session::with_shared_db(base);
+        session.install_shared_config(shared);
+        assert!(session.uses_shared_config());
+
+        let model = ConfigModel::from_configuration(&session.db.config);
+        session.apply_configuration(&model).unwrap();
+        assert!(!session.uses_shared_config());
+        let stashed = session.take_stashed_config().expect("original parked");
+        assert_eq!(stashed.objects.len(), original_objects);
+        assert_eq!(session.db.config.objects.len(), original_objects);
+        assert!(session.db.estimated_exclusive_bytes() > 0);
+    }
+
+    #[test]
+    fn concurrent_shared_base_forks_do_not_interfere() {
+        let mut base = Db::new(demo_configuration());
+        base.create_catalog_item("Номенклатура", "000", "Base item").unwrap();
+        let base = std::sync::Arc::new(base);
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let base = std::sync::Arc::clone(&base);
+            handles.push(std::thread::spawn(move || {
+                let mut session = Session::with_db((*base).clone());
+                for i in 0..25 {
+                    session
+                        .db
+                        .create_catalog_item(
+                            "Номенклатура",
+                            &format!("{}{:04}", t, i),
+                            &format!("Thread {} item {}", t, i),
+                        )
+                        .unwrap();
+                }
+                // Concurrent read/query while others write (snapshot isolation).
+                let _ = session.data_snapshot().unwrap();
+                let count = session.db.catalog_items("Номенклатура").len();
+                let snapshot = session.data_snapshot().unwrap();
+                (t, count, snapshot)
+            }));
+        }
+        for handle in handles {
+            let (t, count, snapshot) = handle.join().unwrap();
+            assert_eq!(count, 26);
+            assert!(snapshot.contains(&format!("Thread {} item 24", t)));
+            for other in 0..4usize {
+                if other != t {
+                    assert!(!snapshot.contains(&format!("Thread {} item 0", other)));
+                }
+            }
+        }
+        assert_eq!(base.catalog_items("Номенклатура").len(), 1);
     }
 }

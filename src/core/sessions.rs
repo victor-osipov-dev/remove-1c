@@ -77,6 +77,13 @@ pub enum SessionError {
     UnknownUser(String),
     DisabledUser(String),
     SessionLimit { limit: usize },
+    /// Estimated memory of all sessions (plus the shared base) would exceed
+    /// the configured memory limit.
+    MemoryLimit {
+        limit: u64,
+        used: u64,
+        requested: u64,
+    },
     UnknownSession(u64),
     AlreadyClosed(u64),
     AccessDenied {
@@ -94,6 +101,15 @@ impl fmt::Display for SessionError {
             SessionError::SessionLimit { limit } => {
                 write!(f, "session limit reached ({})", limit)
             }
+            SessionError::MemoryLimit {
+                limit,
+                used,
+                requested,
+            } => write!(
+                f,
+                "session memory limit reached (limit {} bytes, used {} bytes, requested {} bytes)",
+                limit, used, requested
+            ),
             SessionError::UnknownSession(number) => write!(f, "unknown session {}", number),
             SessionError::AlreadyClosed(number) => write!(f, "session {} is already closed", number),
             SessionError::AccessDenied {
@@ -118,6 +134,12 @@ pub struct SessionManager {
     sessions: BTreeMap<u64, Session>,
     next_number: u64,
     max_sessions: usize,
+    /// Estimated memory held exclusively by each active session.
+    memory: BTreeMap<u64, u64>,
+    /// Optional limit for shared base + all active sessions; 0 = unlimited.
+    memory_limit: u64,
+    /// Estimated footprint of the shared immutable base (counted once).
+    shared_memory: u64,
 }
 
 impl SessionManager {
@@ -128,6 +150,96 @@ impl SessionManager {
             sessions: BTreeMap::new(),
             next_number: 1,
             max_sessions,
+            memory: BTreeMap::new(),
+            memory_limit: 0,
+            shared_memory: 0,
+        }
+    }
+
+    /// Configure the optional memory limit (bytes, 0 = unlimited) and return
+    /// the updated manager (builder style).
+    pub fn with_memory_limit(mut self, limit_bytes: u64) -> Self {
+        self.memory_limit = limit_bytes;
+        self
+    }
+
+    pub fn memory_limit(&self) -> u64 {
+        self.memory_limit
+    }
+
+    /// Sets the optional memory limit in bytes (`0` = unlimited).
+    pub fn set_memory_limit(&mut self, limit_bytes: u64) {
+        self.memory_limit = limit_bytes;
+    }
+
+    /// Records the estimated footprint of the shared base counted once in
+    /// [`SessionManager::total_memory_bytes`].
+    pub fn set_shared_memory(&mut self, bytes: u64) {
+        self.shared_memory = bytes;
+    }
+
+    pub fn shared_memory(&self) -> u64 {
+        self.shared_memory
+    }
+
+    /// Estimated memory of one session (0 when unknown).
+    pub fn session_memory(&self, number: u64) -> u64 {
+        self.memory.get(&number).copied().unwrap_or(0)
+    }
+
+    /// Estimated memory held exclusively by all active sessions.
+    pub fn total_session_memory(&self) -> u64 {
+        self.memory.values().copied().fold(0u64, u64::saturating_add)
+    }
+
+    /// Estimated total memory: shared base + all active sessions.
+    pub fn total_memory_bytes(&self) -> u64 {
+        self.shared_memory.saturating_add(self.total_session_memory())
+    }
+
+    /// Updates the estimated memory of an open session. Rejects the update
+    /// (leaving the previous accounting intact) when the configured limit
+    /// would be exceeded and returns zero-limit/bytes details as an error.
+    pub fn set_session_memory(
+        &mut self,
+        number: u64,
+        bytes: u64,
+    ) -> Result<u64, SessionError> {
+        let session = self
+            .sessions
+            .get(&number)
+            .ok_or(SessionError::UnknownSession(number))?;
+        if session.closed {
+            return Err(SessionError::AlreadyClosed(number));
+        }
+        let previous = self.session_memory(number);
+        let proposed = self
+            .total_memory_bytes()
+            .saturating_sub(previous)
+            .saturating_add(bytes);
+        if self.memory_limit > 0 && proposed > self.memory_limit {
+            return Err(SessionError::MemoryLimit {
+                limit: self.memory_limit,
+                used: self.total_memory_bytes(),
+                requested: bytes,
+            });
+        }
+        self.memory.insert(number, bytes);
+        Ok(proposed)
+    }
+
+    /// Checks whether `bytes` could be added to the current total without
+    /// exceeding the memory limit (`Ok(())` when unlimited/fits).
+    pub fn check_memory(&self, bytes: u64) -> Result<(), SessionError> {
+        let proposed = self.total_memory_bytes().saturating_add(bytes);
+        if self.memory_limit > 0 && proposed > self.memory_limit {
+            Err(SessionError::MemoryLimit {
+                limit: self.memory_limit,
+                used: self.total_memory_bytes(),
+                requested: bytes,
+            })
+        } else {
+            Ok(())
         }
     }
 
@@ -180,6 +292,7 @@ impl SessionManager {
                 closed: false,
             },
         );
+        self.memory.insert(number, 0);
         Ok(number)
     }
 
@@ -193,6 +306,8 @@ impl SessionManager {
             return Err(SessionError::AlreadyClosed(number));
         }
         session.closed = true;
+        // Closing releases the session's memory accounting immediately.
+        self.memory.remove(&number);
         Ok(session.clone())
     }
 
@@ -394,6 +509,83 @@ mod tests {
             manager.check_right(first, "ЛюбойОбъект", Right::Read),
             Err(SessionError::AlreadyClosed(first))
         );
+    }
+
+    #[test]
+    fn session_memory_accounting_enforces_limit_and_releases_on_close() {
+        let mut manager = manager(0).with_memory_limit(1000);
+        manager.set_shared_memory(400);
+        let a = manager
+            .open("Иванов", SessionKind::Enterprise, "t")
+            .unwrap();
+        let b = manager
+            .open("Петров", SessionKind::Enterprise, "t")
+            .unwrap();
+        assert_eq!(manager.shared_memory(), 400);
+        assert_eq!(manager.total_memory_bytes(), 400);
+
+        // 400 shared + 300 + 300 fits exactly.
+        assert_eq!(manager.set_session_memory(a, 300).unwrap(), 700);
+        assert_eq!(manager.set_session_memory(b, 300).unwrap(), 1000);
+        assert_eq!(manager.session_memory(a), 300);
+        assert_eq!(manager.total_session_memory(), 600);
+        assert_eq!(manager.total_memory_bytes(), 1000);
+        assert!(manager.check_memory(0).is_ok());
+        assert_eq!(
+            manager.check_memory(1),
+            Err(SessionError::MemoryLimit {
+                limit: 1000,
+                used: 1000,
+                requested: 1,
+            })
+        );
+
+        // Growing a session beyond the limit is rejected and its previous
+        // accounting stays intact.
+        assert_eq!(
+            manager.set_session_memory(a, 301),
+            Err(SessionError::MemoryLimit {
+                limit: 1000,
+                used: 1000,
+                requested: 301,
+            })
+        );
+        assert_eq!(manager.session_memory(a), 300);
+
+        // Replacing a session's estimate only counts the delta.
+        assert_eq!(manager.set_session_memory(a, 250).unwrap(), 950);
+
+        // Closing releases that session's memory immediately.
+        manager.close(b).unwrap();
+        assert_eq!(manager.session_memory(b), 0);
+        assert_eq!(manager.total_session_memory(), 250);
+        assert_eq!(manager.total_memory_bytes(), 650);
+        assert!(manager.check_memory(350).is_ok());
+        assert_eq!(
+            manager.check_memory(351),
+            Err(SessionError::MemoryLimit {
+                limit: 1000,
+                used: 650,
+                requested: 351,
+            })
+        );
+
+        // Unknown/closed sessions cannot be updated; unlimited (0) accepts all.
+        assert_eq!(
+            manager.set_session_memory(b, 1),
+            Err(SessionError::AlreadyClosed(b))
+        );
+        assert_eq!(
+            manager.set_session_memory(99, 1),
+            Err(SessionError::UnknownSession(99))
+        );
+        let mut unlimited = SessionManager::new(RightsManager::new(), 0);
+        let n = unlimited
+            .open("Иванов", SessionKind::Enterprise, "t")
+            .unwrap();
+        assert_eq!(unlimited.set_session_memory(n, u64::MAX).unwrap(), u64::MAX);
+        assert_eq!(unlimited.memory_limit(), 0);
+        assert!(unlimited.check_memory(u64::MAX).is_ok());
     }
 
     #[test]

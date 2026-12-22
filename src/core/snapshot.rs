@@ -1793,26 +1793,26 @@ fn commit_parsed(db: &mut Db, parsed: Parsed) {
     }
 
     // All fallible work is complete: commit into the database.
-    db.catalogs = catalogs;
-    db.documents = documents;
-    db.registers = registers;
-    db.information_registers = information_registers;
-    db.accounting_registers = accounting_registers;
-    db.constants = constants;
-    db.enumerations = enumerations;
-    db.chart_of_accounts = chart_of_accounts;
-    db.chart_of_characteristic_types = chart_of_characteristic_types;
-    db.chart_of_calculation_types = chart_of_calculation_types;
-    db.exchange_plans = exchange_plans;
-    db.filter_criteria = filter_criteria;
-    db.calculation_registers = calculation_registers;
-    db.sequences = sequences;
-    db.posting_rules = posting_rules;
-    db.object_rows = object_rows;
-    db.document_modules = document_modules;
+    db.catalogs = catalogs.into();
+    db.documents = documents.into();
+    db.registers = registers.into();
+    db.information_registers = information_registers.into();
+    db.accounting_registers = accounting_registers.into();
+    db.constants = constants.into();
+    db.enumerations = enumerations.into();
+    db.chart_of_accounts = chart_of_accounts.into();
+    db.chart_of_characteristic_types = chart_of_characteristic_types.into();
+    db.chart_of_calculation_types = chart_of_calculation_types.into();
+    db.exchange_plans = exchange_plans.into();
+    db.filter_criteria = filter_criteria.into();
+    db.calculation_registers = calculation_registers.into();
+    db.sequences = sequences.into();
+    db.posting_rules = posting_rules.into();
+    db.object_rows = object_rows.into();
+    db.document_modules = document_modules.into();
     db.next_catalog_code = next_catalog_code;
     db.next_document_number = next_document_number;
-    db.event_log = event_log;
+    db.event_log = event_log.into();
     db.set_session_context(session_user, session_date);
     // Older snapshots contain no session-parameter/RLS-template records:
     // keep the target's runtime RLS state in that case.

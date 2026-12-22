@@ -351,40 +351,188 @@ fn accounting_subconto(row: &TabularRow, rule: &PostingRule, attr: &str) -> Vec<
     }
 }
 
+/// Copy-on-write shared container for own/borrowed read access to immutable
+/// data. Cloning is O(1) (an `Arc` bump); mutating through `DerefMut` deep
+/// clones the inner value only when other clones are alive (`Arc::make_mut`).
+///
+/// [`Db`] uses it for its data collections so sessions, transactions and form
+/// rollback snapshots share an immutable base until they actually write.
+#[derive(Debug)]
+pub struct Shared<T> {
+    inner: Arc<T>,
+}
+
+impl<T> Shared<T> {
+    /// Wraps an owned value.
+    pub fn new(value: T) -> Self {
+        Shared {
+            inner: Arc::new(value),
+        }
+    }
+
+    /// Wraps an already shared value.
+    pub fn from_arc(inner: Arc<T>) -> Self {
+        Shared { inner }
+    }
+
+    /// Borrows the shared handle.
+    pub fn arc(&self) -> &Arc<T> {
+        &self.inner
+    }
+
+    /// Unwraps the shared handle.
+    pub fn into_arc(self) -> Arc<T> {
+        self.inner
+    }
+
+    /// Number of owners of the shared value.
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    /// `true` when this handle is the only owner (writes are in place).
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
+    /// Whether two handles point at the same allocation.
+    pub fn ptr_eq(&self, other: &Shared<T>) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Mutable access with copy-on-write (clones the value when shared).
+    pub fn make_mut(&mut self) -> &mut T
+    where
+        T: Clone,
+    {
+        Arc::make_mut(&mut self.inner)
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Shared::new(value)
+    }
+}
+
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Shared::new(T::default())
+    }
+}
+
+impl<T: Clone> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.inner)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T: Clone> IntoIterator for Shared<T>
+where
+    T: IntoIterator,
+{
+    type Item = T::Item;
+    type IntoIter = T::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match Arc::try_unwrap(self.inner) {
+            Ok(value) => value.into_iter(),
+            Err(arc) => (*arc).clone().into_iter(),
+        }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.inner).into_iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut Shared<T>
+where
+    &'a mut T: IntoIterator,
+{
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        std::ops::DerefMut::deref_mut(self).into_iter()
+    }
+}
+
+impl<T, A> FromIterator<A> for Shared<T>
+where
+    T: FromIterator<A>,
+{
+    fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self {
+        Shared::new(T::from_iter(iter))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Db {
     pub config: Configuration,
-    pub catalogs: BTreeMap<String, Vec<CatalogItem>>,
-    pub documents: BTreeMap<String, Vec<DocumentObject>>,
-    pub registers: BTreeMap<String, Vec<Movement>>,
+    pub catalogs: Shared<BTreeMap<String, Vec<CatalogItem>>>,
+    pub documents: Shared<BTreeMap<String, Vec<DocumentObject>>>,
+    pub registers: Shared<BTreeMap<String, Vec<Movement>>>,
     /// Records of information registers (`РегистрыСведений`).
-    pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
+    pub information_registers: Shared<BTreeMap<String, Vec<InformationRecord>>>,
     /// Records of accounting registers (`РегистрыБухгалтерии`).
-    pub accounting_registers: BTreeMap<String, Vec<AccountingEntry>>,
+    pub accounting_registers: Shared<BTreeMap<String, Vec<AccountingEntry>>>,
     /// Items of charts of accounts (`ПланыСчетов`), keyed by chart name.
-    pub chart_of_accounts: BTreeMap<String, Vec<ObjectItem>>,
+    pub chart_of_accounts: Shared<BTreeMap<String, Vec<ObjectItem>>>,
     /// Items of charts of characteristic types (`ПланыВидовХарактеристик`).
-    pub chart_of_characteristic_types: BTreeMap<String, Vec<ObjectItem>>,
+    pub chart_of_characteristic_types: Shared<BTreeMap<String, Vec<ObjectItem>>>,
     /// Items of charts of calculation types (`ПланыВидовРасчета`).
-    pub chart_of_calculation_types: BTreeMap<String, Vec<ObjectItem>>,
+    pub chart_of_calculation_types: Shared<BTreeMap<String, Vec<ObjectItem>>>,
     /// Exchange plan nodes (`ПланыОбмена`).
-    pub exchange_plans: BTreeMap<String, Vec<ObjectItem>>,
+    pub exchange_plans: Shared<BTreeMap<String, Vec<ObjectItem>>>,
     /// Filter criteria (`КритерииОтбора`); real infobases keep no data table
     /// for them, so the store is empty unless metadata maps one.
-    pub filter_criteria: BTreeMap<String, Vec<ObjectItem>>,
+    pub filter_criteria: Shared<BTreeMap<String, Vec<ObjectItem>>>,
     /// Records of calculation registers (`РегистрыРасчета`).
-    pub calculation_registers: BTreeMap<String, Vec<CalculationRecord>>,
+    pub calculation_registers: Shared<BTreeMap<String, Vec<CalculationRecord>>>,
     /// Boundary records of sequences (`Последовательности`).
-    pub sequences: BTreeMap<String, Vec<SequenceBoundary>>,
+    pub sequences: Shared<BTreeMap<String, Vec<SequenceBoundary>>>,
     /// Values of constants (`Константы`). A non-periodic constant has a single
     /// value; the map is keyed by the constant name.
-    pub constants: BTreeMap<String, Value>,
+    pub constants: Shared<BTreeMap<String, Value>>,
     /// Values of enumerations (`Перечисления`) in `EnumOrder` order. Each
     /// value is stored as `Value::Ref` to the enumeration object.
-    pub enumerations: BTreeMap<String, Vec<Value>>,
-    pub posting_rules: Vec<PostingRule>,
+    pub enumerations: Shared<BTreeMap<String, Vec<Value>>>,
+    pub posting_rules: Shared<Vec<PostingRule>>,
     /// Journal of data events (writes, postings, deletions).
-    pub event_log: EventLog,
+    pub event_log: Shared<EventLog>,
     /// Roles, users and effective-rights checks of the infobase.
     pub rights: RightsManager,
     /// User and timestamp stamped into new event log entries.
@@ -402,7 +550,7 @@ pub struct Db {
     /// Object module source (1C built-in language) per document type.
     /// Attached programmatically via [`Db::set_document_module`]; the real
     /// `CONFIG` module extraction is a later slice.
-    pub(crate) document_modules: BTreeMap<String, String>,
+    pub(crate) document_modules: Shared<BTreeMap<String, String>>,
     /// Re-entrancy guard: greater than zero while an object module handler
     /// runs, so a `Записать()` inside a handler does not run modules again.
     module_depth: usize,
@@ -410,10 +558,10 @@ pub struct Db {
     pub(crate) next_document_number: BTreeMap<String, u64>,
     /// Generic rows of modeled but not yet specially handled objects
     /// (document journals, business processes, tasks), keyed by object name.
-    pub object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    pub object_rows: Shared<BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     /// Managed form extensions loaded from `.fext` files; applied whenever a
     /// form model is built for a matching object/form.
-    pub form_extensions: Vec<crate::forms::managed::FormExtension>,
+    pub form_extensions: Shared<Vec<crate::forms::managed::FormExtension>>,
     /// Typed raw tables of the source `.dt` dump: every schema table with rows,
     /// including object kinds that are not modeled yet (accounting registers,
     /// charts of accounts, sequences, service/change-log tables, ...).
@@ -477,33 +625,33 @@ impl Db {
         let rls_templates = crate::meta::rights::rls_templates_from_configuration(&config);
         let mut db = Db {
             config,
-            catalogs: BTreeMap::new(),
-            documents: BTreeMap::new(),
-            registers: BTreeMap::new(),
-            information_registers: BTreeMap::new(),
-            accounting_registers: BTreeMap::new(),
-            chart_of_accounts: BTreeMap::new(),
-            chart_of_characteristic_types: BTreeMap::new(),
-            chart_of_calculation_types: BTreeMap::new(),
-            exchange_plans: BTreeMap::new(),
-            filter_criteria: BTreeMap::new(),
-            calculation_registers: BTreeMap::new(),
-            sequences: BTreeMap::new(),
-            constants: BTreeMap::new(),
-            enumerations: BTreeMap::new(),
-            posting_rules: Vec::new(),
-            event_log: EventLog::new(1000),
+            catalogs: Shared::default(),
+            documents: Shared::default(),
+            registers: Shared::default(),
+            information_registers: Shared::default(),
+            accounting_registers: Shared::default(),
+            chart_of_accounts: Shared::default(),
+            chart_of_characteristic_types: Shared::default(),
+            chart_of_calculation_types: Shared::default(),
+            exchange_plans: Shared::default(),
+            filter_criteria: Shared::default(),
+            calculation_registers: Shared::default(),
+            sequences: Shared::default(),
+            constants: Shared::default(),
+            enumerations: Shared::default(),
+            posting_rules: Shared::default(),
+            event_log: Shared::new(EventLog::new(1000)),
             rights,
             session_user: String::new(),
             session_date: String::new(),
             session_parameters: BTreeMap::new(),
             rls_templates,
-            document_modules: BTreeMap::new(),
+            document_modules: Shared::default(),
             module_depth: 0,
             next_catalog_code: BTreeMap::new(),
             next_document_number: BTreeMap::new(),
-            object_rows: BTreeMap::new(),
-            form_extensions: Vec::new(),
+            object_rows: Shared::default(),
+            form_extensions: Shared::default(),
             raw_tables: Arc::new(RawTableStore::default()),
         };
         for o in &db.config.objects {
@@ -618,13 +766,14 @@ impl Db {
     /// installed, so modules authored in the designer model and stored in
     /// `CONFIG` execute without a separate `set_document_module` call.
     pub fn sync_document_modules_from_config(&mut self) {
-        self.document_modules = self
+        let modules: BTreeMap<String, String> = self
             .config
             .objects
             .iter()
             .filter(|o| o.kind == ObjectKind::Document && !o.module.trim().is_empty())
             .map(|o| (o.name.clone(), o.module.clone()))
             .collect();
+        self.document_modules = modules.into();
     }
 
     /// Set the user and timestamp stamped into event log entries.
@@ -1934,6 +2083,93 @@ impl Db {
         self.raw_table(&mapping.table)
     }
 
+    // ---- Memory accounting ------------------------------------------------
+
+    /// Rough in-memory footprint of this database in bytes (deep estimate of
+    /// all owned and shared collections), used for session/shared-base memory
+    /// accounting. The estimate is deterministic and allocation-free but
+    /// approximate: it counts container/struct sizes plus string payloads.
+    pub fn estimated_memory_bytes(&self) -> u64 {
+        self.estimate_collections(false)
+    }
+
+    /// Rough footprint that is *exclusive* to this database: copy-on-write
+    /// collections still shared with a forked base contribute 0, while
+    /// collections this instance has already copied on write (and the
+    /// configuration, when not a placeholder) count fully.
+    pub fn estimated_exclusive_bytes(&self) -> u64 {
+        self.estimate_collections(true)
+    }
+
+    fn estimate_collections(&self, exclusive_only: bool) -> u64 {
+        let counted = |shared: bool| !exclusive_only || shared;
+        let mut total = 0u64;
+        total += estimate_configuration(&self.config);
+        total += std::mem::size_of::<RightsManager>() as u64;
+        total += std::mem::size_of::<Db>() as u64;
+        if counted(self.catalogs.is_unique()) {
+            total += estimate_btree(&self.catalogs);
+        }
+        if counted(self.documents.is_unique()) {
+            total += estimate_btree(&self.documents);
+        }
+        if counted(self.registers.is_unique()) {
+            total += estimate_btree(&self.registers);
+        }
+        if counted(self.information_registers.is_unique()) {
+            total += estimate_btree(&self.information_registers);
+        }
+        if counted(self.accounting_registers.is_unique()) {
+            total += estimate_btree(&self.accounting_registers);
+        }
+        if counted(self.chart_of_accounts.is_unique()) {
+            total += estimate_btree(&self.chart_of_accounts);
+        }
+        if counted(self.chart_of_characteristic_types.is_unique()) {
+            total += estimate_btree(&self.chart_of_characteristic_types);
+        }
+        if counted(self.chart_of_calculation_types.is_unique()) {
+            total += estimate_btree(&self.chart_of_calculation_types);
+        }
+        if counted(self.exchange_plans.is_unique()) {
+            total += estimate_btree(&self.exchange_plans);
+        }
+        if counted(self.filter_criteria.is_unique()) {
+            total += estimate_btree(&self.filter_criteria);
+        }
+        if counted(self.calculation_registers.is_unique()) {
+            total += estimate_btree(&self.calculation_registers);
+        }
+        if counted(self.sequences.is_unique()) {
+            total += estimate_btree(&self.sequences);
+        }
+        if counted(self.constants.is_unique()) {
+            total += estimate_btree(&self.constants);
+        }
+        if counted(self.enumerations.is_unique()) {
+            total += estimate_btree(&self.enumerations);
+        }
+        if counted(self.posting_rules.is_unique()) {
+            total += estimate_vec(&self.posting_rules);
+        }
+        if counted(self.event_log.is_unique()) {
+            total += estimate_event_log(&self.event_log);
+        }
+        if counted(self.object_rows.is_unique()) {
+            total += estimate_object_rows(&self.object_rows);
+        }
+        if counted(self.document_modules.is_unique()) {
+            total += estimate_document_modules(&self.document_modules);
+        }
+        if counted(self.form_extensions.is_unique()) {
+            total += estimate_vec(&self.form_extensions);
+        }
+        total += estimate_string_map(&self.next_catalog_code);
+        total += estimate_string_map(&self.next_document_number);
+        total += estimate_session_parameters(&self.session_parameters);
+        total
+    }
+
     // ---- Transactions -----------------------------------------------------
 
     /// Run `f` against a snapshot of the database; commit by replacing `self`,
@@ -1954,6 +2190,91 @@ impl Db {
             Err(e) => Err(e),
         }
     }
+}
+
+fn estimate_configuration(config: &Configuration) -> u64 {
+    let mut total = std::mem::size_of::<Configuration>() as u64;
+    total += (config.name.len() + config.synonym.len() + config.version.len()) as u64;
+    for obj in &config.objects {
+        total += std::mem::size_of::<crate::meta::MetadataObject>() as u64;
+        total += (obj.name.len() + obj.synonym.len() + obj.module.len()) as u64;
+        total += obj.attributes.len() as u64
+            * (std::mem::size_of::<crate::meta::Attribute>() as u64 + 64);
+        total += obj.tabular_sections.len() as u64 * 128;
+        total += obj.forms.len() as u64 * std::mem::size_of::<crate::meta::FormMeta>() as u64;
+    }
+    total += config.object_tables.len() as u64
+        * (std::mem::size_of::<crate::meta::ObjectTableMapping>() as u64 + 64);
+    total += config.metadata_refs.len() as u64
+        * (std::mem::size_of::<crate::meta::MetadataRef>() as u64 + 96);
+    total += config.common_modules.len() as u64 * 128;
+    total += config.templates.len() as u64 * 128;
+    total += config.object_extras.len() as u64 * 256;
+    total
+}
+
+fn estimate_btree<K, V>(map: &BTreeMap<K, V>) -> u64 {
+    std::mem::size_of_val(map) as u64
+        + map.len() as u64
+            * (std::mem::size_of::<K>() as u64
+                + std::mem::size_of::<V>() as u64
+                + 48)
+}
+
+fn estimate_vec<T>(vec: &Vec<T>) -> u64 {
+    std::mem::size_of_val(vec) as u64 + vec.len() as u64 * std::mem::size_of::<T>() as u64
+}
+
+fn estimate_string_map<V>(map: &BTreeMap<String, V>) -> u64 {
+    let mut total = estimate_btree(map);
+    for k in map.keys() {
+        total += k.len() as u64;
+    }
+    total
+}
+
+fn estimate_document_modules(map: &BTreeMap<String, String>) -> u64 {
+    let mut total = estimate_string_map(map);
+    for v in map.values() {
+        total += v.len() as u64;
+    }
+    total
+}
+
+fn estimate_event_log(log: &EventLog) -> u64 {
+    let mut total = std::mem::size_of::<EventLog>() as u64;
+    for entry in log.entries() {
+        total += std::mem::size_of::<crate::core::eventlog::EventLogEntry>() as u64
+            + (entry.date.len()
+                + entry.event.len()
+                + entry.user.len()
+                + entry.metadata.len()
+                + entry.data.len()
+                + entry.comment.len()) as u64;
+    }
+    total
+}
+
+fn estimate_object_rows(map: &BTreeMap<String, Vec<BTreeMap<String, Value>>>) -> u64 {
+    let mut total = estimate_btree(map);
+    for (k, rows) in map {
+        total += k.len() as u64;
+        for row in rows {
+            total += estimate_btree(row);
+            for (field, value) in row {
+                total += field.len() as u64 + std::mem::size_of_val(value) as u64;
+            }
+        }
+    }
+    total
+}
+
+fn estimate_session_parameters(params: &BTreeMap<String, Value>) -> u64 {
+    let mut total = estimate_btree(params);
+    for (name, value) in params {
+        total += name.len() as u64 + std::mem::size_of_val(value) as u64;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -3071,5 +3392,50 @@ mod tests {
             conflict_db.rls_templates(),
             &[RlsTemplate::new("Другой", Vec::new(), "ГДЕ Истина")]
         );
+    }
+
+    #[test]
+    fn cloned_db_shares_collections_until_write_and_isolates_changes() {
+        let mut base = demo_db();
+        base.create_catalog_item("Номенклатура", "001", "Base item").unwrap();
+        let base_items = base.catalog_items("Номенклатура").len();
+        let base_events = base.event_log.len();
+
+        let mut fork = base.clone();
+        assert!(base.catalogs.ptr_eq(&fork.catalogs));
+        assert!(base.documents.ptr_eq(&fork.documents));
+        assert!(base.registers.ptr_eq(&fork.registers));
+        assert!(base.event_log.ptr_eq(&fork.event_log));
+        assert!(base.catalogs.strong_count() >= 2);
+
+        // Reading/estimating does not detach anything.
+        let before = fork.estimated_exclusive_bytes();
+        assert_eq!(fork.catalog_items("Номенклатура").len(), base_items);
+
+        // First write copies only the touched collection (COW).
+        fork.create_catalog_item("Номенклатура", "002", "Fork item").unwrap();
+        assert!(!base.catalogs.ptr_eq(&fork.catalogs));
+        assert_eq!(base.catalog_items("Номенклатура").len(), base_items);
+        assert_eq!(fork.catalog_items("Номенклатура").len(), base_items + 1);
+        assert!(base.documents.ptr_eq(&fork.documents));
+        assert!(!base.event_log.ptr_eq(&fork.event_log));
+        assert_eq!(base.event_log.len(), base_events);
+        assert!(fork.estimated_exclusive_bytes() > before);
+        assert!(base.estimated_memory_bytes() > 0);
+
+        // A snapshot of the base never observes the fork's delta.
+        assert!(!base
+            .catalog_items("Номенклатура")
+            .iter()
+            .any(|i| i.description == "Fork item"));
+
+        // Transactions on the fork keep the same COW isolation.
+        let failed: Result<(), DbError> = fork.transaction(|tx| {
+            tx.create_catalog_item("Номенклатура", "003", "Rolled back")?;
+            Err(DbError::Transaction("rollback".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fork.catalog_items("Номенклатура").len(), base_items + 1);
+        assert_eq!(base.catalog_items("Номенклатура").len(), base_items);
     }
 }

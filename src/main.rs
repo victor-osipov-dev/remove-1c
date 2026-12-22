@@ -29,9 +29,12 @@
 // Sessions are tracked by `core::sessions::SessionManager`, writes take
 // managed locks (`core::locks::LockManager`), actions are logged into
 // `core::eventlog::EventLog`, and every request runs under a mutex-protected
-// state. Session data is a snapshot of the server base (REMOVE1C_BASE or the
-// demo configuration); writes are persisted with /api/base/save to a copy, the
-// source infobase is never overwritten.
+// state. All token sessions fork the server base copy-on-write (data
+// collections are `core::db::Shared<T>` Arcs; the single real `Configuration`
+// is leased into the active session only for the duration of a request, and
+// per-session memory is accounted/limited via `SessionManager`); writes are
+// persisted with /api/base/save to a copy, the source infobase is never
+// overwritten.
 use remove_1c::api::{self, ApplyMode, Session};
 use remove_1c::apply_config::ApplyReport;
 use remove_1c::core::eventlog::{EventLevel, EventLog, EventLogEntry, EventLogFilter};
@@ -40,6 +43,7 @@ use remove_1c::core::sessions::{SessionError, SessionKind, SessionManager};
 use remove_1c::core::{Db, TabularRow, Value};
 use remove_1c::designer::{ConfigDiff, DiffEntry, Project};
 use remove_1c::jesc;
+#[cfg(test)]
 use remove_1c::meta::rights::RightsManager;
 use remove_1c::report::ReportTable;
 use std::collections::BTreeMap;
@@ -983,6 +987,12 @@ struct Inner {
     manager: SessionManager,
     events: EventLog,
     locks: LockManager,
+    /// The one real configuration of the server base. Token sessions hold
+    /// only a placeholder `db.config` while idle; `with_session` leases this
+    /// configuration into the active session's `db.config` and moves it back
+    /// after the request. A session that applies its own configuration keeps
+    /// a private copy (copy-on-write detach) and parks the original here.
+    shared_config: Option<remove_1c::meta::Configuration>,
 }
 
 impl Inner {
@@ -1000,6 +1010,15 @@ impl Inner {
         self.events
             .write(now_timestamp(), level, event, user, metadata, data, comment, session);
     }
+}
+
+fn session_memory_limit_bytes() -> u64 {
+    if let Ok(raw) = std::env::var("REMOVE1C_SESSION_MEMORY_LIMIT_MB") {
+        if let Ok(mb) = raw.trim().parse::<u64>() {
+            return mb.saturating_mul(remove_1c::core::mem::MIB);
+        }
+    }
+    remove_1c::core::storage::storage_settings().memory_limit_bytes()
 }
 
 fn now_timestamp() -> String {
@@ -1026,13 +1045,28 @@ fn session_owner(number: u64) -> String {
 }
 
 fn fresh_session(base: &Option<Db>, base_source: &Option<PathBuf>) -> Session {
+    // Data collections are copy-on-write shared through `Shared<T>` and
+    // `db.config` is a placeholder leased from `Inner::shared_config` only
+    // during a request, so this clone is O(number of maps), not O(data).
     let mut session = match base {
-        Some(db) => Session::with_db(db.clone()),
-        None => Session::new(),
+        Some(db) => Session::with_shared_db(db.clone()),
+        None => Session::with_shared_db(Db::new(remove_1c::meta::demo::demo_configuration())),
     };
     if let Some(source) = base_source {
         session.set_source_base(source.clone());
     }
+    session
+}
+
+/// Builds a legacy (single-window) session with its own copy of the shared
+/// configuration: legacy handlers use `inner.legacy` directly across requests
+/// without the lease bracket used for token sessions.
+fn fresh_legacy_session(inner: &mut Inner, base: &Option<Db>, base_source: &Option<PathBuf>) -> Session {
+    let mut session = fresh_session(base, base_source);
+    if let Some(config) = inner.shared_config.as_ref() {
+        session.install_shared_config(config.clone());
+    }
+    session.mark_config_owned();
     session
 }
 
@@ -1053,22 +1087,46 @@ impl ServerState {
         base_source: Option<PathBuf>,
         max_sessions: usize,
     ) -> ServerState {
-        let rights = match &base {
-            Some(db) => db.rights().clone(),
-            None => RightsManager::new(),
-        };
-        let manager = SessionManager::new(rights, max_sessions);
-        // Seed the rights users from the demo configuration when no base is set
-        // (the demo has no users, but a custom configuration may).
+        Self::with_limits(base, base_source, max_sessions, session_memory_limit_bytes())
+    }
+
+    /// Like [`ServerState::with_limit`] with an explicit session/base memory
+    /// limit in bytes (`0` = unlimited). Default comes from
+    /// `REMOVE1C_SESSION_MEMORY_LIMIT_MB` or the storage settings'
+    /// `memory_limit_mb`.
+    pub fn with_limits(
+        base: Option<Db>,
+        base_source: Option<PathBuf>,
+        max_sessions: usize,
+        memory_limit_bytes: u64,
+    ) -> ServerState {
+        // Normalize to a real base (demo when none was loaded) and wire the
+        // demo posting rule once, so every token session can share it.
+        let base = base.unwrap_or_else(|| {
+            Db::new(remove_1c::meta::demo::demo_configuration())
+        });
+        let mut base = api::prepare_shared_base(base);
+        let rights = base.rights().clone();
+        let total_base_bytes = base.estimated_memory_bytes();
+        // Move the single real configuration out of the base; sessions only
+        // ever hold a placeholder unless they detach with their own copy.
+        let shared_config = std::mem::replace(
+            &mut base.config,
+            api::placeholder_configuration(),
+        );
+        let mut manager = SessionManager::new(rights, max_sessions);
+        manager.set_shared_memory(total_base_bytes);
+        manager.set_memory_limit(memory_limit_bytes);
         let inner = Inner {
             legacy: None,
             sessions: BTreeMap::new(),
             manager,
             events: EventLog::new(1000),
             locks: LockManager::new("infobase"),
+            shared_config: Some(shared_config),
         };
         ServerState {
-            base,
+            base: Some(base),
             base_source,
             inner: Mutex::new(inner),
             next_token: AtomicU64::new(1),
@@ -1103,10 +1161,22 @@ impl ServerState {
                 .ok_or_else(|| ApiErr::bad_request(format!("unknown session kind '{}'", name)))?,
             None => SessionKind::Enterprise,
         };
-        // Authenticate against a fresh snapshot of the base/demo configuration.
+        // Authenticate against a fresh forked snapshot of the base. The single
+        // shared configuration is leased for the check and moved back before
+        // the candidate is stored (stored sessions keep a placeholder).
+        let mut inner = self.lock_inner();
         let mut candidate = fresh_session(&self.base, &self.base_source);
-        if let Err(message) = candidate.login_with_password(user, password) {
-            let mut inner = self.lock_inner();
+        let leased = candidate.uses_shared_config() && inner.shared_config.is_some();
+        if leased {
+            if let Some(config) = inner.shared_config.take() {
+                candidate.install_shared_config(config);
+            }
+        }
+        let auth = candidate.login_with_password(user, password);
+        if leased {
+            inner.shared_config = Some(candidate.take_shared_config());
+        }
+        if let Err(message) = auth {
             inner.log(
                 EventLevel::Warning,
                 "Аутентификация.Ошибка",
@@ -1125,8 +1195,8 @@ impl ServerState {
         }
         let canonical = candidate.current_user().unwrap_or(user).to_string();
         let now = now_timestamp();
-        let mut inner = self.lock_inner();
         *inner.manager.rights_mut() = candidate.db.rights().clone();
+        let estimated = candidate.estimated_memory_bytes();
         let number = match inner.manager.open(&canonical, kind, now.clone()) {
             Ok(number) => number,
             Err(SessionError::SessionLimit { limit }) => {
@@ -1154,6 +1224,22 @@ impl ServerState {
                 return Err(ApiErr::new(status, err.to_string()));
             }
         };
+        if let Err(err) = inner.manager.set_session_memory(number, estimated) {
+            let _ = inner.manager.close(number);
+            let detail = err.to_string();
+            inner.log(
+                EventLevel::Warning,
+                "Сеанс.ПревышениеПамяти",
+                &canonical,
+                "",
+                "",
+                &detail,
+                0,
+            );
+            return Err(
+                ApiErr::new(429, detail).with_code("session_memory_limit")
+            );
+        }
         let token = self.new_token();
         let user_json = canonical.clone();
         let kind_text = kind.as_str().to_string();
@@ -1230,7 +1316,53 @@ impl ServerState {
             inner.sessions.insert(token.to_string(), cs);
             return Err(ApiErr::unauthorized(err.to_string()));
         }
-        let result = action(&mut inner, &mut cs);
+        // Lease the shared configuration to this session for the request.
+        let leased = cs.session.uses_shared_config() && inner.shared_config.is_some();
+        if leased {
+            if let Some(config) = inner.shared_config.take() {
+                cs.session.install_shared_config(config);
+            }
+        }
+        let action_result = catch_unwind(AssertUnwindSafe(|| action(&mut inner, &mut cs)));
+        // Return the leased configuration, or keep the session's own copy if
+        // the action detached it (configuration apply / reset) and restore
+        // the original configuration to the shared slot.
+        if let Some(original) = cs.session.take_stashed_config() {
+            inner.shared_config = Some(original);
+        } else if leased && cs.session.uses_shared_config() {
+            inner.shared_config = Some(cs.session.take_shared_config());
+        }
+        let result = match action_result {
+            Ok(result) => result,
+            Err(_) => {
+                inner.sessions.insert(token.to_string(), cs);
+                return Err(ApiErr::new(500, "internal server error"));
+            }
+        };
+        // Update per-session memory accounting. If the configured limit is
+        // exceeded the session is closed (releasing its locks and data).
+        let estimated = cs.session.estimated_memory_bytes();
+        if let Err(err) = inner.manager.set_session_memory(cs.number, estimated) {
+            let owner = session_owner(cs.number);
+            if let Some(key) = cs.item_lock.take() {
+                inner.locks.release(&owner, &key);
+            }
+            inner.locks.release_all(&owner);
+            let _ = inner.manager.close(cs.number);
+            cs.session.logout();
+            let user = cs.user.clone();
+            let detail = err.to_string();
+            inner.log(
+                EventLevel::Warning,
+                "Сеанс.ПревышениеПамяти",
+                &user,
+                "",
+                "",
+                &detail,
+                cs.number,
+            );
+            return Err(ApiErr::new(429, detail).with_code("session_memory_limit"));
+        }
         // A logout inside the action removes the session; otherwise restore it.
         if !inner.sessions.contains_key(token) {
             inner.sessions.insert(token.to_string(), cs);
@@ -1582,7 +1714,7 @@ fn handle_request(state: &Arc<ServerState>, req: &Request) -> Resp {
             }
             let mut inner = state.lock_inner();
             let (ok, detail) = if op == "enterprise.open" {
-                inner.legacy = Some(fresh_session(&state.base, &state.base_source));
+                inner.legacy = Some(fresh_legacy_session(&mut inner, &state.base, &state.base_source));
                 (true, "enterprise-opened".to_string())
             } else {
                 match inner.legacy.as_mut() {
@@ -1631,7 +1763,7 @@ fn handle_request(state: &Arc<ServerState>, req: &Request) -> Resp {
             };
             let mut inner = state.lock_inner();
             if inner.legacy.is_none() {
-                inner.legacy = Some(fresh_session(&state.base, &state.base_source));
+                inner.legacy = Some(fresh_legacy_session(&mut inner, &state.base, &state.base_source));
             }
             let session = inner.legacy.as_mut().unwrap();
             match session.preview_configuration_apply(&project.model, mode) {
@@ -1659,7 +1791,7 @@ fn handle_request(state: &Arc<ServerState>, req: &Request) -> Resp {
             };
             let mut inner = state.lock_inner();
             if inner.legacy.is_none() {
-                inner.legacy = Some(fresh_session(&state.base, &state.base_source));
+                inner.legacy = Some(fresh_legacy_session(&mut inner, &state.base, &state.base_source));
             }
             let result = {
                 let session = inner.legacy.as_mut().unwrap();
@@ -1692,7 +1824,7 @@ fn handle_request(state: &Arc<ServerState>, req: &Request) -> Resp {
             }
             let mut inner = state.lock_inner();
             if inner.legacy.is_none() {
-                inner.legacy = Some(fresh_session(&state.base, &state.base_source));
+                inner.legacy = Some(fresh_legacy_session(&mut inner, &state.base, &state.base_source));
             }
             let session = inner.legacy.as_mut().unwrap();
             if session.source_base().is_none() {
@@ -1718,7 +1850,7 @@ fn handle_request(state: &Arc<ServerState>, req: &Request) -> Resp {
             };
             let mut inner = state.lock_inner();
             if inner.legacy.is_none() {
-                inner.legacy = Some(fresh_session(&state.base, &state.base_source));
+                inner.legacy = Some(fresh_legacy_session(&mut inner, &state.base, &state.base_source));
             }
             let session = inner.legacy.as_mut().unwrap();
             if session.source_base().is_none() {
@@ -4030,5 +4162,197 @@ mod tests {
         let (status, json) = http_json(addr, "GET", "/action?op=enterprise.openSection&path=%ZZ", None, None);
         assert_eq!(status, 200);
         assert_eq!(json.get("ok").and_then(Json::as_bool), Some(true));
+    }
+
+    #[test]
+    fn shared_config_sessions_isolate_and_snapshot_roundtrip() {
+        let state = Arc::new(ServerState::new(Some(user_db()), None));
+        {
+            let inner = state.lock_inner();
+            assert!(inner.shared_config.is_some());
+            assert!(state
+                .base
+                .as_ref()
+                .is_some_and(|db| db.config.objects.is_empty()));
+        }
+        let server = HttpServer::start("127.0.0.1:0", Arc::clone(&state)).unwrap();
+        let addr = server.addr;
+        // Session 1 is a clerk (can insert); session 2 is a reader.
+        let a = login(addr, "Петров", "секрет");
+        let b = login(addr, "Иванов", "пароль");
+
+        // Stored sessions keep only a placeholder configuration; the single
+        // real configuration stays in the server's shared slot.
+        {
+            let inner = state.lock_inner();
+            assert!(inner.shared_config.is_some());
+            assert_eq!(inner.manager.active_count(), 2);
+            for cs in inner.sessions.values() {
+                assert!(cs.session.uses_shared_config());
+                assert!(cs.session.db.config.objects.is_empty());
+            }
+            assert!(inner.manager.session_memory(1) > 0);
+            assert!(inner.manager.session_memory(2) > 0);
+            assert!(inner.manager.total_memory_bytes() >= inner.manager.shared_memory());
+        }
+
+        // A creates a catalog item; B (same shared base) does not see it.
+        let (status, json) = http_json(
+            addr,
+            "POST",
+            "/api/catalog/create",
+            Some(&a),
+            Some("{\"catalog\":\"Номенклатура\",\"description\":\"A only\"}"),
+        );
+        assert_eq!(status, 200, "{:?}", json);
+        let list_count = |token: &str| -> usize {
+            let (status, json) = http_json(
+                addr,
+                "POST",
+                "/api/list/open",
+                Some(token),
+                Some("{\"object\":\"Номенклатура\"}"),
+            );
+            assert_eq!(status, 200, "{:?}", json);
+            json.get("rows").and_then(Json::as_array).map_or(0, |rows| rows.len())
+        };
+        assert_eq!(list_count(&a), 1);
+        assert_eq!(list_count(&b), 0);
+        {
+            let inner = state.lock_inner();
+            assert!(inner.shared_config.is_some());
+            assert!(inner
+                .sessions
+                .values()
+                .all(|cs| cs.session.db.config.objects.is_empty()));
+            assert!(inner.manager.session_memory(1) > inner.manager.session_memory(2));
+        }
+
+        // Flatten A's state to a snapshot file and load it into B.
+        let snap_path = std::env::temp_dir().join(format!(
+            "remove1c_w27_6_shared_{}.snap",
+            std::process::id()
+        ));
+        let body = format!(
+            "{{\"path\":{}}}",
+            jesc(&snap_path.to_string_lossy())
+        );
+        let (status, json) = http_json(addr, "POST", "/api/snapshot/save", Some(&a), Some(&body));
+        assert_eq!(status, 200, "{:?}", json);
+        assert_eq!(list_count(&b), 0);
+        let load_body = format!(
+            "{{\"path\":{}}}",
+            jesc(&snap_path.to_string_lossy())
+        );
+        let (status, json) = http_json(addr, "POST", "/api/snapshot/load", Some(&b), Some(&load_body));
+        assert_eq!(status, 200, "{:?}", json);
+        assert_eq!(list_count(&b), 1);
+        // A keeps its own state; the shared base config is still intact.
+        assert_eq!(list_count(&a), 1);
+        let _ = std::fs::remove_file(&snap_path);
+        {
+            let inner = state.lock_inner();
+            assert!(inner.shared_config.is_some());
+            for cs in inner.sessions.values() {
+                assert!(cs.session.db.config.objects.is_empty());
+            }
+        }
+
+        // Logout closes the session and releases its memory accounting.
+        let before_logout = {
+            let inner = state.lock_inner();
+            inner.manager.total_session_memory()
+        };
+        let (status, json) = http_json(addr, "POST", "/api/logout", Some(&a), None);
+        assert_eq!(status, 200, "{:?}", json);
+        {
+            let inner = state.lock_inner();
+            assert_eq!(inner.manager.active_count(), 1);
+            assert_eq!(inner.manager.session_memory(1), 0);
+            assert!(inner.manager.total_session_memory() < before_logout);
+            assert_eq!(inner.sessions.len(), 1);
+        }
+        let (status, _) = http_json(addr, "GET", "/api/session", Some(&a), None);
+        assert_eq!(status, 401);
+
+        // `/api/action` enterprise.open detaches the session's own (demo)
+        // configuration while restoring the shared base configuration.
+        let (status, _) = http_json(
+            addr,
+            "GET",
+            "/action?op=enterprise.open",
+            Some(&b),
+            None,
+        );
+        assert_eq!(status, 200);
+        {
+            let inner = state.lock_inner();
+            assert!(inner.shared_config.is_some());
+        }
+        let (status, json) = http_json(addr, "GET", "/api/objects", Some(&b), None);
+        assert_eq!(status, 200, "{:?}", json);
+        assert!(json
+            .get("objects")
+            .and_then(Json::as_array)
+            .is_some_and(|o| o.iter().any(|x| {
+                x.get("name").and_then(Json::as_str) == Some("Номенклатура")
+            })));
+    }
+
+    #[test]
+    fn session_memory_limit_rejects_login_and_oversized_delta() {
+        // Limit below the shared base footprint: login fails cleanly.
+        let base_bytes = {
+            let mut db = api::prepare_shared_base(user_db());
+            let bytes = db.estimated_memory_bytes();
+            let _ = std::mem::replace(&mut db.config, api::placeholder_configuration());
+            bytes
+        };
+        let state = Arc::new(ServerState::with_limits(
+            Some(user_db()),
+            None,
+            0,
+            base_bytes.saturating_sub(1).max(1),
+        ));
+        let server = HttpServer::start("127.0.0.1:0", Arc::clone(&state)).unwrap();
+        let addr = server.addr;
+        let (status, json, _) = http(addr, "POST", "/api/login", None, Some("{\"user\":\"Иванов\",\"password\":\"пароль\"}"));
+        let json = parse_json(&json).unwrap();
+        assert_eq!(status, 429, "{:?}", json);
+        assert_eq!(json.get("code").and_then(Json::as_str), Some("session_memory_limit"));
+        assert_eq!(state.lock_inner().manager.active_count(), 0);
+
+        // With enough room to log in, a growing session delta beyond the
+        // tight limit is rejected and the session closed (memory released).
+        let state = Arc::new(ServerState::with_limits(Some(user_db()), None, 0, 0));
+        let server = HttpServer::start("127.0.0.1:0", Arc::clone(&state)).unwrap();
+        let addr = server.addr;
+        let token = login(addr, "Петров", "секрет");
+        let current_total = {
+            let mut inner = state.lock_inner();
+            let total = inner.manager.total_memory_bytes();
+            inner.manager.set_memory_limit(total);
+            total
+        };
+        assert!(current_total > 0);
+        let (status, json, _) = http(
+            addr,
+            "POST",
+            "/api/catalog/create",
+            Some(&token),
+            Some("{\"catalog\":\"Номенклатура\",\"description\":\"Too big\"}"),
+        );
+        let json = parse_json(&json).unwrap();
+        assert_eq!(status, 429, "{:?}", json);
+        assert_eq!(json.get("code").and_then(Json::as_str), Some("session_memory_limit"));
+        {
+            let inner = state.lock_inner();
+            assert_eq!(inner.manager.active_count(), 0);
+            assert_eq!(inner.manager.total_session_memory(), 0);
+            assert!(inner.sessions.is_empty());
+            assert!(inner.shared_config.is_some());
+        }
+        let (status, _) = http_json(addr, "GET", "/api/session", Some(&token), None);
+        assert_eq!(status, 401);
     }
 }
