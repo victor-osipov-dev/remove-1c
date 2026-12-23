@@ -19899,21 +19899,7 @@ impl Interp {
         for value in merged_params.values_mut() {
             if let Value::ValueTable(table_id) = value {
                 if let Some(table) = self.value_tables.get(*table_id) {
-                    let rows: Vec<Value> = table
-                        .rows
-                        .iter()
-                        .map(|row| {
-                            let mut s = BTreeMap::new();
-                            for col in &table.columns {
-                                s.insert(
-                                    col.clone(),
-                                    row.get(col).cloned().unwrap_or(Value::Undefined),
-                                );
-                            }
-                            Value::Structure(s)
-                        })
-                        .collect();
-                    *value = Value::Array(rows);
+                    *value = query_param_table_descriptor(table);
                 }
             }
         }
@@ -26541,6 +26527,51 @@ fn subconto_values(value: &Value) -> Vec<Value> {
         Value::Undefined | Value::Null => Vec::new(),
         other => vec![other.clone()],
     }
+}
+
+/// Marker keys shared with `query/exec.rs::build_param_table_source`: a
+/// `ТаблицаЗначений` query parameter becomes a structure carrying its declared
+/// columns plus its rows, so empty tables keep their column schema.
+const QUERY_TABLE_MARKER_KEY: &str = "\u{1}1c_query_table";
+const QUERY_TABLE_COLUMNS_KEY: &str = "\u{1}1c_query_columns";
+const QUERY_TABLE_ROWS_KEY: &str = "\u{1}1c_query_rows";
+
+fn query_param_table_descriptor(table: &ValueTableState) -> Value {
+    let columns = table
+        .columns
+        .iter()
+        .map(|col| Value::String(col.clone()))
+        .collect();
+    let rows = table
+        .rows
+        .iter()
+        .map(|row| {
+            let mut fields = BTreeMap::new();
+            for col in &table.columns {
+                fields.insert(
+                    col.clone(),
+                    row.get(col).cloned().unwrap_or(Value::Undefined),
+                );
+            }
+            for (k, v) in row {
+                if !table.columns.iter().any(|col| col == k) {
+                    fields.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Structure(fields)
+        })
+        .collect();
+    let mut descriptor = BTreeMap::new();
+    descriptor.insert(
+        QUERY_TABLE_MARKER_KEY.to_string(),
+        Value::Bool(true),
+    );
+    descriptor.insert(
+        QUERY_TABLE_COLUMNS_KEY.to_string(),
+        Value::Array(columns),
+    );
+    descriptor.insert(QUERY_TABLE_ROWS_KEY.to_string(), Value::Array(rows));
+    Value::Structure(descriptor)
 }
 
 /// The query engine only does ASCII case folding for parameter lookup, while
