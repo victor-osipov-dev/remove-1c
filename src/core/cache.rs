@@ -56,9 +56,14 @@
 //!   returned.
 //! * **Limits**: [`Cache::prune`] evicts expired (by age), then oldest entries
 //!   (by mtime, LRU-ish) until `max_entries` / `max_bytes` are satisfied.
-//!   `put` triggers `prune` automatically when its in-memory size/count
-//!   estimate crosses a configured limit. `0` means unlimited for
-//!   `max_entries` / `max_bytes`; `max_age = None` means no age limit.
+//!   `put` accounts for entries already on disk on its first call, then
+//!   triggers `prune` automatically when its in-memory size/count estimate
+//!   crosses a configured limit. Caches built via [`Cache::with_settings`] /
+//!   [`Cache::for_base`] use the runtime disk budget
+//!   (`StorageSettings::resolved_cache_max_bytes`) and tighten the byte
+//!   target under memory pressure: soft limit -> 3/4 of budget, hard limit ->
+//!   1/2 of budget. `0` means unlimited for `max_entries` / `max_bytes`;
+//!   `max_age = None` means no age limit.
 //! * **Concurrency**: methods take `&self`; mutations are serialised per
 //!   cache instance by a mutex, temp file names are unique per call, and reads
 //!   do not take the lock (they see either the old or the new complete file).
@@ -89,7 +94,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -299,15 +304,27 @@ impl Default for CachePolicy {
 }
 
 impl CachePolicy {
-    /// Policy derived from [`StorageSettings`]: compression flag and
-    /// `cache_max_mb` size limit; entry/age limits stay unlimited.
+    /// Policy derived from [`StorageSettings`]: compression flag and the
+    /// runtime disk-cache limit (`resolved_cache_max_bytes`, i.e. `cache_max_mb`
+    /// clamped by any configured memory limit); entry/age limits stay unlimited.
     pub fn from_settings(settings: &StorageSettings) -> Self {
         CachePolicy {
             compression: settings.cache_compression,
-            max_bytes: settings.effective_cache_max_bytes(),
+            max_bytes: settings.resolved_cache_max_bytes(),
             max_entries: 0,
             max_age: None,
         }
+    }
+}
+
+/// Pressure for explicit limits and RSS (0 = unset).
+fn pressure_for_limits(soft: u64, hard: u64, rss: u64) -> storage::MemoryPressure {
+    if hard > 0 && rss >= hard {
+        storage::MemoryPressure::HardLimit
+    } else if soft > 0 && rss >= soft {
+        storage::MemoryPressure::SoftLimit
+    } else {
+        storage::MemoryPressure::Ok
     }
 }
 
@@ -350,6 +367,11 @@ pub struct Cache {
     mutation_lock: Mutex<()>,
     approx_bytes: AtomicU64,
     approx_entries: AtomicU64,
+    approx_initialized: AtomicBool,
+    /// `(soft_limit_bytes, hard_limit_bytes)` copied from `StorageSettings`
+    /// (0 = unset). `None` for explicit-policy caches that do not react to
+    /// memory pressure.
+    limits: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -375,13 +397,21 @@ impl Cache {
             mutation_lock: Mutex::new(()),
             approx_bytes: AtomicU64::new(0),
             approx_entries: AtomicU64::new(0),
+            approx_initialized: AtomicBool::new(false),
+            limits: None,
         }
     }
 
     /// Cache at an explicit directory using `settings.cache_compression` and
-    /// `settings.cache_max_mb`.
+    /// `settings.resolved_cache_max_bytes()`; also reacts to the configured
+    /// memory limits (soft limit -> prune to 3/4 of budget, hard -> 1/2).
     pub fn with_settings(root: impl Into<PathBuf>, settings: &StorageSettings) -> Self {
-        Self::with_policy(root, CachePolicy::from_settings(settings))
+        let mut cache = Self::with_policy(root, CachePolicy::from_settings(settings));
+        cache.limits = Some((
+            settings.memory_limit_bytes(),
+            settings.memory_hard_limit_bytes(),
+        ));
+        cache
     }
 
     /// Cache for `base_path` using explicit `settings`:
@@ -475,8 +505,22 @@ impl Cache {
         })?;
         let bytes = encode_entry(namespace, key, source, payload, self.policy.compression);
         let file_len = bytes.len() as u64;
+        let mut replaced = false;
+        let mut old_len = 0u64;
         {
             let _guard = self.lock_mutations();
+            // On the first write in this instance, account for entries that
+            // already exist on disk so an over-budget warm cache prunes itself
+            // instead of growing unchecked until restart.
+            if !self.approx_initialized.swap(true, Ordering::SeqCst) {
+                self.refresh_approx();
+            }
+            if let Ok(meta) = fs::metadata(&dest) {
+                if meta.is_file() {
+                    replaced = true;
+                    old_len = meta.len();
+                }
+            }
             let dir = self.root.join(namespace);
             fs::create_dir_all(&dir)?;
             let tmp = write_temp_file(&dir, &bytes)?;
@@ -486,15 +530,65 @@ impl Cache {
             }
         }
         self.approx_bytes.fetch_add(file_len, Ordering::Relaxed);
-        self.approx_entries.fetch_add(1, Ordering::Relaxed);
+        if old_len > 0 {
+            let mut current = self.approx_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = current.saturating_sub(old_len);
+                match self.approx_bytes.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        if !replaced {
+            self.approx_entries.fetch_add(1, Ordering::Relaxed);
+        }
+        let target_bytes = self.effective_target_bytes();
+        let target_entries = self.policy.max_entries;
         let over_bytes =
-            self.policy.max_bytes > 0 && self.approx_bytes.load(Ordering::Relaxed) > self.policy.max_bytes;
-        let over_entries = self.policy.max_entries > 0
-            && self.approx_entries.load(Ordering::Relaxed) > self.policy.max_entries;
+            target_bytes > 0 && self.approx_bytes.load(Ordering::Relaxed) > target_bytes;
+        let over_entries =
+            target_entries > 0 && self.approx_entries.load(Ordering::Relaxed) > target_entries;
         if over_bytes || over_entries {
-            let _ = self.prune();
+            let _ = self.prune_inner(target_bytes, target_entries);
         }
         Ok(())
+    }
+
+    /// Byte target for auto-pruning: the policy budget, tightened under memory
+    /// pressure (soft -> 3/4, hard -> 1/2). `0` means unlimited.
+    fn effective_target_bytes(&self) -> u64 {
+        let budget = self.policy.max_bytes;
+        if budget == 0 {
+            return 0;
+        }
+        let pressure = match self.limits {
+            Some((soft, hard)) => {
+                pressure_for_limits(soft, hard, super::mem::current_rss_bytes())
+            }
+            None => storage::MemoryPressure::Ok,
+        };
+        match pressure {
+            storage::MemoryPressure::Ok => budget,
+            storage::MemoryPressure::SoftLimit => budget.saturating_sub(budget / 4),
+            storage::MemoryPressure::HardLimit => budget / 2,
+        }
+    }
+
+    /// Current memory pressure implied by the limits captured at construction
+    /// (always `Ok` for explicit-policy caches).
+    pub fn memory_pressure(&self) -> storage::MemoryPressure {
+        match self.limits {
+            Some((soft, hard)) => {
+                pressure_for_limits(soft, hard, super::mem::current_rss_bytes())
+            }
+            None => storage::MemoryPressure::Ok,
+        }
     }
 
     /// Read the payload for `(namespace, key)` if present and its stored
@@ -619,6 +713,10 @@ impl Cache {
     /// until `max_entries` and `max_bytes` are satisfied. Also removes stale
     /// temp files older than one hour. Updates the internal limit estimate.
     pub fn prune(&self) -> io::Result<PruneReport> {
+        self.prune_inner(self.policy.max_bytes, self.policy.max_entries)
+    }
+
+    fn prune_inner(&self, max_bytes: u64, max_entries: u64) -> io::Result<PruneReport> {
         let _guard = self.lock_mutations();
         let mut report = PruneReport::default();
         report.removed_temp_files = self.cleanup_stale_temps();
@@ -645,8 +743,8 @@ impl Cache {
 
         files.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
 
-        if self.policy.max_entries > 0 && files.len() as u64 > self.policy.max_entries {
-            let excess = files.len() as u64 - self.policy.max_entries;
+        if max_entries > 0 && files.len() as u64 > max_entries {
+            let excess = files.len() as u64 - max_entries;
             let mut removed = 0u64;
             let mut kept = Vec::with_capacity(files.len());
             for file in files {
@@ -660,12 +758,12 @@ impl Cache {
             files = kept;
         }
 
-        if self.policy.max_bytes > 0 {
+        if max_bytes > 0 {
             let mut total: u64 = files.iter().map(|f| f.len).sum();
-            if total > self.policy.max_bytes {
+            if total > max_bytes {
                 let mut kept = Vec::with_capacity(files.len());
                 for file in files {
-                    if total > self.policy.max_bytes && remove_scanned(&file, &mut report) {
+                    if total > max_bytes && remove_scanned(&file, &mut report) {
                         total = total.saturating_sub(file.len);
                         report.removed_over_bytes += 1;
                     } else {
@@ -1717,6 +1815,107 @@ mod tests {
         assert_eq!(entry.payload, b"payload");
 
         storage::set_storage_settings(previous);
+    }
+
+    #[test]
+    fn settings_limits_clamp_disk_budget_and_prune_under_pressure() {
+        use super::super::storage::StorageMode;
+        let dir = TempDir::new("limits");
+        let src = source("s");
+
+        // cache_max_mb is clamped by the memory limit (L/4) and 0 becomes L/4.
+        let mut settings = StorageSettings {
+            mode: StorageMode::Hybrid,
+            memory_limit_mb: 1024,
+            cache_max_mb: 512,
+            cache_dir: dir.path().join("root"),
+            ..StorageSettings::default()
+        };
+        let cache = Cache::with_settings(dir.path().join("clamped"), &settings);
+        assert_eq!(cache.policy().max_bytes, 256 * MIB);
+        settings.cache_max_mb = 64;
+        let small = Cache::with_settings(dir.path().join("small"), &settings);
+        assert_eq!(small.policy().max_bytes, 64 * MIB);
+        settings.cache_max_mb = 0;
+        let derived = Cache::with_settings(dir.path().join("derived"), &settings);
+        assert_eq!(derived.policy().max_bytes, 256 * MIB);
+        settings.memory_limit_mb = 0;
+        let unlimited = Cache::with_settings(dir.path().join("unlimited"), &settings);
+        assert_eq!(unlimited.policy().max_bytes, 0);
+
+        // Soft limit pressure (limit 1 MiB below the test process RSS) prunes
+        // to 3/4 of the 1 MiB budget; hard limit prunes to 1/2.
+        let soft_settings = StorageSettings {
+            mode: StorageMode::Hybrid,
+            memory_limit_mb: 1,
+            memory_hard_limit_mb: 0,
+            cache_max_mb: 1,
+            cache_compression: false,
+            cache_dir: dir.path().join("pressure"),
+            ..StorageSettings::default()
+        };
+        let soft = Cache::with_settings(dir.path().join("soft"), &soft_settings);
+        assert_eq!(soft.memory_pressure(), storage::MemoryPressure::SoftLimit);
+        let payload = vec![b'a'; 300_000];
+        for i in 0..3 {
+            soft.put("forms", &format!("k{}", i), &src, &payload).unwrap();
+        }
+        let bytes_after_soft = soft.stats().bytes;
+        assert!(
+            bytes_after_soft <= (MIB * 3 / 4),
+            "soft target exceeded: {}",
+            bytes_after_soft
+        );
+        assert_eq!(soft.stats().entries, 2, "600 KB of 3 entries fits 768 KB");
+
+        let hard_settings = StorageSettings {
+            memory_limit_mb: 0,
+            memory_hard_limit_mb: 1,
+            cache_max_mb: 1,
+            cache_compression: false,
+            ..soft_settings.clone()
+        };
+        let hard = Cache::with_settings(dir.path().join("hard"), &hard_settings);
+        assert_eq!(hard.memory_pressure(), storage::MemoryPressure::HardLimit);
+        for i in 0..2 {
+            hard.put("forms", &format!("k{}", i), &src, &payload).unwrap();
+        }
+        let bytes_after_hard = hard.stats().bytes;
+        assert!(
+            bytes_after_hard <= MIB / 2,
+            "hard target exceeded: {}",
+            bytes_after_hard
+        );
+        assert_eq!(hard.stats().entries, 1, "600 KB of 2 entries exceeds 512 KB");
+        assert!(hard.contains("forms", "k1"), "newest entry is kept");
+
+        // Explicit-policy caches never react to memory limits.
+        let explicit = Cache::new(dir.path().join("explicit")).with_compression(false);
+        assert_eq!(explicit.memory_pressure(), storage::MemoryPressure::Ok);
+
+        // Warm over-budget cache: a fresh instance counts existing entries on
+        // its first put and prunes them down instead of growing unbounded.
+        let warm_root = dir.path().join("warm");
+        let unlimited_warm = Cache::new(&warm_root).with_compression(false);
+        for i in 0..5u64 {
+            let key = format!("old{}", i);
+            unlimited_warm
+                .put("forms", &key, &src, &payload)
+                .unwrap();
+            let path = unlimited_warm.entry_path("forms", &key).unwrap();
+            set_mtime(&path, UNIX_EPOCH + Duration::from_secs(1_000 + i));
+        }
+        assert_eq!(unlimited_warm.stats().entries, 5);
+        let warm = Cache::with_settings(&warm_root, &soft_settings);
+        warm.put("forms", "new", &src, &payload).unwrap();
+        let warm_stats = warm.stats();
+        assert!(
+            warm_stats.bytes <= (MIB * 3 / 4),
+            "warm bytes: {}",
+            warm_stats.bytes
+        );
+        assert!(warm_stats.entries <= 3, "warm entries: {}", warm_stats.entries);
+        assert!(warm.contains("forms", "new"));
     }
 
     #[test]

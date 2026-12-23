@@ -125,7 +125,9 @@ What dominates the load:
   cache compression on. Global accessors: `storage_settings()`, `set_storage_settings()`,
   `update_storage_settings()`, `with_storage_settings()`, `cache_dir_for(base_path)` (`<cache_dir>/<FNV base hash>`),
   `effective_page_cache_bytes()`, `effective_raw_cache_bytes()`, `effective_storage_mode()`,
-  `memory_status()`, `check_memory_limit()` (clear error when RSS >= hard limit).
+  `resolved_page_cache_bytes()`, `resolved_raw_cache_bytes()`, `resolved_cache_max_bytes()`,
+  `cache_budget()`, `memory_status()`, `check_memory_limit()` (clear error when RSS >= hard limit).
+  W27-17 adds `clamp_*_bytes()` / `resolved_*` derivation from the memory limit and `disk` mode.
   Startup hook: `startup::init_storage_settings()` (lazy global load also works without calling it).
   Invalid env/INI values: strict `from_env()` returns a clear error naming the variable/line; the global
   loader (`from_env_with_fallback()`) keeps the default for the offending field and warns on stderr.
@@ -203,17 +205,26 @@ measurements from the W27 tasks (AccBase/УАТ/ЗУП/УПП); synthetic rows a
 | W27-11 | Deduplicated live heap | duplicated modules | **59.7 MB (УАТ) / 146.9 MB (ЗУП) freed** | `deduplicate_module_storage` |
 | W27-12 | Typed `Db` memory УАТ | 91.8 MB | **89.8 MB** | `shrink_to_fit`/`compact_typed_storage` |
 | W27-12 | Typed `Db` memory ЗУП | 1776.6 MB | **1751.2 MB** | ~25 MB slack removed; `BTreeMap` rows still ~1.395 GB (69% empty slots, keys ~193 MB) |
-| W27-13 | MXL template memory (AccBase) | ~1.37 GB templates | **pending (agent-a)** | placeholder — fill from agent-a W27-13 measurement |
-| W27-14 | Compact typed row map (`BTreeMap` → sorted/compact map) | potential ~700+ MB ЗУП / ~60 MB УАТ, keys ~193 MB | **pending (agent-b)** | placeholder — fill from agent-b W27-14 measurement |
-| W27-15 | Storage settings integration + summary | settings framework only | wired into `Cd1File`/`RawTableStore`/`Cache` + `mem_info` | no new real-base load; test baselines unchanged |
+| W27-13 | MXL template memory (AccBase) | ~1.37 GB templates; config 3993 MB / 140.5 s; full 5162 MB / 109.5 s | **~58 MiB templates; config 2697 MB / 14.9 s; full 3171 MB / 31.8 s** | lazy `MxlSource` (compressed raw bytes, decode on first use), `MxlCell` 88→56 B, `MxlFormat` 240→136 B, per-template string pool; УАТ `.cf` 1152.8 MB / 8.1 s |
+| W27-14 | Compact typed row map (`BTreeMap` → sorted/compact map) | potential ~700+ MB ЗУП / ~60 MB УАТ, keys ~193 MB | **pending (agent-b)** | placeholder — branch `agent-b` has commit `b431bd4` ("W27-14 compact row map for typed Db"), not merged into this measurement snapshot |
+| W27-4 | Loader hooks: compact_storage, move/Arc layout, disk form-layout cache | AccBase config 2697 MB; full 3171 MB / 31.8 s; УАТ `.cf` 1153 MB; `.dt` 1280 MB; ЗУП 3797 MB; УПП 9482 MB | **AccBase config 1915 MB (warm 10.9 s, cold 38.7 s, no-cache 18.3 s); full 2547 MB / 27.5 s; УАТ `.cf` 1030 MB; `.dt` 1152 MB; ЗУП 1909 MB; УПП 2331 MB** | `parse_form_layout_text_cached` binary layout codec through `Cache`, move instead of clone, `compact_storage()` on all paths; +3 lib tests |
+| W27-15 | Storage settings integration into cache layers | settings framework only (W27-5) | wired into `Cd1File` page cache / `RawTableStore` mode / `Cache` policy + `mem_info` status | no real-base load; tests stayed green |
+| W27-16 | GUI storage/memory settings window | no UI control over settings | configurator + enterprise window (Ctrl+Shift+M): edit mode/limits/caches/cache_dir/flags, inline validation, atomic INI save via `save_ini_file`, live RSS/pressure/effective preview | +2 lib, +9 gui tests; legacy demo enterprise menu lacks the item (shortcut works) |
+| W27-17 | Real memory-limit / disk-mode behavior + W27 summary | limits only reported; `mode=disk` did not change cache budgets; disk cache pruned only from puts in current process; `mem_info` printed diagnostics only | memory limits clamp runtime page/raw/disk-cache budgets; `mode=disk` caps in-memory caches 8/16 MiB; disk cache accounts for existing on-disk entries on first put and tightens under Soft/Hard pressure; 1CD page cache clears on pressure misses; `mem_info` prints budget + `--strict-memory` (exit 3); +5 lib tests (`1286` lib / `143` gui / `10` server) | no real-base speedup claimed; full Db/metadata disk offload still not implemented (documented below) |
 
 ### W27-15 wiring (what the numbers depend on)
 
 - `Cd1File::open` / `Cd1File::from_bytes` default page-cache capacity:
   1. explicit `REMOVE1C_PAGE_CACHE_MB` env value (MiB, optional `m`/`mb` suffix; `0` → one page)
-     if set and valid — kept for backwards compatibility and runtime overrides;
-  2. otherwise `core::storage::effective_page_cache_bytes()` (env/INI/storage settings, default 64 MiB);
-  3. `open_with_cache_bytes` / `from_bytes_with_cache_bytes` always take an explicit budget.
+     if set and valid — clamped by `StorageSettings::clamp_page_cache_bytes` (disk-mode cap +
+     memory-limit cap);
+  2. otherwise `StorageSettings::resolved_page_cache_bytes()` (configured `page_cache_mb`
+     clamped by `disk` mode cap 8 MiB and memory limit `L/32`, min 1 MiB; default 64 MiB);
+  3. `open_with_cache_bytes` / `from_bytes_with_cache_bytes` always take an explicit budget and do
+     not react to memory pressure.
+  With configured memory limits the reader captures `(soft, hard)` at open; on a page-cache miss
+  while RSS >= soft/hard the page cache is cleared and only the current page is inserted (max one
+  page in RAM while pressure persists). `apply_memory_pressure()` does the same on demand.
 - `RawTableStore`:
   - `REMOVE1C_RAW_MODE` (`full`/`eager` vs `compact`/`lazy`) remains the explicit override;
   - otherwise `RawStoreMode::from_settings(&storage_settings())` — `Compact` for every
@@ -221,12 +232,66 @@ measurements from the W27 tasks (AccBase/УАТ/ЗУП/УПП); synthetic rows a
   - `raw_cache_mb` is reported through `memory_status`/`mem_info` (budget for decoded raw data) and
     does **not** switch the store to the eager `Full` layout; use `REMOVE1C_RAW_MODE=full` for that.
 - `Cache::for_base` uses the process-global storage settings (`cache_dir_for(base_path)` =
-  `<cache_dir>/<base_hash>`, `cache_compression`, `cache_max_mb`); `Cache::with_settings` /
-  `Cache::for_base_with_settings` take explicit settings.
-- `mem_info` prints `storage:` before loading, and after loading `memory:` (`MemoryStatus`),
-  `storage:` (`StorageSettings::summary`) and `effective:` (resolved mode, page/raw cache bytes,
-  per-base cache root, forms cache/compression), plus `memory_check:` from `check_memory_limit()`
-  (diagnostic only; it never aborts the measurement).
+  `<cache_dir>/<base_hash>`, `cache_compression`, `CachePolicy::from_settings` →
+  `resolved_cache_max_bytes()`); `Cache::with_settings` / `Cache::for_base_with_settings` take
+  explicit settings. Caches built from settings react to soft/hard memory pressure: soft limit
+  prunes to 3/4 of the budget, hard limit to 1/2. On the first `put` of an instance the cache
+  scans existing on-disk entries so an over-budget warm cache self-prunes instead of growing
+  unchecked; overwrites update approximate byte/entry counters correctly.
+- `mem_info` prints `storage:` (configured), `budget:` (resolved mode/budgets) before loading;
+  after loading `memory:` (`MemoryStatus` with configured + budget values), `storage:`,
+  `effective:` (resolved mode + runtime page/raw/disk-cache budgets, plus configured values),
+  and `memory_check:` (`ok` / soft-limit warning / hard-limit exceeded). Hard limit is diagnostic
+  by default; `--strict-memory` exits with code 3 when the hard limit is exceeded.
+
+### W27-17 real limit / mode behavior (what actually enforces what)
+
+Precedence documented in `src/core/storage.rs`: defaults < INI < env. `effective_*_bytes()`
+return configured (pre-clamp) values for INI/GUI display and backwards compatibility; runtime
+layers use `resolved_*_bytes()` / `cache_budget()` / `clamp_*_bytes()`.
+
+| Setting | What it actually does now | Limitation / honest scope |
+|---|---|---|
+| `mode=auto` | Resolves to `hybrid` when a memory limit is set, else `memory` | Same behavior as resolved mode |
+| `mode=memory` | No mode cap on page/raw caches; disk form-layout cache still controlled by `forms_cache`/`cache_max_mb` | Metadata and typed `Db` stay in RAM; old "no disk cache" wording was inaccurate |
+| `mode=hybrid` | Same as memory; used automatically with limits; memory limits clamp cache budgets | No eviction/offload of metadata or `Db` to disk |
+| `mode=disk` | Caps 1CD page cache at 8 MiB and raw cache at 16 MiB (smaller/0 kept); compact raw store; disk form-layout cache remains available when `forms_cache=true` | Does **not** offload metadata, modules, `RawTableStore` tables or `Db` rows to disk — full disk backing is not implemented. AccBase metadata still peaks ~1.7 GB in config-only mode |
+| `memory_limit_mb` / `memory_hard_limit_mb` | Limit `L` = soft if >0 else hard. Page cache ≤ `max(1, L/32)` MiB, raw cache ≤ `max(1, L/16)` MiB, disk cache limit ≤ `max(1, L/4)` MiB (configured smaller values and page/raw `0` kept; disk `0` becomes `L/4`). Soft pressure prunes disk cache to 3/4 budget and clears 1CD page cache on misses; hard pressure prunes to 1/2 and bounds page cache to one page. `memory_limit_mb` also drives the server session limit (`REMOVE1C_SESSION_MEMORY_LIMIT_MB` overrides) | Does not kill/shrink the metadata/Db heap; `mem_info` reports soft/hard pressure and `--strict-memory` returns exit code 3 on hard-limit exceedance |
+| `page_cache_mb` | 1CD LRU page cache capacity (clamped as above) | — |
+| `raw_cache_mb` | Reported/resolved raw-cache budget, shown in `memory_status`/`mem_info` | Compact `RawTableStore` has no separate table cache and stays in RAM; budget is informational (no spill) |
+| `cache_max_mb` | Per-base disk-cache byte limit (`CachePolicy::max_bytes`), clamped by `L/4` | Applies to form-layout cache entries (`forms` namespace) |
+| `forms_cache` | Loader fast-path disk cache for decoded form layouts (read before inflate/parse; used by `.cf`/`.dt`/1CD paths) | Disabling forces direct parsing; other derived artifacts are not cached |
+| `cache_compression` | Raw-DEFLATE payloads <64 MiB stored compressed only if smaller; header flag records it | Compressed entries above 64 MiB stored raw |
+| `cache_dir` | Root for `<base_hash>/forms/*.r1c`; `REMOVE1C_CACHE_DIR` overrides | — |
+| `REMOVE1C_SESSION_MEMORY_LIMIT_MB` | HTTP server per-session limit override; otherwise `memory_limit_mb` is used (0 = unlimited) | Only bounds session-attributed memory in `SessionManager` (W27-6) |
+
+GUI note (W27-16 file is owned by the GUI task): the settings window shows configured
+`effective_*` values in its preview/status rows; runtime clamps (disk-mode cap and memory-limit
+derivation) are enforced by the layers and shown explicitly in `mem_info` (`budget:`/`effective:`)
+and `MemoryStatus` budget fields. The GUI tests pin the configured values, so the window itself
+was not edited in W27-17.
+
+### W27-17 final measurements (release `mem_info`, this host, one base at a time)
+
+Fresh process per run, source opened read-only, explicit temporary `REMOVE1C_CACHE_DIR`,
+`DT_WORKERS=2`. "Warm" reuses the cache populated by the preceding cold run (form-layout cache).
+Timings are approximate: the host was shared with another agent's build/measurement during parts
+of the run; peaks for metadata-only loads came out slightly below the W27-4 committed figures.
+
+| Base / scenario | Cold peak / time | Warm peak / time | Final RSS | Notes |
+|---|---|---|---|---|
+| AccBase `1Cv8.1CD` config-only | 1722.8 MB / 37.761 s | **1716.9 MB / 15.488 s** | 931.5 MB | 3114 objects; W27-4 reported 1915 MB / 10.9 s warm (host/worker variance) |
+| AccBase `1Cv8.1CD` full | (cache already warm from config runs) **2549.1 MB / 39.693 s** | — | 1274.7 MB | 3114 objects, 22 609 catalog items, 65 docs, 32 219 info records; peak matches W27-4 ~2547 MB |
+| УАТ 2.2.31.1 `.cf` config | 929.2 MB / 13.707 s | **920.3 MB / 4.813 s** | 391.1 MB | 2212 objects |
+| УАТ 2.2.31.1 `.dt` config | 1052.5 MB / 12.560 s | **1042.4 MB / 5.863 s** | 448.2 MB | 2212 objects |
+| ЗУП 3.1.40.24 `.cf` config | 1689.9 MB / 20.497 s | **1678.6 MB / 8.214 s** | 785.3 MB | 3378 objects |
+| УПП 1.3.290.1 `.cf` config | 2293.0 MB / 22.380 s | **2292.0 MB / 14.611 s** | 1172.1 MB | 3939 objects |
+| InfoBaseClone config, `mode=disk`, limit 512/1024 MiB | 11.9 MB / 17.0 ms | — | 11.4 MB | effective budgets: page 8 MB, raw 16 MB, disk 128 MB |
+| InfoBaseClone config, `hard_limit=1 MiB`, `--strict-memory` | peak 11.8 MB | — | 11.5 MB | `memory_check: hard limit exceeded`, exit code 3 |
+
+W27-7 status: AccBase full peak is ~2.55 GB (not yet ≤1.5–2 GB) and `disk` mode does not reduce
+AccBase metadata peak because metadata/Db disk offload is not implemented; УАТ/ЗУП/УПП load
+without OOM; tests are green (`1286` lib / `143` gui / `10` server).
 
 ### How to measure
 
@@ -256,6 +321,29 @@ $env:REMOVE1C_CACHE_MAX_MB = '512'
 
 # raw-store mode override for comparison
 $env:REMOVE1C_RAW_MODE = 'full'   # or 'compact' (default)
+
+# W27-17 limit/mode checks (use a temp cache dir so results are repeatable)
+$env:REMOVE1C_CACHE_DIR = "$env:TEMP\remove1c-cache-check"
+$env:REMOVE1C_STORAGE_MODE = 'disk'
+$env:REMOVE1C_MEMORY_LIMIT_MB = '1024'
+$env:REMOVE1C_MEMORY_HARD_LIMIT_MB = '2048'
+.\target\release\mem_info.exe --mode config "C:\Users\victor\Documents\AccBase\1Cv8.1CD"
+# expect budget: mode=disk page_cache_budget=8.0MB raw_cache_budget=16.0MB disk_cache_budget=256.0MB
+
+$env:REMOVE1C_STORAGE_MODE = 'auto'
+$env:REMOVE1C_MEMORY_LIMIT_MB = '512'
+$env:REMOVE1C_MEMORY_HARD_LIMIT_MB = '0'
+.\target\release\mem_info.exe --mode config "C:\Users\victor\Documents\InfoBaseClone"
+# expect budget: page 16 MB, raw 32 MB, disk 128 MB
+
+# hard limit failure is diagnostic by default; --strict-memory exits 3
+$env:REMOVE1C_MEMORY_LIMIT_MB = '0'
+$env:REMOVE1C_MEMORY_HARD_LIMIT_MB = '1'
+.\target\release\mem_info.exe --mode config --strict-memory "C:\Users\victor\Documents\InfoBaseClone"
+Write-Output "exit=$LASTEXITCODE"   # 3
+
+Remove-Item Env:REMOVE1C_STORAGE_MODE, Env:REMOVE1C_MEMORY_LIMIT_MB, Env:REMOVE1C_MEMORY_HARD_LIMIT_MB -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $env:REMOVE1C_CACHE_DIR -ErrorAction SilentlyContinue
 ```
 
 `mem_info` never writes to the source base. For repeatable storage/cache checks, point

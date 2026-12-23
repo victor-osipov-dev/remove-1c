@@ -27,13 +27,15 @@
 
 use remove_1c::api::Session;
 use remove_1c::core::mem::{
-    mb_delta_string, mb_string, memory_counters, PhaseTimer,
+    mb_delta_string, mb_string, memory_counters, PhaseTimer, MIB,
 };
-use remove_1c::core::storage::{check_memory_limit, memory_status, storage_settings};
+use remove_1c::core::storage::{
+    cache_budget, memory_status, storage_settings, MemoryPressure,
+};
 use remove_1c::startup::{init_storage_settings, is_cf_file, is_dt_file, resolve_base_source};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: mem_info [--mode full|config] [--kind auto|1cd|dt|cf] [--config|--full] <path>
+const USAGE: &str = "usage: mem_info [--mode full|config] [--kind auto|1cd|dt|cf] [--config|--full] [--strict-memory] <path>
 
 Loads a 1C infobase / configuration read-only and prints elapsed time and
 process RSS (working set) before/after.
@@ -42,6 +44,8 @@ process RSS (working set) before/after.
                        (default: full for .dt/.1CD, config for .cf)
   --kind auto|1cd|dt|cf  force source kind (default: auto)
   --config, --full     aliases for --mode config / --mode full
+  --strict-memory      exit with code 3 if the hard memory limit is exceeded
+                       (default: diagnostic only, exit 0)
   --help               show this help
 
 Environment:
@@ -79,6 +83,7 @@ struct Args {
     path: PathBuf,
     mode: Option<Mode>,
     kind: Option<Kind>,
+    strict_memory: bool,
 }
 
 fn parse_kind(value: &str) -> Result<Kind, String> {
@@ -97,6 +102,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut path: Option<PathBuf> = None;
     let mut mode: Option<Mode> = None;
     let mut kind_arg: Option<String> = None;
+    let mut strict_memory = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -127,6 +133,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--config" | "--config-only" => mode = Some(Mode::Config),
             "--full" => mode = Some(Mode::Full),
+            "--strict-memory" => strict_memory = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{}' (try --help)", other));
             }
@@ -144,7 +151,12 @@ fn parse_args() -> Result<Option<Args>, String> {
         Some(v) if v.eq_ignore_ascii_case("auto") => None,
         Some(v) => Some(parse_kind(v)?),
     };
-    Ok(Some(Args { path, mode, kind }))
+    Ok(Some(Args {
+        path,
+        mode,
+        kind,
+        strict_memory,
+    }))
 }
 
 fn detect_kind(path: &Path) -> Result<Kind, String> {
@@ -223,10 +235,29 @@ fn main() {
         mb_string(rss_before),
         mb_string(peak_before)
     );
-    println!("storage: {}", storage_settings().summary());
-    match check_memory_limit() {
-        Ok(status) => println!("memory: {}", status.summary()),
-        Err(e) => println!("memory: limit exceeded before load: {}", e),
+    let settings = storage_settings();
+    let budget = cache_budget();
+    println!("storage: {}", settings.summary());
+    println!(
+        "budget: mode={} page_cache_budget={:.1}MB raw_cache_budget={:.1}MB disk_cache_budget={}",
+        budget.mode.as_str(),
+        budget.page_cache_bytes as f64 / MIB as f64,
+        budget.raw_cache_bytes as f64 / MIB as f64,
+        if budget.cache_max_bytes == 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{:.1}MB", budget.cache_max_bytes as f64 / MIB as f64)
+        }
+    );
+    let pre_status = memory_status();
+    match pre_status.pressure {
+        MemoryPressure::Ok => println!("memory: {}", pre_status.summary()),
+        MemoryPressure::SoftLimit => {
+            println!("memory: warning: soft limit reached before load ({})", pre_status.summary())
+        }
+        MemoryPressure::HardLimit => {
+            println!("memory: warning: hard limit exceeded before load ({})", pre_status.summary())
+        }
     }
 
     let timer = PhaseTimer::new(format!("mem_info.load.{}.{}", kind.as_str(), match mode {
@@ -277,21 +308,50 @@ fn main() {
             );
             let settings = storage_settings();
             let status = memory_status();
+            let budget = cache_budget();
             println!("memory: {}", status.summary());
             println!("storage: {}", settings.summary());
+            let cache_max_text = if budget.cache_max_bytes == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{:.1}MB", budget.cache_max_bytes as f64 / MIB as f64)
+            };
             println!(
-                "effective: mode={} page_cache={:.1}MB raw_cache={:.1}MB cache_max={:.1}MB cache_root={} forms_cache={} compression={}",
-                settings.resolved_mode().as_str(),
-                status.page_cache_bytes as f64 / remove_1c::core::mem::MIB as f64,
-                status.raw_cache_bytes as f64 / remove_1c::core::mem::MIB as f64,
-                settings.effective_cache_max_bytes() as f64 / remove_1c::core::mem::MIB as f64,
+                "effective: mode={} page_cache={:.1}MB raw_cache={:.1}MB cache_max={} cache_root={} forms_cache={} compression={} configured_page_cache={:.1}MB configured_raw_cache={:.1}MB configured_cache_max={}",
+                budget.mode.as_str(),
+                budget.page_cache_bytes as f64 / MIB as f64,
+                budget.raw_cache_bytes as f64 / MIB as f64,
+                cache_max_text,
                 settings.cache_dir_for(&resolved).display(),
                 settings.forms_cache,
-                settings.cache_compression
+                settings.cache_compression,
+                status.page_cache_bytes as f64 / MIB as f64,
+                status.raw_cache_bytes as f64 / MIB as f64,
+                if settings.effective_cache_max_bytes() == 0 {
+                    "unlimited".to_string()
+                } else {
+                    format!("{:.1}MB", settings.effective_cache_max_bytes() as f64 / MIB as f64)
+                }
             );
-            match check_memory_limit() {
-                Ok(st) => println!("memory_check: ok ({})", st.summary()),
-                Err(e) => println!("memory_check: hard limit exceeded: {}", e),
+            let mut hard_exceeded = false;
+            match status.pressure {
+                MemoryPressure::Ok => println!("memory_check: ok ({})", status.summary()),
+                MemoryPressure::SoftLimit => println!(
+                    "memory_check: warning: soft memory limit reached; caches shrink/prune on demand ({})",
+                    status.summary()
+                ),
+                MemoryPressure::HardLimit => {
+                    println!("memory_check: hard limit exceeded: {}", status.summary());
+                    hard_exceeded = true;
+                }
+            }
+            if hard_exceeded && args.strict_memory {
+                eprintln!(
+                    "mem_info: error: memory hard limit exceeded (--strict-memory): RSS {:.1}MB >= hard limit {}MB",
+                    status.current_rss_bytes as f64 / MIB as f64,
+                    settings.memory_hard_limit_mb
+                );
+                std::process::exit(3);
             }
         }
         Err(e) => {

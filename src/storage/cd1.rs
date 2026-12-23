@@ -617,32 +617,55 @@ fn parse_page_cache_env(value: &str) -> Option<usize> {
 /// Precedence: explicit `REMOVE1C_PAGE_CACHE_MB` environment variable (kept
 /// for backwards compatibility and for changing the budget after the global
 /// settings were loaded), then the process storage settings
-/// (`core::storage::effective_page_cache_bytes()`, which itself reads env/INI
-/// and defaults to 64 MiB; `0` disables the cache leaving one page).
-fn page_cache_capacity_bytes(page_size: u32) -> usize {
+/// (`StorageSettings::resolved_page_cache_bytes()`: configured `page_cache_mb`
+/// clamped by the `disk` mode cap and any memory limit; `0` disables the cache
+/// leaving one page). An explicit env value is clamped by the same mode/limit
+/// rules.
+fn page_cache_capacity_bytes(
+    settings: &crate::core::storage::StorageSettings,
+    page_size: u32,
+) -> usize {
     let requested = std::env::var(PAGE_CACHE_ENV)
         .ok()
         .and_then(|v| parse_page_cache_env(&v))
-        .map(|bytes| bytes as u64)
-        .unwrap_or_else(crate::core::storage::effective_page_cache_bytes);
+        .map(|bytes| settings.clamp_page_cache_bytes(bytes as u64))
+        .unwrap_or_else(|| settings.resolved_page_cache_bytes());
     let requested = usize::try_from(requested).unwrap_or(usize::MAX);
     requested.max(page_size as usize)
+}
+
+fn pressure_limits_for(
+    settings: &crate::core::storage::StorageSettings,
+) -> Option<(u64, u64)> {
+    let limits = (
+        settings.memory_limit_bytes(),
+        settings.memory_hard_limit_bytes(),
+    );
+    if limits.0 > 0 || limits.1 > 0 {
+        Some(limits)
+    } else {
+        None
+    }
 }
 
 /// File-backed reader for `1Cv8.1CD`.
 ///
 /// The file is never loaded into memory as a whole: pages are fetched on
 /// demand with positional reads and kept in a bounded LRU page cache
-/// (budget from storage settings / `REMOVE1C_PAGE_CACHE_MB`, default 64 MiB),
-/// and object page lists are cached once per object.
-/// [`Cd1File::open_with_cache_bytes`] / [`Cd1File::from_bytes_with_cache_bytes`]
-/// take an explicit budget that always wins. [`Cd1File::from_bytes`] keeps
-/// the same API for in-memory images (tests, freshly written buffers) over
-/// the same cache.
+/// (budget from storage settings `resolved_page_cache_bytes` /
+/// `REMOVE1C_PAGE_CACHE_MB`, default 64 MiB), and object page lists are cached
+/// once per object. With configured memory limits the reader also reacts to
+/// pressure: on soft/hard limit misses the page cache is cleared and only the
+/// current page is kept. [`Cd1File::open_with_cache_bytes`] /
+/// [`Cd1File::from_bytes_with_cache_bytes`] take an explicit budget that
+/// always wins and do not react to memory pressure. [`Cd1File::from_bytes`]
+/// keeps the same API for in-memory images (tests, freshly written buffers)
+/// over the same cache.
 pub struct Cd1File {
     backend: Backend,
     cache: Mutex<PageCache>,
     object_index: Mutex<HashMap<u32, Arc<ObjectIndex>>>,
+    pressure_limits: Option<(u64, u64)>,
     pub version: [u8; 4],
     pub total_pages: u32,
     pub page_size: u32,
@@ -661,32 +684,47 @@ impl Cd1File {
         let mut header = [0u8; PAGE_HEADER_SIZE];
         read_exact_at(&file, &mut header, 0).map_err(|e| Cd1Error::Io(e.to_string()))?;
         let (_version, _total_pages, page_size) = parse_header(&header, len)?;
-        let cache_bytes = page_cache_capacity_bytes(page_size);
-        Cd1File::from_backend(Backend::File { file, len }, cache_bytes)
+        let settings = crate::core::storage::storage_settings();
+        let cache_bytes = page_cache_capacity_bytes(&settings, page_size);
+        Cd1File::from_backend(
+            Backend::File { file, len },
+            cache_bytes,
+            pressure_limits_for(&settings),
+        )
     }
 
     /// Open with an explicit page cache budget (for tests / embedded tuning).
+    /// Explicit readers do not react to memory-limit pressure.
     pub fn open_with_cache_bytes(path: &std::path::Path, cache_bytes: usize) -> Result<Cd1File> {
         let file = File::open(path).map_err(|e| Cd1Error::Io(e.to_string()))?;
         let len = file
             .metadata()
             .map_err(|e| Cd1Error::Io(e.to_string()))?
             .len();
-        Cd1File::from_backend(Backend::File { file, len }, cache_bytes)
+        Cd1File::from_backend(Backend::File { file, len }, cache_bytes, None)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Cd1File> {
         let page_size = parse_header_page_size(&data)?;
-        let cache_bytes = page_cache_capacity_bytes(page_size);
-        Cd1File::from_backend(Backend::Memory(data), cache_bytes)
+        let settings = crate::core::storage::storage_settings();
+        let cache_bytes = page_cache_capacity_bytes(&settings, page_size);
+        Cd1File::from_backend(
+            Backend::Memory(data),
+            cache_bytes,
+            pressure_limits_for(&settings),
+        )
     }
 
     /// In-memory image with an explicit page cache budget (for tests).
     pub fn from_bytes_with_cache_bytes(data: Vec<u8>, cache_bytes: usize) -> Result<Cd1File> {
-        Cd1File::from_backend(Backend::Memory(data), cache_bytes)
+        Cd1File::from_backend(Backend::Memory(data), cache_bytes, None)
     }
 
-    fn from_backend(backend: Backend, cache_bytes: usize) -> Result<Cd1File> {
+    fn from_backend(
+        backend: Backend,
+        cache_bytes: usize,
+        pressure_limits: Option<(u64, u64)>,
+    ) -> Result<Cd1File> {
         let mut header = [0u8; PAGE_HEADER_SIZE];
         read_backend_at(&backend, 0, &mut header)?;
         let (version, total_pages, page_size) = parse_header(&header, backend.len())?;
@@ -695,6 +733,7 @@ impl Cd1File {
             backend,
             cache: Mutex::new(PageCache::new(cache_bytes)),
             object_index: Mutex::new(HashMap::new()),
+            pressure_limits,
             version,
             total_pages,
             page_size,
@@ -733,6 +772,43 @@ impl Cd1File {
         self.lock_cache().clear();
     }
 
+    fn pressure_now(&self) -> crate::core::storage::MemoryPressure {
+        use crate::core::storage::MemoryPressure;
+        let Some((soft, hard)) = self.pressure_limits else {
+            return MemoryPressure::Ok;
+        };
+        let rss = crate::core::mem::current_rss_bytes();
+        if hard > 0 && rss >= hard {
+            MemoryPressure::HardLimit
+        } else if soft > 0 && rss >= soft {
+            MemoryPressure::SoftLimit
+        } else {
+            MemoryPressure::Ok
+        }
+    }
+
+    /// Memory pressure for this reader's captured limits (always `Ok` for
+    /// explicit-budget readers).
+    pub fn memory_pressure(&self) -> crate::core::storage::MemoryPressure {
+        self.pressure_now()
+    }
+
+    /// Clear the page cache if configured memory limits are currently
+    /// exceeded; returns `true` when pages were dropped. On subsequent misses
+    /// the cache only retains one page while pressure persists.
+    pub fn apply_memory_pressure(&self) -> bool {
+        if self.pressure_now() == crate::core::storage::MemoryPressure::Ok {
+            return false;
+        }
+        let mut cache = self.lock_cache();
+        if cache.map.is_empty() {
+            false
+        } else {
+            cache.clear();
+            true
+        }
+    }
+
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, PageCache> {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -754,6 +830,11 @@ impl Cd1File {
         let mut data = vec![0u8; self.page_size as usize];
         read_backend_at(&self.backend, start, &mut data)?;
         let data = Arc::new(data);
+        // Under soft/hard memory pressure drop cached pages on each miss so
+        // the reader keeps at most the page currently being used.
+        if self.pressure_now() != crate::core::storage::MemoryPressure::Ok {
+            cache.clear();
+        }
         cache.insert(n, data.clone());
         Ok(data)
     }
@@ -3845,5 +3926,88 @@ mod tests {
         }
         set_storage_settings(previous_settings);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn page_cache_budget_respects_disk_mode_memory_limits_and_pressure() {
+        use crate::core::storage::{
+            set_storage_settings, storage_settings, MemoryPressure, StorageMode, StorageSettings,
+            GLOBAL_SETTINGS_TEST_LOCK,
+        };
+        let _guard = GLOBAL_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous_settings = storage_settings();
+        let previous_env = std::env::var_os(PAGE_CACHE_ENV);
+        std::env::remove_var(PAGE_CACHE_ENV);
+
+        let rows = 300;
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let expected = test_rows(&table, rows, 7);
+        let content: Vec<u8> = expected.iter().flat_map(|r| r.bytes.clone()).collect();
+        assert!(content.len() > TEST_PAGE * 2);
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &content).unwrap();
+        let image = w.bytes().to_vec();
+        let mib = 1024 * 1024usize;
+
+        // Disk mode caps the page cache at 8 MiB even if 64 MiB is configured.
+        let mut settings = StorageSettings {
+            mode: StorageMode::Disk,
+            page_cache_mb: 64,
+            cache_dir: previous_settings.cache_dir.clone(),
+            ..StorageSettings::default()
+        };
+        set_storage_settings(settings.clone());
+        let opened = Cd1File::from_bytes(image.clone()).unwrap();
+        assert_eq!(
+            opened.cache_capacity_bytes(),
+            crate::core::storage::DISK_MODE_PAGE_CACHE_CAP_MB as usize * mib
+        );
+        assert_eq!(opened.memory_pressure(), MemoryPressure::Ok);
+
+        // A 100 MiB limit derives a 3 MiB page-cache cap (L/32).
+        settings.mode = StorageMode::Auto;
+        settings.memory_limit_mb = 100;
+        set_storage_settings(settings);
+        let limited = Cd1File::from_bytes(image.clone()).unwrap();
+        assert_eq!(limited.cache_capacity_bytes(), 3 * mib);
+
+        // Soft/hard limit below actual RSS: budget is 1 MiB and each miss under
+        // pressure clears cached pages, leaving at most the current page.
+        let pressure_settings = StorageSettings {
+            mode: StorageMode::Hybrid,
+            memory_limit_mb: 1,
+            memory_hard_limit_mb: 1,
+            page_cache_mb: 10,
+            cache_dir: previous_settings.cache_dir.clone(),
+            ..StorageSettings::default()
+        };
+        set_storage_settings(pressure_settings);
+        let pressured = Cd1File::from_bytes(image.clone()).unwrap();
+        assert_eq!(pressured.cache_capacity_bytes(), mib);
+        assert_ne!(pressured.memory_pressure(), MemoryPressure::Ok);
+        let t = test_table(&pressured, "_T1");
+        let got = pressured.table_rows(&t).unwrap();
+        assert_eq!(row_bytes(&got), row_bytes(&expected));
+        assert!(
+            pressured.cached_pages() <= 1,
+            "pressure should bound page cache to one page, got {}",
+            pressured.cached_pages()
+        );
+        assert_eq!(pressured.row_count(&t).unwrap(), rows);
+        let _ = pressured.apply_memory_pressure();
+
+        // Explicit budgets are isolated from global settings/pressure.
+        let explicit = Cd1File::from_bytes_with_cache_bytes(image, TEST_PAGE * 2).unwrap();
+        assert_eq!(explicit.memory_pressure(), MemoryPressure::Ok);
+        assert_eq!(explicit.cache_capacity_bytes(), TEST_PAGE * 2);
+
+        match previous_env {
+            Some(v) => std::env::set_var(PAGE_CACHE_ENV, v),
+            None => std::env::remove_var(PAGE_CACHE_ENV),
+        }
+        set_storage_settings(previous_settings);
     }
 }
