@@ -454,11 +454,90 @@ pub fn parse_form_layout_text(text: &str) -> Result<FormLayout, String> {
     Ok(parse_form_layout(&value))
 }
 
+/// Releases excess capacity of parsed layout collections before the layout is
+/// retained in a [`crate::meta::FormMeta`] / [`crate::meta::CommonFormDef`].
+fn shrink_layout(layout: &mut FormLayout) {
+    fn shrink_attr(attr: &mut FormLayoutAttribute) {
+        attr.name.shrink_to_fit();
+        if let Some(title) = &mut attr.title {
+            title.shrink_to_fit();
+        }
+        if let Some(hint) = &mut attr.ty_hint {
+            hint.shrink_to_fit();
+        }
+        for column in &mut attr.columns {
+            shrink_attr(column);
+        }
+        attr.columns.shrink_to_fit();
+    }
+    if let Some(title) = &mut layout.title {
+        title.shrink_to_fit();
+    }
+    for attr in &mut layout.attributes {
+        shrink_attr(attr);
+    }
+    layout.attributes.shrink_to_fit();
+    for command in &mut layout.commands {
+        command.name.shrink_to_fit();
+        command.title.shrink_to_fit();
+        if let Some(tooltip) = &mut command.tooltip {
+            tooltip.shrink_to_fit();
+        }
+        if let Some(action) = &mut command.action {
+            action.shrink_to_fit();
+        }
+    }
+    layout.commands.shrink_to_fit();
+    for parameter in &mut layout.parameters {
+        parameter.name.shrink_to_fit();
+        if let Some(title) = &mut parameter.title {
+            title.shrink_to_fit();
+        }
+        if let Some(hint) = &mut parameter.ty_hint {
+            hint.shrink_to_fit();
+        }
+    }
+    layout.parameters.shrink_to_fit();
+    for element in &mut layout.elements {
+        element.name.shrink_to_fit();
+        if let Some(title) = &mut element.title {
+            title.shrink_to_fit();
+        }
+        if let Some(path) = &mut element.data_path {
+            path.shrink_to_fit();
+        }
+        if let Some(command) = &mut element.command {
+            command.shrink_to_fit();
+        }
+        for event in &mut element.events {
+            event.event.shrink_to_fit();
+            event.handler_guid.shrink_to_fit();
+            if let Some(name) = &mut event.handler_name {
+                name.shrink_to_fit();
+            }
+        }
+        element.events.shrink_to_fit();
+    }
+    layout.elements.shrink_to_fit();
+    for event in &mut layout.events {
+        event.event.shrink_to_fit();
+        event.handler_guid.shrink_to_fit();
+        if let Some(name) = &mut event.handler_name {
+            name.shrink_to_fit();
+        }
+    }
+    layout.events.shrink_to_fit();
+    layout.module.shrink_to_fit();
+    layout.conditional_appearance.shrink_to_fit();
+}
+
 /// Extracts attributes, commands, parameters, controls, event bindings and
 /// module source from a parsed layout.
 pub fn parse_form_layout(value: &V8Value) -> FormLayout {
     if ordinary_form_version(value).is_some() {
-        return parse_ordinary_form_layout(value);
+        let mut layout = parse_ordinary_form_layout(value);
+        shrink_layout(&mut layout);
+        return layout;
     }
     let mut layout = FormLayout::default();
     let Some(top) = value.as_list() else {
@@ -466,6 +545,7 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
         let ctx = AttrContext::default();
         let cmds = CommandContext::default();
         walk(value, &mut layout, None, &ctx, &cmds);
+        shrink_layout(&mut layout);
         return layout;
     };
 
@@ -514,6 +594,7 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
     let ctx = AttrContext::from_attributes(&layout.attributes);
     let cmds = CommandContext::from_commands(&layout.commands);
     walk(value, &mut layout, None, &ctx, &cmds);
+    shrink_layout(&mut layout);
     layout
 }
 
@@ -1693,6 +1774,7 @@ fn parse_ordinary_form_layout(value: &V8Value) -> FormLayout {
     {
         decode_ordinary_elements_node(elements_node, None, &mut layout, &mut decoder);
     }
+    shrink_layout(&mut layout);
     layout
 }
 
@@ -1746,7 +1828,8 @@ impl AttrContext {
 
     fn hint_by_name(&self, name: &str) -> Option<&str> {
         self.by_name
-            .get(&name.to_lowercase())
+            .get(name)
+            .or_else(|| self.by_name.get(&name.to_lowercase()))
             .and_then(|hint| hint.as_deref())
     }
 }
@@ -1780,18 +1863,58 @@ fn as_text(value: &V8Value) -> Option<&str> {
     }
 }
 
-/// Parses a localized synonym list (`{1,1,{"ru","..."}}`,
-/// `{1,2,{"ru","..."},{"en","..."}}`) into the Russian/first string.
-/// Rejects unrelated records (e.g. event bindings) so it is safe for title
-/// scanning.
-fn parse_synonym(value: &V8Value) -> Option<String> {
+fn char_eq_ignore_case(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    let mut left = a.to_lowercase();
+    let mut right = b.to_lowercase();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Case-insensitive suffix check without lowercasing the whole string.
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    if text.len() < suffix.len() {
+        return false;
+    }
+    if text.is_ascii() && suffix.is_ascii() {
+        return text[text.len() - suffix.len()..]
+            .eq_ignore_ascii_case(suffix);
+    }
+    let mut left = text.chars().rev();
+    for right in suffix.chars().rev() {
+        let Some(left_ch) = left.next() else {
+            return false;
+        };
+        if !char_eq_ignore_case(left_ch, right) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Borrowed form of [`parse_synonym`]: returns the stored text without
+/// allocating so repeated title scans over layout records stay allocation-free.
+fn synonym_text(value: &V8Value) -> Option<&str> {
     let list = value.as_list()?;
     if list.len() < 3 {
         return None;
     }
     match &list[1] {
         V8Value::Num(_) => {
-            let mut first: Option<String> = None;
+            let mut first: Option<&str> = None;
             for entry in list.iter().skip(2) {
                 if let V8Value::List(pair) = entry {
                     if pair.len() >= 2 {
@@ -1799,25 +1922,30 @@ fn parse_synonym(value: &V8Value) -> Option<String> {
                             (as_text(&pair[0]), as_text(&pair[1]))
                         {
                             if lang.eq_ignore_ascii_case("ru") {
-                                return Some(text.to_string());
+                                return Some(text);
                             }
                             if first.is_none() && !text.is_empty() {
-                                first = Some(text.to_string());
+                                first = Some(text);
                             }
                         }
                     }
                 }
             }
-            if first.is_some() {
-                return first;
-            }
-            list.get(2).and_then(as_text).map(str::to_string)
+            first.or_else(|| list.get(2).and_then(as_text))
         }
         V8Value::Str(lang) if lang.eq_ignore_ascii_case("ru") || lang.eq_ignore_ascii_case("en") => {
-            list.get(2).and_then(as_text).map(str::to_string)
+            list.get(2).and_then(as_text)
         }
         _ => None,
     }
+}
+
+/// Parses a localized synonym list (`{1,1,{"ru","..."}}`,
+/// `{1,2,{"ru","..."},{"en","..."}}`) into the Russian/first string.
+/// Rejects unrelated records (e.g. event bindings) so it is safe for title
+/// scanning.
+fn parse_synonym(value: &V8Value) -> Option<String> {
+    synonym_text(value).map(str::to_string)
 }
 
 /// Human-readable type hint from a layout type pattern.
@@ -2887,7 +3015,6 @@ fn parse_element_record(
         17 | 18 | 19 | 20 | 21 | 22 => {
             let name = name(6)?;
             let subtype = items.get(5).and_then(|v| v.as_f64()).map(|n| n as i64);
-            let lower = name.to_lowercase();
             let kind = match subtype {
                 Some(3) => FormLayoutElementKind::Pages,
                 Some(4) => FormLayoutElementKind::Page,
@@ -2895,13 +3022,17 @@ fn parse_element_record(
                 Some(9) => FormLayoutElementKind::CommandBar,
                 Some(6) => FormLayoutElementKind::ButtonGroup,
                 Some(0)
-                    if lower.ends_with("команднаяпанель")
-                        || lower.ends_with("компанель") =>
+                    if ends_with_ignore_ascii_case(&name, "КоманднаяПанель")
+                        || ends_with_ignore_ascii_case(&name, "КомПанель") =>
                 {
                     FormLayoutElementKind::CommandBar
                 }
-                _ if lower.ends_with("контекстноеменю") => FormLayoutElementKind::ContextMenu,
-                _ if lower.ends_with("команднаяпанель") || lower.ends_with("компанель") => {
+                _ if ends_with_ignore_ascii_case(&name, "КонтекстноеМеню") => {
+                    FormLayoutElementKind::ContextMenu
+                }
+                _ if ends_with_ignore_ascii_case(&name, "КоманднаяПанель")
+                    || ends_with_ignore_ascii_case(&name, "КомПанель") =>
+                {
                     FormLayoutElementKind::CommandBar
                 }
                 _ => FormLayoutElementKind::Group,
@@ -2911,17 +3042,16 @@ fn parse_element_record(
         }
         3 | 4 | 5 => {
             let name = name(6)?;
-            let lower = name.to_lowercase();
-            let kind = if lower.ends_with("ресширеннаяподсказка")
-                || lower.ends_with("расширеннаяподсказка")
-                || lower.ends_with("extendedtooltip")
+            let kind = if ends_with_ignore_ascii_case(&name, "РесширеннаяПодсказка")
+                || ends_with_ignore_ascii_case(&name, "РасширеннаяПодсказка")
+                || ends_with_ignore_ascii_case(&name, "ExtendedTooltip")
             {
                 FormLayoutElementKind::ExtendedTooltip
-            } else if lower.ends_with("строкапоиска") {
+            } else if ends_with_ignore_ascii_case(&name, "СтрокаПоиска") {
                 FormLayoutElementKind::SearchString
-            } else if lower.ends_with("состояниепросмотра") {
+            } else if ends_with_ignore_ascii_case(&name, "СостояниеПросмотра") {
                 FormLayoutElementKind::ViewState
-            } else if lower.ends_with("управлениепоиском") {
+            } else if ends_with_ignore_ascii_case(&name, "УправлениеПоиском") {
                 FormLayoutElementKind::SearchControl
             } else if matches!(tag, 3 | 4 | 5) {
                 FormLayoutElementKind::SearchString
@@ -2933,9 +3063,8 @@ fn parse_element_record(
         }
         8 | 10 | 11 | 12 => {
             let name = name(6)?;
-            let lower = name.to_lowercase();
-            let is_tooltip = lower.ends_with("расширеннаяподсказка")
-                || lower.ends_with("extendedtooltip");
+            let is_tooltip = ends_with_ignore_ascii_case(&name, "РасширеннаяПодсказка")
+                || ends_with_ignore_ascii_case(&name, "ExtendedTooltip");
             let kind = if is_tooltip {
                 FormLayoutElementKind::ExtendedTooltip
             } else if items.get(5).and_then(|v| v.as_f64()) == Some(1.0) {
@@ -2975,7 +3104,7 @@ fn parse_element_record(
         _ => return None,
     };
 
-    let mut element = FormLayoutElement::new(tag, name.clone());
+    let mut element = FormLayoutElement::new(tag, name);
     element.kind = kind;
     element.title = title_idx.and_then(|idx| items.get(idx).and_then(parse_synonym));
     element.geometry = find_geometry(&items[9.min(items.len())..]);
@@ -2983,7 +3112,7 @@ fn parse_element_record(
     match tag {
         32 | 33 | 34 | 35 | 37 => {
             let raw_path = path_idx.and_then(|idx| items.get(idx));
-            let data_path = resolve_data_path(raw_path, &name, ctx);
+            let data_path = resolve_data_path(raw_path, &element.name, ctx);
             if field_is_boolean(raw_path, data_path.as_deref().unwrap_or(""), ctx) {
                 element.kind = FormLayoutElementKind::CheckBox;
             }
@@ -2991,15 +3120,18 @@ fn parse_element_record(
         }
         47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 => {
             let raw_path = path_idx.and_then(|idx| items.get(idx));
-            element.data_path = resolve_data_path(raw_path, &name, ctx);
+            element.data_path = resolve_data_path(raw_path, &element.name, ctx);
             // Tables have no dedicated title slot in the observed layout
             // records; generated layouts store the caption as a direct
             // localized synonym entry (real records keep numeric placeholders).
             if element.title.is_none() {
-                element.title = items
+                if let Some(title) = items
                     .iter()
-                    .find_map(parse_synonym)
-                    .filter(|title| !title.trim().is_empty());
+                    .find_map(synonym_text)
+                    .filter(|title| !title.trim().is_empty())
+                {
+                    element.title = Some(title.to_string());
+                }
             }
         }
         28 | 29 | 30 | 31 => {
@@ -3080,6 +3212,599 @@ fn walk(
         }
         _ => {}
     }
+}
+
+/// Cache namespace for decoded form layouts (used by [`parse_form_layout_text_cached`]).
+pub const FORM_LAYOUT_CACHE_NAMESPACE: &str = "form_layout";
+const FORM_LAYOUT_BINARY_MAGIC: &[u8; 8] = b"R1CFRM01";
+const FORM_LAYOUT_BINARY_VERSION: u16 = 1;
+const MAX_BINARY_VEC: usize = 4_000_000;
+const MAX_FILTER_DEPTH: usize = 64;
+
+struct LayoutWriter {
+    buf: Vec<u8>,
+}
+
+impl LayoutWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
+        }
+    }
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(s) => {
+                self.u8(1);
+                self.str(s);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_bool(&mut self, b: Option<bool>) {
+        match b {
+            None => self.u8(0),
+            Some(false) => self.u8(1),
+            Some(true) => self.u8(2),
+        }
+    }
+    fn opt_index(&mut self, index: Option<usize>) {
+        match index {
+            None => self.u8(0),
+            Some(index) => {
+                self.u8(1);
+                self.u64(index as u64);
+            }
+        }
+    }
+    fn len(&mut self, len: usize) {
+        self.u32(len as u32);
+    }
+}
+
+struct LayoutReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LayoutReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| "truncated form layout cache payload".to_string())?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn bool(&mut self) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("invalid boolean in form layout cache payload".to_string()),
+        }
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let bytes: [u8; 4] = self.bytes(4)?.try_into().expect("4 bytes");
+        Ok(u32::from_le_bytes(bytes))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        let bytes: [u8; 8] = self.bytes(8)?.try_into().expect("8 bytes");
+        Ok(u64::from_le_bytes(bytes))
+    }
+    fn i64(&mut self) -> Result<i64, String> {
+        let bytes: [u8; 8] = self.bytes(8)?.try_into().expect("8 bytes");
+        Ok(i64::from_le_bytes(bytes))
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        let bytes: [u8; 8] = self.bytes(8)?.try_into().expect("8 bytes");
+        Ok(f64::from_le_bytes(bytes))
+    }
+    fn str(&mut self) -> Result<String, String> {
+        let len = self.u32()? as usize;
+        let bytes = self.bytes(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "invalid UTF-8 in form layout cache payload".to_string())
+    }
+    fn opt_str(&mut self) -> Result<Option<String>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str()?)),
+            _ => Err("invalid option tag in form layout cache payload".to_string()),
+        }
+    }
+    fn opt_bool(&mut self) -> Result<Option<bool>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(false)),
+            2 => Ok(Some(true)),
+            _ => Err("invalid option tag in form layout cache payload".to_string()),
+        }
+    }
+    fn opt_index(&mut self) -> Result<Option<usize>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let value = self.u64()?;
+                usize::try_from(value)
+                    .map(Some)
+                    .map_err(|_| "invalid index in form layout cache payload".to_string())
+            }
+            _ => Err("invalid option tag in form layout cache payload".to_string()),
+        }
+    }
+    fn len(&mut self) -> Result<usize, String> {
+        let len = self.u32()? as usize;
+        // Every encoded element consumes at least one byte; reject lengths
+        // that could not possibly fit in the remaining payload before
+        // reserving memory.
+        if len > MAX_BINARY_VEC || len > self.remaining().saturating_add(1) {
+            return Err("implausible collection length in form layout cache payload".to_string());
+        }
+        Ok(len)
+    }
+}
+
+fn encode_kind(kind: FormLayoutElementKind) -> u8 {
+    match kind {
+        FormLayoutElementKind::Unknown => 0,
+        FormLayoutElementKind::Group => 1,
+        FormLayoutElementKind::ButtonGroup => 2,
+        FormLayoutElementKind::Pages => 3,
+        FormLayoutElementKind::Page => 4,
+        FormLayoutElementKind::CommandBar => 5,
+        FormLayoutElementKind::ContextMenu => 6,
+        FormLayoutElementKind::Button => 7,
+        FormLayoutElementKind::Field => 8,
+        FormLayoutElementKind::CheckBox => 9,
+        FormLayoutElementKind::Label => 10,
+        FormLayoutElementKind::Decoration => 11,
+        FormLayoutElementKind::Table => 12,
+        FormLayoutElementKind::SearchString => 13,
+        FormLayoutElementKind::ViewState => 14,
+        FormLayoutElementKind::SearchControl => 15,
+        FormLayoutElementKind::ExtendedTooltip => 16,
+    }
+}
+
+fn decode_kind(tag: u8) -> Result<FormLayoutElementKind, String> {
+    Ok(match tag {
+        0 => FormLayoutElementKind::Unknown,
+        1 => FormLayoutElementKind::Group,
+        2 => FormLayoutElementKind::ButtonGroup,
+        3 => FormLayoutElementKind::Pages,
+        4 => FormLayoutElementKind::Page,
+        5 => FormLayoutElementKind::CommandBar,
+        6 => FormLayoutElementKind::ContextMenu,
+        7 => FormLayoutElementKind::Button,
+        8 => FormLayoutElementKind::Field,
+        9 => FormLayoutElementKind::CheckBox,
+        10 => FormLayoutElementKind::Label,
+        11 => FormLayoutElementKind::Decoration,
+        12 => FormLayoutElementKind::Table,
+        13 => FormLayoutElementKind::SearchString,
+        14 => FormLayoutElementKind::ViewState,
+        15 => FormLayoutElementKind::SearchControl,
+        16 => FormLayoutElementKind::ExtendedTooltip,
+        _ => return Err("unknown element kind in form layout cache payload".to_string()),
+    })
+}
+
+fn encode_event(w: &mut LayoutWriter, event: &FormEventBinding) {
+    w.str(&event.event);
+    w.str(&event.handler_guid);
+    w.opt_str(&event.handler_name);
+}
+
+fn decode_event(r: &mut LayoutReader<'_>) -> Result<FormEventBinding, String> {
+    Ok(FormEventBinding {
+        event: r.str()?,
+        handler_guid: r.str()?,
+        handler_name: r.opt_str()?,
+    })
+}
+
+fn encode_attribute(w: &mut LayoutWriter, attr: &FormLayoutAttribute) {
+    w.i64(attr.id);
+    w.str(&attr.name);
+    w.opt_str(&attr.title);
+    w.opt_str(&attr.ty_hint);
+    w.bool(attr.main);
+    w.len(attr.columns.len());
+    for column in &attr.columns {
+        encode_attribute(w, column);
+    }
+}
+
+fn decode_attribute(r: &mut LayoutReader<'_>) -> Result<FormLayoutAttribute, String> {
+    let id = r.i64()?;
+    let name = r.str()?;
+    let title = r.opt_str()?;
+    let ty_hint = r.opt_str()?;
+    let main = r.bool()?;
+    let count = r.len()?;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        columns.push(decode_attribute(r)?);
+    }
+    Ok(FormLayoutAttribute {
+        id,
+        name,
+        title,
+        ty_hint,
+        main,
+        columns,
+    })
+}
+
+fn encode_value(w: &mut LayoutWriter, value: &FormLayoutAppearanceValue) {
+    w.str(&value.value_type);
+    w.str(&value.text);
+    w.len(value.attrs.len());
+    for (key, val) in &value.attrs {
+        w.str(key);
+        w.str(val);
+    }
+}
+
+fn decode_value(r: &mut LayoutReader<'_>) -> Result<FormLayoutAppearanceValue, String> {
+    let value_type = r.str()?;
+    let text = r.str()?;
+    let count = r.len()?;
+    let mut attrs = Vec::with_capacity(count);
+    for _ in 0..count {
+        attrs.push((r.str()?, r.str()?));
+    }
+    Ok(FormLayoutAppearanceValue {
+        value_type,
+        text,
+        attrs,
+    })
+}
+
+fn encode_filter(w: &mut LayoutWriter, filter: &FormLayoutFilter) {
+    match filter {
+        FormLayoutFilter::Comparison(comparison) => {
+            w.u8(0);
+            w.str(&comparison.left);
+            w.str(&comparison.comparison);
+            w.len(comparison.rights.len());
+            for right in &comparison.rights {
+                encode_value(w, right);
+            }
+        }
+        FormLayoutFilter::And(items) => {
+            w.u8(1);
+            w.len(items.len());
+            for item in items {
+                encode_filter(w, item);
+            }
+        }
+        FormLayoutFilter::Or(items) => {
+            w.u8(2);
+            w.len(items.len());
+            for item in items {
+                encode_filter(w, item);
+            }
+        }
+        FormLayoutFilter::Not(inner) => {
+            w.u8(3);
+            encode_filter(w, inner);
+        }
+    }
+}
+
+fn decode_filter(r: &mut LayoutReader<'_>, depth: usize) -> Result<FormLayoutFilter, String> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err("form layout filter nesting too deep in cache payload".to_string());
+    }
+    let tag = r.u8()?;
+    match tag {
+        0 => {
+            let left = r.str()?;
+            let comparison = r.str()?;
+            let count = r.len()?;
+            let mut rights = Vec::with_capacity(count);
+            for _ in 0..count {
+                rights.push(decode_value(r)?);
+            }
+            Ok(FormLayoutFilter::Comparison(FormLayoutComparison {
+                left,
+                comparison,
+                rights,
+            }))
+        }
+        1 | 2 => {
+            let count = r.len()?;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(decode_filter(r, depth + 1)?);
+            }
+            if tag == 1 {
+                Ok(FormLayoutFilter::And(items))
+            } else {
+                Ok(FormLayoutFilter::Or(items))
+            }
+        }
+        3 => Ok(FormLayoutFilter::Not(Box::new(decode_filter(r, depth + 1)?))),
+        _ => Err("unknown filter tag in form layout cache payload".to_string()),
+    }
+}
+
+impl FormLayout {
+    /// Compact versioned binary encoding used by the disk cache.
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut w = LayoutWriter::new();
+        w.buf.extend_from_slice(FORM_LAYOUT_BINARY_MAGIC);
+        w.u32(FORM_LAYOUT_BINARY_VERSION as u32);
+        w.opt_str(&self.title);
+        w.len(self.attributes.len());
+        for attr in &self.attributes {
+            encode_attribute(&mut w, attr);
+        }
+        w.len(self.commands.len());
+        for command in &self.commands {
+            w.i64(command.id);
+            w.str(&command.name);
+            w.str(&command.title);
+            w.opt_str(&command.tooltip);
+            w.opt_str(&command.action);
+            w.opt_bool(command.visible);
+            w.opt_bool(command.enabled);
+        }
+        w.len(self.parameters.len());
+        for parameter in &self.parameters {
+            w.str(&parameter.name);
+            w.opt_str(&parameter.title);
+            w.opt_str(&parameter.ty_hint);
+        }
+        w.len(self.elements.len());
+        for element in &self.elements {
+            w.i64(element.tag);
+            w.str(&element.name);
+            match element.geometry {
+                Some((x, y, width, height)) => {
+                    w.u8(1);
+                    w.f64(x);
+                    w.f64(y);
+                    w.f64(width);
+                    w.f64(height);
+                }
+                None => w.u8(0),
+            }
+            w.opt_index(element.parent);
+            w.u8(encode_kind(element.kind));
+            w.opt_str(&element.title);
+            w.opt_str(&element.data_path);
+            w.opt_bool(element.visible);
+            w.opt_bool(element.enabled);
+            w.opt_str(&element.command);
+            w.len(element.events.len());
+            for event in &element.events {
+                encode_event(&mut w, event);
+            }
+        }
+        w.len(self.events.len());
+        for event in &self.events {
+            encode_event(&mut w, event);
+        }
+        w.str(&self.module);
+        w.len(self.conditional_appearance.len());
+        for rule in &self.conditional_appearance {
+            w.str(&rule.presentation);
+            w.bool(rule.enabled);
+            w.len(rule.selection.len());
+            for item in &rule.selection {
+                w.str(item);
+            }
+            match &rule.filter {
+                Some(filter) => {
+                    w.u8(1);
+                    encode_filter(&mut w, filter);
+                }
+                None => w.u8(0),
+            }
+            w.len(rule.appearance.len());
+            for param in &rule.appearance {
+                w.str(&param.parameter);
+                encode_value(&mut w, &param.value);
+                w.bool(param.enabled);
+            }
+        }
+        w.buf.shrink_to_fit();
+        w.buf
+    }
+
+    /// Decodes [`Self::encode_binary`]; malformed/truncated payloads return an
+    /// error and never panic.
+    pub fn decode_binary(bytes: &[u8]) -> Result<FormLayout, String> {
+        let mut r = LayoutReader::new(bytes);
+        if r.bytes(FORM_LAYOUT_BINARY_MAGIC.len())? != FORM_LAYOUT_BINARY_MAGIC {
+            return Err("bad form layout cache magic".to_string());
+        }
+        let version = r.u32()?;
+        if version != FORM_LAYOUT_BINARY_VERSION as u32 {
+            return Err(format!("unsupported form layout cache version {}", version));
+        }
+        let title = r.opt_str()?;
+        let attr_count = r.len()?;
+        let mut attributes = Vec::with_capacity(attr_count);
+        for _ in 0..attr_count {
+            attributes.push(decode_attribute(&mut r)?);
+        }
+        let command_count = r.len()?;
+        let mut commands = Vec::with_capacity(command_count);
+        for _ in 0..command_count {
+            commands.push(FormLayoutCommand {
+                id: r.i64()?,
+                name: r.str()?,
+                title: r.str()?,
+                tooltip: r.opt_str()?,
+                action: r.opt_str()?,
+                visible: r.opt_bool()?,
+                enabled: r.opt_bool()?,
+            });
+        }
+        let parameter_count = r.len()?;
+        let mut parameters = Vec::with_capacity(parameter_count);
+        for _ in 0..parameter_count {
+            parameters.push(FormLayoutParameter {
+                name: r.str()?,
+                title: r.opt_str()?,
+                ty_hint: r.opt_str()?,
+            });
+        }
+        let element_count = r.len()?;
+        let mut elements = Vec::with_capacity(element_count);
+        for _ in 0..element_count {
+            let tag = r.i64()?;
+            let name = r.str()?;
+            let geometry = match r.u8()? {
+                0 => None,
+                1 => {
+                    let x = r.f64()?;
+                    let y = r.f64()?;
+                    let width = r.f64()?;
+                    let height = r.f64()?;
+                    Some((x, y, width, height))
+                }
+                _ => return Err("invalid geometry tag in form layout cache payload".to_string()),
+            };
+            let parent = r.opt_index()?;
+            let kind = decode_kind(r.u8()?)?;
+            let title = r.opt_str()?;
+            let data_path = r.opt_str()?;
+            let visible = r.opt_bool()?;
+            let enabled = r.opt_bool()?;
+            let command = r.opt_str()?;
+            let event_count = r.len()?;
+            let mut events = Vec::with_capacity(event_count);
+            for _ in 0..event_count {
+                events.push(decode_event(&mut r)?);
+            }
+            elements.push(FormLayoutElement {
+                tag,
+                name,
+                geometry,
+                parent,
+                kind,
+                title,
+                data_path,
+                visible,
+                enabled,
+                command,
+                events,
+            });
+        }
+        let event_count = r.len()?;
+        let mut events = Vec::with_capacity(event_count);
+        for _ in 0..event_count {
+            events.push(decode_event(&mut r)?);
+        }
+        let module = r.str()?;
+        let rule_count = r.len()?;
+        let mut conditional_appearance = Vec::with_capacity(rule_count);
+        for _ in 0..rule_count {
+            let presentation = r.str()?;
+            let enabled = r.bool()?;
+            let selection_count = r.len()?;
+            let mut selection = Vec::with_capacity(selection_count);
+            for _ in 0..selection_count {
+                selection.push(r.str()?);
+            }
+            let filter = match r.u8()? {
+                0 => None,
+                1 => Some(decode_filter(&mut r, 0)?),
+                _ => return Err("invalid filter tag in form layout cache payload".to_string()),
+            };
+            let appearance_count = r.len()?;
+            let mut appearance = Vec::with_capacity(appearance_count);
+            for _ in 0..appearance_count {
+                appearance.push(FormLayoutAppearanceParam {
+                    parameter: r.str()?,
+                    value: decode_value(&mut r)?,
+                    enabled: r.bool()?,
+                });
+            }
+            conditional_appearance.push(FormLayoutAppearanceRule {
+                presentation,
+                enabled,
+                selection,
+                filter,
+                appearance,
+            });
+        }
+        if r.remaining() != 0 {
+            return Err("trailing bytes in form layout cache payload".to_string());
+        }
+        Ok(FormLayout {
+            title,
+            attributes,
+            commands,
+            parameters,
+            elements,
+            events,
+            module,
+            conditional_appearance,
+        })
+    }
+}
+
+/// Parse a V8 layout text through [`crate::core::cache::Cache`], avoiding the
+/// expensive V8 tree parse on a cache hit. Cache write failures and corrupt
+/// entries are ignored (the parsed result is always returned).
+///
+/// Loader hook: call this from the CONFIG `.0` form-layout path with a key
+/// derived from the entry name/GUID and a [`crate::core::cache::SourceFingerprint`]
+/// built from the raw compressed entry bytes.
+pub fn parse_form_layout_text_cached(
+    cache: &crate::core::cache::Cache,
+    namespace: &str,
+    key: &str,
+    source: &crate::core::cache::SourceFingerprint,
+    text: &str,
+) -> Result<FormLayout, String> {
+    if let Some(bytes) = cache.get(namespace, key, source) {
+        if let Ok(layout) = FormLayout::decode_binary(&bytes) {
+            return Ok(layout);
+        }
+    }
+    let layout = parse_form_layout_text(text)?;
+    let bytes = layout.encode_binary();
+    let _ = cache.put(namespace, key, source, &bytes);
+    Ok(layout)
 }
 
 #[cfg(test)]
@@ -4020,4 +4745,194 @@ mod tests {
         }
     }
 
+    #[test]
+    fn binary_round_trip_preserves_layout() {
+        let layout = FormLayout {
+            title: Some("Форма".into()),
+            attributes: vec![FormLayoutAttribute {
+                id: 7,
+                name: "Таблица".into(),
+                title: Some("Таблица".into()),
+                ty_hint: Some("DynamicList".into()),
+                main: true,
+                columns: vec![FormLayoutAttribute {
+                    id: 8,
+                    name: "Колонка".into(),
+                    title: Some("Колонка".into()),
+                    ty_hint: Some("String(20)".into()),
+                    main: false,
+                    columns: Vec::new(),
+                }],
+            }],
+            commands: vec![FormLayoutCommand {
+                id: 1,
+                name: "Команда".into(),
+                title: "Команда".into(),
+                tooltip: Some("Подсказка".into()),
+                action: Some("Действие".into()),
+                visible: Some(true),
+                enabled: Some(false),
+            }],
+            parameters: vec![FormLayoutParameter {
+                name: "Параметр".into(),
+                title: Some("Параметр".into()),
+                ty_hint: Some("String".into()),
+            }],
+            elements: vec![FormLayoutElement {
+                tag: 37,
+                name: "Поле".into(),
+                geometry: Some((10.5, 20.25, 300.0, 40.0)),
+                parent: Some(0),
+                kind: FormLayoutElementKind::CheckBox,
+                title: Some("Заголовок".into()),
+                data_path: Some("Таблица.Колонка".into()),
+                visible: Some(true),
+                enabled: Some(false),
+                command: Some("Команда".into()),
+                events: vec![FormEventBinding {
+                    event: "ПриИзменении".into(),
+                    handler_guid: "52dbb775-1631-4fd5-8c55-c0f5e0b3b3a4".into(),
+                    handler_name: Some("ПриИзменении".into()),
+                }],
+            }],
+            events: vec![FormEventBinding::new(
+                "ПриОткрытии",
+                "52dbb775-1631-4fd5-8c55-c0f5e0b3b3a4",
+            )],
+            module: "Процедура ПриОткрытии()\nКонецПроцедуры".into(),
+            conditional_appearance: vec![FormLayoutAppearanceRule {
+                presentation: "Оформление".into(),
+                enabled: true,
+                selection: vec!["Поле".into()],
+                filter: Some(FormLayoutFilter::And(vec![
+                    FormLayoutFilter::Comparison(FormLayoutComparison {
+                        left: "Поле".into(),
+                        comparison: "Equal".into(),
+                        rights: vec![FormLayoutAppearanceValue {
+                            value_type: "String".into(),
+                            text: "x".into(),
+                            attrs: vec![("k".into(), "v".into())],
+                        }],
+                    }),
+                    FormLayoutFilter::Or(vec![FormLayoutFilter::Not(Box::new(
+                        FormLayoutFilter::Comparison(FormLayoutComparison {
+                            left: "Флаг".into(),
+                            comparison: "Equal".into(),
+                            rights: Vec::new(),
+                        }),
+                    ))]),
+                ])),
+                appearance: vec![FormLayoutAppearanceParam {
+                    parameter: "ЦветТекста".into(),
+                    value: FormLayoutAppearanceValue {
+                        value_type: "Color".into(),
+                        text: "#112233".into(),
+                        attrs: Vec::new(),
+                    },
+                    enabled: false,
+                }],
+            }],
+        };
+        let bytes = layout.encode_binary();
+        assert!(bytes.starts_with(FORM_LAYOUT_BINARY_MAGIC));
+        assert_eq!(FormLayout::decode_binary(&bytes).unwrap(), layout);
+        assert!(FormLayout::decode_binary(&bytes[..bytes.len() - 1]).is_err());
+        let mut corrupted = bytes.clone();
+        corrupted[3] ^= 0xff;
+        assert!(FormLayout::decode_binary(&corrupted).is_err());
+        assert!(FormLayout::decode_binary(b"").is_err());
+        assert!(FormLayout::decode_binary(b"R1CFRM01\xff\xff\xff\xff").is_err());
+    }
+
+    #[test]
+    fn cached_parse_round_trip_and_invalidation() {
+        use crate::core::cache::{Cache, CachePolicy, SourceFingerprint};
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c-form-layout-cache-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Cache::with_policy(
+            &dir,
+            CachePolicy {
+                compression: true,
+                max_bytes: 0,
+                max_entries: 0,
+                max_age: None,
+            },
+        );
+        let text = r#"{3,{49,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,
+            {1,1,{"ru","Форма"}},0,0,1,0,1,0,3,0,
+            {29,0,0,0,0,"Команда",{1,0},1,{0},{0},2,1},
+            "Процедура ПриОткрытии()\nКонецПроцедуры"
+        }}"#;
+        let source = SourceFingerprint::from_bytes(
+            std::path::Path::new("test.layout"),
+            text.as_bytes(),
+        );
+        let parsed = parse_form_layout_text_cached(
+            &cache,
+            FORM_LAYOUT_CACHE_NAMESPACE,
+            "form-guid.0",
+            &source,
+            text,
+        )
+        .unwrap();
+        assert!(cache.contains(FORM_LAYOUT_CACHE_NAMESPACE, "form-guid.0"));
+        let cached = parse_form_layout_text_cached(
+            &cache,
+            FORM_LAYOUT_CACHE_NAMESPACE,
+            "form-guid.0",
+            &source,
+            text,
+        )
+        .unwrap();
+        assert_eq!(cached, parsed);
+        assert!(!cached.module.is_empty());
+        let other = SourceFingerprint::from_bytes(std::path::Path::new("test.layout"), b"changed");
+        let reparsed = parse_form_layout_text_cached(
+            &cache,
+            FORM_LAYOUT_CACHE_NAMESPACE,
+            "form-guid.0",
+            &other,
+            text,
+        )
+        .unwrap();
+        assert_eq!(reparsed, parsed);
+        cache
+            .put(
+                FORM_LAYOUT_CACHE_NAMESPACE,
+                "form-guid.0",
+                &other,
+                b"not-a-layout",
+            )
+            .unwrap();
+        let recovered = parse_form_layout_text_cached(
+            &cache,
+            FORM_LAYOUT_CACHE_NAMESPACE,
+            "form-guid.0",
+            &other,
+            text,
+        )
+        .unwrap();
+        assert_eq!(recovered, parsed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_insensitive_suffix_without_lowercase_allocation() {
+        assert!(ends_with_ignore_ascii_case(
+            "КоманднаяПанель",
+            "команднаяпанель"
+        ));
+        assert!(ends_with_ignore_ascii_case(
+            "ExtendedTooltip",
+            "ExtendedTooltip"
+        ));
+        assert!(!ends_with_ignore_ascii_case("Форма", "КоманднаяПанель"));
+        assert!(ends_with_ignore_ascii_case("abc", ""));
+    }
 }

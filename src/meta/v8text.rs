@@ -218,7 +218,7 @@ impl<'a> Parser<'a> {
         if self.depth > MAX_DEPTH {
             return Err(self.error(self.pos, "list nesting too deep"));
         }
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(4);
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -318,9 +318,20 @@ impl<'a> Parser<'a> {
 
 /// Write `value` in canonical form (no whitespace between tokens).
 pub fn write(value: &V8Value) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(value_size_hint(value).min(1 << 20));
     write_into(value, &mut out);
     out
+}
+
+fn value_size_hint(value: &V8Value) -> usize {
+    match value {
+        V8Value::Atom(s) => s.len(),
+        V8Value::String(s) => s.len() + 2,
+        V8Value::List(items) => {
+            2 + items.len().saturating_sub(1)
+                + items.iter().map(value_size_hint).sum::<usize>()
+        }
+    }
 }
 
 fn write_into(value: &V8Value, out: &mut String) {
@@ -328,11 +339,15 @@ fn write_into(value: &V8Value, out: &mut String) {
         V8Value::Atom(s) => out.push_str(s),
         V8Value::String(s) => {
             out.push('"');
-            for ch in s.chars() {
-                if ch == '"' {
-                    out.push('"');
+            if s.contains('"') {
+                for ch in s.chars() {
+                    if ch == '"' {
+                        out.push('"');
+                    }
+                    out.push(ch);
                 }
-                out.push(ch);
+            } else {
+                out.push_str(s);
             }
             out.push('"');
         }

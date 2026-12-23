@@ -491,6 +491,27 @@ pub struct Configuration {
     pub templates: Vec<PrintTemplateDef>,
 }
 
+/// Case-insensitive string equality without allocating lowercased copies.
+pub(crate) fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut left = a.chars().flat_map(char::to_lowercase);
+    let mut right = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (left.next(), right.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Case-insensitive trimmed equality without allocating.
+fn eq_trimmed_ignore_case(a: &str, b: &str) -> bool {
+    eq_ignore_case(a.trim(), b.trim())
+}
+
 impl Configuration {
     pub fn object(&self, name: &str) -> Option<&MetadataObject> {
         self.objects.iter().find(|o| o.name == name)
@@ -501,10 +522,9 @@ impl Configuration {
     /// can share a name); use [`Self::object_table_of_kind`] when the kind is
     /// known (e.g. from a 1C query prefix).
     pub fn object_table(&self, name: &str) -> Option<&ObjectTableMapping> {
-        let want = name.to_lowercase();
         self.object_tables
             .iter()
-            .find(|m| m.object.to_lowercase() == want)
+            .find(|m| eq_ignore_case(&m.object, name))
     }
     /// Object -> raw table/field mapping for an exact metadata object kind
     /// and name (case-insensitive name).
@@ -513,17 +533,15 @@ impl Configuration {
         name: &str,
         kind: &ObjectKind,
     ) -> Option<&ObjectTableMapping> {
-        let want = name.to_lowercase();
         self.object_tables
             .iter()
-            .find(|m| &m.kind == kind && m.object.to_lowercase() == want)
+            .find(|m| &m.kind == kind && eq_ignore_case(&m.object, name))
     }
     /// Finds a common module by name (case-insensitive, as in 1C).
     pub fn common_module(&self, name: &str) -> Option<&CommonModule> {
-        let want = name.to_lowercase();
         self.common_modules
             .iter()
-            .find(|m| m.name.to_lowercase() == want)
+            .find(|m| eq_ignore_case(&m.name, name))
     }
     /// Common forms (общие формы, CONFIG metadata class 4) decoded from the
     /// configuration, in name order (empty for demo/modeled configurations).
@@ -535,13 +553,13 @@ impl Configuration {
     }
     /// Finds a common form by metadata name (case-insensitive, as in 1C).
     pub fn common_form(&self, name: &str) -> Option<&CommonFormDef> {
-        let want = name.trim().to_lowercase();
+        let want = name.trim();
         if want.is_empty() {
             return None;
         }
         self.common_forms()
             .iter()
-            .find(|f| f.name.to_lowercase() == want)
+            .find(|f| eq_ignore_case(&f.name, want))
     }
     /// Replaces the configuration-level common form collection.
     pub fn set_common_forms(&mut self, forms: Vec<CommonFormDef>) {
@@ -597,17 +615,17 @@ impl Configuration {
     /// Finds a template (макет) by metadata name (case-insensitive), then by
     /// synonym.
     pub fn template(&self, name: &str) -> Option<&PrintTemplateDef> {
-        let want = name.trim().to_lowercase();
+        let want = name.trim();
         if want.is_empty() {
             return None;
         }
         self.templates
             .iter()
-            .find(|t| t.name.trim().to_lowercase() == want)
+            .find(|t| eq_trimmed_ignore_case(&t.name, want))
             .or_else(|| {
                 self.templates
                     .iter()
-                    .find(|t| t.synonym.trim().to_lowercase() == want)
+                    .find(|t| eq_trimmed_ignore_case(&t.synonym, want))
             })
     }
     /// Finds a template referenced by a specific object (its `ObjectExtras`
@@ -618,11 +636,12 @@ impl Configuration {
         object: Option<&str>,
         name: &str,
     ) -> Option<&PrintTemplateDef> {
-        let want = name.trim().to_lowercase();
+        let want = name.trim();
         if let Some(object) = object {
             if let Some(extras) = self.object_extras_for(object) {
                 if let Some(meta) = extras.templates.iter().find(|t| {
-                    t.name.trim().to_lowercase() == want || t.synonym.trim().to_lowercase() == want
+                    eq_trimmed_ignore_case(&t.name, want)
+                        || eq_trimmed_ignore_case(&t.synonym, want)
                 }) {
                     if let Some(found) = self.template(&meta.name) {
                         return Some(found);
@@ -636,10 +655,9 @@ impl Configuration {
     /// fallback).
     pub fn object_extras_for(&self, name: &str) -> Option<&ObjectExtras> {
         self.object_extras.get(name).or_else(|| {
-            let want = name.to_lowercase();
             self.object_extras
                 .iter()
-                .find(|(k, _)| k.to_lowercase() == want)
+                .find(|(k, _)| eq_ignore_case(k, name))
                 .map(|(_, v)| v)
         })
     }
@@ -661,12 +679,12 @@ impl Configuration {
         object: &str,
         name: &str,
     ) -> Option<&DcsTemplateDef> {
-        let want = name.trim().to_lowercase();
+        let want = name.trim();
         if want.is_empty() {
             return None;
         }
         self.data_composition_templates(object).iter().find(|t| {
-            t.name.trim().to_lowercase() == want || t.synonym.trim().to_lowercase() == want
+            eq_trimmed_ignore_case(&t.name, want) || eq_trimmed_ignore_case(&t.synonym, want)
         })
     }
     /// Every data composition schema template attached to some object.
@@ -700,5 +718,209 @@ impl Configuration {
             .enumerate()
             .map(|(i, o)| (o.name.clone(), i))
             .collect()
+    }
+
+    /// Releases duplicated module storage inside loaded forms: when a
+    /// [`FormMeta::module`] (or [`CommonFormDef::module`]) is byte-identical
+    /// to its parsed layout's `module`, the layout copy is cleared. Form
+    /// consumers prefer `FormMeta::module` and fall back to `layout.module`,
+    /// so behavior is unchanged while the second heap allocation is freed.
+    ///
+    /// Returns the number of bytes released from the freed module buffers.
+    pub fn deduplicate_module_storage(&mut self) -> usize {
+        let mut freed = 0usize;
+        for object in &mut self.objects {
+            for form in &mut object.forms {
+                if !form.module.is_empty() {
+                    if let Some(layout) = &mut form.layout {
+                        if layout.module == form.module {
+                            freed += layout.module.capacity();
+                            layout.module = String::new();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(extras) = self.object_extras.get_mut(COMMON_FORMS_EXTRAS_KEY) {
+            for form in &mut extras.common_forms {
+                if !form.module.is_empty() {
+                    if let Some(layout) = &mut form.layout {
+                        if layout.module == form.module {
+                            freed += layout.module.capacity();
+                            layout.module = String::new();
+                        }
+                    }
+                }
+            }
+        }
+        freed
+    }
+
+    /// Shrinks capacity of loaded metadata collections to their lengths.
+    /// Intended to be called once after a configuration has been built to
+    /// release temporary over-allocation from parsing/building.
+    pub fn shrink_storage(&mut self) {
+        fn shrink_attr(attr: &mut Attribute) {
+            attr.name.shrink_to_fit();
+            attr.synonym.shrink_to_fit();
+            if let TypeDef::Ref { object } = &mut attr.ty {
+                object.shrink_to_fit();
+            }
+        }
+        fn shrink_form_layout(layout: &mut crate::meta::form_layout::FormLayout) {
+            if let Some(title) = &mut layout.title {
+                title.shrink_to_fit();
+            }
+            layout.module.shrink_to_fit();
+            layout.attributes.shrink_to_fit();
+            layout.commands.shrink_to_fit();
+            layout.parameters.shrink_to_fit();
+            layout.elements.shrink_to_fit();
+            layout.events.shrink_to_fit();
+            layout.conditional_appearance.shrink_to_fit();
+        }
+        self.name.shrink_to_fit();
+        self.synonym.shrink_to_fit();
+        self.version.shrink_to_fit();
+        self.objects.shrink_to_fit();
+        for object in &mut self.objects {
+            object.name.shrink_to_fit();
+            object.synonym.shrink_to_fit();
+            object.module.shrink_to_fit();
+            object.attributes.shrink_to_fit();
+            for attr in &mut object.attributes {
+                shrink_attr(attr);
+            }
+            object.tabular_sections.shrink_to_fit();
+            for tab in &mut object.tabular_sections {
+                tab.name.shrink_to_fit();
+                tab.synonym.shrink_to_fit();
+                tab.attributes.shrink_to_fit();
+                for attr in &mut tab.attributes {
+                    shrink_attr(attr);
+                }
+            }
+            object.forms.shrink_to_fit();
+            for form in &mut object.forms {
+                form.name.shrink_to_fit();
+                form.module.shrink_to_fit();
+                if let Some(layout) = &mut form.layout {
+                    shrink_form_layout(layout);
+                }
+            }
+        }
+        self.object_tables.shrink_to_fit();
+        self.subsystems.shrink_to_fit();
+        self.subsystem_defs.shrink_to_fit();
+        self.metadata_refs.shrink_to_fit();
+        self.common_modules.shrink_to_fit();
+        for module in &mut self.common_modules {
+            module.name.shrink_to_fit();
+            module.synonym.shrink_to_fit();
+            module.module.shrink_to_fit();
+        }
+        self.templates.shrink_to_fit();
+        self.object_extras.shrink_to_fit();
+        for extras in self.object_extras.values_mut() {
+            extras.commands.shrink_to_fit();
+            extras.templates.shrink_to_fit();
+            extras.dcs_templates.shrink_to_fit();
+            extras.rls_templates.shrink_to_fit();
+            extras.common_forms.shrink_to_fit();
+            extras.manager_module.shrink_to_fit();
+            extras.record_set_module.shrink_to_fit();
+            for form in &mut extras.common_forms {
+                form.module.shrink_to_fit();
+                if let Some(layout) = &mut form.layout {
+                    shrink_form_layout(layout);
+                }
+            }
+        }
+    }
+
+    /// Deduplicates module storage and shrinks collections in one pass.
+    pub fn compact_storage(&mut self) -> usize {
+        let freed = self.deduplicate_module_storage();
+        self.shrink_storage();
+        freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_object(name: &str) -> MetadataObject {
+        MetadataObject {
+            name: name.to_string(),
+            synonym: name.to_string(),
+            kind: ObjectKind::Catalog,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        }
+    }
+
+    #[test]
+    fn deduplicates_identical_form_and_layout_module_storage() {
+        use crate::meta::form_layout::FormLayout;
+        let mut object = sample_object("Товары");
+        object.forms.push(FormMeta {
+            name: "ФормаЭлемента".to_string(),
+            kind: FormKind::Item,
+            module: "Процедура ПриСозданииНаСервере()\nКонецПроцедуры".to_string(),
+            layout: Some(FormLayout {
+                module: "Процедура ПриСозданииНаСервере()\nКонецПроцедуры".to_string(),
+                ..FormLayout::default()
+            }),
+        });
+        object.forms.push(FormMeta {
+            name: "ФормаРазная".to_string(),
+            kind: FormKind::Item,
+            module: "Процедура А()\nКонецПроцедуры".to_string(),
+            layout: Some(FormLayout {
+                module: "Процедура Б()\nКонецПроцедуры".to_string(),
+                ..FormLayout::default()
+            }),
+        });
+        let mut config = Configuration {
+            name: "Тест".to_string(),
+            synonym: "Тест".to_string(),
+            version: "1.0".to_string(),
+            objects: vec![object],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: HashMap::new(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let freed = config.deduplicate_module_storage();
+        assert!(freed > 0);
+        let forms = &config.objects[0].forms;
+        assert_eq!(
+            forms[0].module,
+            "Процедура ПриСозданииНаСервере()\nКонецПроцедуры"
+        );
+        assert!(forms[0].layout.as_ref().unwrap().module.is_empty());
+        // Different module texts are both preserved.
+        assert!(!forms[1].module.is_empty());
+        assert!(!forms[1].layout.as_ref().unwrap().module.is_empty());
+        assert_eq!(config.deduplicate_module_storage(), 0);
+        config.compact_storage();
+    }
+
+    #[test]
+    fn case_insensitive_lookups_work_for_cyrillic() {
+        assert!(eq_ignore_case("Товары", "ТОВАРЫ"));
+        assert!(eq_ignore_case("Catalog", "catalog"));
+        assert!(!eq_ignore_case("Товары", "Товар"));
+        assert!(eq_trimmed_ignore_case("  Склад ", "склад"));
     }
 }
