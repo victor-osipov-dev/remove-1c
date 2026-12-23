@@ -52,6 +52,47 @@
 //!
 //! Precedence: defaults < INI file < environment variables. Unknown keys and
 //! sections are ignored; `;`/`#` start comment lines.
+//!
+//! ## Effective runtime budgets (W27-17)
+//!
+//! The configured numbers (`page_cache_mb`, `raw_cache_mb`, `cache_max_mb`)
+//! are stored as given; runtime cache layers use the clamped budgets from
+//! [`StorageSettings::resolved_page_cache_bytes`],
+//! [`StorageSettings::resolved_raw_cache_bytes`],
+//! [`StorageSettings::resolved_cache_max_bytes`] / [`StorageSettings::cache_budget`]:
+//!
+//! * **Disk mode cap**: `mode = disk` (resolved) caps the 1CD page cache at
+//!   [`DISK_MODE_PAGE_CACHE_CAP_MB`] (8 MiB) and the raw cache at
+//!   [`DISK_MODE_RAW_CACHE_CAP_MB`] (16 MiB); smaller configured values and
+//!   `0` (disabled) are kept.
+//! * **Memory limit cap**: let `L` be `memory_limit_mb` when non-zero, else
+//!   `memory_hard_limit_mb` (when both are set the soft limit is `<=` the hard
+//!   limit). Then page cache <= `max(1, L/32)` MiB, raw cache <=
+//!   `max(1, L/16)` MiB, disk cache limit <= `max(1, L/4)` MiB. Configured
+//!   values smaller than the cap are kept; `0` stays `0` for page/raw
+//!   (disabled). For the disk cache `cache_max_mb = 0` (unlimited) becomes the
+//!   derived `L/4` cap when a memory limit is set, and stays unlimited (`0`)
+//!   when no limit is set.
+//! * **Runtime pressure**: cache layers react to `MemoryPressure::SoftLimit`
+//!   (shrink/prune to 3/4 of budget, 1CD page cache cleared on miss) and
+//!   `HardLimit` (prune to 1/2 of budget, clear page cache).
+//! * `effective_*_bytes()` return the configured (pre-clamp) values and are
+//!   kept for INI/GUI display and backwards compatibility; `mem_info` and
+//!   `memory_status()` show both configured and budget values.
+//!
+//! ## What each mode actually does
+//!
+//! * `memory` / `hybrid` / `auto`: no mode cap; limits (if any) clamp caches.
+//!   Metadata and Db stay in RAM. The disk form-layout cache is controlled by
+//!   `forms_cache` / `cache_max_mb` in every mode (including `memory`, which
+//!   historically said "no disk cache" — the disk cache is optional and
+//!   on by default for warm loads).
+//! * `disk`: minimal in-memory page/raw caches (8/16 MiB caps), compact raw
+//!   store (`RawStoreMode::Compact`), disk form-layout cache stays enabled
+//!   when `forms_cache` is on. It does **not** offload metadata, modules or
+//!   Db rows to disk — that is not implemented in this build.
+//! * `memory_limit_mb` also drives the HTTP session memory limit in the server
+//!   (`REMOVE1C_SESSION_MEMORY_LIMIT_MB` overrides it, see `src/main.rs`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
@@ -77,19 +118,63 @@ pub const DEFAULT_PAGE_CACHE_MB: u64 = 64;
 pub const DEFAULT_RAW_CACHE_MB: u64 = 128;
 /// Default per-base disk cache size limit in MiB (`0` = unlimited).
 pub const DEFAULT_CACHE_MAX_MB: u64 = 512;
+/// In-memory 1CD page cache cap in [`StorageMode::Disk`] (MiB).
+pub const DISK_MODE_PAGE_CACHE_CAP_MB: u64 = 8;
+/// In-memory raw cache cap in [`StorageMode::Disk`] (MiB).
+pub const DISK_MODE_RAW_CACHE_CAP_MB: u64 = 16;
+/// Memory-limit divisors used to derive in-memory/disk cache caps (W27-17).
+///
+/// For an active memory limit `L` (soft limit if set, else hard limit):
+/// `page_cache <= max(1, L/32)`, `raw_cache <= max(1, L/16)`,
+/// `cache_max <= max(1, L/4)`. Smaller configured values are kept; `0`
+/// disables page/raw cache (or means unlimited disk cache only when no memory
+/// limit is set).
+pub const MEMORY_LIMIT_PAGE_CACHE_DIVISOR: u64 = 32;
+pub const MEMORY_LIMIT_RAW_CACHE_DIVISOR: u64 = 16;
+pub const MEMORY_LIMIT_DISK_CACHE_DIVISOR: u64 = 4;
+
+/// Effective cache budgets after mode caps and memory-limit derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBudget {
+    /// Resolved storage mode (`Auto` already mapped to `Hybrid`/`Memory`).
+    pub mode: StorageMode,
+    pub page_cache_bytes: u64,
+    pub raw_cache_bytes: u64,
+    /// Per-base disk cache limit in bytes (`0` = unlimited).
+    pub cache_max_bytes: u64,
+}
 
 /// Overall storage/memory strategy.
+///
+/// What each mode actually does in this build (honest scope, W27-17):
+///
+/// * Every mode keeps metadata and the typed [`crate::core::db::Db`] in RAM;
+///   full offloading of metadata/Db rows to disk is **not** implemented.
+///   The disk cache stores derived form layouts only (`forms_cache`).
+/// * [`StorageMode::Memory`] — no mode-specific cap on in-memory caches; the
+///   disk form-layout cache is still controlled independently by
+///   `forms_cache` / `cache_max_mb`.
+/// * [`StorageMode::Hybrid`] — as `Memory`, but meant for limited-memory runs;
+///   memory limits (below) clamp the page/raw/disk-cache budgets.
+/// * [`StorageMode::Disk`] — minimal in-memory page/raw cache budgets
+///   ([`DISK_MODE_PAGE_CACHE_CAP_MB`], [`DISK_MODE_RAW_CACHE_CAP_MB`]), compact
+///   raw store, disk form-layout cache kept available when `forms_cache` is
+///   on. It does not move metadata or Db data to disk.
+/// * [`StorageMode::Auto`] — resolves to `Hybrid` when a memory limit is set,
+///   otherwise to `Memory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageMode {
     /// Choose automatically: [`StorageMode::Hybrid`] when any memory limit is
     /// configured, otherwise [`StorageMode::Memory`].
     Auto,
-    /// Keep all decoded data in RAM (no disk cache / eviction).
+    /// No mode cap on in-memory caches; disk cache governed by
+    /// `forms_cache`/`cache_max_mb`.
     Memory,
-    /// Keep data in RAM up to the soft limit; evict/persist overflow to the
-    /// per-base disk cache.
+    /// Same in-memory policy as `Memory`, with memory limits clamping cache
+    /// budgets (see module docs).
     Hybrid,
-    /// Read from disk on demand; keep only bounded caches in RAM.
+    /// Minimal in-memory page/raw cache caps; disk form-layout cache stays
+    /// available when `forms_cache` is enabled.
     Disk,
 }
 
@@ -150,6 +235,12 @@ pub struct MemoryStatus {
     pub page_cache_bytes: u64,
     /// Effective raw-table cache size in bytes.
     pub raw_cache_bytes: u64,
+    /// Runtime page cache budget after mode/memory-limit clamping.
+    pub budget_page_cache_bytes: u64,
+    /// Runtime raw cache budget after mode/memory-limit clamping.
+    pub budget_raw_cache_bytes: u64,
+    /// Runtime disk cache limit after memory-limit clamping (`0` = unlimited).
+    pub budget_cache_max_bytes: u64,
     pub pressure: MemoryPressure,
 }
 
@@ -157,7 +248,7 @@ impl MemoryStatus {
     /// One-line human-readable summary.
     pub fn summary(&self) -> String {
         format!(
-            "rss={:.1}MB peak={:.1}MB soft_limit={} hard_limit={} pressure={:?} page_cache={:.1}MB raw_cache={:.1}MB",
+            "rss={:.1}MB peak={:.1}MB soft_limit={} hard_limit={} pressure={:?} page_cache={:.1}MB raw_cache={:.1}MB budget_page_cache={:.1}MB budget_raw_cache={:.1}MB budget_cache_max={}",
             self.current_rss_bytes as f64 / MIB as f64,
             self.peak_rss_bytes as f64 / MIB as f64,
             if self.soft_limit_bytes == 0 {
@@ -173,6 +264,13 @@ impl MemoryStatus {
             self.pressure,
             self.page_cache_bytes as f64 / MIB as f64,
             self.raw_cache_bytes as f64 / MIB as f64,
+            self.budget_page_cache_bytes as f64 / MIB as f64,
+            self.budget_raw_cache_bytes as f64 / MIB as f64,
+            if self.budget_cache_max_bytes == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{}MB", self.budget_cache_max_bytes / MIB)
+            },
         )
     }
 }
@@ -608,17 +706,134 @@ impl StorageSettings {
         self.memory_hard_limit_mb.saturating_mul(MIB)
     }
 
-    /// Effective 1CD page cache size in bytes.
+    /// Active memory limit in MiB used to derive cache caps: the soft limit
+    /// when set, otherwise the hard limit (`None` = no limit configured).
+    pub fn memory_budget_limit_mb(&self) -> Option<u64> {
+        if self.memory_limit_mb > 0 {
+            Some(self.memory_limit_mb)
+        } else if self.memory_hard_limit_mb > 0 {
+            Some(self.memory_hard_limit_mb)
+        } else {
+            None
+        }
+    }
+
+    fn derived_limit_cap_bytes(limit_mb: u64, divisor: u64) -> u64 {
+        limit_mb
+            .saturating_div(divisor)
+            .max(1)
+            .saturating_mul(MIB)
+    }
+
+    /// Memory-limit-derived page cache cap in bytes (`None` = no limit).
+    pub fn derived_page_cache_cap_bytes(&self) -> Option<u64> {
+        self.memory_budget_limit_mb()
+            .map(|l| Self::derived_limit_cap_bytes(l, MEMORY_LIMIT_PAGE_CACHE_DIVISOR))
+    }
+
+    /// Memory-limit-derived raw cache cap in bytes (`None` = no limit).
+    pub fn derived_raw_cache_cap_bytes(&self) -> Option<u64> {
+        self.memory_budget_limit_mb()
+            .map(|l| Self::derived_limit_cap_bytes(l, MEMORY_LIMIT_RAW_CACHE_DIVISOR))
+    }
+
+    /// Memory-limit-derived disk cache cap in bytes (`None` = no limit).
+    pub fn derived_cache_max_cap_bytes(&self) -> Option<u64> {
+        self.memory_budget_limit_mb().map(|l| {
+            Self::derived_limit_cap_bytes(l, MEMORY_LIMIT_DISK_CACHE_DIVISOR)
+        })
+    }
+
+    /// Clamp a requested page cache budget (bytes) by `Disk` mode cap and the
+    /// memory limit. `0` (cache disabled) stays `0`.
+    pub fn clamp_page_cache_bytes(&self, requested: u64) -> u64 {
+        if requested == 0 {
+            return 0;
+        }
+        let mut v = requested;
+        if self.resolved_mode() == StorageMode::Disk {
+            v = v.min(DISK_MODE_PAGE_CACHE_CAP_MB.saturating_mul(MIB));
+        }
+        if let Some(cap) = self.derived_page_cache_cap_bytes() {
+            v = v.min(cap);
+        }
+        v
+    }
+
+    /// Clamp a requested raw cache budget (bytes) by `Disk` mode cap and the
+    /// memory limit. `0` (cache disabled) stays `0`.
+    pub fn clamp_raw_cache_bytes(&self, requested: u64) -> u64 {
+        if requested == 0 {
+            return 0;
+        }
+        let mut v = requested;
+        if self.resolved_mode() == StorageMode::Disk {
+            v = v.min(DISK_MODE_RAW_CACHE_CAP_MB.saturating_mul(MIB));
+        }
+        if let Some(cap) = self.derived_raw_cache_cap_bytes() {
+            v = v.min(cap);
+        }
+        v
+    }
+
+    /// Clamp a requested disk cache limit (bytes). `0` = unlimited when no
+    /// memory limit is configured; with a memory limit `0` becomes the derived
+    /// `L/4` cap, and non-zero limits are also capped at `L/4`.
+    pub fn clamp_cache_max_bytes(&self, requested: u64) -> u64 {
+        match self.derived_cache_max_cap_bytes() {
+            Some(cap) => {
+                if requested == 0 {
+                    cap
+                } else {
+                    requested.min(cap)
+                }
+            }
+            None => requested,
+        }
+    }
+
+    /// Runtime page cache budget in bytes (configured value clamped by mode
+    /// cap and memory limit). This is what cache layers actually use.
+    pub fn resolved_page_cache_bytes(&self) -> u64 {
+        self.clamp_page_cache_bytes(self.page_cache_mb.saturating_mul(MIB))
+    }
+
+    /// Runtime raw cache budget in bytes (configured value clamped by mode cap
+    /// and memory limit).
+    pub fn resolved_raw_cache_bytes(&self) -> u64 {
+        self.clamp_raw_cache_bytes(self.raw_cache_mb.saturating_mul(MIB))
+    }
+
+    /// Runtime per-base disk cache limit in bytes (`0` = unlimited).
+    pub fn resolved_cache_max_bytes(&self) -> u64 {
+        self.clamp_cache_max_bytes(self.cache_max_mb.saturating_mul(MIB))
+    }
+
+    /// All effective runtime cache budgets under these settings.
+    pub fn cache_budget(&self) -> CacheBudget {
+        CacheBudget {
+            mode: self.resolved_mode(),
+            page_cache_bytes: self.resolved_page_cache_bytes(),
+            raw_cache_bytes: self.resolved_raw_cache_bytes(),
+            cache_max_bytes: self.resolved_cache_max_bytes(),
+        }
+    }
+
+    /// Effective 1CD page cache size in bytes, before mode/memory-limit
+    /// clamping (configured value; kept for INI/GUI display and backwards
+    /// compatibility — runtime layers use [`Self::resolved_page_cache_bytes`]).
     pub fn effective_page_cache_bytes(&self) -> u64 {
         self.page_cache_mb.saturating_mul(MIB)
     }
 
-    /// Effective raw-table cache size in bytes.
+    /// Effective raw-table cache size in bytes, before clamping (configured
+    /// value; runtime layers use [`Self::resolved_raw_cache_bytes`]).
     pub fn effective_raw_cache_bytes(&self) -> u64 {
         self.raw_cache_mb.saturating_mul(MIB)
     }
 
-    /// Effective per-base disk cache size limit in bytes (`0` = unlimited).
+    /// Effective per-base disk cache size limit in bytes, before clamping
+    /// (`0` = unlimited; runtime layers use [`Self::resolved_cache_max_bytes`]).
     pub fn effective_cache_max_bytes(&self) -> u64 {
         self.cache_max_mb.saturating_mul(MIB)
     }
@@ -650,6 +865,9 @@ impl StorageSettings {
             hard_limit_bytes: self.memory_hard_limit_bytes(),
             page_cache_bytes: self.effective_page_cache_bytes(),
             raw_cache_bytes: self.effective_raw_cache_bytes(),
+            budget_page_cache_bytes: self.resolved_page_cache_bytes(),
+            budget_raw_cache_bytes: self.resolved_raw_cache_bytes(),
+            budget_cache_max_bytes: self.resolved_cache_max_bytes(),
             pressure: self.pressure(rss_bytes),
         }
     }
@@ -686,7 +904,7 @@ impl StorageSettings {
     /// One-line settings summary for CLI/diagnostics.
     pub fn summary(&self) -> String {
         format!(
-            "mode={} (effective={}) memory_limit_mb={} memory_hard_limit_mb={} page_cache_mb={} raw_cache_mb={} cache_dir={} forms_cache={} cache_compression={} cache_max_mb={}",
+            "mode={} (effective={}) memory_limit_mb={} memory_hard_limit_mb={} page_cache_mb={} raw_cache_mb={} cache_dir={} forms_cache={} cache_compression={} cache_max_mb={} resolved_page_cache_mb={} resolved_raw_cache_mb={} resolved_cache_max_mb={}",
             self.mode.as_str(),
             self.resolved_mode().as_str(),
             self.memory_limit_mb,
@@ -696,7 +914,10 @@ impl StorageSettings {
             self.cache_dir.display(),
             self.forms_cache,
             self.cache_compression,
-            self.cache_max_mb
+            self.cache_max_mb,
+            self.resolved_page_cache_bytes() / MIB,
+            self.resolved_raw_cache_bytes() / MIB,
+            self.resolved_cache_max_bytes() / MIB,
         )
     }
 }
@@ -783,6 +1004,34 @@ pub fn check_memory_limit() -> Result<MemoryStatus, String> {
 /// Effective storage mode under the current global settings.
 pub fn effective_storage_mode() -> StorageMode {
     with_storage_settings(|s| s.resolved_mode())
+}
+
+/// Runtime page cache budget (bytes) under the current global settings.
+pub fn resolved_page_cache_bytes() -> u64 {
+    with_storage_settings(|s| s.resolved_page_cache_bytes())
+}
+
+/// Runtime raw cache budget (bytes) under the current global settings.
+pub fn resolved_raw_cache_bytes() -> u64 {
+    with_storage_settings(|s| s.resolved_raw_cache_bytes())
+}
+
+/// Runtime per-base disk cache limit (bytes, `0` = unlimited) under the
+/// current global settings.
+pub fn resolved_cache_max_bytes() -> u64 {
+    with_storage_settings(|s| s.resolved_cache_max_bytes())
+}
+
+/// Effective runtime cache budgets under the current global settings.
+pub fn cache_budget() -> CacheBudget {
+    with_storage_settings(|s| s.cache_budget())
+}
+
+/// Memory pressure under the current global settings for the current RSS.
+pub fn memory_pressure() -> MemoryPressure {
+    with_storage_settings(|s| {
+        s.pressure(super::mem::current_rss_bytes())
+    })
 }
 
 #[cfg(test)]
@@ -1154,6 +1403,197 @@ mod tests {
         assert_eq!(resolve_ini_path(None, Some(default.clone())).unwrap(), default);
         let err = resolve_ini_path(None, None).unwrap_err();
         assert!(err.contains("REMOVE1C_CONFIG"), "err: {}", err);
+    }
+
+    #[test]
+    fn memory_limit_derives_and_clamps_cache_budgets() {
+        let base = StorageSettings::with_cache_dir(temp_dir("budget"));
+        // No limit: configured values are used as-is and cache_max 0 stays unlimited.
+        assert_eq!(base.memory_budget_limit_mb(), None);
+        assert_eq!(base.resolved_page_cache_bytes(), 64 * MIB);
+        assert_eq!(base.resolved_raw_cache_bytes(), 128 * MIB);
+        assert_eq!(base.resolved_cache_max_bytes(), 512 * MIB);
+        let budget = base.cache_budget();
+        assert_eq!(budget.mode, StorageMode::Memory);
+        assert_eq!(budget.page_cache_bytes, 64 * MIB);
+        assert_eq!(budget.raw_cache_bytes, 128 * MIB);
+        assert_eq!(budget.cache_max_bytes, 512 * MIB);
+
+        // Limit 512 MiB: defaults clamp to L/32 = 16, L/16 = 32, L/4 = 128.
+        let mut s = base.clone();
+        s.memory_limit_mb = 512;
+        assert_eq!(s.resolved_mode(), StorageMode::Hybrid);
+        assert_eq!(s.resolved_page_cache_bytes(), 16 * MIB);
+        assert_eq!(s.resolved_raw_cache_bytes(), 32 * MIB);
+        assert_eq!(s.resolved_cache_max_bytes(), 128 * MIB);
+        // Configured values (pre-clamp) are still reported by effective_*.
+        assert_eq!(s.effective_page_cache_bytes(), 64 * MIB);
+        assert_eq!(s.effective_raw_cache_bytes(), 128 * MIB);
+        assert_eq!(s.effective_cache_max_bytes(), 512 * MIB);
+
+        // Explicitly smaller values are kept.
+        let mut small = base.clone();
+        small.memory_limit_mb = 512;
+        small.page_cache_mb = 4;
+        small.raw_cache_mb = 8;
+        small.cache_max_mb = 16;
+        assert_eq!(small.resolved_page_cache_bytes(), 4 * MIB);
+        assert_eq!(small.resolved_raw_cache_bytes(), 8 * MIB);
+        assert_eq!(small.resolved_cache_max_bytes(), 16 * MIB);
+
+        // Explicitly larger values are clamped to the derived caps.
+        let mut large = base.clone();
+        large.memory_limit_mb = 512;
+        large.page_cache_mb = 64;
+        large.raw_cache_mb = 256;
+        large.cache_max_mb = 4096;
+        assert_eq!(large.resolved_page_cache_bytes(), 16 * MIB);
+        assert_eq!(large.resolved_raw_cache_bytes(), 32 * MIB);
+        assert_eq!(large.resolved_cache_max_bytes(), 128 * MIB);
+
+        // Zero disables page/raw cache; 0 disk limit with a limit becomes L/4.
+        let mut zero = base.clone();
+        zero.memory_limit_mb = 1024;
+        zero.page_cache_mb = 0;
+        zero.raw_cache_mb = 0;
+        zero.cache_max_mb = 0;
+        assert_eq!(zero.resolved_page_cache_bytes(), 0);
+        assert_eq!(zero.resolved_raw_cache_bytes(), 0);
+        assert_eq!(zero.resolved_cache_max_bytes(), 256 * MIB);
+        let mut unlimited_disk = base.clone();
+        unlimited_disk.cache_max_mb = 0;
+        assert_eq!(unlimited_disk.resolved_cache_max_bytes(), 0);
+
+        // Hard-only limit is used when soft is unset.
+        let mut hard = base.clone();
+        hard.memory_hard_limit_mb = 1024;
+        assert_eq!(hard.memory_budget_limit_mb(), Some(1024));
+        assert_eq!(hard.resolved_mode(), StorageMode::Hybrid);
+        assert_eq!(hard.resolved_page_cache_bytes(), 32 * MIB);
+        assert_eq!(hard.resolved_raw_cache_bytes(), 64 * MIB);
+        assert_eq!(hard.resolved_cache_max_bytes(), 256 * MIB);
+
+        // Both set: the (lower) soft limit drives the cache caps.
+        let mut both = hard.clone();
+        both.memory_limit_mb = 512;
+        both.memory_hard_limit_mb = 2048;
+        assert_eq!(both.memory_budget_limit_mb(), Some(512));
+        assert_eq!(both.resolved_page_cache_bytes(), 16 * MIB);
+        assert_eq!(both.resolved_raw_cache_bytes(), 32 * MIB);
+        assert_eq!(both.resolved_cache_max_bytes(), 128 * MIB);
+
+        // Tiny limits still keep a 1 MiB cache cap rather than disabling caches.
+        let mut tiny = base.clone();
+        tiny.memory_limit_mb = 8;
+        tiny.page_cache_mb = 64;
+        tiny.raw_cache_mb = 128;
+        tiny.cache_max_mb = 512;
+        assert_eq!(tiny.resolved_page_cache_bytes(), MIB);
+        assert_eq!(tiny.resolved_raw_cache_bytes(), MIB);
+        assert_eq!(tiny.resolved_cache_max_bytes(), 2 * MIB);
+
+        // Clamp helpers are consistent with the resolved methods.
+        assert_eq!(large.clamp_page_cache_bytes(64 * MIB), 16 * MIB);
+        assert_eq!(large.clamp_raw_cache_bytes(256 * MIB), 32 * MIB);
+        assert_eq!(large.clamp_cache_max_bytes(4096 * MIB), 128 * MIB);
+        assert_eq!(large.clamp_page_cache_bytes(0), 0);
+        assert_eq!(large.clamp_raw_cache_bytes(0), 0);
+
+        // Status exposes both configured and budget values.
+        let st = large.memory_status_for(10 * MIB, 10 * MIB);
+        assert_eq!(st.page_cache_bytes, 64 * MIB);
+        assert_eq!(st.budget_page_cache_bytes, 16 * MIB);
+        assert_eq!(st.budget_raw_cache_bytes, 32 * MIB);
+        assert_eq!(st.budget_cache_max_bytes, 128 * MIB);
+        assert!(st.summary().contains("budget_page_cache=16.0MB"), "{}", st.summary());
+        assert!(st.summary().contains("budget_cache_max=128MB"), "{}", st.summary());
+        let _ = std::fs::remove_dir_all(&base.cache_dir);
+    }
+
+    #[test]
+    fn disk_mode_caps_in_memory_caches_and_keeps_disk_cache_policy() {
+        let base = StorageSettings::with_cache_dir(temp_dir("diskmode"));
+        let mut disk = base.clone();
+        disk.mode = StorageMode::Disk;
+        assert_eq!(disk.resolved_mode(), StorageMode::Disk);
+        assert!(disk.resolved_mode().is_disk());
+        // Mode cap: default 64/128 MiB clamp to 8/16 MiB; disk cache stays 512 MiB.
+        assert_eq!(
+            disk.resolved_page_cache_bytes(),
+            DISK_MODE_PAGE_CACHE_CAP_MB * MIB
+        );
+        assert_eq!(
+            disk.resolved_raw_cache_bytes(),
+            DISK_MODE_RAW_CACHE_CAP_MB * MIB
+        );
+        assert_eq!(disk.resolved_cache_max_bytes(), 512 * MIB);
+        assert!(disk.forms_cache, "disk mode keeps the disk form cache enabled by default");
+
+        // Smaller values and disabled (0) stay as configured.
+        let mut small = disk.clone();
+        small.page_cache_mb = 2;
+        small.raw_cache_mb = 0;
+        assert_eq!(small.resolved_page_cache_bytes(), 2 * MIB);
+        assert_eq!(small.resolved_raw_cache_bytes(), 0);
+        assert_eq!(small.clamp_page_cache_bytes(10 * MIB), 8 * MIB);
+        assert_eq!(small.clamp_raw_cache_bytes(10 * MIB), 10 * MIB);
+
+        // Memory limit still applies on top of the mode cap (takes the minimum).
+        let mut limited = disk.clone();
+        limited.memory_limit_mb = 64; // page cap 2 MiB, raw cap 4 MiB, disk 16 MiB
+        assert_eq!(limited.resolved_page_cache_bytes(), 2 * MIB);
+        assert_eq!(limited.resolved_raw_cache_bytes(), 4 * MIB);
+        assert_eq!(limited.resolved_cache_max_bytes(), 16 * MIB);
+
+        // Memory/Hybrid/Auto(resolved Memory) have no mode cap.
+        let mut mem = base.clone();
+        mem.mode = StorageMode::Memory;
+        assert_eq!(mem.resolved_page_cache_bytes(), 64 * MIB);
+        assert_eq!(mem.resolved_raw_cache_bytes(), 128 * MIB);
+        let mut hybrid = base.clone();
+        hybrid.mode = StorageMode::Hybrid;
+        assert_eq!(hybrid.resolved_page_cache_bytes(), 64 * MIB);
+        assert_eq!(hybrid.resolved_raw_cache_bytes(), 128 * MIB);
+        let mut auto = base.clone();
+        auto.mode = StorageMode::Auto;
+        assert_eq!(auto.resolved_mode(), StorageMode::Memory);
+        assert_eq!(auto.resolved_page_cache_bytes(), 64 * MIB);
+        assert_eq!(auto.resolved_raw_cache_bytes(), 128 * MIB);
+
+        let budget = disk.cache_budget();
+        assert_eq!(budget.mode, StorageMode::Disk);
+        assert_eq!(budget.page_cache_bytes, DISK_MODE_PAGE_CACHE_CAP_MB * MIB);
+        assert_eq!(budget.raw_cache_bytes, DISK_MODE_RAW_CACHE_CAP_MB * MIB);
+        let _ = std::fs::remove_dir_all(&base.cache_dir);
+    }
+
+    #[test]
+    fn effective_helpers_apply_disk_and_limit_clamps() {
+        use super::{
+            cache_budget, memory_pressure, resolved_cache_max_bytes, resolved_page_cache_bytes,
+            resolved_raw_cache_bytes,
+        };
+        let _guard = GLOBAL_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = storage_settings();
+        let mut s = StorageSettings::with_cache_dir(temp_dir("globalresolved"));
+        s.mode = StorageMode::Disk;
+        s.memory_limit_mb = 512;
+        set_storage_settings(s.clone());
+        assert_eq!(resolved_page_cache_bytes(), 8 * MIB);
+        assert_eq!(resolved_raw_cache_bytes(), 16 * MIB);
+        assert_eq!(resolved_cache_max_bytes(), 128 * MIB);
+        let b = cache_budget();
+        assert_eq!(b.mode, StorageMode::Disk);
+        assert_eq!(b.page_cache_bytes, 8 * MIB);
+        assert_eq!(b.raw_cache_bytes, 16 * MIB);
+        assert_eq!(b.cache_max_bytes, 128 * MIB);
+        // Pressure is derived from the live RSS against the configured limits.
+        let expected = s.pressure(crate::core::mem::current_rss_bytes());
+        assert_eq!(memory_pressure(), expected);
+        set_storage_settings(previous);
+        let _ = std::fs::remove_dir_all(&s.cache_dir);
     }
 
     #[test]

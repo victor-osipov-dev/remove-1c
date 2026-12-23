@@ -705,9 +705,11 @@ impl RawStoreMode {
     /// The compact encoding stays the default in every storage mode (W27-3):
     /// it is smaller and decodes on demand, which matches `disk`/`hybrid`'s
     /// bounded-memory policy as well as `memory`/`auto`. `raw_cache_mb`
-    /// budgets decoded raw data (reported through `memory_status`), it does
-    /// not switch the store to the eager `Full` layout; use the explicit
-    /// `REMOVE1C_RAW_MODE=full` override for that.
+    /// budgets decoded raw data (reported through `memory_status` and clamped
+    /// by memory limits via `resolved_raw_cache_bytes`); it does **not** switch
+    /// the store to the eager `Full` layout or spill tables to disk — compact
+    /// raw tables stay in RAM. Use the explicit `REMOVE1C_RAW_MODE=full`
+    /// override for the eager layout.
     pub fn from_settings(settings: &super::storage::StorageSettings) -> RawStoreMode {
         match settings.resolved_mode() {
             super::storage::StorageMode::Disk
