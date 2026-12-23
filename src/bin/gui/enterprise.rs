@@ -1404,7 +1404,7 @@ pub(super) struct ItemTableCache {
 
 pub(super) fn build_item_view_cache(db: &remove_1c::core::Db, item: &ItemForm, w: f32) -> ItemViewCache {
     let fingerprint = item.view_fingerprint();
-    let mut appearance_values = item.fields.clone();
+    let mut appearance_values = item.fields.to_btree_map();
     appearance_values
         .entry("Номер".to_string())
         .or_insert_with(|| Value::String(item.number.clone()));
@@ -1438,9 +1438,9 @@ pub(super) fn build_item_view_cache(db: &remove_1c::core::Db, item: &ItemForm, w
             .find_element_named(k)
             .map(|e| e.title.clone())
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| k.clone());
+            .unwrap_or_else(|| k.to_string());
         let ref_object = form_field_ref_target(&db.config, &item.model, &item.object, k);
-        let mut names = vec![k.clone()];
+        let mut names = vec![k.to_string()];
         if let Some(el) = item.model.find_element_named(k) {
             if !el.name.eq_ignore_ascii_case(k) {
                 names.push(el.name.clone());
@@ -1459,7 +1459,7 @@ pub(super) fn build_item_view_cache(db: &remove_1c::core::Db, item: &ItemForm, w
         let shown_value =
             enterprise_appearance_text(&element_appearance, &appearance_values, &value);
         fields.push(ItemFieldDisplay {
-            name: k.clone(),
+            name: k.to_string(),
             title,
             value,
             ref_object,
@@ -1472,7 +1472,7 @@ pub(super) fn build_item_view_cache(db: &remove_1c::core::Db, item: &ItemForm, w
     let mut field_values: BTreeMap<String, String> = item
         .fields
         .iter()
-        .map(|(key, value)| (key.clone(), value.to_1c_string()))
+        .map(|(key, value)| (key.to_string(), value.to_1c_string()))
         .collect();
     field_values
         .entry("Номер".to_string())
@@ -1494,14 +1494,14 @@ pub(super) fn build_item_view_cache(db: &remove_1c::core::Db, item: &ItemForm, w
                 .and_then(|o| o.tabular_section(section))
                 .map(|s| s.synonym.clone())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| section.clone());
+                .unwrap_or_else(|| section.to_string());
             let col_refs = cols
                 .iter()
                 .map(|c| tabular_field_ref_target(&db.config, &item.object, section, c))
                 .collect();
             let _ = rows;
             ItemTableCache {
-                section: section.clone(),
+                section: section.to_string(),
                 label,
                 cols,
                 col_refs,
@@ -2024,7 +2024,7 @@ impl App {
         let section = if item.tables.contains_key("Товары") {
             "Товары".to_string()
         } else {
-            item.tables.keys().next()?.clone()
+            item.tables.keys().next()?.to_string()
         };
         let title = self.object_display_title(&item.object);
         let table =
@@ -2066,7 +2066,7 @@ impl App {
             .map(|(section, rows)| {
                 let cols =
                     report_ui::table_section_columns(item, &self.session.db, section);
-                (section.clone(), rows.clone(), cols)
+                (section.to_string(), rows.clone(), cols)
             })
             .collect()
     }
@@ -6495,7 +6495,7 @@ impl App {
                 }
                 let mut row_values = appearance_values.clone();
                 for (k, val) in row {
-                    row_values.insert(k.clone(), val.clone());
+                    row_values.insert(k.to_string(), val.clone());
                 }
                 for (i, c) in cols.iter().enumerate() {
                     let v = row.get(c).map(|v| v.to_1c_string()).unwrap_or_default();
@@ -6953,7 +6953,7 @@ impl App {
                     let Some(row) = rows.get(ri) else { continue };
                     let mut row_values = appearance_values.clone();
                     for (k, val) in row {
-                        row_values.insert(k.clone(), val.clone());
+                        row_values.insert(k.to_string(), val.clone());
                     }
                     let ry = trect.top() + 22.0 + slot as f32 * 22.0;
                     for (ci, (col_name, _)) in cols.iter().enumerate() {
@@ -8907,11 +8907,16 @@ impl App {
                             item.object.clone(),
                             item.fields
                                 .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .map(|(k, v)| (k.to_string(), v.clone()))
                                 .collect(),
                             item.tables
                                 .iter()
-                                .map(|(s, rows)| (s.clone(), rows.clone()))
+                                .map(|(s, rows)| {
+                                    (
+                                        s.to_string(),
+                                        rows.iter().map(|r| r.to_btree_map()).collect(),
+                                    )
+                                })
                                 .collect(),
                         ))
                     } else if is_catalog {
@@ -8929,11 +8934,16 @@ impl App {
                                     obj,
                                     src.fields
                                         .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .map(|(k, v)| (k.to_string(), v.clone()))
                                         .collect(),
                                     src.tables
                                         .iter()
-                                        .map(|(s, rows)| (s.clone(), rows.clone()))
+                                        .map(|(s, rows)| {
+                                            (
+                                                s.to_string(),
+                                                rows.iter().map(|r| r.to_btree_map()).collect(),
+                                            )
+                                        })
                                         .collect(),
                                 )),
                                 Err(e) => {
@@ -8953,11 +8963,16 @@ impl App {
                                 obj,
                                 src.fields
                                     .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .map(|(k, v)| (k.to_string(), v.clone()))
                                     .collect(),
                                 src.tables
                                     .iter()
-                                    .map(|(s, rows)| (s.clone(), rows.clone()))
+                                    .map(|(s, rows)| {
+                                        (
+                                            s.to_string(),
+                                            rows.iter().map(|r| r.to_btree_map()).collect(),
+                                        )
+                                    })
                                     .collect(),
                             )),
                             Err(e) => {

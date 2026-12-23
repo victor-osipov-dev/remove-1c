@@ -1,4 +1,4 @@
-//! Data-only snapshot persistence for the enterprise runtime.
+﻿//! Data-only snapshot persistence for the enterprise runtime.
 //!
 //! A snapshot stores the DATA part of a [`Db`] (catalogs, documents, registers,
 //! constants, enumerations, event log, counters, ...) and never the
@@ -28,6 +28,7 @@ use super::db::{
     Movement, ObjectItem, PostingRule, SequenceBoundary, TabularRow,
 };
 use super::eventlog::{EventLevel, EventLog, EventLogEntry};
+use super::rowmap::RowMap;
 use super::value::{Ref, Value};
 use crate::meta::rights::RlsTemplate;
 use std::collections::BTreeMap;
@@ -549,10 +550,10 @@ impl<S: SnapshotSink> Writer<S> {
     }
 }
 
-fn push_value_map(out: &mut Vec<String>, map: &BTreeMap<String, Value>) -> Result<(), String> {
+fn push_value_map(out: &mut Vec<String>, map: &RowMap<Value>) -> Result<(), String> {
     out.push(map.len().to_string());
     for (key, value) in map {
-        out.push(key.clone());
+        out.push(key.to_string());
         out.push(encode_value(value)?);
     }
     Ok(())
@@ -560,11 +561,11 @@ fn push_value_map(out: &mut Vec<String>, map: &BTreeMap<String, Value>) -> Resul
 
 fn push_tabular(
     out: &mut Vec<String>,
-    tabular: &BTreeMap<String, Vec<TabularRow>>,
+    tabular: &RowMap<Vec<TabularRow>>,
 ) -> Result<(), String> {
     out.push(tabular.len().to_string());
     for (section, rows) in tabular {
-        out.push(section.clone());
+        out.push(section.to_string());
         out.push(rows.len().to_string());
         for row in rows {
             push_value_map(out, row)?;
@@ -649,7 +650,7 @@ fn write_snapshot_data<S: SnapshotSink>(db: &Db, sink: S) -> Result<(), String> 
             push_value_map(&mut fields, &movement.dims)?;
             fields.push(movement.resources.len().to_string());
             for (key, value) in &movement.resources {
-                fields.push(key.clone());
+                fields.push(key.to_string());
                 fields.push(format!("{:016x}", value.to_bits()));
             }
             // Trailing field (optional in older snapshots): 0 = приход,
@@ -968,13 +969,13 @@ impl Fields {
     }
 }
 
-fn read_value_map(f: &mut Fields, what: &str) -> Result<BTreeMap<String, Value>, String> {
+fn read_value_map(f: &mut Fields, what: &str) -> Result<RowMap<Value>, String> {
     let count = f.next_usize(what)?;
-    let mut map = BTreeMap::new();
+    let mut map = RowMap::new();
     for _ in 0..count {
         let key = f.next(what)?;
         let value = f.next_value(what)?;
-        if map.insert(key.clone(), value).is_some() {
+        if map.contains_key(&key) {
             return Err(format!(
                 "line {}: duplicate key '{}' in {}",
                 f.line,
@@ -982,15 +983,16 @@ fn read_value_map(f: &mut Fields, what: &str) -> Result<BTreeMap<String, Value>,
                 what
             ));
         }
+        map.insert(key, value);
     }
     Ok(map)
 }
 
 fn read_tabular(
     f: &mut Fields,
-) -> Result<BTreeMap<String, Vec<TabularRow>>, String> {
+) -> Result<RowMap<Vec<TabularRow>>, String> {
     let section_count = f.next_usize("tabular section count")?;
-    let mut tabular = BTreeMap::new();
+    let mut tabular = RowMap::new();
     for _ in 0..section_count {
         let section = f.next("tabular section name")?;
         let row_count = f.next_usize("tabular row count")?;
@@ -998,13 +1000,14 @@ fn read_tabular(
         for _ in 0..row_count {
             rows.push(read_value_map(f, "tabular row")?);
         }
-        if tabular.insert(section.clone(), rows).is_some() {
+        if tabular.contains_key(&section) {
             return Err(format!(
                 "line {}: duplicate tabular section '{}'",
                 f.line,
                 escape_str(&section)
             ));
         }
+        tabular.insert(section, rows);
     }
     Ok(tabular)
 }
@@ -1077,7 +1080,7 @@ struct Parsed {
     calculation_registers: BTreeMap<String, Vec<CalculationRecord>>,
     sequences: BTreeMap<String, Vec<SequenceBoundary>>,
     posting_rules: Vec<PostingRule>,
-    object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    object_rows: BTreeMap<String, Vec<RowMap<Value>>>,
     document_modules: BTreeMap<String, String>,
     next_catalog_code: BTreeMap<String, u64>,
     next_document_number: BTreeMap<String, u64>,
@@ -1252,18 +1255,19 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
             let registrar_key = f.next("registrar key")?;
             let dims = read_value_map(f, "movement dimensions")?;
             let res_count = f.next_usize("movement resource count")?;
-            let mut resources = BTreeMap::new();
+            let mut resources = RowMap::new();
             for _ in 0..res_count {
                 let key = f.next("movement resource name")?;
                 let raw = f.next("movement resource value")?;
                 let value = parse_bits(&raw, f.line, "movement resource")?;
-                if resources.insert(key.clone(), value).is_some() {
+                if resources.contains_key(&key) {
                     return Err(format!(
                         "line {}: duplicate movement resource '{}'",
                         f.line,
                         escape_str(&key)
                     ));
                 }
+                resources.insert(key, value);
             }
             // Older snapshots have no trailing record-kind field (приход).
             let record_kind = if f.has_more() {
@@ -2055,19 +2059,19 @@ mod tests {
             vec![
                 InformationRecord {
                     period: Some("20260101120000".into()),
-                    dims: BTreeMap::from([(
+                    dims: RowMap::from([(
                         "Валюта".into(),
                         Value::String("USD\n$".into()),
                     )]),
-                    resources: BTreeMap::from([
+                    resources: RowMap::from([
                         ("Курс".into(), Value::Number(90.5)),
                         ("Кратность".into(), Value::Number(1.0)),
                     ]),
                 },
                 InformationRecord {
                     period: None,
-                    dims: BTreeMap::from([("Валюта".into(), Value::String("EUR".into()))]),
-                    resources: BTreeMap::from([("Курс".into(), Value::Number(99.25))]),
+                    dims: RowMap::from([("Валюта".into(), Value::String("EUR".into()))]),
+                    resources: RowMap::from([("Курс".into(), Value::Number(99.25))]),
                 },
             ],
         );
@@ -2087,11 +2091,11 @@ mod tests {
                     Value::String("Поставщик".into()),
                     Value::Null,
                 ],
-                dims: BTreeMap::from([(
+                dims: RowMap::from([(
                     "Организация".into(),
                     Value::String("ООО \"Ромашка\"".into()),
                 )]),
-                resources: BTreeMap::from([("Сумма".into(), Value::Number(199.25))]),
+                resources: RowMap::from([("Сумма".into(), Value::Number(199.25))]),
             }],
         );
         db.accounting_registers
@@ -2114,12 +2118,12 @@ mod tests {
         db.object_rows.insert(
             "ЖурналДокументов".into(),
             vec![
-                BTreeMap::from([
+                RowMap::from([
                     ("Документ".into(), Value::Ref(Ref::new("Заказы", &number))),
                     ("Сумма".into(), Value::Number(1.5)),
                     ("Текст".into(), Value::String("a\tb\nc".into())),
                 ]),
-                BTreeMap::from([("Пусто".into(), Value::Null)]),
+                RowMap::from([("Пусто".into(), Value::Null)]),
             ],
         );
         db.object_rows.insert("ПустыеСтроки".into(), Vec::new());
@@ -2633,8 +2637,8 @@ mod tests {
                 code: "01".into(),
                 description: "Main".into(),
                 marked: false,
-                attrs: BTreeMap::from([("Flag".into(), Value::Bool(true))]),
-                tabular: BTreeMap::new(),
+                attrs: RowMap::from([("Flag".into(), Value::Bool(true))]),
+                tabular: RowMap::new(),
             }],
         );
         source.chart_of_characteristic_types.insert(
@@ -2643,10 +2647,10 @@ mod tests {
                 code: "C1".into(),
                 description: "Char".into(),
                 marked: true,
-                attrs: BTreeMap::new(),
-                tabular: BTreeMap::from([(
+                attrs: RowMap::new(),
+                tabular: RowMap::from([(
                     "Lines".into(),
-                    vec![BTreeMap::from([("Note".into(), Value::String("x".into()))])],
+                    vec![RowMap::from([("Note".into(), Value::String("x".into()))])],
                 )]),
             }],
         );
@@ -2656,8 +2660,8 @@ mod tests {
                 code: "K1".into(),
                 description: "Kind".into(),
                 marked: false,
-                attrs: BTreeMap::new(),
-                tabular: BTreeMap::new(),
+                attrs: RowMap::new(),
+                tabular: RowMap::new(),
             }],
         );
         source.exchange_plans.insert(
@@ -2666,8 +2670,8 @@ mod tests {
                 code: "N1".into(),
                 description: "Node".into(),
                 marked: false,
-                attrs: BTreeMap::from([("Link".into(), Value::String("l".into()))]),
-                tabular: BTreeMap::new(),
+                attrs: RowMap::from([("Link".into(), Value::String("l".into()))]),
+                tabular: RowMap::new(),
             }],
         );
         source.filter_criteria.insert(
@@ -2676,8 +2680,8 @@ mod tests {
                 code: "F1".into(),
                 description: "Filter".into(),
                 marked: true,
-                attrs: BTreeMap::new(),
-                tabular: BTreeMap::new(),
+                attrs: RowMap::new(),
+                tabular: RowMap::new(),
             }],
         );
         source.calculation_registers.insert(
@@ -2694,8 +2698,8 @@ mod tests {
                 action_period_till: Some("31.01.2026 0:00:00".into()),
                 base_period_from: None,
                 base_period_till: None,
-                dims: BTreeMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
-                resources: BTreeMap::from([("Amount".into(), Value::Number(10.5))]),
+                dims: RowMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
+                resources: RowMap::from([("Amount".into(), Value::Number(10.5))]),
             }],
         );
         source.sequences.insert(
@@ -2703,8 +2707,8 @@ mod tests {
             vec![SequenceBoundary {
                 period: Some("01.02.2026 9:00:00".into()),
                 recorder: None,
-                dims: BTreeMap::from([("Org".into(), Value::String("OrgA".into()))]),
-                resources: BTreeMap::from([("Val".into(), Value::Number(2.5))]),
+                dims: RowMap::from([("Org".into(), Value::String("OrgA".into()))]),
+                resources: RowMap::from([("Val".into(), Value::Number(2.5))]),
             }],
         );
         let text = snapshot_data(&source).unwrap();

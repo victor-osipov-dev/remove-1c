@@ -1991,9 +1991,9 @@ mod tests {
             .constants
             .insert("СтавкаНДС".into(), Value::Number(20.0));
 
-        let mut dims = std::collections::BTreeMap::new();
+        let mut dims = crate::core::RowMap::new();
         dims.insert("Товар".into(), Value::Ref(item.clone()));
-        let mut resources = std::collections::BTreeMap::new();
+        let mut resources = crate::core::RowMap::new();
         resources.insert("Цена".into(), Value::Number(450.5));
         session
             .db

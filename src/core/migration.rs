@@ -207,8 +207,8 @@ fn section_columns(object: &MetadataObject) -> BTreeMap<String, BTreeSet<String>
         .collect()
 }
 
-fn count_stale<'a>(keys: impl Iterator<Item = &'a String>, known: &BTreeSet<String>) -> usize {
-    keys.filter(|key| !known.contains(*key)).count()
+fn count_stale<'a>(keys: impl Iterator<Item = &'a crate::core::AttrKey>, known: &BTreeSet<String>) -> usize {
+    keys.filter(|key| !known.contains(key.as_str())).count()
 }
 
 /// Stored values that the target metadata no longer declares: attributes of
@@ -237,7 +237,7 @@ fn stale_attribute_values(db: &Db, object: &MetadataObject) -> usize {
                             + doc
                                 .tabular
                                 .iter()
-                                .map(|(name, rows)| match sections.get(name) {
+                                .map(|(name, rows)| match sections.get(name.as_str()) {
                                     Some(columns) => rows
                                         .iter()
                                         .map(|row| count_stale(row.keys(), columns))
@@ -300,19 +300,19 @@ fn clean_object(db: &mut Db, object: &MetadataObject) {
         ObjectKind::Catalog => {
             if let Some(items) = db.catalogs.get_mut(&object.name) {
                 for item in items {
-                    item.attrs.retain(|key, _| attrs.contains(key));
+                    item.attrs.retain(|key, _| attrs.contains(key.as_str()));
                 }
             }
         }
         ObjectKind::Document => {
             if let Some(docs) = db.documents.get_mut(&object.name) {
                 for doc in docs {
-                    doc.attrs.retain(|key, _| attrs.contains(key));
-                    doc.tabular.retain(|name, _| sections.contains_key(name));
+                    doc.attrs.retain(|key, _| attrs.contains(key.as_str()));
+                    doc.tabular.retain(|name, _| sections.contains_key(name.as_str()));
                     for (name, rows) in doc.tabular.iter_mut() {
-                        let columns = &sections[name];
+                        let columns = &sections[name.as_str()];
                         for row in rows {
-                            row.retain(|key, _| columns.contains(key));
+                            row.retain(|key, _| columns.contains(key.as_str()));
                         }
                     }
                 }
@@ -321,24 +321,24 @@ fn clean_object(db: &mut Db, object: &MetadataObject) {
         ObjectKind::AccumulationRegister => {
             if let Some(movements) = db.registers.get_mut(&object.name) {
                 for movement in movements {
-                    movement.dims.retain(|key, _| attrs.contains(key));
-                    movement.resources.retain(|key, _| attrs.contains(key));
+                    movement.dims.retain(|key, _| attrs.contains(key.as_str()));
+                    movement.resources.retain(|key, _| attrs.contains(key.as_str()));
                 }
             }
         }
         ObjectKind::InformationRegister => {
             if let Some(records) = db.information_registers.get_mut(&object.name) {
                 for record in records {
-                    record.dims.retain(|key, _| attrs.contains(key));
-                    record.resources.retain(|key, _| attrs.contains(key));
+                    record.dims.retain(|key, _| attrs.contains(key.as_str()));
+                    record.resources.retain(|key, _| attrs.contains(key.as_str()));
                 }
             }
         }
         ObjectKind::AccountingRegister => {
             if let Some(entries) = db.accounting_registers.get_mut(&object.name) {
                 for entry in entries {
-                    entry.dims.retain(|key, _| attrs.contains(key));
-                    entry.resources.retain(|key, _| attrs.contains(key));
+                    entry.dims.retain(|key, _| attrs.contains(key.as_str()));
+                    entry.resources.retain(|key, _| attrs.contains(key.as_str()));
                 }
             }
         }
@@ -650,13 +650,13 @@ mod tests {
         let mut db = Db::new(source);
         {
             let docs = db.documents.get_mut("Заказы").unwrap();
-            let mut row = std::collections::BTreeMap::new();
+            let mut row = crate::core::RowMap::new();
             row.insert(
                 "Номенклатура".to_string(),
                 crate::core::Value::String("Товар".into()),
             );
             row.insert("Цена".to_string(), crate::core::Value::Number(10.0));
-            let mut tabular = std::collections::BTreeMap::new();
+            let mut tabular = crate::core::RowMap::new();
             tabular.insert("Товары".to_string(), vec![row]);
             docs.push(crate::core::DocumentObject {
                 number: "00000001".into(),

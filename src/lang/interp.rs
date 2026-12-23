@@ -15,7 +15,7 @@
 use super::ast::*;
 use super::debug::{Debugger, DebugTrace, TraceEntry};
 use crate::core::locks::{LockError, LockKey, LockManager, LockMode};
-use crate::core::{CatalogItem, Db, DocumentObject, Ref, Value};
+use crate::core::{CatalogItem, Db, DocumentObject, Ref, RowMap, Value};
 use crate::meta::mxl::{self, MxlParams};
 use crate::meta::{CommonModule, MetadataObject, ObjectKind, TypeDef};
 use crate::query::dcs::{
@@ -1275,7 +1275,7 @@ struct CatalogObjectState {
     code: String,
     description: String,
     marked: bool,
-    attrs: BTreeMap<String, Value>,
+    attrs: RowMap<Value>,
     extra: BTreeMap<String, Value>,
     written: bool,
 }
@@ -1287,10 +1287,10 @@ struct DocumentObjectState {
     date: String,
     posted: bool,
     marked: bool,
-    attrs: BTreeMap<String, Value>,
+    attrs: RowMap<Value>,
     extra: BTreeMap<String, Value>,
     /// section canonical name -> rows (each row is column canonical name -> value)
-    sections: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    sections: RowMap<Vec<crate::core::TabularRow>>,
     written: bool,
 }
 
@@ -4330,9 +4330,9 @@ impl Interp {
                 let item = input.catalog.clone().unwrap_or(CatalogItem {
                     code: String::new(),
                     description: String::new(),
-                    attrs: BTreeMap::new(),
+                    attrs: RowMap::new(),
                     marked: false,
-                    tabular: BTreeMap::new(),
+                    tabular: RowMap::new(),
                 });
                 let id = self.register_catalog_state(&meta, &item);
                 (Value::CatalogObject(id), id)
@@ -8524,7 +8524,7 @@ impl Interp {
                 ];
                 for (k, v) in &obj.attrs {
                     if !out.iter().any(|(n, _)| names_eq(n, k)) {
-                        out.push((k.clone(), v.clone()));
+                        out.push((k.to_string(), v.clone()));
                     }
                 }
                 Ok(out)
@@ -8540,7 +8540,7 @@ impl Interp {
                 ];
                 for (k, v) in &doc.attrs {
                     if !out.iter().any(|(n, _)| names_eq(n, k)) {
-                        out.push((k.clone(), v.clone()));
+                        out.push((k.to_string(), v.clone()));
                     }
                 }
                 Ok(out)
@@ -8620,7 +8620,7 @@ impl Interp {
                         obj.attrs
                             .keys()
                             .find(|k| names_eq(k, name))
-                            .cloned()
+                            .map(|k| k.to_string())
                             .or_else(|| {
                                 obj.meta
                                     .attributes
@@ -8663,7 +8663,7 @@ impl Interp {
                         doc.attrs
                             .keys()
                             .find(|k| names_eq(k, name))
-                            .cloned()
+                            .map(|k| k.to_string())
                             .or_else(|| {
                                 doc.meta
                                     .attributes
@@ -14394,10 +14394,10 @@ impl Interp {
                     let mut s = BTreeMap::new();
                     s.insert("Регистратор".into(), Value::Ref(m.registrar.clone()));
                     for (k, v) in &m.dims {
-                        s.insert(k.clone(), v.clone());
+                        s.insert(k.to_string(), v.clone());
                     }
                     for (k, v) in &m.resources {
-                        s.insert(k.clone(), Value::Number(*v));
+                        s.insert(k.to_string(), Value::Number(*v));
                     }
                     rows.push(Value::Structure(s));
                 }
@@ -14414,10 +14414,10 @@ impl Interp {
                     s.insert("Период".into(), Value::Date(period.clone()));
                 }
                 for (k, v) in &r.dims {
-                    s.insert(k.clone(), v.clone());
+                    s.insert(k.to_string(), v.clone());
                 }
                 for (k, v) in &r.resources {
-                    s.insert(k.clone(), v.clone());
+                    s.insert(k.to_string(), v.clone());
                 }
                 rows.push(Value::Structure(s));
             }
@@ -14482,10 +14482,10 @@ impl Interp {
                     Value::Array(entry.credit_subconto.clone()),
                 );
                 for (k, v) in &entry.dims {
-                    s.entry(k.clone()).or_insert_with(|| v.clone());
+                    s.entry(k.to_string()).or_insert_with(|| v.clone());
                 }
                 for (k, v) in &entry.resources {
-                    s.entry(k.clone()).or_insert_with(|| v.clone());
+                    s.entry(k.to_string()).or_insert_with(|| v.clone());
                 }
                 rows.push(Value::Structure(s));
             }
@@ -14568,8 +14568,8 @@ impl Interp {
             })
             .unwrap_or_default();
         let mut period: Option<String> = None;
-        let mut dims = BTreeMap::new();
-        let mut resources = BTreeMap::new();
+        let mut dims = RowMap::new();
+        let mut resources = RowMap::new();
         for (key, value) in s {
             if key == MARKER_KEY
                 || key == NAME_KEY
@@ -14849,7 +14849,7 @@ impl Interp {
 
     fn create_catalog_object(&mut self, catalog: &str) -> Result<Value, LangError> {
         let meta = self.find_meta(catalog, ObjectKind::Catalog)?;
-        let mut attrs = BTreeMap::new();
+        let mut attrs = RowMap::new();
         for a in &meta.attributes {
             if names_eq(&a.name, "Наименование") {
                 continue;
@@ -14880,11 +14880,11 @@ impl Interp {
                 .map_err(|e| LangError::Runtime(e.to_string()))?
                 .date
         };
-        let mut attrs = BTreeMap::new();
+        let mut attrs = RowMap::new();
         for a in &meta.attributes {
             attrs.insert(a.name.clone(), a.ty.default_value());
         }
-        let mut sections = BTreeMap::new();
+        let mut sections = RowMap::new();
         for ts in &meta.tabular_sections {
             sections.insert(ts.name.clone(), Vec::new());
         }
@@ -15109,7 +15109,7 @@ impl Interp {
                     .attrs
                     .keys()
                     .find(|k| names_eq(k, name))
-                    .cloned()
+                    .map(|k| k.to_string())
                     .or_else(|| {
                         obj.meta
                             .attributes
@@ -15258,7 +15258,7 @@ impl Interp {
                     .attrs
                     .keys()
                     .find(|k| names_eq(k, name))
-                    .cloned()
+                    .map(|k| k.to_string())
                     .or_else(|| {
                         doc.meta
                             .attributes
@@ -15313,7 +15313,7 @@ impl Interp {
                 .iter()
                 .find(|t| t.name == section)
                 .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
-            let mut map = BTreeMap::new();
+            let mut map = RowMap::new();
             for a in &ts.attributes {
                 map.insert(a.name.clone(), a.ty.default_value());
             }
@@ -24328,7 +24328,7 @@ fn assign_nested_structure_field(
     }
 }
 
-fn lookup_attr<'a>(attrs: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
+fn lookup_attr<'a>(attrs: &'a RowMap<Value>, name: &str) -> Option<&'a Value> {
     attrs
         .get(name)
         .or_else(|| attrs.iter().find(|(k, _)| names_eq(k, name)).map(|(_, v)| v))

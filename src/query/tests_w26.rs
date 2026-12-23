@@ -11,8 +11,7 @@ use super::tests::{
     raw_db,
 };
 use super::{execute, QueryError};
-use crate::core::{Movement, Ref, Value};
-use std::collections::BTreeMap;
+use crate::core::{Movement, Ref, RowMap, Value};
 
 fn ref_nom(code: &str) -> Value {
     Value::Ref(Ref::new("Номенклатура", code))
@@ -179,8 +178,8 @@ fn w26_accumulation_balances_and_turnovers_periodicity() {
         .unwrap()
         .push(Movement {
             registrar: Ref::new("Заказы", &number),
-            dims: BTreeMap::from([("Номенклатура".into(), nom1.clone())]),
-            resources: BTreeMap::from([("Количество".into(), 1.0)]),
+            dims: RowMap::from([("Номенклатура".into(), nom1.clone())]),
+            resources: RowMap::from([("Количество".into(), 1.0)]),
             record_kind: 1.0,
         });
 

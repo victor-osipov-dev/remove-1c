@@ -216,7 +216,7 @@ pub(super) fn table_section_columns(
     if let Some(rows) = item.tables.get(section) {
         if let Some(first) = rows.first() {
             if !first.is_empty() {
-                return first.keys().cloned().collect();
+                return first.keys().map(|k| k.to_string()).collect();
             }
         }
     }
