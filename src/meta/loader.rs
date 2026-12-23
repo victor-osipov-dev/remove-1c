@@ -79,6 +79,16 @@ use crate::storage::deflate::inflate_raw;
 use crate::storage::dt::DtValue;
 use crate::storage::{Cd1BlobRef, Cd1File, Cd1Row, Cd1Table, Cd1Value, DateTime};
 
+// W28-4: compiled module `image` parser/disassembler/evaluator lives in
+// `compiled.rs`; it is declared here (instead of `meta/mod.rs`, owned by a
+// parallel wave task) and its public items are re-exported from this loader.
+#[path = "compiled.rs"]
+mod compiled;
+pub use compiled::{
+    opcode_name, CompiledCommand, CompiledConst, CompiledEvalError, CompiledInfo, CompiledModule,
+    CompiledModuleCounts, CompiledProc, CompiledValue, CompiledVar, CompiledVm,
+};
+
 /// Stream table rows through the paged 1CD reader; the callback gets the row
 /// index and a borrowed reusable row buffer. Callback errors (`String`) are
 /// returned verbatim, reader errors are stringified.
@@ -1903,6 +1913,195 @@ fn module_container_named_payloads(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>
 fn module_container_payloads(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     module_container_named_payloads(data)
         .map(|chunks| chunks.into_iter().map(|(_, bytes)| bytes).collect())
+}
+
+/// A compiled common module (CONFIG metadata class 12) extracted from its
+/// `<guid>.0` `image`/`info` container together with the parsed image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledCommonModule {
+    /// Lower-case metadata descriptor GUID.
+    pub guid: String,
+    /// Metadata name (for example `уатЗащищенныеФункцииСервер`).
+    pub name: String,
+    /// Parsed `image` stream (plus the adjacent `info` stream, if present).
+    pub module: CompiledModule,
+}
+
+/// Decode a CONFIG `.0` resource payload as a compiled module container.
+///
+/// Accepts the raw stored bytes (compressed or uncompressed container), reads
+/// the legacy 1C block container streams, and parses the `image` stream. The
+/// optional `info` stream is parsed as well and attached to
+/// [`CompiledModule::info`].
+///
+/// Returns `None` when the payload has no `image` stream (ordinary BSL source,
+/// form layouts, templates, ...). Returns `Some(Err(..))` when an `image`
+/// stream exists but is malformed or unsupported; nothing is guessed.
+pub fn compiled_module_from_resource(raw: &[u8]) -> Option<Result<CompiledModule, String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = decode_config_resource(raw);
+    compiled_module_from_decoded_resource(&decoded)
+}
+
+fn compiled_module_from_decoded_resource(
+    decoded: &[u8],
+) -> Option<Result<CompiledModule, String>> {
+    if !decoded.starts_with(&MODULE_CONTAINER_MAGIC) {
+        return None;
+    }
+    let chunks = module_container_named_payloads(decoded)?;
+    let mut image: Option<Vec<u8>> = None;
+    let mut info: Option<Vec<u8>> = None;
+    for (name, bytes) in chunks {
+        if name.eq_ignore_ascii_case("image") {
+            if image.is_none() {
+                image = Some(bytes);
+            }
+        } else if name.eq_ignore_ascii_case("info") && info.is_none() {
+            info = Some(bytes);
+        }
+    }
+    let image = image?;
+    Some(CompiledModule::from_image_with_info(
+        &image,
+        info.as_deref(),
+    ))
+}
+
+/// Reads compiled common modules from a `.cf` configuration.
+///
+/// Only dot-less metadata entries (decoded to find class-12 common module
+/// descriptors) and the matching `<guid>.0` resources are read; other CONFIG
+/// resources are not inflated. Modules whose `.0` resource is ordinary BSL
+/// source or has no `image` stream are skipped. Modules are returned sorted by
+/// name (case-insensitive), then GUID.
+pub fn load_compiled_common_modules_from_cf(
+    path: &Path,
+) -> Result<Vec<CompiledCommonModule>, String> {
+    let mut cf = CfFile::open(path)
+        .map_err(|e| format!("open .cf {}: {}", path.display(), e))?;
+    let metadata_indices: Vec<(usize, String)> = cf
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.name.contains('.'))
+        .map(|(index, entry)| (index, entry.name.clone()))
+        .collect();
+    let mut files: Vec<ConfigFile> = Vec::new();
+    for (index, name) in metadata_indices {
+        let raw = cf
+            .read_entry_at(index)
+            .map_err(|e| format!("read .cf metadata '{}': {}", name, e))?;
+        if let Some(file) = decode_config_file(name, &raw) {
+            files.push(file);
+        }
+    }
+    let mut zero_indices: HashMap<String, usize> = HashMap::new();
+    for (index, entry) in cf.entries().iter().enumerate() {
+        if entry.name.ends_with(".0") {
+            zero_indices
+                .entry(entry.name.to_ascii_lowercase())
+                .or_insert(index);
+        }
+    }
+    collect_compiled_common_modules(&files, |candidate| {
+        let Some(&index) = zero_indices.get(&candidate.to_ascii_lowercase()) else {
+            return Ok(None);
+        };
+        cf.read_entry_at(index)
+            .map(Some)
+            .map_err(|e| format!("read .cf resource '{}': {}", candidate, e))
+    })
+}
+
+/// Same extraction as [`load_compiled_common_modules_from_cf`] over already
+/// read CONFIG entries (`name` + raw stored bytes), matching the `.dt`/`.cf`
+/// `DtEntry` representation. Useful for tests and callers that stream entries.
+pub fn compiled_common_modules_from_entries(
+    entries: &[crate::storage::dt::DtEntry],
+) -> Result<Vec<CompiledCommonModule>, String> {
+    let files: Vec<ConfigFile> = entries
+        .iter()
+        .filter(|entry| !entry.name.contains('.'))
+        .filter_map(|entry| decode_config_file(entry.name.clone(), &entry.data))
+        .collect();
+    let mut zero_indices: HashMap<String, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.name.ends_with(".0") {
+            zero_indices
+                .entry(entry.name.to_ascii_lowercase())
+                .or_insert(index);
+        }
+    }
+    collect_compiled_common_modules(&files, |candidate| {
+        Ok(zero_indices
+            .get(&candidate.to_ascii_lowercase())
+            .map(|&index| entries[index].data.clone()))
+    })
+}
+
+fn collect_compiled_common_modules<F>(
+    files: &[ConfigFile],
+    mut read_resource: F,
+) -> Result<Vec<CompiledCommonModule>, String>
+where
+    F: FnMut(&str) -> Result<Option<Vec<u8>>, String>,
+{
+    let mut targets: Vec<(String, String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cf in files {
+        let Some((desc, _)) = decode_common_module_metadata(&cf.value) else {
+            continue;
+        };
+        let guid = desc.guid.to_ascii_lowercase();
+        if !seen.insert(guid.clone()) {
+            continue;
+        }
+        targets.push((guid, desc.name, cf.filename.to_ascii_lowercase()));
+    }
+    let mut out: Vec<CompiledCommonModule> = Vec::new();
+    for (guid, name, filename) in targets {
+        let mut candidates: Vec<String> = Vec::new();
+        for candidate in [
+            format!("{guid}.0"),
+            format!("{filename}.0"),
+            format!("{}.0", name.to_ascii_lowercase()),
+        ] {
+            if !candidate.is_empty() && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        for candidate in candidates {
+            let Some(raw) = read_resource(&candidate)
+                .map_err(|e| format!("compiled common module {}: {}", name, e))?
+            else {
+                continue;
+            };
+            if let Some(result) = compiled_module_from_resource(&raw) {
+                let module = result.map_err(|e| {
+                    format!(
+                        "compiled common module {} ({}): {}",
+                        name, candidate, e
+                    )
+                })?;
+                out.push(CompiledCommonModule {
+                    guid: guid.clone(),
+                    name: name.clone(),
+                    module,
+                });
+            }
+            break;
+        }
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.guid.cmp(&b.guid))
+    });
+    Ok(out)
 }
 
 fn module_from_container(decoded: &[u8]) -> Option<String> {
@@ -7756,6 +7955,184 @@ mod tests {
         assert_eq!(config.common_modules.len(), 1);
         assert_eq!(config.common_modules[0].name, "ЗащищенныйМодуль");
         assert!(config.common_modules[0].module.is_empty());
+    }
+
+    fn w28_4_compiled_image() -> String {
+        concat!(
+            "\u{feff}{1,\r\n",
+            "{\"Cmd\",3,4294967295,\r\n",
+            "{1,1},\r\n",
+            "{4,0},\r\n",
+            "{45,0}},\r\n",
+            "{\"Const\",1,\r\n",
+            "{\"S\",\"x\"}},\r\n",
+            "{\"Var\",1,\r\n",
+            "{\"V\",2,-1}},\r\n",
+            "{\"Proc\",1,\r\n",
+            "{\"P\",17,0,0}}\r\n",
+            "}"
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn w28_4_compiled_module_resource_parses_image_and_info() {
+        let image = w28_4_compiled_image();
+        let info = "\u{feff}{3,2,0,\"\",0}";
+        let container = build_legacy_named_streams_container(
+            &[("image", image.as_bytes()), ("info", info.as_bytes())],
+            b"\r\n{0}",
+        );
+        for stored in [
+            container.clone(),
+            crate::storage::deflate::encode(&container),
+        ] {
+            let parsed = compiled_module_from_resource(&stored)
+                .expect("container with image stream is a compiled module")
+                .expect("synthetic image is valid");
+            assert_eq!(parsed.version, 1);
+            assert_eq!(parsed.entry_point, None);
+            assert_eq!(parsed.commands.len(), 3);
+            assert_eq!(parsed.commands[0], CompiledCommand { opcode: 1, arg: 1 });
+            assert_eq!(parsed.consts.len(), 1);
+            assert_eq!(parsed.consts[0].as_str(), Some("x"));
+            assert_eq!(parsed.vars.len(), 1);
+            assert_eq!(parsed.vars[0].name, "V");
+            assert_eq!(parsed.procs.len(), 1);
+            assert_eq!(parsed.procs[0].name, "P");
+            assert_eq!(parsed.procs[0].signature(), "Функция P() Экспорт");
+            let info = parsed.info.as_ref().expect("info stream parsed");
+            assert_eq!(info.text, "{3,2,0,\"\",0}");
+            assert_eq!(info.format_version(), Some(3));
+            assert_eq!(info.module_kind(), Some(2));
+        }
+    }
+
+    #[test]
+    fn w28_4_compiled_module_resource_ignores_source_and_reports_malformed() {
+        // Ordinary BSL source container (no image stream) is not a compiled
+        // module and must not be detected as one.
+        let bsl = build_legacy_named_streams_container(
+            &[
+                ("info", b"\xEF\xBB\xBF{3,2,0,\"\",0}"),
+                ("text", "Процедура Тест()\r\nКонецПроцедуры".as_bytes()),
+            ],
+            b"\r\n{0}",
+        );
+        assert!(compiled_module_from_resource(&bsl).is_none());
+        assert!(compiled_module_from_resource(b"").is_none());
+
+        // An image stream that is malformed returns an explicit error, not a
+        // fabricated/empty module.
+        let bad_image = "\u{feff}{1,{\"Cmd\",2,4294967295,{1,1}}}";
+        let bad = build_legacy_named_streams_container(
+            &[("image", bad_image.as_bytes()), ("info", b"\xEF\xBB\xBF{3,2,0,\"\",0}")],
+            b"\r\n{0}",
+        );
+        let err = compiled_module_from_resource(&bad)
+            .expect("image stream present")
+            .expect_err("malformed image must fail");
+        assert!(err.contains("Cmd count mismatch"), "{}", err);
+    }
+
+    #[test]
+    fn w28_4_compiled_common_modules_from_entries() {
+        let guid = "10000000-0000-0000-0000-000000000012";
+        let desc = desc_v8(guid, "ЗащищенныйМодуль", "Защищенный");
+        let meta = format!(
+            "\u{feff}{{1,{{12,{},{}}},0}}",
+            desc, "1,1,0,0,1,0,0,0"
+        );
+        let image = w28_4_compiled_image();
+        let container = build_legacy_named_streams_container(
+            &[
+                ("image", image.as_bytes()),
+                ("info", b"\xEF\xBB\xBF{3,2,0,\"\",0}"),
+            ],
+            b"\r\n{0}",
+        );
+        let entries = vec![
+            crate::storage::dt::DtEntry {
+                name: guid.to_string(),
+                data: crate::storage::deflate::encode(meta.as_bytes()),
+            },
+            crate::storage::dt::DtEntry {
+                name: format!("{guid}.0"),
+                data: crate::storage::deflate::encode(&container),
+            },
+        ];
+        let modules = compiled_common_modules_from_entries(&entries).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].guid, guid);
+        assert_eq!(modules[0].name, "ЗащищенныйМодуль");
+        assert_eq!(modules[0].module.commands.len(), 3);
+        assert_eq!(
+            modules[0]
+                .module
+                .info
+                .as_ref()
+                .map(|i| i.text.as_str()),
+            Some("{3,2,0,\"\",0}")
+        );
+    }
+
+    #[test]
+    fn w28_4_real_config_compiled_modules_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                } else if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let config_dir = std::env::var("REMOVE1C_REAL_CONFIG_DIR").unwrap_or_else(|_| {
+            r"C:\Users\victor\Desktop\Projects\1c\configs".to_string()
+        });
+        for (label, file_name, expect_compiled) in [
+            ("UAT", "UATProf_2.2.31.1.cf", true),
+            ("UPP", "Enterprise_1_3_290_1_cf.cf", true),
+            ("ZUP", "HRM_3_1_40_24_cf.cf", false),
+        ] {
+            let Some(path) = find_file(Path::new(&config_dir), file_name) else {
+                println!("W28-4 REAL {}: skipped ({} not found)", label, file_name);
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let modules = load_compiled_common_modules_from_cf(&path).expect("load compiled modules");
+            let commands: usize = modules
+                .iter()
+                .map(|m| m.module.commands.len())
+                .sum();
+            let procs: usize = modules
+                .iter()
+                .map(|m| m.module.counts().compiled_procs)
+                .sum();
+            println!(
+                "W28-4 REAL {}: compiled_modules={} commands={} compiled_procs={} elapsed={:.1}s",
+                label,
+                modules.len(),
+                commands,
+                procs,
+                started.elapsed().as_secs_f64()
+            );
+            for m in modules.iter().take(3) {
+                println!("  {}: {}", m.name, m.module.summary_line());
+            }
+            if expect_compiled {
+                assert!(!modules.is_empty(), "{}: expected compiled modules", label);
+            }
+        }
     }
 
     #[test]
