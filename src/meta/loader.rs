@@ -1777,7 +1777,7 @@ pub(crate) fn decode_config_file(filename: String, raw: &[u8]) -> Option<ConfigF
     })
 }
 
-const MODULE_KEYWORDS: [&str; 14] = [
+const MODULE_KEYWORDS: [&str; 27] = [
     "Процедура",
     "Функция",
     "//",
@@ -1792,6 +1792,20 @@ const MODULE_KEYWORDS: [&str; 14] = [
     "&НаСервереБезКонтекста",
     "&НаКлиентеНаСервереБезКонтекста",
     "&Асинх",
+    // English BSL spellings of the same module-start tokens.
+    "Procedure",
+    "Function",
+    "Var",
+    "#Region",
+    "#If",
+    "#Insert",
+    "#Delete",
+    "#Use",
+    "&AtClient",
+    "&AtServer",
+    "&AtServerNoContext",
+    "&AtClientAtServerNoContext",
+    "&Asynch",
 ];
 
 fn is_module_start(trimmed: &str) -> bool {
@@ -7550,6 +7564,200 @@ mod tests {
         );
     }
 
+    /// Legacy 1C block container with arbitrary named streams, matching the
+    /// real `.0` module resources (`info`/`text`, compiled `info`/`image`,
+    /// common-module `form`/`module`). Each stream is a single padded block.
+    fn build_legacy_named_streams_container(
+        streams: &[(&str, &[u8])],
+        padding: &[u8],
+    ) -> Vec<u8> {
+        fn block_header(logical: usize, physical: usize, next: u32) -> Vec<u8> {
+            format!("\r\n{:08x} {:08x} {:08x} \r\n", logical, physical, next).into_bytes()
+        }
+        fn header_block(name: &str) -> Vec<u8> {
+            let mut data = vec![0u8; 20];
+            for unit in name.encode_utf16() {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0]);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            data
+        }
+        fn padded(payload: &[u8], physical: usize, padding: &[u8]) -> Vec<u8> {
+            let mut out = payload.to_vec();
+            let mut i = 0;
+            while out.len() < physical {
+                out.push(padding[i % padding.len().max(1)]);
+                i += 1;
+            }
+            out
+        }
+        let page = 512usize;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x7F]);
+        out.extend_from_slice(&(page as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(out.len(), 16);
+
+        let toc_len = 12 * streams.len();
+        out.extend_from_slice(&block_header(toc_len, toc_len, 0x7fff_ffff));
+        let toc_pos = out.len();
+        out.extend_from_slice(&vec![0u8; toc_len]);
+
+        let mut toc = Vec::new();
+        for (name, payload) in streams {
+            let header = header_block(name);
+            let header_off = out.len();
+            out.extend_from_slice(&block_header(header.len(), header.len(), 0x7fff_ffff));
+            out.extend_from_slice(&header);
+            let data_off = out.len();
+            let physical = page.max(payload.len());
+            out.extend_from_slice(&block_header(payload.len(), physical, 0x7fff_ffff));
+            out.extend_from_slice(&padded(payload, physical, padding));
+            toc.extend_from_slice(&(header_off as u32).to_le_bytes());
+            toc.extend_from_slice(&(data_off as u32).to_le_bytes());
+            toc.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        }
+        out[toc_pos..toc_pos + toc_len].copy_from_slice(&toc);
+        out
+    }
+
+    #[test]
+    fn module_container_compiled_image_without_source_stays_empty() {
+        // Real UAT protected common modules store only the compiled module
+        // image and its info marker; there is no BSL `text` stream at all.
+        let image = format!(
+            "\u{feff}{{1,\r\n{{\"Cmd\",578,4294967295,\r\n{{1,12}},\r\n{{3,1}},\r\n{{\"Const\",1,{{\"S\",\"Массив\"}}}},\r\n{{\"Proc\",1,{{\"Тест\",17,0,0}}}}}}"
+        );
+        let info = "\u{feff}{3,2,0,\"\",0}";
+        let stale = "\r\n{4,0,\r\nПроцедура Обрезанная()\r\nКонецПроцедуры".as_bytes();
+        let container = build_legacy_named_streams_container(
+            &[("image", image.as_bytes()), ("info", info.as_bytes())],
+            stale,
+        );
+        for data in [
+            crate::storage::deflate::encode(&container),
+            container.clone(),
+        ] {
+            let entry = crate::storage::dt::DtEntry {
+                name: "11111111-2222-3333-4444-55555555555b.0".into(),
+                data,
+            };
+            let (file, module) = process_config_entry(&entry);
+            assert!(file.is_none());
+            assert!(
+                module.is_none(),
+                "compiled module image is not BSL source and must not be fabricated"
+            );
+        }
+        assert!(module_container_payloads(&container).is_some());
+    }
+
+    #[test]
+    fn module_container_with_image_and_text_uses_text_source() {
+        let image = "\u{feff}{1,{\"Cmd\",1,4294967295,{1,1}}}";
+        let info = "\u{feff}{3,1,0,\"\",0}";
+        let source = "Функция Тест() Экспорт\r\n\tВозврат 1;\r\nКонецФункции";
+        let text = format!("\u{feff}{source}");
+        let container = build_legacy_named_streams_container(
+            &[
+                ("image", image.as_bytes()),
+                ("info", info.as_bytes()),
+                ("text", text.as_bytes()),
+            ],
+            b"\r\n{0}",
+        );
+        let entry = crate::storage::dt::DtEntry {
+            name: "11111111-2222-3333-4444-55555555555c.0".into(),
+            data: crate::storage::deflate::encode(&container),
+        };
+        let (_, module) = process_config_entry(&entry);
+        let (_, parsed) = module.expect("text source wins over compiled image");
+        assert_eq!(parsed, source);
+    }
+
+    #[test]
+    fn extracts_english_spelling_module_sources() {
+        let sources = [
+            "Procedure Test()\r\nEndProcedure",
+            "Function Test() Export\r\n\tReturn 1;\r\nEndFunction",
+            "Var A;\r\nProcedure Test()\r\nEndProcedure",
+            "#Region Public\r\nProcedure Test()\r\nEndProcedure\r\n#EndRegion",
+            "#If Server Then\r\nProcedure Test()\r\nEndProcedure\r\n#EndIf",
+            "#Use \"CommonModule\"\r\nProcedure Test()\r\nEndProcedure",
+            "&AtClient\r\nProcedure Test()\r\nEndProcedure",
+            "&AtServerNoContext\r\nFunction Test()\r\nEndFunction",
+        ];
+        for source in sources {
+            for data in [
+                source.as_bytes().to_vec(),
+                format!("\u{feff}{source}").into_bytes(),
+                crate::storage::deflate::encode(source.as_bytes()),
+            ] {
+                let entry = crate::storage::dt::DtEntry {
+                    name: "11111111-2222-3333-4444-55555555555d.0".into(),
+                    data,
+                };
+                let (_, module) = process_config_entry(&entry);
+                let (_, parsed) = module.unwrap_or_else(|| panic!("english module: {}", source));
+                assert_eq!(parsed, source);
+            }
+        }
+        // Compiled image plus an English-keyword `text` stream inside a real
+        // container is also decoded.
+        let source = "Procedure Test()\r\nEndProcedure";
+        let container = build_legacy_named_streams_container(
+            &[
+                ("image", b"\xEF\xBB\xBF{1,{\"Cmd\",1}}"),
+                ("info", b"\xEF\xBB\xBF{3,1,0,\"\",0}"),
+                ("text", format!("\u{feff}{source}").as_bytes()),
+            ],
+            b"\r\n{0}",
+        );
+        let entry = crate::storage::dt::DtEntry {
+            name: "11111111-2222-3333-4444-55555555555e.0".into(),
+            data: crate::storage::deflate::encode(&container),
+        };
+        assert_eq!(process_config_entry(&entry).1.unwrap().1, source);
+    }
+
+    #[test]
+    fn module_container_compiled_resource_from_common_module_stays_empty() {
+        // End-to-end: a class-12 common module whose `.0` resource is the
+        // compiled `image`/`info` container loads with empty source rather
+        // than a bogus module, matching the real protected modules.
+        let guid = "10000000-0000-0000-0000-000000000012";
+        let desc = desc_v8(guid, "ЗащищенныйМодуль", "Защищенный");
+        let text = format!(r#"{{1,{{12,{},{}}},0}}"#, desc, "1,1,0,0,1,0,0,0");
+        let files = vec![ConfigFile {
+            filename: guid.into(),
+            value: parse_v8_json(&text).unwrap(),
+            has_config_name: false,
+        }];
+        let container = build_legacy_named_streams_container(
+            &[
+                ("image", b"\xEF\xBB\xBF{1,{\"Cmd\",1,4294967295}}"),
+                ("info", b"\xEF\xBB\xBF{3,2,0,\"\",0}"),
+            ],
+            b"\r\n{0}",
+        );
+        let entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{guid}.0"),
+            data: crate::storage::deflate::encode(&container),
+        }];
+        let file_to_guid: HashMap<String, String> = [(guid.to_string(), guid.to_string())].into();
+        let empty = HashMap::new();
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &empty, None);
+        let config =
+            build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
+        assert_eq!(config.common_modules.len(), 1);
+        assert_eq!(config.common_modules[0].name, "ЗащищенныйМодуль");
+        assert!(config.common_modules[0].module.is_empty());
+    }
+
     #[test]
     fn build_configuration_attaches_object_and_form_modules_from_resources() {
         let files = sample_config_files();
@@ -10188,6 +10396,117 @@ mod tests {
             std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD"),
             "InfoBaseClone",
         );
+    }
+
+    #[test]
+    fn w28_1_real_config_common_module_sources_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+            let entries = std::fs::read_dir(dir).ok()?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                } else if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let config_dir = std::env::var("REMOVE1C_REAL_CONFIG_DIR").unwrap_or_else(|_| {
+            r"C:\Users\victor\Desktop\Projects\1c\configs".to_string()
+        });
+        for (label, file_name) in [
+            ("UAT", "UATProf_2.2.31.1.cf"),
+            ("ZUP", "HRM_3_1_40_24_cf.cf"),
+            ("UPP", "Enterprise_1_3_290_1_cf.cf"),
+        ] {
+            let Some(path) = find_file(Path::new(&config_dir), file_name) else {
+                println!("W28-1 REAL {}: skipped ({} not found)", label, file_name);
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let config = load_configuration_from_cf(&path).expect("load real cf");
+            let total = config.common_modules.len();
+            let empty: Vec<&CommonModule> = config
+                .common_modules
+                .iter()
+                .filter(|m| m.module.trim().is_empty())
+                .collect();
+            let mut cf = CfFile::open(&path).expect("open real cf");
+            let (mut compiled_image_only, mut empty_text_only, mut missing_resource, mut decodable_but_empty) =
+                (0usize, 0usize, 0usize, 0usize);
+            for module in &empty {
+                let guid = config
+                    .metadata_refs
+                    .iter()
+                    .find(|r| r.kind_code == 12 && r.name.eq_ignore_ascii_case(&module.name))
+                    .map(|r| r.guid.to_ascii_lowercase());
+                let Some(guid) = guid else {
+                    missing_resource += 1;
+                    continue;
+                };
+                let entry_name = format!("{guid}.0");
+                let Some(index) = cf
+                    .entries()
+                    .iter()
+                    .position(|e| e.name.eq_ignore_ascii_case(&entry_name))
+                else {
+                    missing_resource += 1;
+                    continue;
+                };
+                let raw = cf.read_entry_at(index).expect("read module resource");
+                let decoded = decode_config_resource(&raw);
+                let mut has_source = false;
+                let mut has_image = false;
+                if decoded.starts_with(&MODULE_CONTAINER_MAGIC) {
+                    for (name, chunk) in module_container_named_payloads(&decoded).unwrap_or_default() {
+                        if name.eq_ignore_ascii_case("image") {
+                            has_image = true;
+                        }
+                        if let Ok(text) = std::str::from_utf8(&chunk) {
+                            let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                            if !trimmed.is_empty() && is_module_start(trimmed) {
+                                has_source = true;
+                            }
+                        }
+                    }
+                } else if module_text_from_decoded(&decoded).is_some() {
+                    has_source = true;
+                }
+                if has_source {
+                    decodable_but_empty += 1;
+                } else if has_image {
+                    compiled_image_only += 1;
+                } else {
+                    empty_text_only += 1;
+                }
+            }
+            println!(
+                "W28-1 REAL {}: total={} non_empty={} empty={} compiled_image_only={} empty_text_only={} missing_resource={} decodable_but_empty={} load={:.1}s",
+                label,
+                total,
+                total - empty.len(),
+                empty.len(),
+                compiled_image_only,
+                empty_text_only,
+                missing_resource,
+                decodable_but_empty,
+                started.elapsed().as_secs_f64()
+            );
+            assert!(total > 0, "{}: no common modules loaded", label);
+            assert_eq!(
+                decodable_but_empty, 0,
+                "{}: loader left decodable BSL module resources empty",
+                label
+            );
+        }
     }
 
     fn print_config_summary(tag: &str, config: &Configuration) {
