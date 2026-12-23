@@ -2081,9 +2081,63 @@ fn process_config_entry(
 
 /// Decode a form `.0` layout once and also run the module check on the same
 /// decoded text, so form layouts are not inflated and parsed twice.
+#[cfg(test)]
 fn decode_form_resource(
     entry: &crate::storage::dt::DtEntry,
 ) -> (Option<(String, String)>, Option<crate::meta::form_layout::FormLayout>) {
+    decode_form_resource_cached(entry, None)
+}
+
+/// Loader cache for decoded form layouts. Returns `None` when the forms cache
+/// is disabled in the storage settings or no usable cache directory exists;
+/// callers then parse directly. When `base_path` is known the cache lives in
+/// the per-base directory (`<cache_dir>/<base_hash>`), otherwise in an
+/// explicit shared subdirectory whose entries are still validated by their
+/// source fingerprint (entry name + raw bytes), so different configs can
+/// never be confused with one another.
+fn form_layout_cache_for_base(
+    base_path: Option<&std::path::Path>,
+) -> Option<crate::core::cache::Cache> {
+    let settings = crate::core::storage::storage_settings();
+    if !settings.forms_cache {
+        return None;
+    }
+    if settings.cache_dir.as_os_str().is_empty() {
+        return None;
+    }
+    match base_path {
+        Some(path) => Some(crate::core::cache::Cache::for_base_with_settings(
+            path, &settings,
+        )),
+        None => Some(crate::core::cache::Cache::with_settings(
+            settings.cache_dir.join("config-forms"),
+            &settings,
+        )),
+    }
+}
+
+fn decode_form_resource_cached(
+    entry: &crate::storage::dt::DtEntry,
+    cache: Option<&crate::core::cache::Cache>,
+) -> (Option<(String, String)>, Option<crate::meta::form_layout::FormLayout>) {
+    // Fast path: a valid cached layout for the same source allows skipping the
+    // resource inflate and V8 parse entirely. Cache entries are only written
+    // for text form-layout resources, which never carry a standalone module.
+    if let Some(cache) = cache {
+        let source = crate::core::cache::SourceFingerprint::from_label_bytes(
+            &entry.name,
+            &entry.data,
+        );
+        if let Some(bytes) = cache.get(
+            crate::meta::form_layout::FORM_LAYOUT_CACHE_NAMESPACE,
+            &entry.name,
+            &source,
+        ) {
+            if let Ok(layout) = crate::meta::form_layout::FormLayout::decode_binary(&bytes) {
+                return (None, Some(layout));
+            }
+        }
+    }
     let decoded = decode_config_resource(&entry.data);
     let base = || {
         entry
@@ -2143,9 +2197,25 @@ fn decode_form_resource(
     } else {
         None
     };
-    let layout = parse_v8_json(text)
-        .ok()
-        .map(|value| crate::meta::form_layout::parse_form_layout(&value));
+    let layout = match cache {
+        Some(cache) => {
+            let source = crate::core::cache::SourceFingerprint::from_label_bytes(
+                &entry.name,
+                &entry.data,
+            );
+            crate::meta::form_layout::parse_form_layout_text_cached(
+                cache,
+                crate::meta::form_layout::FORM_LAYOUT_CACHE_NAMESPACE,
+                &entry.name,
+                &source,
+                text,
+            )
+            .ok()
+        }
+        None => parse_v8_json(text)
+            .ok()
+            .map(|value| crate::meta::form_layout::parse_form_layout(&value)),
+    };
     (module, layout)
 }
 
@@ -2904,17 +2974,15 @@ fn collect_named_descs(value: &V8Value, out: &mut Vec<NamedDesc>) {
 fn collect_form_refs(
     value: &V8Value,
     forms_by_guid: &HashMap<String, FormMeta>,
-    out: &mut Vec<FormMeta>,
+    out: &mut Vec<String>,
     seen: &mut Vec<String>,
 ) {
     match value {
         V8Value::Atom(token) | V8Value::Str(token) => {
             let key = token.to_ascii_lowercase();
-            if let Some(form) = forms_by_guid.get(&key) {
-                if !seen.contains(&key) {
-                    seen.push(key);
-                    out.push(form.clone());
-                }
+            if forms_by_guid.contains_key(&key) && !seen.contains(&key) {
+                seen.push(key.clone());
+                out.push(key);
             }
         }
         V8Value::List(items) => {
@@ -3036,7 +3104,7 @@ fn extract_object_contents(
     value: &V8Value,
     type_map: &HashMap<String, String>,
     forms_by_guid: &HashMap<String, FormMeta>,
-) -> (Vec<Attribute>, Vec<TabularSection>, Vec<FormMeta>) {
+) -> (Vec<Attribute>, Vec<TabularSection>, Vec<String>) {
     let mut attributes = Vec::new();
     let mut tabular_sections = Vec::new();
     if let Some(top) = value.as_list() {
@@ -3077,6 +3145,34 @@ fn extract_object_contents(
     let mut seen = Vec::new();
     collect_form_refs(value, forms_by_guid, &mut forms, &mut seen);
     (attributes, tabular_sections, forms)
+}
+
+/// Attaches the referenced forms to `object` by moving them out of
+/// `forms_by_guid` (only forms referenced by several objects are cloned; the
+/// reference count map is decremented as each owner takes its forms).
+fn attach_moved_forms(
+    object: &mut MetadataObject,
+    form_keys: Vec<String>,
+    forms_by_guid: &mut HashMap<String, FormMeta>,
+    remaining_refs: &mut HashMap<String, usize>,
+) {
+    for key in form_keys {
+        let left = remaining_refs
+            .get_mut(&key)
+            .map(|count| {
+                *count = count.saturating_sub(1);
+                *count
+            })
+            .unwrap_or(0);
+        let form = if left == 0 {
+            forms_by_guid.remove(&key)
+        } else {
+            forms_by_guid.get(&key).cloned()
+        };
+        if let Some(form) = form {
+            object.forms.push(form);
+        }
+    }
 }
 
 fn infer_form_kind(name: &str) -> FormKind {
@@ -3959,6 +4055,32 @@ struct FormResource {
     layout: Option<crate::meta::form_layout::FormLayout>,
 }
 
+/// Moves the module and parsed layout out of a decoded form resource without
+/// cloning either. When a standalone module exists it wins and an identical
+/// layout module copy is cleared (consumers fall back to `FormMeta::module`
+/// / `CommonFormDef::module`); otherwise the layout's module is moved into
+/// the form's module field and left empty in the layout.
+fn take_resource_form(resource: &mut FormResource) -> (String, Option<crate::meta::form_layout::FormLayout>) {
+    let standalone = resource.standalone_module.take();
+    let mut layout = resource.layout.take();
+    let module = match standalone {
+        Some(module) => {
+            if let Some(layout) = layout.as_mut() {
+                if layout.module == module {
+                    layout.module = String::new();
+                    layout.module.shrink_to_fit();
+                }
+            }
+            module
+        }
+        None => layout
+            .as_mut()
+            .map(|layout| std::mem::take(&mut layout.module))
+            .unwrap_or_default(),
+    };
+    (module, layout)
+}
+
 /// Parses a class-12 (common module) metadata file: the named descriptor and
 /// the context flags stored after it in the header. Returns `None` for other
 /// metadata classes.
@@ -4047,7 +4169,7 @@ fn extract_common_modules(
 /// carry no explicit kind field.
 fn extract_common_forms(
     files: &[ConfigFile],
-    resources: Option<&DecodedConfigResources>,
+    mut resources: Option<&mut DecodedConfigResources>,
 ) -> Vec<CommonFormDef> {
     let mut out: Vec<(String, String, CommonFormDef)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -4066,18 +4188,13 @@ fn extract_common_forms(
         let kind = infer_form_kind(&desc.name);
         let mut module = String::new();
         let mut layout = None;
-        if let Some(resource) = resources.and_then(|r| r.form_resources.get(&guid)) {
-            layout = resource.layout.clone();
-            module = resource
-                .standalone_module
-                .clone()
-                .or_else(|| {
-                    resource
-                        .layout
-                        .as_ref()
-                        .map(|layout| layout.module.clone())
-                })
-                .unwrap_or_default();
+        if let Some(resource) = resources
+            .as_deref_mut()
+            .and_then(|r| r.form_resources.get_mut(&guid))
+        {
+            let (taken_module, taken_layout) = take_resource_form(resource);
+            module = taken_module;
+            layout = taken_layout;
         }
         out.push((
             desc.name.to_lowercase(),
@@ -4232,12 +4349,9 @@ fn build_configuration_with_resources(
                     // Move the parsed layout/module out of the resource map
                     // instead of cloning it: the resource copy has no further
                     // use for owned forms after this point.
-                    form.layout = resource.layout.take();
-                    form.module = resource
-                        .standalone_module
-                        .take()
-                        .or_else(|| form.layout.as_ref().map(|layout| layout.module.clone()))
-                        .unwrap_or_default();
+                    let (module, layout) = take_resource_form(resource);
+                    form.module = module;
+                    form.layout = layout;
                 }
                 None => form.module.clear(),
             }
@@ -4344,7 +4458,7 @@ fn build_configuration_with_resources(
         }
         map
     };
-    let build_object = |draft: &ObjectDraft| -> Option<(String, MetadataObject, String, String)> {
+    let build_object = |draft: &ObjectDraft| -> Option<(String, MetadataObject, String, String, Vec<String>)> {
         let key = draft.desc.guid.to_ascii_lowercase();
         let mapping = mapping_by_guid.get(&key).copied();
         // If a Params `.si` mapping exists, trust it: an unmodeled mapping
@@ -4355,7 +4469,7 @@ fn build_configuration_with_resources(
             Some(m) => m.object_kind(),
             None => object_kind_from_header(draft.value, draft.header_code),
         }?;
-        let (mut attributes, tabular_sections, forms) =
+        let (mut attributes, tabular_sections, form_keys) =
             extract_object_contents(&draft.value, &type_map, &forms_by_guid);
         if kind == ObjectKind::Enumeration && attributes.is_empty() {
             // Enum values are named descriptors in the object's collections;
@@ -4478,17 +4592,17 @@ fn build_configuration_with_resources(
             kind,
             attributes,
             tabular_sections,
-            forms,
+            forms: Vec::new(),
             module,
             posting,
             number_length,          // from DBSCHEMA Number field when available
             number_auto,
             periodic,
         };
-        Some((key, object, manager_module, record_set_module))
+        Some((key, object, manager_module, record_set_module, form_keys))
     };
 
-    type BuiltObject = (String, MetadataObject, String, String);
+    type BuiltObject = (String, MetadataObject, String, String, Vec<String>);
     let extract_workers = configured_workers(drafts.len());
     let extracted: Vec<Option<BuiltObject>> = if extract_workers <= 1 || drafts.len() < 64 {
         drafts.iter().map(|draft| build_object(draft)).collect()
@@ -4521,17 +4635,33 @@ fn build_configuration_with_resources(
         indexed.sort_by_key(|(index, _)| *index);
         indexed.into_iter().map(|(_, item)| item).collect()
     };
-    drop(forms_by_guid);
+    let _ = build_object;
+    drop(modules_by_name);
+    drop(suffix_by_name);
+    let mut form_ref_counts: HashMap<String, usize> = HashMap::new();
+    for item in extracted.iter().flatten() {
+        for key in &item.4 {
+            *form_ref_counts.entry(key.clone()).or_default() += 1;
+        }
+    }
+    let mut forms_by_guid = forms_by_guid;
     let mut objects_by_guid: HashMap<String, (MetadataObject, String, String)> =
         HashMap::new();
     for item in extracted {
-        if let Some((key, object, manager_module, record_set_module)) = item {
+        if let Some((key, mut object, manager_module, record_set_module, form_keys)) = item {
+            attach_moved_forms(
+                &mut object,
+                form_keys,
+                &mut forms_by_guid,
+                &mut form_ref_counts,
+            );
             objects_by_guid.insert(
                 key,
                 (object, manager_module, record_set_module),
             );
         }
     }
+    drop(forms_by_guid);
 
     // Lightweight metadata maps for the extras/module passes keep only names,
     // kinds and the auxiliary module strings, so the full MetadataObjects
@@ -4639,7 +4769,7 @@ fn build_configuration_with_resources(
     // plus the full GUID-indexed metadata descriptor list for «Общие».
     let (subsystem_defs, metadata_refs) = parse_subsystems_impl(files);
     let common_modules = extract_common_modules(files, object_modules);
-    let common_forms = extract_common_forms(files, resources.as_deref());
+    let common_forms = extract_common_forms(files, resources.as_deref_mut());
     if !common_forms.is_empty() {
         let extras = object_extras
             .entry(COMMON_FORMS_EXTRAS_KEY.to_string())
@@ -4654,6 +4784,14 @@ fn build_configuration_with_resources(
     // When a base has no parsed subsystems fall back to the old empty list.
     if subsystem_defs.is_empty() {
         top_subsystems.clear();
+    }
+    // Release resource maps that are no longer needed (their layouts/modules
+    // were moved or copied into the configuration); keep only `templates`,
+    // which is moved out below.
+    if let Some(res) = resources.as_deref_mut() {
+        res.form_resources.clear();
+        res.object_modules.clear();
+        res.suffix_modules.clear();
     }
     Ok(Configuration {
         name: config_name,
@@ -5159,6 +5297,7 @@ fn decode_config_resources(
     config_entries: &[crate::storage::dt::DtEntry],
     file_to_guid: &HashMap<String, String>,
     form_file_to_guid: &HashMap<String, String>,
+    cache: Option<&crate::core::cache::Cache>,
 ) -> DecodedConfigResources {
     let mut object_modules: HashMap<String, String> = HashMap::new();
     let mut form_resources: HashMap<String, FormResource> = HashMap::new();
@@ -5168,7 +5307,7 @@ fn decode_config_resources(
         }
         let base = config_file_base_lower(&entry.name);
         if let Some(form_guid) = form_file_to_guid.get(&base) {
-            let (module, layout) = decode_form_resource(entry);
+            let (module, layout) = decode_form_resource_cached(entry, cache);
             let resource = form_resources.entry(form_guid.clone()).or_default();
             if let Some((_, source)) = module {
                 resource.standalone_module = Some(source);
@@ -5244,8 +5383,13 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
                 });
             }
         }
-        let decoded =
-            decode_config_resources(&resource_entries, &file_to_guid, &form_file_to_guid);
+        let layout_cache = form_layout_cache_for_base(None);
+        let decoded = decode_config_resources(
+            &resource_entries,
+            &file_to_guid,
+            &form_file_to_guid,
+            layout_cache.as_ref(),
+        );
         drop(resource_entries);
         decoded
     } else {
@@ -5281,8 +5425,9 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
     let schema = load_dbschema(file)
         .ok()
         .and_then(|text| parse_db_schema(&text).ok());
-    let out = build_configuration_with_resources(&files, &mappings, schema.as_ref(), Some(&mut resources));
-    out
+    let mut out = build_configuration_with_resources(&files, &mappings, schema.as_ref(), Some(&mut resources))?;
+    out.compact_storage();
+    Ok(out)
 }
 
 fn template_and_dcs_resource_guids(files: &[ConfigFile]) -> std::collections::HashSet<String> {
@@ -5348,7 +5493,13 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     }
     append_role_rights_files(&mut files, &config_entries);
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-    let mut resources = decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
+    let layout_cache = form_layout_cache_for_base(None);
+    let mut resources = decode_config_resources(
+        &config_entries,
+        &file_to_guid,
+        &form_file_to_guid,
+        layout_cache.as_ref(),
+    );
     resources.dcs_templates = decode_dcs_templates(&files, &config_entries);
     resources.templates = decode_templates(&files, &mut config_entries);
     let mut config = build_configuration_with_resources(
@@ -5357,9 +5508,12 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
         schema.as_ref(),
         Some(&mut resources),
     )?;
+    drop(resources);
     apply_interface_panel_from_entries(&mut config, &files, &config_entries);
+    drop(config_entries);
     if let Some(schema) = schema.as_ref() {
         let config_guids = config_object_guids(&files);
+        drop(files);
         let object_tables = crate::core::dt_load::derive_object_table_mappings(
             &config,
             schema,
@@ -5369,6 +5523,7 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
         );
         config.object_tables = object_tables;
     }
+    config.compact_storage();
     Ok(config)
 }
 
@@ -5435,6 +5590,7 @@ fn read_cf_config_entries(
 /// schema-backed fields (`number_length`, register `periodic`) stay default.
 fn build_configuration_from_cf_entries(
     mut config_entries: Vec<crate::storage::dt::DtEntry>,
+    layout_cache: Option<&crate::core::cache::Cache>,
 ) -> Result<Configuration, String> {
     let workers = configured_workers(config_entries.len());
     let started = std::time::Instant::now();
@@ -5519,7 +5675,7 @@ fn build_configuration_from_cf_entries(
         for (_, entry) in &zero_entries {
             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
             if let Some(guid) = form_file_to_guid.get(&base) {
-                let (module, layout) = decode_form_resource(entry);
+                let (module, layout) = decode_form_resource_cached(entry, layout_cache);
                 if let Some(module) = module {
                     modules.push(module);
                 }
@@ -5538,6 +5694,7 @@ fn build_configuration_from_cf_entries(
             buckets[slot % workers].push(*item);
         }
         let form_map = &form_file_to_guid;
+        let worker_cache = layout_cache;
         std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .into_iter()
@@ -5551,7 +5708,8 @@ fn build_configuration_from_cf_entries(
                         for (index, entry) in bucket {
                             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
                             if let Some(guid) = form_map.get(&base) {
-                                let (module, layout) = decode_form_resource(entry);
+                                let (module, layout) =
+                                    decode_form_resource_cached(entry, worker_cache);
                                 if let Some(module) = module {
                                     modules.push((index, module));
                                 }
@@ -5651,6 +5809,7 @@ fn build_configuration_from_cf_entries(
         None,
         Some(&mut resources),
     )?;
+    drop(resources);
     crate::core::dt_load::timing_log(&format!(
         "timing cf.build_configuration: {:.2}s",
         started.elapsed().as_secs_f64()
@@ -5658,6 +5817,9 @@ fn build_configuration_from_cf_entries(
     // Root configuration `.a` resource holds the command interface section
     // panel order (visible subsystems for the modern interface).
     apply_interface_panel_from_entries(&mut config, &files, &config_entries);
+    drop(config_entries);
+    drop(files);
+    config.compact_storage();
     Ok(config)
 }
 
@@ -5680,7 +5842,8 @@ pub fn load_configuration_from_cf(path: &Path) -> Result<Configuration, String> 
         entries.len(),
         cf.len()
     ));
-    build_configuration_from_cf_entries(entries)
+    let layout_cache = form_layout_cache_for_base(Some(path));
+    build_configuration_from_cf_entries(entries, layout_cache.as_ref())
 }
 
 /// Metadata of a `.cf` file, mirroring [`DtPlanSet`]'s `config` field for
@@ -5929,6 +6092,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     // A resource `<file>.0` belongs to the metadata file with its base name;
     // translate file names to the descriptor GUIDs stored in Configuration.
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
+    let layout_cache = form_layout_cache_for_base(None);
     // Decode every `.0` resource once: form layouts (full parse) and BSL
     // module sources (prefix check for other binary resources).
     let layout_started = std::time::Instant::now();
@@ -5948,7 +6112,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
             if let Some(guid) = form_file_to_guid.get(&base) {
                 form_layout_entries += 1;
-                let (module, layout) = decode_form_resource(entry);
+                let (module, layout) = decode_form_resource_cached(entry, layout_cache.as_ref());
                 if let Some(module) = module {
                     modules.push(module);
                 }
@@ -5967,6 +6131,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
             buckets[slot % workers].push(*item);
         }
         let form_map = &form_file_to_guid;
+        let worker_cache = layout_cache.as_ref();
         std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .into_iter()
@@ -5980,7 +6145,8 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
                             if let Some(guid) = form_map.get(&base) {
                                 layout_count += 1;
-                                let (module, layout) = decode_form_resource(entry);
+                                let (module, layout) =
+                                    decode_form_resource_cached(entry, worker_cache);
                                 if let Some(module) = module {
                                     modules.push((index, module));
                                 }
@@ -6069,12 +6235,15 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         Some(&schema),
         Some(&mut resources),
     )?;
+    drop(resources);
     // Root configuration `.a` resource holds the command interface section
     // panel order (visible subsystems for the modern interface).
     apply_interface_panel_from_entries(&mut config, &files, &config_entries);
+    drop_parallel(config_entries, workers);
     let build_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
     let config_guids = config_object_guids(&files);
+    drop_parallel(files, workers);
     // `header_code` fallback is ambiguous without a Params `.si` mapping and
     // can turn metadata files of unmodeled kinds (DocumentJournal, ...) into
     // bogus AccumulationRegister/Constant objects. Keep a table-backed object
@@ -6206,11 +6375,9 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         &config_guids,
     );
     config.object_tables = object_tables;
+    config.compact_storage();
     let cleanup_started = std::time::Instant::now();
-    drop(resources);
     drop(folders);
-    drop_parallel(config_entries, workers);
-    drop_parallel(files, workers);
     drop(sections.database_schema);
     crate::core::dt_load::timing_log(&format!(
         "timing plans.cleanup: {:.2}s",
@@ -7426,7 +7593,7 @@ mod tests {
             form_file_to_guid.get(form_guid),
             Some(&form_guid.to_string())
         );
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
         assert!(resources
             .suffix_modules
             .get(&3)
@@ -7488,7 +7655,7 @@ mod tests {
             },
         ];
         let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
         let config = build_configuration_with_resources(
             &files,
             &[],
@@ -7543,7 +7710,7 @@ mod tests {
             data: crate::storage::deflate::encode(module_source.as_bytes()),
         }];
         let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
         assert!(resources.object_modules.contains_key(aux_guid));
         let config = build_configuration_with_resources(
             &files,
@@ -7675,7 +7842,7 @@ mod tests {
         assert!(form_file_to_guid.contains_key(report_form_guid));
         assert!(form_file_to_guid.contains_key(report_form14_guid));
         assert!(form_file_to_guid.contains_key(dp_form_guid));
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
         let config = build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
         let report = config.object("ОтчетТест").expect("report loaded");
         assert_eq!(report.kind, ObjectKind::Report);
@@ -11373,6 +11540,172 @@ mod tests {
         let (module_out, layout_out) = decode_form_resource(&entry);
         assert_eq!(module_out.map(|(_, source)| source), Some(module.to_string()));
         assert!(layout_out.is_some());
+    }
+
+    fn cache_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c-loader-cache-{}-{}-{}",
+            tag,
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_layout_text(module: &str) -> String {
+        format!(
+            r#"{{3,{{49,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,
+                {{1,1,{{"ru","Форма"}}}},0,0,1,0,1,0,3,0,
+                {{29,0,0,0,0,"Команда",{{1,0}},1,{{0}},{{0}},2,1}},
+                "{module}"
+            }}}}"#
+        )
+    }
+
+    #[test]
+    fn form_layout_cache_hits_invalidates_on_source_change_and_recovers_from_corrupt_entry() {
+        use crate::core::cache::{Cache, CachePolicy, SourceFingerprint};
+        use crate::meta::form_layout::FORM_LAYOUT_CACHE_NAMESPACE;
+
+        let dir = cache_test_dir("form");
+        let cache = Cache::with_policy(
+            &dir,
+            CachePolicy {
+                compression: true,
+                max_bytes: 0,
+                max_entries: 0,
+                max_age: None,
+            },
+        );
+        let layout_text = sample_layout_text("Процедура ПриОткрытии()\\nКонецПроцедуры");
+        let entry_name = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.0";
+        let entry = crate::storage::dt::DtEntry {
+            name: entry_name.into(),
+            data: crate::storage::deflate::encode(layout_text.as_bytes()),
+        };
+        let (module, layout) = decode_form_resource_cached(&entry, Some(&cache));
+        assert!(module.is_none());
+        let parsed = layout.expect("layout parsed");
+        assert_eq!(parsed.title.as_deref(), Some("Форма"));
+        assert!(!parsed.module.is_empty());
+        assert!(cache.contains(FORM_LAYOUT_CACHE_NAMESPACE, entry_name));
+
+        // Hit: replace the cached binary payload with a distinguishable layout
+        // for the same source fingerprint. If the loader truly uses the cache
+        // it must return the cached payload without reparsing the text.
+        let source = SourceFingerprint::from_label_bytes(&entry.name, &entry.data);
+        let mut cached_layout = parsed.clone();
+        cached_layout.title = Some("ИзКэша".to_string());
+        cache
+            .put(
+                FORM_LAYOUT_CACHE_NAMESPACE,
+                entry_name,
+                &source,
+                &cached_layout.encode_binary(),
+            )
+            .unwrap();
+        let (_, hit) = decode_form_resource_cached(&entry, Some(&cache));
+        assert_eq!(hit.unwrap().title.as_deref(), Some("ИзКэша"));
+
+        // Source change: the entry bytes changed, so the old fingerprint no
+        // longer matches and the loader reparses the new layout text.
+        let new_text = sample_layout_text("Процедура Новая()\\nКонецПроцедуры");
+        let changed = crate::storage::dt::DtEntry {
+            name: entry_name.into(),
+            data: crate::storage::deflate::encode(new_text.as_bytes()),
+        };
+        let (_, reparsed) = decode_form_resource_cached(&changed, Some(&cache));
+        let reparsed = reparsed.unwrap();
+        assert_eq!(reparsed.title.as_deref(), Some("Форма"));
+        assert_eq!(reparsed.module, "Процедура Новая()\\nКонецПроцедуры");
+
+        // Corrupt entry payload for the current source must be ignored and
+        // replaced by a freshly parsed layout.
+        let new_source = SourceFingerprint::from_label_bytes(&changed.name, &changed.data);
+        cache
+            .put(
+                FORM_LAYOUT_CACHE_NAMESPACE,
+                entry_name,
+                &new_source,
+                b"not-a-form-layout",
+            )
+            .unwrap();
+        let (_, recovered) = decode_form_resource_cached(&changed, Some(&cache));
+        assert_eq!(recovered.unwrap(), reparsed);
+        let stored = cache
+            .get(FORM_LAYOUT_CACHE_NAMESPACE, entry_name, &new_source)
+            .expect("repaired cache entry");
+        assert!(crate::meta::form_layout::FormLayout::decode_binary(&stored).is_ok());
+
+        // No cache at all parses directly and returns the same result.
+        let (_, direct) = decode_form_resource_cached(&changed, None);
+        assert_eq!(direct.unwrap(), reparsed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn form_layout_cache_falls_back_when_cache_directory_is_unusable() {
+        use crate::core::cache::{Cache, CachePolicy};
+
+        let dir = cache_test_dir("blocked");
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"file").unwrap();
+        let cache = Cache::with_policy(
+            blocker.join("cache"),
+            CachePolicy {
+                compression: true,
+                max_bytes: 0,
+                max_entries: 0,
+                max_age: None,
+            },
+        );
+        let layout_text = sample_layout_text("Процедура Тест()\\nКонецПроцедуры");
+        let entry = crate::storage::dt::DtEntry {
+            name: "12345678-1234-1234-1234-1234567890ab.0".into(),
+            data: crate::storage::deflate::encode(layout_text.as_bytes()),
+        };
+        let (_, layout) = decode_form_resource_cached(&entry, Some(&cache));
+        let layout = layout.expect("parse must succeed despite unusable cache");
+        assert_eq!(layout.title.as_deref(), Some("Форма"));
+        assert!(!layout.module.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_resource_form_moves_layout_and_deduplicates_identical_module() {
+        use crate::meta::form_layout::FormLayout;
+
+        let source = "Процедура Тест()\\nКонецПроцедуры";
+        let mut with_standalone = FormResource {
+            standalone_module: Some(source.to_string()),
+            layout: Some(FormLayout {
+                module: source.to_string(),
+                title: Some("Форма".to_string()),
+                ..FormLayout::default()
+            }),
+        };
+        let (module, layout) = take_resource_form(&mut with_standalone);
+        assert_eq!(module, source);
+        let layout = layout.expect("layout moved");
+        assert_eq!(layout.title.as_deref(), Some("Форма"));
+        assert!(layout.module.is_empty(), "duplicate module copy must be cleared");
+        assert!(with_standalone.layout.is_none());
+        assert!(with_standalone.standalone_module.is_none());
+
+        let mut layout_only = FormResource {
+            standalone_module: None,
+            layout: Some(FormLayout {
+                module: source.to_string(),
+                ..FormLayout::default()
+            }),
+        };
+        let (module, layout) = take_resource_form(&mut layout_only);
+        assert_eq!(module, source);
+        assert!(layout.expect("layout moved").module.is_empty());
     }
 
     #[test]
