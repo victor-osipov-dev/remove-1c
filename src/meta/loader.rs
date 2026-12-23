@@ -1952,7 +1952,7 @@ fn module_text_from_decoded(decoded: &[u8]) -> Option<String> {
 /// Returns `(prefix, finished)`; `finished` is true when the whole stream was
 /// decoded within `limit` bytes. Used to reject binary `.0` resources without
 /// inflating their full (often multi-MB) contents.
-fn inflate_raw_prefix(data: &[u8], limit: usize) -> Result<(Vec<u8>, bool), String> {
+pub(crate) fn inflate_raw_prefix(data: &[u8], limit: usize) -> Result<(Vec<u8>, bool), String> {
     let limit = limit.max(1);
     let mut dec = flate2::Decompress::new(false);
     let mut buf = vec![0u8; limit];
@@ -4868,15 +4868,19 @@ struct DecodedConfigResources {
     dcs_templates: Vec<DcsTemplateDef>,
 }
 
-/// Decodes template metadata (CONFIG class 2 `Template`) and the matching
-/// `<template_guid>.0` resources into [`PrintTemplateDef`]s.
+/// Decodes template metadata (CONFIG class 2 `Template`) and wraps the
+/// matching `<template_guid>.0` resources into lazy [`PrintTemplateDef`]s
+/// (W27-13): the raw compressed bytes are moved out of `config_entries` into
+/// the template source and the V8 payload is inflated/parsed only on first
+/// use (`MxlTemplate::decoded`). Callers must decode DCS templates first,
+/// because DCS resources share the same `.0` entry list.
 ///
-/// The decoded `.0` payload starts with `MOXCEL` for real spreadsheet
-/// templates; other payloads (or malformed ones) leave `template = None`
-/// without failing the whole configuration load.
+/// The payload starts with `MOXCEL` for real spreadsheet templates; other
+/// payloads (or malformed ones) leave `template = None` without failing the
+/// whole configuration load.
 fn decode_templates(
     files: &[ConfigFile],
-    config_entries: &[crate::storage::dt::DtEntry],
+    config_entries: &mut [crate::storage::dt::DtEntry],
 ) -> Vec<PrintTemplateDef> {
     let mut defs: Vec<PrintTemplateDef> = Vec::new();
     let mut by_guid: HashMap<String, usize> = HashMap::new();
@@ -4913,7 +4917,7 @@ fn decode_templates(
     if defs.is_empty() {
         return defs;
     }
-    for entry in config_entries {
+    for entry in config_entries.iter_mut() {
         if !entry.name.ends_with(".0") {
             continue;
         }
@@ -4924,11 +4928,9 @@ fn decode_templates(
         if defs[index].template.is_some() {
             continue;
         }
-        let decoded = decode_config_resource(&entry.data);
-        if decoded.starts_with(b"MOXCEL") {
-            if let Ok(mxl) = crate::meta::mxl::parse_mxl(&decoded) {
-                defs[index].template = Some(mxl);
-            }
+        let data = std::mem::take(&mut entry.data);
+        if let Some(mxl) = crate::meta::mxl::parse_mxl_lazy_owned(data) {
+            defs[index].template = Some(mxl);
         }
     }
     defs
@@ -5219,6 +5221,10 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
         append_role_rights_files_cd1(file, table, &entry_refs, &mut files)?;
     }
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
+    // Template / DCS resources are handled separately below; excluding them
+    // from the generic `.0` resource pass avoids reading/inflating their
+    // payloads twice (they are the largest part of real CONFIG tables).
+    let template_guids = template_and_dcs_resource_guids(&files);
     let mut resources = if let Some(table) = config_table {
         // Resources pass: `.0` layouts/modules + numeric-suffix modules.
         // Only the entries those decoders can consume are resolved, and the
@@ -5226,6 +5232,11 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
         let mut resource_entries: Vec<crate::storage::dt::DtEntry> = Vec::new();
         for entry in &entry_refs {
             if entry.name.ends_with(".0") || auxiliary_resource_suffix(&entry.name).is_some() {
+                if entry.name.ends_with(".0")
+                    && template_guids.contains(&config_file_base_lower(&entry.name))
+                {
+                    continue;
+                }
                 let data = resolve_config_entry(file, table, entry)?;
                 resource_entries.push(crate::storage::dt::DtEntry {
                     name: entry.name.clone(),
@@ -5242,8 +5253,9 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
     };
     // Templates / DCS resources are the largest payloads in real bases:
     // resolve only the matching `.0` entries instead of keeping every CONFIG
-    // payload alive while MXL/DCS documents are parsed.
-    let template_guids = template_and_dcs_resource_guids(&files);
+    // payload alive while MXL/DCS documents are parsed. MXL payloads are kept
+    // lazy (raw compressed bytes moved into the template source) by
+    // `decode_templates`, so DCS must run before its entry data is taken.
     let mut template_entries: Vec<crate::storage::dt::DtEntry> = Vec::new();
     if let Some(table) = config_table {
         for entry in &entry_refs {
@@ -5260,8 +5272,8 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
             });
         }
     }
-    resources.templates = decode_templates(&files, &template_entries);
     resources.dcs_templates = decode_dcs_templates(&files, &template_entries);
+    resources.templates = decode_templates(&files, &mut template_entries);
     drop(template_entries);
     drop(entry_refs);
     let params = load_params(file)?;
@@ -5325,7 +5337,7 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
         .as_ref()
         .map(db_schema_from_dt)
         .transpose()?;
-    let config_entries = folders.remove("Config").unwrap_or_default();
+    let mut config_entries = folders.remove("Config").unwrap_or_default();
     let mut files: Vec<ConfigFile> = config_entries
         .iter()
         .filter(|entry| !entry.name.contains('.'))
@@ -5337,8 +5349,8 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     append_role_rights_files(&mut files, &config_entries);
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
     let mut resources = decode_config_resources(&config_entries, &file_to_guid, &form_file_to_guid);
-    resources.templates = decode_templates(&files, &config_entries);
     resources.dcs_templates = decode_dcs_templates(&files, &config_entries);
+    resources.templates = decode_templates(&files, &mut config_entries);
     let mut config = build_configuration_with_resources(
         &files,
         &mappings,
@@ -5422,7 +5434,7 @@ fn read_cf_config_entries(
 /// object kind comes from the metadata class code + header shape and
 /// schema-backed fields (`number_length`, register `periodic`) stay default.
 fn build_configuration_from_cf_entries(
-    config_entries: Vec<crate::storage::dt::DtEntry>,
+    mut config_entries: Vec<crate::storage::dt::DtEntry>,
 ) -> Result<Configuration, String> {
     let workers = configured_workers(config_entries.len());
     let started = std::time::Instant::now();
@@ -5608,8 +5620,8 @@ fn build_configuration_from_cf_entries(
         aux_count
     ));
     let started = std::time::Instant::now();
-    let templates = decode_templates(&files, &config_entries);
     let dcs_templates = decode_dcs_templates(&files, &config_entries);
+    let templates = decode_templates(&files, &mut config_entries);
     let decoded_templates = templates
         .iter()
         .filter(|t| t.template.is_some())
@@ -5853,7 +5865,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     // Plain `<guid>`, `root`, `version`... files are metadata; `.0` payloads
     // are main resources and may hold BSL module source (the text starts with
     // `Процедура`/`Функция`/`//`). `.1`/`.1c` resources are not read.
-    let config_entries: Vec<crate::storage::dt::DtEntry> =
+    let mut config_entries: Vec<crate::storage::dt::DtEntry> =
         folders.remove("Config").unwrap_or_default();
     let total_entries = config_entries.len();
     let workers = configured_workers(total_entries);
@@ -6040,12 +6052,16 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         aux_count
     ));
     let started = std::time::Instant::now();
+    drop(metadata_entries);
+    drop(zero_entries);
+    let dcs_templates = decode_dcs_templates(&files, &config_entries);
+    let templates = decode_templates(&files, &mut config_entries);
     let mut resources = DecodedConfigResources {
         object_modules,
         suffix_modules,
         form_resources,
-        templates: decode_templates(&files, &config_entries),
-        dcs_templates: decode_dcs_templates(&files, &config_entries),
+        templates,
+        dcs_templates,
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -6192,8 +6208,6 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     config.object_tables = object_tables;
     let cleanup_started = std::time::Instant::now();
     drop(resources);
-    drop(zero_entries);
-    drop(metadata_entries);
     drop(folders);
     drop_parallel(config_entries, workers);
     drop_parallel(files, workers);
@@ -9064,23 +9078,24 @@ mod tests {
         bytes.extend_from_slice(&[0, 8, 0, 1, 0, 11, 0]);
         bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         bytes.extend_from_slice(text.as_bytes());
-        let entries = vec![crate::storage::dt::DtEntry {
+        let mut entries = vec![crate::storage::dt::DtEntry {
             name: format!("{}.0", guid),
             data: crate::storage::deflate::encode(&bytes),
         }];
-        let templates = decode_templates(&files, &entries);
+        let templates = decode_templates(&files, &mut entries);
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].name, "ПФ_MXL_Тест");
         let mxl = templates[0].template.as_ref().expect("decoded MXL");
-        assert_eq!(mxl.rows.len(), 1);
+        assert!(mxl.is_lazy());
+        assert_eq!(mxl.decoded().rows.len(), 1);
         assert_eq!(mxl.area("Шапка").unwrap().row_start, 0);
         assert_eq!(mxl.parameters("Шапка"), vec!["Дата"]);
         // A non-MOXCEL payload keeps the metadata but leaves template empty.
-        let entries = vec![crate::storage::dt::DtEntry {
+        let mut entries = vec![crate::storage::dt::DtEntry {
             name: format!("{}.0", guid),
             data: crate::storage::deflate::encode(b"plain text resource"),
         }];
-        let templates = decode_templates(&files, &entries);
+        let templates = decode_templates(&files, &mut entries);
         assert_eq!(templates.len(), 1);
         assert!(templates[0].template.is_none());
     }
@@ -11130,7 +11145,7 @@ mod tests {
         assert!(config.common_form("TestService").is_none());
         // Class-4 direct descriptors are still exposed as templates metadata
         // (without a decoded MXL payload here), not as common forms.
-        let template_defs = decode_templates(&files, &[]);
+        let template_defs = decode_templates(&files, &mut []);
         assert_eq!(template_defs.len(), 1);
         assert_eq!(template_defs[0].name, "CommonTemplate1");
         assert!(template_defs[0].template.is_none());
@@ -11312,7 +11327,7 @@ mod tests {
         );
         assert!(extras.functional_options.iter().all(|r| r.name != "CommandOne"));
         // Non-MXL template metadata is preserved in `templates` with no MXL.
-        let defs = decode_templates(&files, &[]);
+        let defs = decode_templates(&files, &mut []);
         assert!(defs
             .iter()
             .any(|t| t.name == "OtherTemplateOne" && t.template.is_none()));
@@ -11336,15 +11351,15 @@ mod tests {
         bytes.extend_from_slice(&[0, 8, 0, 1, 0, 11, 0]);
         bytes.extend_from_slice(UTF8_BOM);
         bytes.extend_from_slice(text.as_bytes());
-        let entries = vec![crate::storage::dt::DtEntry {
+        let mut entries = vec![crate::storage::dt::DtEntry {
             name: format!("{template_guid}.0"),
             data: crate::storage::deflate::encode(&bytes),
         }];
-        let templates = decode_templates(&files, &entries);
+        let templates = decode_templates(&files, &mut entries);
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].name, "CommonMXL");
         let mxl = templates[0].template.as_ref().expect("decoded common MXL");
-        assert_eq!(mxl.rows.len(), 1);
+        assert_eq!(mxl.decoded().rows.len(), 1);
 
         // Legacy ordinary-form `.0` container with named `form` and `module`
         // chunks: both the layout and the module must be extracted.
