@@ -30,6 +30,7 @@ impl App {
         let modal_overlay = self.support_dialog_open
             || self.designer_help
             || self.designer_about
+            || settings_window::is_open()
             || self.designer_delete.is_some()
             || self.designer_actions_menu
             || self.apply_confirm

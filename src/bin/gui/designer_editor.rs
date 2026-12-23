@@ -1475,6 +1475,9 @@ impl App {
 
     /// True when `pt` lies over one of the open developer-tool windows.
     pub(super) fn devtools_pointer_captured(ctx: &egui::Context, pt: egui::Pos2) -> bool {
+        if settings_window::pointer_captured(ctx, pt) {
+            return true;
+        }
         let query = Self::load_query_console_state(ctx);
         if query.open && query.last_rect.contains(pt) {
             return true;

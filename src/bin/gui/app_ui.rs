@@ -15,19 +15,28 @@ impl eframe::App for App {
         let x = rect.left();
         let y = rect.top();
         let w = rect.width();
+        // Storage settings window: global Ctrl+Shift+M shortcut, Esc closes.
+        if settings_window::shortcut_pressed(&ctx) {
+            settings_window::toggle();
+        }
+        if settings_window::is_open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            settings_window::close();
+        }
+        let settings_open = settings_window::is_open();
         // F2 belongs to the active enterprise screen (edit item / cell / list
         // action); the global query constructor only handles F2 when no
         // enterprise screen is open (or in the configurator).
-        if ctx.input(|i| i.key_pressed(egui::Key::F2))
+        if !settings_open
+            && ctx.input(|i| i.key_pressed(egui::Key::F2))
             && self.f2_opens_query_constructor()
             && !report_ui::is_open()
         {
             self.query_window_open = !self.query_window_open;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
+        if !settings_open && ctx.input(|i| i.key_pressed(egui::Key::F3)) {
             self.debug_window_open = !self.debug_window_open;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F4)) {
+        if !settings_open && ctx.input(|i| i.key_pressed(egui::Key::F4)) {
             self.messages_window_open = !self.messages_window_open;
         }
         // "Еще" menu is a modal overlay: while open, underlying clicks are
@@ -36,10 +45,11 @@ impl eframe::App for App {
         let overlay_open = menu_open
             || self.doc_filter_menu
             || report_ui::is_open()
+            || settings_window::is_open()
             || enterprise::choice_dialog_is_open()
             || (self.enterprise_shell.is_none() && enterprise::legacy_search_is_active());
         // The designer owns its keys (project menu / path prompt).
-        if !self.mode_designer {
+        if !self.mode_designer && !settings_open {
             self.handle_keys(&ctx, ui.ctx().input(|i| i.time));
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
@@ -130,6 +140,12 @@ impl eframe::App for App {
         self.draw_messages_window(&ctx);
         self.draw_module_window(&ctx, now);
         report_ui::draw(&ctx);
+        let cache_base = self
+            .session
+            .source_base()
+            .map(Path::to_path_buf)
+            .or_else(|| self.source_path.as_ref().map(PathBuf::from));
+        settings_window::draw(&ctx, cache_base.as_deref());
         self.draw_choice_dialog(&ctx, now);
         if self.mode_designer {
             self.draw_designer(&p, rect, &ctx, pointer, clicked, now);

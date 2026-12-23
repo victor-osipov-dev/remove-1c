@@ -140,6 +140,9 @@ impl App {
                 self.support_choice = [self.support_state, self.support_state];
                 self.support_dialog_open = true;
             }
+            BarAction::StorageSettings => {
+                settings_window::open();
+            }
         }
     }
 
@@ -558,6 +561,7 @@ impl App {
                 "Ctrl+N — новый проект, Ctrl+O — открыть, Ctrl+S — сохранить",
                 "Ctrl+Z / Ctrl+Y — отменить / повторить, Ctrl+F — поиск по дереву",
                 "Ctrl+Alt+M — фокус в поле поиска по дереву",
+                "Ctrl+Shift+M — настройки хранилища и памяти",
                 "",
                 "Дерево конфигурации: двойной клик открывает свойства объекта.",
                 "Кнопка «Действия» — добавить объект, удалить объект,",
@@ -958,6 +962,10 @@ impl App {
         // The module editor is a floating window with its own egui text input:
         // while it is open the configurator shortcuts must not steal keys.
         if self.module_window_open {
+            return;
+        }
+        // The storage settings window owns the keyboard while open.
+        if settings_window::is_open() {
             return;
         }
         // Query console / debugger text fields own the keyboard while focused.

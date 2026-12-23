@@ -652,7 +652,7 @@ pub(super) fn ent_top_panel_rect(
 ) -> egui::Rect {
     let w: f32 = match kind {
         EntTopPanel::Favorites | EntTopPanel::History => 380.0,
-        EntTopPanel::Menu => 270.0,
+        EntTopPanel::Menu => 320.0,
         EntTopPanel::About => 340.0,
         EntTopPanel::None => return egui::Rect::NOTHING,
     };
@@ -2224,6 +2224,7 @@ fn draw_ent_top_panel(
                 "История",
                 "О программе",
                 "Сменить пользователя",
+                super::settings_window::MENU_LABEL,
             ];
             let mut hovered_any = false;
             for (i, r) in row_rects.iter().enumerate() {
@@ -2245,6 +2246,14 @@ fn draw_ent_top_panel(
                         egui::pos2(r.right() - 8.0, r.top() + 7.0),
                         egui::Align2::RIGHT_TOP,
                         "Ctrl+Shift+F",
+                        egui::FontId::proportional(11.5),
+                        MUTED_TEXT,
+                    );
+                } else if i == 5 {
+                    p.text(
+                        egui::pos2(r.right() - 8.0, r.top() + 7.0),
+                        egui::Align2::RIGHT_TOP,
+                        super::settings_window::SHORTCUT_HINT,
                         egui::FontId::proportional(11.5),
                         MUTED_TEXT,
                     );
@@ -4411,7 +4420,7 @@ impl App {
             let rows_count = match kind {
                 EntTopPanel::Favorites => shell.favorites.len().min(10),
                 EntTopPanel::History => shell.history.len().min(10),
-                EntTopPanel::Menu => 5,
+                EntTopPanel::Menu => 6,
                 _ => 0,
             };
             let popup = ent_top_panel_rect(rect, kind, rows_count);
@@ -4474,6 +4483,10 @@ impl App {
                                         4 => {
                                             shell.top_panel = EntTopPanel::None;
                                             pending_switch_user = true;
+                                        }
+                                        5 => {
+                                            shell.top_panel = EntTopPanel::None;
+                                            super::settings_window::open();
                                         }
                                         _ => {}
                                     }

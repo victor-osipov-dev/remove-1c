@@ -243,6 +243,78 @@ pub fn default_config_path() -> Option<PathBuf> {
     appdata.map(|a| PathBuf::from(a).join("remove-1c").join("storage.ini"))
 }
 
+fn resolve_ini_path(explicit: Option<&str>, default: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit.map(str::trim).filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    default.ok_or_else(|| {
+        "cannot resolve storage INI path: APPDATA is not set; set REMOVE1C_CONFIG".to_string()
+    })
+}
+
+/// Path where the GUI saves settings: `REMOVE1C_CONFIG` when set and
+/// non-empty, otherwise `%APPDATA%\remove-1c\storage.ini`.
+pub fn ini_path() -> Result<PathBuf, String> {
+    let explicit = std::env::var("REMOVE1C_CONFIG").ok();
+    resolve_ini_path(explicit.as_deref(), default_config_path())
+}
+
+/// Atomically write `settings` as INI to `path`.
+///
+/// Creates missing parent directories, writes a temporary file next to the
+/// target, flushes it and renames it into place. Invalid settings are rejected
+/// before anything is written.
+pub fn save_ini_file(settings: &StorageSettings, path: &Path) -> Result<(), String> {
+    settings.validate()?;
+    if path.as_os_str().is_empty() {
+        return Err("storage INI path must not be empty".to_string());
+    }
+    let text = settings.to_ini_string();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "cannot create directory '{}': {}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("storage.ini");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write '{}': {}", path.display(), e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace '{}': {}", path.display(), e));
+    }
+    Ok(())
+}
+
 fn parse_mb(value: &str) -> Result<u64, String> {
     let trimmed = value.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -1066,5 +1138,68 @@ mod tests {
         assert!(text.contains("memory_limit_mb=300"));
         assert!(text.contains("page_cache_mb=64"));
         assert!(text.contains("raw_cache_mb=128"));
+    }
+
+    #[test]
+    fn ini_path_resolution_prefers_explicit_config() {
+        let default = PathBuf::from(r"C:\Users\me\AppData\Roaming\remove-1c\storage.ini");
+        assert_eq!(
+            resolve_ini_path(Some(r"C:\custom\settings.ini"), Some(default.clone())).unwrap(),
+            PathBuf::from(r"C:\custom\settings.ini")
+        );
+        assert_eq!(
+            resolve_ini_path(Some("  "), Some(default.clone())).unwrap(),
+            default
+        );
+        assert_eq!(resolve_ini_path(None, Some(default.clone())).unwrap(), default);
+        let err = resolve_ini_path(None, None).unwrap_err();
+        assert!(err.contains("REMOVE1C_CONFIG"), "err: {}", err);
+    }
+
+    #[test]
+    fn save_ini_file_is_atomic_and_round_trips() {
+        let dir = temp_dir("saveini");
+        let path = dir.join("nested").join("storage.ini");
+        let mut s = StorageSettings {
+            mode: StorageMode::Hybrid,
+            memory_limit_mb: 256,
+            memory_hard_limit_mb: 512,
+            page_cache_mb: 12,
+            raw_cache_mb: 48,
+            cache_dir: dir.join("cache root"),
+            forms_cache: false,
+            cache_compression: true,
+            cache_max_mb: 64,
+        };
+        save_ini_file(&s, &path).unwrap();
+        assert_eq!(StorageSettings::from_ini_file(&path).unwrap(), s);
+
+        // Overwriting an existing file replaces it completely.
+        s.mode = StorageMode::Disk;
+        s.page_cache_mb = 0;
+        save_ini_file(&s, &path).unwrap();
+        assert_eq!(StorageSettings::from_ini_file(&path).unwrap(), s);
+
+        // No temporary files are left next to the target.
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {:?}", leftovers);
+
+        // Invalid settings are rejected before writing.
+        let bad = StorageSettings {
+            cache_dir: PathBuf::new(),
+            ..StorageSettings::default()
+        };
+        let bad_path = dir.join("bad.ini");
+        assert!(save_ini_file(&bad, &bad_path).is_err());
+        assert!(!bad_path.exists());
+
+        // Config path helper honours REMOVE1C_CONFIG format rules.
+        assert!(ini_path().is_ok(), "test host should resolve an INI path");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

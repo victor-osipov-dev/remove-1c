@@ -80,6 +80,8 @@ mod enterprise_shell;
 mod enterprise_state;
 #[path = "gui/report_ui.rs"]
 mod report_ui;
+#[path = "gui/settings_window.rs"]
+mod settings_window;
 #[path = "gui/view_cache.rs"]
 mod view_cache;
 
@@ -1953,6 +1955,7 @@ enum BarAction {
     OpenConfig,
     CloseConfig,
     SupportSettings,
+    StorageSettings,
 }
 
 /// Toolbar icon hit rectangles in content coordinates and their commands.
@@ -2001,6 +2004,7 @@ fn bar_action_hint(action: BarAction) -> &'static str {
         BarAction::Debugger => "F3",
         BarAction::Messages => "F4",
         BarAction::Help => "F1",
+        BarAction::StorageSettings => settings_window::SHORTCUT_HINT,
         _ => "",
     }
 }
@@ -2043,6 +2047,8 @@ fn bar_menu_rows(idx: usize) -> Vec<(&'static str, Option<BarAction>)> {
             ("Применить конфигурацию к базе...", Some(BarAction::ApplyConfig)),
             ("Проверить конфигурацию", Some(BarAction::CheckConfig)),
             ("Загрузить расширения форм", Some(BarAction::LoadExtensions)),
+            ("", None),
+            (settings_window::MENU_LABEL, Some(BarAction::StorageSettings)),
         ],
         5 => vec![
             ("Конструктор запросов", Some(BarAction::QueryCtor)),
@@ -2081,7 +2087,8 @@ fn bar_menu_rect(idx: usize, x: f32, y: f32) -> egui::Rect {
         .map(|(_, a)| if a.is_some() { MENU_ROW_H } else { MENU_SEP_H })
         .sum();
     let w = match idx {
-        1 | 2 | 4 | 5 => 250.0,
+        1 | 2 | 5 => 250.0,
+        4 => 330.0,
         _ => 230.0,
     };
     let _ = bar_menu_width(idx);
