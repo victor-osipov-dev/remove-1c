@@ -4467,6 +4467,184 @@ fn query_param_table_source_from_array_of_structures() {
     ));
 }
 
+/// Table descriptor used by the BSL runtime for `ТаблицаЗначений` query
+/// parameters (marker keys shared with `lang/interp.rs`).
+fn param_table_descriptor(
+    columns: &[&str],
+    rows: Vec<BTreeMap<String, Value>>,
+) -> Value {
+    let mut descriptor = BTreeMap::new();
+    descriptor.insert("\u{1}1c_query_table".into(), Value::Bool(true));
+    descriptor.insert(
+        "\u{1}1c_query_columns".into(),
+        Value::Array(
+            columns
+                .iter()
+                .map(|c| Value::String((*c).to_string()))
+                .collect(),
+        ),
+    );
+    descriptor.insert(
+        "\u{1}1c_query_rows".into(),
+        Value::Array(rows.into_iter().map(Value::Structure).collect()),
+    );
+    Value::Structure(descriptor)
+}
+
+#[test]
+fn query_param_empty_table_descriptor_keeps_columns() {
+    let db = demo_db();
+    let p = params(&[(
+        "ТаблицаДанных",
+        param_table_descriptor(&["Поле", "Число"], Vec::new()),
+    )]);
+
+    // SELECT/WHERE/ORDER resolves the declared columns and yields zero rows.
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Т.Поле КАК Поле, Т.Число КАК Число ИЗ &ТаблицаДанных КАК Т \
+         ГДЕ Т.Число > 0 УПОРЯДОЧИТЬ ПО Т.Поле",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Поле", "Число"]);
+    assert!(res.rows.is_empty());
+
+    // SELECT * exposes the declared columns.
+    let star = execute(&db, "ВЫБРАТЬ * ИЗ &ТаблицаДанных КАК Т", &p).unwrap();
+    assert_eq!(star.columns, vec!["Поле", "Число"]);
+    assert!(star.rows.is_empty());
+
+    // GROUP BY / aggregates over the empty table yield no rows.
+    let grouped = execute(
+        &db,
+        "ВЫБРАТЬ Т.Поле, КОЛИЧЕСТВО(*) КАК Кол ИЗ &ТаблицаДанных КАК Т \
+         СГРУППИРОВАТЬ ПО Т.Поле",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(grouped.columns, vec!["Поле", "Кол"]);
+    assert!(grouped.rows.is_empty());
+
+    // JOIN: the empty right side keeps its schema, so the left table rows
+    // survive with NULL right fields instead of failing field resolution.
+    let joined = execute(
+        &db,
+        "ВЫБРАТЬ Н.Код, Т.Поле, Т.Число \
+         ИЗ Справочник.Номенклатура КАК Н \
+         ЛЕВОЕ СОЕДИНЕНИЕ &ТаблицаДанных КАК Т ПО Н.Код = Т.Поле \
+         УПОРЯДОЧИТЬ ПО Н.Код",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(joined.columns, vec!["Код", "Поле", "Число"]);
+    assert_eq!(
+        joined.rows,
+        vec![
+            vec![
+                Value::String("000000001".into()),
+                Value::Null,
+                Value::Null
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::Null,
+                Value::Null
+            ],
+        ]
+    );
+
+    // An empty table without declared columns still fails on unknown fields
+    // and produces no rows for SELECT *.
+    let no_cols = params(&[("Т", param_table_descriptor(&[], Vec::new()))]);
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ Т.Поле ИЗ &Т КАК Т", &no_cols),
+        Err(QueryError::UnknownField(_))
+    ));
+    let empty_star = execute(&db, "ВЫБРАТЬ * ИЗ &Т КАК Т", &no_cols).unwrap();
+    assert!(empty_star.columns.is_empty());
+    assert!(empty_star.rows.is_empty());
+}
+
+#[test]
+fn query_param_table_descriptor_preserves_rows_and_types() {
+    let db = demo_db();
+    let nom1 = Value::Ref(Ref::new("Номенклатура", "000000001"));
+    let mut r1 = BTreeMap::new();
+    r1.insert("Поле".to_string(), Value::String("000000001".into()));
+    r1.insert("Число".to_string(), Value::Number(2.0));
+    r1.insert("Флаг".to_string(), Value::Bool(true));
+    r1.insert("Товар".to_string(), nom1.clone());
+    let mut r2 = BTreeMap::new();
+    r2.insert("Поле".to_string(), Value::String("000000002".into()));
+    r2.insert("Число".to_string(), Value::Number(5.0));
+    r2.insert("Флаг".to_string(), Value::Bool(false));
+    r2.insert("Товар".to_string(), nom1.clone());
+    let p = params(&[(
+        "ТаблицаДанных",
+        param_table_descriptor(
+            &["Поле", "Число", "Флаг", "Товар"],
+            vec![r2.clone(), r1.clone()],
+        ),
+    )]);
+
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Т.Поле, Т.Число, Т.Флаг, Т.Товар ИЗ &ТаблицаДанных КАК Т \
+         ГДЕ Т.Число > 1 УПОРЯДОЧИТЬ ПО Т.Число",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::String("000000001".into()),
+                Value::Number(2.0),
+                Value::Bool(true),
+                nom1.clone(),
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::Number(5.0),
+                Value::Bool(false),
+                nom1.clone(),
+            ],
+        ]
+    );
+
+    let joined = execute(
+        &db,
+        "ВЫБРАТЬ Н.Наименование, Т.Число \
+         ИЗ Справочник.Номенклатура КАК Н \
+         ВНУТРЕННЕЕ СОЕДИНЕНИЕ &ТаблицаДанных КАК Т ПО Н.Код = Т.Поле \
+         УПОРЯДОЧИТЬ ПО Т.Число",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        joined.rows,
+        vec![
+            vec![Value::String("Демо-товар".into()), Value::Number(2.0)],
+            vec![Value::String("ДТест-товар".into()), Value::Number(5.0)],
+        ]
+    );
+
+    // Row keys not listed as declared columns are still exposed.
+    let extra = params(&[(
+        "Т",
+        param_table_descriptor(&["Поле"], vec![r1]),
+    )]);
+    let res = execute(&db, "ВЫБРАТЬ Т.Поле, Т.Число ИЗ &Т КАК Т", &extra).unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::String("000000001".into()),
+            Value::Number(2.0)
+        ]]
+    );
+}
+
 #[test]
 fn virtual_table_condition_arguments_and_accounting_subconto() {
     let mut db = demo_db();

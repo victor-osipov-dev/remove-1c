@@ -1556,83 +1556,141 @@ fn build_param_table_source(
                 name, table_name
             )))
         }
-        Value::Array(rows) => {
-            let mut columns: Vec<String> = Vec::new();
-            for row in rows {
-                match row {
-                    Value::Structure(map) => {
-                        for k in map.keys() {
-                            push_unique(&mut columns, k);
-                        }
+        Value::Structure(map) if is_param_table_descriptor(map) => {
+            let columns = match map.get(PARAM_TABLE_COLUMNS_KEY) {
+                Some(Value::Array(items)) => {
+                    let mut columns = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Value::String(column) = item else {
+                            return Err(QueryError::Unsupported(format!(
+                                "table parameter &{}: descriptor columns must be strings",
+                                name
+                            )));
+                        };
+                        columns.push(column.clone());
                     }
-                    Value::Map(pairs) => {
-                        for (k, _) in pairs {
-                            if let Value::String(s) = k {
-                                push_unique(&mut columns, s);
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(QueryError::Unsupported(format!(
-                            "table parameter &{}: rows must be structures or maps",
-                            name
-                        )))
-                    }
+                    columns
                 }
-            }
-            let ns_names: Vec<String> = alias
-                .map(|a| vec![a.to_lowercase()])
-                .unwrap_or_default();
-            let mut schema = SourceSchema::default();
-            for c in &columns {
-                schema.add_bare_name(c);
-            }
-            for ns in &ns_names {
-                schema.add_ns_names(ns, &columns);
-            }
-            let mut source = SourceData {
-                schema,
-                columns: columns.clone(),
-                rows: Vec::with_capacity(rows.len()),
+                _ => {
+                    return Err(QueryError::Unsupported(format!(
+                        "table parameter &{}: table descriptor has no columns array",
+                        name
+                    )))
+                }
             };
-            for row in rows {
-                let mut fields: Vec<(String, Value)> = Vec::with_capacity(columns.len());
-                match row {
-                    Value::Structure(map) => {
-                        for c in &columns {
-                            let value = map
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(c))
-                                .map(|(_, v)| v.clone())
-                                .unwrap_or(Value::Undefined);
-                            fields.push((c.clone(), value));
-                        }
-                    }
-                    Value::Map(pairs) => {
-                        for c in &columns {
-                            let value = pairs
-                                .iter()
-                                .find_map(|(k, v)| match k {
-                                    Value::String(s) if s.eq_ignore_ascii_case(c) => {
-                                        Some(v.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or(Value::Undefined);
-                            fields.push((c.clone(), value));
-                        }
-                    }
-                    _ => unreachable!(),
+            let rows = match map.get(PARAM_TABLE_ROWS_KEY) {
+                Some(Value::Array(rows)) => rows.as_slice(),
+                _ => {
+                    return Err(QueryError::Unsupported(format!(
+                        "table parameter &{}: table descriptor has no rows array",
+                        name
+                    )))
                 }
-                build_normal_row(&mut source, fields, &ns_names);
-            }
-            Ok(source)
+            };
+            build_param_rows_source(name, alias, rows, Some(&columns))
         }
+        Value::Array(rows) => build_param_rows_source(name, alias, rows, None),
         other => Err(QueryError::Unsupported(format!(
             "table parameter &{}: expected an array of row structures or a table name, got {}",
             name, other
         ))),
     }
+}
+
+/// Marker keys of the table-parameter descriptor produced by the BSL runtime
+/// (`lang/interp.rs::query_param_table_descriptor`). The descriptor keeps the
+/// declared columns of a `ТаблицаЗначений` even when it has zero rows, so
+/// `&Таблица.Поле` resolves against an empty table without inventing a row.
+const PARAM_TABLE_MARKER_KEY: &str = "\u{1}1c_query_table";
+const PARAM_TABLE_COLUMNS_KEY: &str = "\u{1}1c_query_columns";
+const PARAM_TABLE_ROWS_KEY: &str = "\u{1}1c_query_rows";
+
+fn is_param_table_descriptor(map: &BTreeMap<String, Value>) -> bool {
+    matches!(map.get(PARAM_TABLE_MARKER_KEY), Some(Value::Bool(true)))
+}
+
+/// Builds a table source from parameter rows (structures or maps). Declared
+/// columns (when present, from a `ТаблицаЗначений` descriptor) seed the schema
+/// so an empty table still has a known field list; row keys are added on top.
+fn build_param_rows_source(
+    name: &str,
+    alias: Option<&str>,
+    rows: &[Value],
+    declared_columns: Option<&[String]>,
+) -> Result<SourceData, QueryError> {
+    let mut columns: Vec<String> = Vec::new();
+    if let Some(declared) = declared_columns {
+        for column in declared {
+            push_unique(&mut columns, column);
+        }
+    }
+    for row in rows {
+        match row {
+            Value::Structure(map) => {
+                for k in map.keys() {
+                    push_unique(&mut columns, k);
+                }
+            }
+            Value::Map(pairs) => {
+                for (k, _) in pairs {
+                    if let Value::String(s) = k {
+                        push_unique(&mut columns, s);
+                    }
+                }
+            }
+            _ => {
+                return Err(QueryError::Unsupported(format!(
+                    "table parameter &{}: rows must be structures or maps",
+                    name
+                )))
+            }
+        }
+    }
+    let ns_names: Vec<String> = alias
+        .map(|a| vec![a.to_lowercase()])
+        .unwrap_or_default();
+    let mut schema = SourceSchema::default();
+    for c in &columns {
+        schema.add_bare_name(c);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &columns);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: columns.clone(),
+        rows: Vec::with_capacity(rows.len()),
+    };
+    for row in rows {
+        let mut fields: Vec<(String, Value)> = Vec::with_capacity(columns.len());
+        match row {
+            Value::Structure(map) => {
+                for c in &columns {
+                    let value = map
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(c))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Undefined);
+                    fields.push((c.clone(), value));
+                }
+            }
+            Value::Map(pairs) => {
+                for c in &columns {
+                    let value = pairs
+                        .iter()
+                        .find_map(|(k, v)| match k {
+                            Value::String(s) if s.eq_ignore_ascii_case(c) => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(Value::Undefined);
+                    fields.push((c.clone(), value));
+                }
+            }
+            _ => unreachable!(),
+        }
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    Ok(source)
 }
 
 fn build_temp_source(result: &QueryResult, table_name: &str, alias: Option<&str>) -> SourceData {
