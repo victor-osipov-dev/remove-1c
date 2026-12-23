@@ -404,6 +404,8 @@ fn is_known_root_name(key: &str) -> bool {
             | "filedialogmode"
             | "режимоткрытияокна"
             | "windowopeningmode"
+            | "обходрезультатазапроса"
+            | "queryresultiteration"
             | "кодвозвратадиалога"
             | "dialogreturncode"
             | "режимдиалогавопрос"
@@ -565,6 +567,37 @@ fn marker_with_args(kind: &str, vals: &[Value]) -> Value {
 fn marker_object(kind: &str) -> Value {
     let mut s = BTreeMap::new();
     s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+    Value::Structure(s)
+}
+
+fn style_color_marker(name: &str) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String("Цвет".into()));
+    s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+    s.insert("Имя".to_string(), Value::String(name.to_string()));
+    s.insert("Представление".to_string(), Value::String(name.to_string()));
+    s.insert("Значение".to_string(), Value::String("#000000".into()));
+    Value::Structure(s)
+}
+
+fn style_element_marker(name: &str) -> Value {
+    let lower = name.to_lowercase();
+    let value = if lower.contains("шрифт") || lower.contains("font") {
+        marker_object("Шрифт")
+    } else if lower.contains("цвет") || lower.contains("color") {
+        Value::String("#000000".into())
+    } else if lower.contains("рамк") || lower.contains("границ") || lower.contains("border") {
+        marker_object("Рамка")
+    } else {
+        Value::String(name.to_string())
+    };
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String("ЭлементСтиля".into()));
+    s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+    s.insert("Имя".to_string(), Value::String(name.to_string()));
+    s.insert("Синоним".to_string(), Value::String(name.to_string()));
+    s.insert("Представление".to_string(), Value::String(name.to_string()));
+    s.insert("Значение".to_string(), value);
     Value::Structure(s)
 }
 
@@ -1883,6 +1916,127 @@ struct CommonModuleProgram {
     error: Option<String>,
 }
 
+/// One interpreter call frame: variable slots plus variable aliases used to
+/// model 1C reference semantics for mutable collections (`Структура`, `Массив`,
+/// `Соответствие`): `А = Б` makes both names resolve to the same slot until one
+/// of them is reassigned.
+#[derive(Debug, Clone, Default)]
+struct Frame {
+    vars: HashMap<String, Value>,
+    /// Alias variable -> canonical variable in the same frame.
+    aliases: HashMap<String, String>,
+}
+
+impl std::ops::Deref for Frame {
+    type Target = HashMap<String, Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.vars
+    }
+}
+
+impl std::ops::DerefMut for Frame {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.vars
+    }
+}
+
+impl Frame {
+    fn canonical(&self, key: &str) -> String {
+        let mut current = key.to_string();
+        for _ in 0..32 {
+            match self.aliases.get(&current) {
+                Some(next) if next != &current => current = next.clone(),
+                _ => break,
+            }
+        }
+        current
+    }
+
+    fn has_var(&self, key: &str) -> bool {
+        self.vars.contains_key(key) || self.aliases.contains_key(key)
+    }
+
+    fn get_resolved(&self, key: &str) -> Option<Value> {
+        let canon = self.canonical(key);
+        self.vars.get(&canon).cloned()
+    }
+
+    fn slot_mut(&mut self, key: &str) -> Option<&mut Value> {
+        let canon = self.canonical(key);
+        self.vars.get_mut(&canon)
+    }
+
+    /// Promotes aliases of `root` to an independent root so that `root` can be
+    /// rebound without changing the variables that shared its old object.
+    fn detach_aliases_of(&mut self, root: &str) {
+        let mut deps: Vec<String> = self
+            .aliases
+            .keys()
+            .filter(|k| k.as_str() != root && self.canonical(k) == root)
+            .cloned()
+            .collect();
+        deps.sort();
+        let Some(old_val) = self.vars.get(root).cloned() else {
+            for dep in deps {
+                self.aliases.remove(&dep);
+            }
+            return;
+        };
+        if deps.is_empty() {
+            return;
+        }
+        let new_root = deps.remove(0);
+        self.aliases.remove(&new_root);
+        self.vars.insert(new_root.clone(), old_val);
+        for dep in deps {
+            self.aliases.insert(dep, new_root.clone());
+        }
+    }
+
+    /// Assigns `key` to a fresh value (breaks any alias the variable had).
+    fn set_rebind(&mut self, key: &str, value: Value) {
+        let canon = self.canonical(key);
+        if canon == key {
+            self.detach_aliases_of(key);
+            self.vars.insert(key.to_string(), value);
+        } else {
+            self.aliases.remove(key);
+            self.vars.insert(key.to_string(), value);
+        }
+    }
+
+    /// Makes `key` an alias of `target` (both in this frame).
+    fn bind_alias(&mut self, key: &str, target: &str) {
+        let target_canon = self.canonical(target);
+        if !self.vars.contains_key(&target_canon) {
+            return;
+        }
+        if self.canonical(key) == target_canon {
+            return;
+        }
+        let key_canon = self.canonical(key);
+        if key_canon == key {
+            self.detach_aliases_of(key);
+        } else {
+            self.aliases.remove(key);
+        }
+        self.vars.remove(key);
+        self.aliases.insert(key.to_string(), target_canon);
+    }
+}
+
+/// Actual-parameter lvalue for copy-out after a user routine returns
+/// (modeled pass-by-reference for variables and structure field chains).
+#[derive(Debug, Clone)]
+enum OutArg {
+    Var(String),
+    Field {
+        root: String,
+        path: Vec<String>,
+        name: String,
+    },
+}
+
 /// Active execution context of a common module routine.
 struct CommonModuleContext {
     /// Lowercase module name (key of `common_module_vars`).
@@ -1890,7 +2044,7 @@ struct CommonModuleContext {
     program: Rc<CommonModuleProgram>,
     /// Call frames of the active path inside this module (module variables
     /// live separately in `common_module_vars`).
-    frames: Vec<HashMap<String, Value>>,
+    frames: Vec<Frame>,
 }
 
 /// Client notification recorded by modeled `Оповестить` /
@@ -1935,7 +2089,7 @@ struct ConditionalAppearanceItemState {
 pub struct Interp {
     funcs: HashMap<String, FunctionDef>,
     /// Frame stack; index 0 is the module (global) frame.
-    frames: Vec<HashMap<String, Value>>,
+    frames: Vec<Frame>,
     pub output: Vec<String>,
     steps: usize,
     max_steps: usize,
@@ -2185,7 +2339,7 @@ impl Interp {
     pub fn new() -> Self {
         Interp {
             funcs: HashMap::new(),
-            frames: vec![HashMap::new()],
+            frames: vec![Frame::default()],
             output: Vec::new(),
             steps: 0,
             max_steps: 2_000_000,
@@ -2551,6 +2705,7 @@ impl Interp {
         f: FunctionDef,
         program: Rc<CommonModuleProgram>,
         args: &[Value],
+        outs: &[Option<OutArg>],
     ) -> Result<Value, LangError> {
         let key = if self.form_object_module_key.is_empty() {
             format!("\u{1}object:{}", norm(&self.form_object_name))
@@ -2558,7 +2713,7 @@ impl Interp {
             self.form_object_module_key.clone()
         };
         self.common_module_vars.entry(key.clone()).or_default();
-        self.invoke_common_routine(&self.form_object_name.clone(), key, program, &f, args)
+        self.invoke_common_routine(&self.form_object_name.clone(), key, program, &f, args, outs)
     }
 
     /// Captures the current managed form state as a [`FormContext`].
@@ -2801,7 +2956,7 @@ impl Interp {
             });
         state.props.insert("значение".to_string(), value.clone());
         if self.frames.is_empty() {
-            self.frames.push(HashMap::new());
+            self.frames.push(Frame::default());
         }
         self.frames[0].insert(key, value);
     }
@@ -3662,7 +3817,8 @@ impl Interp {
                     .insert(norm(&name), value);
                 Ok(Value::Undefined)
             }
-            "получитьзначениепараметра" | "getparametervalue" => {
+            "получитьзначениепараметра" | "getparametervalue" | "найтизначениепараметра"
+            | "findparametervalue" => {
                 let name = args
                     .first()
                     .map(|v| v.to_1c_string())
@@ -4479,7 +4635,7 @@ impl Interp {
             let mut cancel = false;
             if let Some(f) = handler {
                 let cancel_param = f.params.first().map(|p| norm(p));
-                let mut frame = HashMap::new();
+                let mut frame = Frame::default();
                 for (i, p) in f.params.iter().enumerate() {
                     // 1C 8.3: only ПередЗаписью and ОбработкаПроведения get Отказ.
                     let value = if i == 0 && event.passes_cancel() {
@@ -4496,7 +4652,7 @@ impl Interp {
                 if event.passes_cancel() {
                     if let Some(param) = cancel_param {
                         cancel = final_frame
-                            .get(&param)
+                            .get_resolved(&param)
                             .map(|v| v.truthy())
                             .unwrap_or(false);
                     }
@@ -4651,7 +4807,7 @@ impl Interp {
 
         let mut cancel = false;
         if let Some(f) = handler {
-            let mut frame = HashMap::new();
+            let mut frame = Frame::default();
             let mut cancel_key = None;
             for p in &f.params {
                 let key = norm(p);
@@ -4673,7 +4829,7 @@ impl Interp {
             if event.map(|e| e.passes_cancel()).unwrap_or(false) {
                 if let Some(key) = cancel_key {
                     cancel = final_frame
-                        .get(&key)
+                        .get_resolved(&key)
                         .map(|v| v.truthy())
                         .unwrap_or(false);
                 }
@@ -4713,7 +4869,7 @@ impl Interp {
             }
             out
         } else {
-            self.frames.last().cloned().unwrap_or_default()
+            self.frames.last().map(|f| f.vars.clone()).unwrap_or_default()
         }
     }
 
@@ -4729,8 +4885,8 @@ impl Interp {
         let key = norm(name);
         if let Some(ctx) = self.common_stack.last() {
             for frame in ctx.frames.iter().rev() {
-                if let Some(v) = frame.get(&key) {
-                    return Some(v.clone());
+                if let Some(v) = frame.get_resolved(&key) {
+                    return Some(v);
                 }
             }
             return self
@@ -4740,8 +4896,8 @@ impl Interp {
                 .cloned();
         }
         for frame in self.frames.iter().rev() {
-            if let Some(v) = frame.get(&key) {
-                return Some(v.clone());
+            if let Some(v) = frame.get_resolved(&key) {
+                return Some(v);
             }
         }
         None
@@ -4752,8 +4908,8 @@ impl Interp {
         if let Some(module_key) = self.common_stack.last().map(|ctx| ctx.key.clone()) {
             if let Some(ctx) = self.common_stack.last_mut() {
                 if let Some(frame) = ctx.frames.last_mut() {
-                    if let Some(slot) = frame.get_mut(&key) {
-                        *slot = value;
+                    if frame.has_var(&key) {
+                        frame.set_rebind(&key, value);
                         return;
                     }
                 }
@@ -4766,23 +4922,23 @@ impl Interp {
             }
             if let Some(ctx) = self.common_stack.last_mut() {
                 if let Some(frame) = ctx.frames.last_mut() {
-                    frame.insert(key, value);
+                    frame.set_rebind(&key, value);
                 }
             }
             return;
         }
         if self.frames.len() == 1 {
-            self.frames[0].insert(key, value);
+            self.frames[0].set_rebind(&key, value);
             return;
         }
-        let top_has = self.frames.last().unwrap().contains_key(&key);
-        let global_has = self.frames[0].contains_key(&key);
+        let top_has = self.frames.last().unwrap().has_var(&key);
+        let global_has = self.frames[0].has_var(&key);
         if top_has {
-            self.frames.last_mut().unwrap().insert(key, value);
+            self.frames.last_mut().unwrap().set_rebind(&key, value);
         } else if global_has {
-            self.frames[0].insert(key, value);
+            self.frames[0].set_rebind(&key, value);
         } else {
-            self.frames.last_mut().unwrap().insert(key, value);
+            self.frames.last_mut().unwrap().set_rebind(&key, value);
         }
     }
 
@@ -4790,12 +4946,16 @@ impl Interp {
         let key = norm(name);
         if let Some(ctx) = self.common_stack.last_mut() {
             if let Some(frame) = ctx.frames.last_mut() {
-                frame.entry(key).or_insert(Value::Undefined);
+                if !frame.has_var(&key) {
+                    frame.vars.insert(key, Value::Undefined);
+                }
             }
             return;
         }
         let top = self.frames.last_mut().unwrap();
-        top.entry(key).or_insert(Value::Undefined);
+        if !top.has_var(&key) {
+            top.vars.insert(key, Value::Undefined);
+        }
     }
 
     fn var_mut(&mut self, name: &str) -> Option<&mut Value> {
@@ -4803,8 +4963,8 @@ impl Interp {
         if let Some(module_key) = self.common_stack.last().map(|ctx| ctx.key.clone()) {
             if let Some(ctx) = self.common_stack.last_mut() {
                 for frame in ctx.frames.iter_mut().rev() {
-                    if let Some(v) = frame.get_mut(&key) {
-                        return Some(v);
+                    if frame.has_var(&key) {
+                        return frame.slot_mut(&key);
                     }
                 }
             }
@@ -4814,8 +4974,8 @@ impl Interp {
                 .and_then(|vars| vars.get_mut(&key));
         }
         for frame in self.frames.iter_mut().rev() {
-            if let Some(v) = frame.get_mut(&key) {
-                return Some(v);
+            if frame.has_var(&key) {
+                return frame.slot_mut(&key);
             }
         }
         None
@@ -4887,6 +5047,15 @@ impl Interp {
                     }
                 }
                 let v = self.eval(value)?;
+                if let (LValue::Var(dst), Expr::Var(src)) = (target, value) {
+                    if matches!(
+                        v,
+                        Value::Structure(_) | Value::Array(_) | Value::Map(_)
+                    ) && self.try_bind_var_alias(dst, src)
+                    {
+                        return Ok(Flow::None);
+                    }
+                }
                 self.assign(target, v)?;
                 Ok(Flow::None)
             }
@@ -5111,6 +5280,27 @@ impl Interp {
         }
     }
 
+    fn try_bind_var_alias(&mut self, dst: &str, src: &str) -> bool {
+        let dst_key = norm(dst);
+        let src_key = norm(src);
+        if dst_key == src_key {
+            return true;
+        }
+        let frame = if let Some(ctx) = self.common_stack.last_mut() {
+            ctx.frames.last_mut()
+        } else {
+            self.frames.last_mut()
+        };
+        let Some(frame) = frame else {
+            return false;
+        };
+        if frame.has_var(&src_key) && frame.has_var(&dst_key) {
+            frame.bind_alias(&dst_key, &src_key);
+            return true;
+        }
+        false
+    }
+
     fn assign(&mut self, target: &LValue, value: Value) -> Result<(), LangError> {
         match target {
             LValue::Var(name) => {
@@ -5212,7 +5402,7 @@ impl Interp {
                             s.insert(k, value);
                             Ok(())
                         }
-                        (Value::Map(m), key @ (Value::String(_) | Value::Number(_))) => {
+                        (Value::Map(m), key) => {
                             map_insert(m, key, value);
                             Ok(())
                         }
@@ -5509,6 +5699,10 @@ impl Interp {
                     "частидаты" | "dateparts" => {
                         Ok(named_marker("Перечисление", "ЧастиДаты"))
                     }
+                    "обходрезультатазапроса" | "queryresultiteration" => Ok(named_marker(
+                        "Перечисление",
+                        "ОбходРезультатаЗапроса",
+                    )),
                     "допустимаядлина" | "allowedlength" => {
                         Ok(named_marker("Перечисление", "ДопустимаяДлина"))
                     }
@@ -5528,10 +5722,18 @@ impl Interp {
                     }
                     "этотобъект" | "thisobject" => Ok(self.form_object_marker()),
                     "этотменеджер" | "thismanager" => Ok(Value::Undefined),
-                    _ => Err(LangError::Runtime(format!(
-                        "переменная не определена: {}",
-                        name
-                    ))),
+                    _ => {
+                        if let Some(module_name) = self.common_module_name(name) {
+                            let mut marker = BTreeMap::new();
+                            marker.insert(MARKER_KEY.to_string(), Value::String("ОбщийМодуль".into()));
+                            marker.insert(NAME_KEY.to_string(), Value::String(module_name));
+                            return Ok(Value::Structure(marker));
+                        }
+                        Err(LangError::Runtime(format!(
+                            "переменная не определена: {}",
+                            name
+                        )))
+                    }
                 }
             }
             Expr::Await(inner) => self.eval(inner),
@@ -5598,10 +5800,12 @@ impl Interp {
                     return Ok(Value::Undefined);
                 }
                 let mut vals = Vec::with_capacity(args.len());
+                let mut outs = Vec::with_capacity(args.len());
                 for a in args {
+                    outs.push(out_arg_of_expr(a));
                     vals.push(self.eval(a)?);
                 }
-                self.call_function(name, &vals)
+                self.call_function_with_outs(name, &vals, &outs)
             }
             Expr::Field { target, name } => {
                 let t = self.eval(target)?;
@@ -5744,17 +5948,19 @@ impl Interp {
                     _ => None,
                 };
                 if let Some(var) = common_module {
-                    let exists = self
-                        .db
-                        .as_ref()
-                        .map(|db| db.config.common_module(&var).is_some())
-                        .unwrap_or(false);
-                    if exists {
+                    if let Some(module_name) = self.common_module_name(&var) {
                         let mut vals = Vec::with_capacity(args.len());
+                        let mut outs = Vec::with_capacity(args.len());
                         for a in args {
+                            outs.push(out_arg_of_expr(a));
                             vals.push(self.eval(a)?);
                         }
-                        return self.call_common_module_exported(&var, name, &vals);
+                        return self.call_common_module_exported(
+                            &module_name,
+                            name,
+                            &vals,
+                            &outs,
+                        );
                     }
                     return Err(LangError::Runtime(format!(
                         "общий модуль не найден: {}",
@@ -5793,7 +5999,9 @@ impl Interp {
                     return self.call_method(&t, name, &vals);
                 }
                 let mut vals = Vec::with_capacity(args.len());
+                let mut outs = Vec::with_capacity(args.len());
                 for a in args {
+                    outs.push(out_arg_of_expr(a));
                     vals.push(self.eval(a)?);
                 }
                 // Mutating methods need a variable lvalue.
@@ -5810,6 +6018,21 @@ impl Interp {
                     }
                 }
                 let t = self.eval(target)?;
+                if let Some(module_name) =
+                    marker_kind(&t).filter(|k| names_eq(k, "ОбщийМодуль")).and_then(|_| {
+                        match &t {
+                            Value::Structure(s) => s
+                                .get(NAME_KEY)
+                                .and_then(|v| v.as_str())
+                                .map(|v| v.to_string()),
+                            _ => None,
+                        }
+                    })
+                {
+                    return self.call_common_module_exported(
+                        &module_name, name, &vals, &outs,
+                    );
+                }
                 if let Some(result) = self.dcs_output_to_document(&t, name, args)? {
                     return Ok(result);
                 }
@@ -6041,7 +6264,7 @@ impl Interp {
                             )))
                         }
                     }
-                    (Value::Map(m), key @ (Value::String(_) | Value::Number(_))) => Ok(m
+                    (Value::Map(m), key) => Ok(m
                         .into_iter()
                         .find(|(k, _)| *k == key)
                         .map(|(_, v)| v)
@@ -6139,8 +6362,17 @@ impl Interp {
                     }
                     "соответствие" | "map" => Ok(Value::Map(Vec::new())),
                     "запрос" | "query" => {
+                        let text = vals
+                            .first()
+                            .map(|v| match v {
+                                Value::Undefined | Value::Null => String::new(),
+                                other => other.to_1c_string(),
+                            })
+                            .unwrap_or_default();
                         let id = self.queries.len();
-                        self.queries.push(QueryObject::default());
+                        let mut query = QueryObject::default();
+                        query.text = text;
+                        self.queries.push(query);
                         Ok(Value::Query(id))
                     }
                     "таблицазначений" | "valuetable" => Ok(self.vt_new_table()),
@@ -6311,7 +6543,7 @@ impl Interp {
         }
     }
 
-    fn push_call_frame(&mut self, frame: HashMap<String, Value>) {
+    fn push_call_frame(&mut self, frame: Frame) {
         if let Some(ctx) = self.common_stack.last_mut() {
             ctx.frames.push(frame);
         } else {
@@ -6319,11 +6551,11 @@ impl Interp {
         }
     }
 
-    fn pop_call_frame(&mut self) {
+    fn pop_call_frame(&mut self) -> Frame {
         if let Some(ctx) = self.common_stack.last_mut() {
-            ctx.frames.pop();
+            ctx.frames.pop().unwrap_or_default()
         } else {
-            self.frames.pop();
+            self.frames.pop().unwrap_or_default()
         }
     }
 
@@ -6573,7 +6805,16 @@ impl Interp {
                 method, object_name
             )));
         }
-        self.invoke_common_routine(object_name, key, program, &f, args)
+        self.invoke_common_routine(object_name, key, program, &f, args, &[])
+    }
+
+    fn common_module_name(&self, name: &str) -> Option<String> {
+        let db = self.db.as_ref()?;
+        db.config
+            .common_modules
+            .iter()
+            .find(|m| names_eq(&m.name, name))
+            .map(|m| m.name.clone())
     }
 
     /// Calls an exported routine of a common module: `Модуль.Функция(...)`.
@@ -6582,6 +6823,7 @@ impl Interp {
         module_name: &str,
         method: &str,
         args: &[Value],
+        outs: &[Option<OutArg>],
     ) -> Result<Value, LangError> {
         let (key, program) = self.common_module_program(module_name)?;
         let f = program
@@ -6600,15 +6842,15 @@ impl Interp {
                 method, module_name
             )));
         }
-        self.invoke_common_routine(module_name, key, program, &f, args)
+        self.invoke_common_routine(module_name, key, program, &f, args, outs)
     }
 
     fn build_routine_frame(
         &mut self,
         f: &FunctionDef,
         args: &[Value],
-    ) -> Result<HashMap<String, Value>, LangError> {
-        let mut frame = HashMap::new();
+    ) -> Result<Frame, LangError> {
+        let mut frame = Frame::default();
         for (i, p) in f.params.iter().enumerate() {
             let provided = match args.get(i) {
                 Some(v) if !matches!(v, Value::Undefined) => Some(v.clone()),
@@ -6621,9 +6863,71 @@ impl Interp {
                     None => Value::Undefined,
                 },
             };
-            frame.insert(norm(p), value);
+            frame.vars.insert(norm(p), value);
         }
         Ok(frame)
+    }
+
+    fn param_out_bindings(
+        &self,
+        f: &FunctionDef,
+        frame: &Frame,
+        outs: &[Option<OutArg>],
+    ) -> Vec<(String, Value, OutArg)> {
+        let mut bindings = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let Some(Some(target)) = outs.get(i) else {
+                continue;
+            };
+            let key = norm(p);
+            if let Some(value) = frame.get_resolved(&key) {
+                bindings.push((key, value, target.clone()));
+            }
+        }
+        bindings
+    }
+
+    fn write_back_out_arg(&mut self, out: &OutArg, value: Value) -> Result<(), LangError> {
+        match out {
+            OutArg::Var(name) => {
+                if let Some(slot) = self.var_mut(name) {
+                    *slot = value;
+                } else {
+                    self.set_var(name, value);
+                }
+                Ok(())
+            }
+            OutArg::Field { root, path, name } => {
+                let mut target = Expr::Var(root.clone());
+                for segment in path {
+                    target = Expr::Field {
+                        target: Box::new(target),
+                        name: segment.clone(),
+                    };
+                }
+                let lvalue = LValue::Field {
+                    target: Box::new(target),
+                    name: name.clone(),
+                };
+                self.assign(&lvalue, value)
+            }
+        }
+    }
+
+    fn copy_out_params(
+        &mut self,
+        bindings: &[(String, Value, OutArg)],
+        final_frame: &Frame,
+    ) -> Result<(), LangError> {
+        for (param_key, initial, out) in bindings {
+            let Some(final_value) = final_frame.get_resolved(param_key) else {
+                continue;
+            };
+            if &final_value != initial {
+                self.write_back_out_arg(out, final_value)?;
+            }
+        }
+        Ok(())
     }
 
     fn invoke_common_routine(
@@ -6633,6 +6937,7 @@ impl Interp {
         program: Rc<CommonModuleProgram>,
         f: &FunctionDef,
         args: &[Value],
+        outs: &[Option<OutArg>],
     ) -> Result<Value, LangError> {
         if self.routine_stack.len() >= 64 {
             return Err(LangError::Runtime(format!(
@@ -6661,6 +6966,7 @@ impl Interp {
                 return Err(e);
             }
         };
+        let bindings = self.param_out_bindings(f, &frame, outs);
         self.common_stack.push(CommonModuleContext {
             key,
             program,
@@ -6673,16 +6979,31 @@ impl Interp {
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.leave_routine();
         }
+        let final_frame = self
+            .common_stack
+            .last_mut()
+            .and_then(|ctx| ctx.frames.pop())
+            .unwrap_or_default();
         self.common_stack.pop();
         self.routine_stack.pop();
         self.current_routine = previous_routine;
         if let Some(previous) = previous_context {
             self.context = previous;
         }
-        match result? {
-            Flow::Return(v) => Ok(if f.is_function { v } else { Value::Undefined }),
-            _ => Ok(Value::Undefined),
+        let value = match result? {
+            Flow::Return(v) => {
+                if f.is_function {
+                    v
+                } else {
+                    Value::Undefined
+                }
+            }
+            _ => Value::Undefined,
+        };
+        if !bindings.is_empty() {
+            self.copy_out_params(&bindings, &final_frame)?;
         }
+        Ok(value)
     }
 
     fn invoke_function(
@@ -6690,6 +7011,7 @@ impl Interp {
         name: &str,
         f: &FunctionDef,
         args: &[Value],
+        outs: &[Option<OutArg>],
     ) -> Result<Value, LangError> {
         if self.routine_stack.len() >= 64 {
             return Err(LangError::Runtime(format!(
@@ -6720,6 +7042,7 @@ impl Interp {
                 return Err(e);
             }
         };
+        let bindings = self.param_out_bindings(f, &frame, outs);
         self.push_call_frame(frame);
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.enter_routine(Some(name), 1);
@@ -6728,22 +7051,41 @@ impl Interp {
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.leave_routine();
         }
-        self.pop_call_frame();
+        let final_frame = self.pop_call_frame();
         self.routine_stack.pop();
         self.current_routine = previous_routine;
         if let Some(previous) = previous_context {
             self.context = previous;
         }
-        match result? {
-            Flow::Return(v) => Ok(if f.is_function { v } else { Value::Undefined }),
-            _ => Ok(Value::Undefined),
+        let value = match result? {
+            Flow::Return(v) => {
+                if f.is_function {
+                    v
+                } else {
+                    Value::Undefined
+                }
+            }
+            _ => Value::Undefined,
+        };
+        if !bindings.is_empty() {
+            self.copy_out_params(&bindings, &final_frame)?;
         }
+        Ok(value)
     }
 
     fn call_function(&mut self, name: &str, args: &[Value]) -> Result<Value, LangError> {
+        self.call_function_with_outs(name, args, &[])
+    }
+
+    fn call_function_with_outs(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        outs: &[Option<OutArg>],
+    ) -> Result<Value, LangError> {
         let key = norm(name);
         if let Some(f) = self.local_function_def(&key) {
-            return self.invoke_function(name, &f, args);
+            return self.invoke_function(name, &f, args, outs);
         }
         // Exported routines of the report/data-processor object module are
         // callable from the form module (and from `ЭтотОбъект.<Method>()`).
@@ -6755,7 +7097,7 @@ impl Interp {
                         name, self.form_object_name
                     )));
                 }
-                return self.invoke_object_module_routine(name, f, program, args);
+                return self.invoke_object_module_routine(name, f, program, args, outs);
             }
         }
         // Builtins
@@ -8063,6 +8405,10 @@ impl Interp {
             "установитьбезопасныйрежим" | "setsafemode"
             | "установитьбезопасныйрежимразделенияданных" | "setsafeseparationmode"
             | "установитьбезопасныйрежимразделенияданныхсервер" => Ok(Value::Undefined),
+            "конфигурациябазыданныхизмененадинамически"
+            | "configurationchangeddynamically" => Ok(Value::Bool(false)),
+            "установитьпараметрыфункциональныхопцийформы"
+            | "setformfunctionaloptionsparameters" => Ok(Value::Undefined),
             "безопасныйрежимразделенияданных" | "safeseparationmode" => Ok(Value::Bool(false)),
             "рольдоступна" | "isroleavailable" => Ok(Value::Bool(true)),
             "имяпользователя" | "username" => Ok(Value::String(
@@ -9051,6 +9397,29 @@ impl Interp {
                     })
                     .collect())
             }
+            Value::QuerySelection(id) => {
+                let sel = self.selections.get(*id).ok_or_else(|| {
+                    LangError::Runtime("выборка не найдена".into())
+                })?;
+                let res = self.query_results.get(sel.result_id).ok_or_else(|| {
+                    LangError::Runtime("результат запроса не найден".into())
+                })?;
+                if sel.pos < 0 || sel.pos as usize >= res.rows.len() {
+                    return Ok(Vec::new());
+                }
+                let row = &res.rows[sel.pos as usize];
+                Ok(res
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        (
+                            c.clone(),
+                            row.get(i).cloned().unwrap_or(Value::Undefined),
+                        )
+                    })
+                    .collect())
+            }
             Value::TabularRow(row_id) => {
                 let rh = self.tab_rows.get(*row_id).ok_or_else(|| {
                     LangError::Runtime("строка табличной части не найдена".into())
@@ -9715,6 +10084,16 @@ impl Interp {
     }
 
     fn subsystem_marker(&self, sub: &crate::meta::Subsystem, depth: usize) -> Value {
+        let mut ancestors = Vec::new();
+        self.subsystem_marker_guarded(sub, depth, &mut ancestors)
+    }
+
+    fn subsystem_marker_guarded(
+        &self,
+        sub: &crate::meta::Subsystem,
+        depth: usize,
+        ancestors: &mut Vec<String>,
+    ) -> Value {
         let mut s = BTreeMap::new();
         s.insert(MARKER_KEY.to_string(), Value::String("ОбъектМетаданных".into()));
         s.insert("Имя".to_string(), Value::String(sub.name.clone()));
@@ -9727,7 +10106,8 @@ impl Interp {
             "ИмяКоллекции".to_string(),
             Value::String("Подсистемы".into()),
         );
-        if depth < 32 {
+        if depth < 32 && !ancestors.iter().any(|g| g.eq_ignore_ascii_case(&sub.guid)) {
+            ancestors.push(sub.guid.clone());
             let mut children = Vec::new();
             if let Some(db) = &self.db {
                 if !sub.child_guids.is_empty() {
@@ -9738,7 +10118,13 @@ impl Interp {
                             .iter()
                             .find(|c| c.guid == *guid)
                         {
-                            children.push(self.subsystem_marker(child, depth + 1));
+                            if !ancestors.iter().any(|g| g.eq_ignore_ascii_case(&child.guid)) {
+                                children.push(self.subsystem_marker_guarded(
+                                    child,
+                                    depth + 1,
+                                    ancestors,
+                                ));
+                            }
                         }
                     }
                 } else {
@@ -9750,7 +10136,13 @@ impl Interp {
                                     .map(|p| names_eq(p, &sub.name))
                                     .unwrap_or(false)
                         }) {
-                            children.push(self.subsystem_marker(child, depth + 1));
+                            if !ancestors.iter().any(|g| g.eq_ignore_ascii_case(&child.guid)) {
+                                children.push(self.subsystem_marker_guarded(
+                                    child,
+                                    depth + 1,
+                                    ancestors,
+                                ));
+                            }
                         }
                     }
                 }
@@ -9763,6 +10155,7 @@ impl Interp {
                     children,
                 ),
             );
+            ancestors.pop();
         }
         Value::Structure(s)
     }
@@ -11076,6 +11469,9 @@ impl Interp {
                     .unwrap_or(Value::Undefined)),
                 _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             },
+            "элементыстиля" | "styleelements" => Ok(style_element_marker(name)),
+            "цветастиля" | "stylecolors" => Ok(style_color_marker(name)),
+            "шрифтыстиля" | "stylefonts" => Ok(marker_object("Шрифт")),
             "метаданные" | "metadata" => {
                 match norm(name).as_str() {
                     "имя" | "name" => {
@@ -11114,6 +11510,9 @@ impl Interp {
                         return Ok(self.common_modules_collection())
                     }
                     "подсистемы" | "subsystems" => return Ok(self.subsystems_collection()),
+                    "элементыстиля" | "styleelements" => {
+                        return Ok(named_marker("ЭлементыСтиля", "ЭлементыСтиля"))
+                    }
                     "определяемыетипы" | "definedtypes" => {
                         return Ok(self.defined_types_collection())
                     }
@@ -11316,8 +11715,12 @@ impl Interp {
                         .cloned()
                 };
                 match norm(name).as_str() {
-                    "параметры" | "parameters" => Ok(self.dynamic_list_params_marker(own_name)),
-                    "отбор" | "filter" => Ok(self.dynamic_list_filter_marker(own_name)),
+                    "параметры" | "parameters" | "параметрыдинамическогосписка"
+                    | "dynamiclistparameters" => {
+                        Ok(self.dynamic_list_params_marker(own_name))
+                    }
+                    "отбор" | "filter" | "отбординамическогосписка"
+                    | "dynamiclistfilter" => Ok(self.dynamic_list_filter_marker(own_name)),
                     "имя" | "name" => Ok(Value::String(own_name.to_string())),
                     "основнаятаблица" | "maintable" => Ok(stored("основнаятаблица")
                         .or_else(|| stored("maintable"))
@@ -13041,6 +13444,33 @@ impl Interp {
                 self.text_writers.push(state);
                 Ok(self.text_writer_marker(id))
             }
+            "расписаниерегламентногозадания" | "scheduleofregularjob" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("РасписаниеРегламентногоЗадания".into()),
+                );
+                for field in ["ДетальныеРасписанияДня", "ДниНедели", "Месяцы"] {
+                    s.insert(field.to_string(), Value::Array(Vec::new()));
+                }
+                for field in [
+                    "ВремяЗавершения",
+                    "ВремяКонца",
+                    "ВремяНачала",
+                    "ИнтервалЗавершения",
+                    "ДеньВМесяце",
+                    "ДеньНеделиВМесяце",
+                    "ПаузаПовтора",
+                    "ПериодНедель",
+                    "ПериодПовтораВТечениеДня",
+                    "ПериодПовтораДней",
+                ] {
+                    s.insert(field.to_string(), Value::Number(0.0));
+                }
+                s.insert("ДатаКонца".to_string(), Value::Date(String::new()));
+                s.insert("ДатаНачала".to_string(), Value::Date(String::new()));
+                Ok(Value::Structure(s))
+            }
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
@@ -13053,7 +13483,7 @@ impl Interp {
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
             | "datahashing" | "схемазапроса" | "queryschema"
             | "сочетаниеклавиш"
-            | "keycombination" | "моментвремени" | "pointintime" | "расписаниерегламентногозадания"
+            | "keycombination" | "моментвремени" | "pointintime"
             | "выражениесхемызапроса"
             | "значениетодерева" | "диапазон" | "range"
             | "рамка" | "frame" | "wsопределения" | "wsdefinition" | "отборкомпоновкиданных"
@@ -18342,12 +18772,6 @@ impl Interp {
             Value::Map(map) => match m.as_str() {
                 "вставить" | "insert" => {
                     let key = args.first().cloned().unwrap_or(Value::Undefined);
-                    if !is_map_key(&key) {
-                        return Err(LangError::Runtime(format!(
-                            "ключ Соответствия должен быть строкой или числом, получено {}",
-                            key
-                        )));
-                    }
                     let v = args.get(1).cloned().unwrap_or(Value::Undefined);
                     map_insert(map, key, v);
                     Ok(Some(Value::Undefined))
@@ -23251,6 +23675,19 @@ impl Interp {
                                 .get("Синоним")
                                 .cloned()
                                 .unwrap_or(Value::Undefined)),
+                            "представление" | "presentation" => {
+                                let synonym = s
+                                    .get("Синоним")
+                                    .map(|v| v.to_1c_string())
+                                    .unwrap_or_default();
+                                if synonym.trim().is_empty() {
+                                    Ok(s.get("Имя")
+                                        .cloned()
+                                        .unwrap_or_else(|| Value::String(own.clone())))
+                                } else {
+                                    Ok(Value::String(synonym))
+                                }
+                            }
                             "тип" | "type" => Ok(s.get("Тип").cloned().unwrap_or(Value::Undefined)),
                             "родитель" | "parent" => {
                                 let full = s
@@ -24879,7 +25316,7 @@ impl Interp {
                                                 )));
                                             }
                                             return self.invoke_object_module_routine(
-                                                &m, f, program, args,
+                                                &m, f, program, args, &[],
                                             );
                                         }
                                         if let Some(error) = &self.form_object_module_error {
@@ -24920,12 +25357,6 @@ impl Interp {
                 "количество" | "count" => Ok(Value::Number(map.len() as f64)),
                 "получить" | "get" => {
                     let key = arg(0);
-                    if !is_map_key(&key) {
-                        return Err(LangError::Runtime(format!(
-                            "ключ Соответствия должен быть строкой или числом, получено {}",
-                            key
-                        )));
-                    }
                     Ok(map
                         .iter()
                         .find(|(k, _)| *k == key)
@@ -26343,6 +26774,21 @@ fn names_eq(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+fn out_arg_of_expr(expr: &Expr) -> Option<OutArg> {
+    match expr {
+        Expr::Var(name) => Some(OutArg::Var(name.clone())),
+        Expr::Field { target, name } => {
+            let (root, path) = expr_field_chain(target)?;
+            Some(OutArg::Field {
+                root,
+                path,
+                name: name.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn expr_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
     match expr {
         Expr::Var(name) => Some((name.clone(), Vec::new())),
@@ -26376,7 +26822,6 @@ fn assign_nested_structure_field(
             "элементсписказначений"
                 | "строкадеревазначений"
                 | "уникальныйидентификатор"
-                | "списокзначений"
                 | "деревозначений"
                 | "строкидеревазначений"
                 | "колонкидеревазначений"
@@ -26439,6 +26884,32 @@ fn assign_nested_structure_field(
                 | "domxpathresult"
                 | "разыменовательпространствименdom"
         ) {
+            return Ok(false);
+        }
+        if matches!(kind.as_str(), "форма" | "form" | "объектформы" | "formobject")
+            && !path.is_empty()
+            && matches!(
+                norm(&path[0]).as_str(),
+                "элементы"
+                    | "elements"
+                    | "элементыформы"
+                    | "formitems"
+                    | "команды"
+                    | "commands"
+                    | "командыформы"
+                    | "formcommands"
+                    | "реквизиты"
+                    | "attributes"
+                    | "реквизитыформы"
+                    | "formattributes"
+                    | "параметры"
+                    | "parameters"
+                    | "условноеоформление"
+                    | "conditionalappearance"
+                    | "объект"
+                    | "object"
+            )
+        {
             return Ok(false);
         }
     }
@@ -26640,10 +27111,6 @@ fn compare_vt_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         }
         _ => a.to_1c_string().cmp(&b.to_1c_string()),
     }
-}
-
-fn is_map_key(v: &Value) -> bool {
-    matches!(v, Value::String(_) | Value::Number(_))
 }
 
 /// Inserts or replaces a value in an insertion-ordered 1C map.

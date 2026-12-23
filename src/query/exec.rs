@@ -164,13 +164,43 @@ fn namespaces_for(object_name: &str, alias: Option<&str>) -> Vec<String> {
     names
 }
 
-fn catalog_names(obj: &MetadataObject) -> Vec<String> {
+fn catalog_hierarchical(db: &Db, obj: &MetadataObject) -> bool {
+    db.config
+        .object_extras_for(&obj.name)
+        .and_then(|extras| extras.hierarchical)
+        .unwrap_or(false)
+}
+
+fn catalog_has_owners(db: &Db, obj: &MetadataObject) -> bool {
+    db.config
+        .object_extras_for(&obj.name)
+        .map(|extras| !extras.owners.is_empty())
+        .unwrap_or(false)
+}
+
+fn catalog_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
     let mut names = Vec::new();
     push_unique(&mut names, "Код");
     push_unique(&mut names, "Наименование");
     push_unique(&mut names, "ПометкаУдаления");
+    push_unique(&mut names, "Представление");
+    push_unique(&mut names, "Предопределенный");
+    if catalog_hierarchical(db, obj) {
+        push_unique(&mut names, "Родитель");
+        push_unique(&mut names, "ЭтоГруппа");
+    }
+    if catalog_has_owners(db, obj) {
+        push_unique(&mut names, "Владелец");
+    }
     for a in &obj.attributes {
         push_unique(&mut names, &a.name);
+    }
+    for ts in &obj.tabular_sections {
+        push_unique(&mut names, &format!("{}.НомерСтроки", ts.name));
+        push_unique(&mut names, &format!("{}.Ссылка", ts.name));
+        for attr in &ts.attributes {
+            push_unique(&mut names, &format!("{}.{}", ts.name, attr.name));
+        }
     }
     push_unique(&mut names, "Ссылка");
     names
@@ -490,7 +520,12 @@ fn tabular_names(ts: &TabularSection) -> Vec<String> {
     names
 }
 
-fn catalog_fields(obj: &MetadataObject, item: &crate::core::CatalogItem) -> Vec<(String, Value)> {
+fn catalog_fields(
+    obj: &MetadataObject,
+    item: &crate::core::CatalogItem,
+    hierarchical: bool,
+    has_owners: bool,
+) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     push_field(&mut out, "Код", Value::String(item.code.clone()));
     push_field(
@@ -498,7 +533,39 @@ fn catalog_fields(obj: &MetadataObject, item: &crate::core::CatalogItem) -> Vec<
         "Наименование",
         Value::String(item.description.clone()),
     );
+    let presentation = if item.description.trim().is_empty() {
+        item.code.clone()
+    } else {
+        item.description.clone()
+    };
+    push_field(&mut out, "Представление", Value::String(presentation));
+    push_field(&mut out, "Предопределенный", Value::Bool(false));
     push_field(&mut out, "ПометкаУдаления", Value::Bool(item.marked));
+    if hierarchical {
+        let parent = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Родитель"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| Value::Ref(Ref::new(&obj.name, "")));
+        let is_folder = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ЭтоГруппа"))
+            .map(|(_, v)| v.truthy())
+            .unwrap_or(false);
+        push_field(&mut out, "Родитель", parent);
+        push_field(&mut out, "ЭтоГруппа", Value::Bool(is_folder));
+    }
+    if has_owners {
+        let owner = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Владелец"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Undefined);
+        push_field(&mut out, "Владелец", owner);
+    }
     for a in &obj.attributes {
         if out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&a.name)) {
             continue;
@@ -517,6 +584,35 @@ fn catalog_fields(obj: &MetadataObject, item: &crate::core::CatalogItem) -> Vec<
         }
     }
     let reference = Value::Ref(Ref::new(&obj.name, &item.code));
+    for ts in &obj.tabular_sections {
+        let rows = item.tabular_rows(&ts.name);
+        let first = rows.first();
+        let row_no = if rows.is_empty() {
+            Value::Undefined
+        } else {
+            Value::Number(1.0)
+        };
+        push_field(
+            &mut out,
+            &format!("{}.НомерСтроки", ts.name),
+            row_no,
+        );
+        push_field(
+            &mut out,
+            &format!("{}.Ссылка", ts.name),
+            reference.clone(),
+        );
+        for attr in &ts.attributes {
+            let value = first
+                .and_then(|row| {
+                    row.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&attr.name))
+                        .map(|(_, v)| v.clone())
+                })
+                .unwrap_or(Value::Undefined);
+            push_field(&mut out, &format!("{}.{}", ts.name, attr.name), value);
+        }
+    }
     push_field(&mut out, "Ссылка", reference);
     out
 }
@@ -749,7 +845,9 @@ fn build_catalog_source(
     alias: Option<&str>,
 ) -> SourceData {
     let ns_names = namespaces_for(&obj.name, alias);
-    let base_names = catalog_names(obj);
+    let base_names = catalog_names(db, obj);
+    let hierarchical = catalog_hierarchical(db, obj);
+    let has_owners = catalog_has_owners(db, obj);
     let mut schema = SourceSchema::default();
     for n in &base_names {
         schema.add_bare_name(n);
@@ -763,7 +861,138 @@ fn build_catalog_source(
         rows: Vec::new(),
     };
     for item in db.catalog_items(&obj.name) {
-        let fields = catalog_fields(obj, item);
+        let fields = catalog_fields(obj, item, hierarchical, has_owners);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn mapped_object_hierarchical(db: &Db, obj: &MetadataObject) -> bool {
+    if let Some(flag) = db
+        .config
+        .object_extras_for(&obj.name)
+        .and_then(|extras| extras.hierarchical)
+    {
+        return flag;
+    }
+    matches!(
+        obj.kind,
+        ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes
+    )
+}
+
+fn mapped_object_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    push_unique(&mut names, "Ссылка");
+    push_unique(&mut names, "Код");
+    push_unique(&mut names, "Наименование");
+    push_unique(&mut names, "ПометкаУдаления");
+    push_unique(&mut names, "Представление");
+    push_unique(&mut names, "Предопределенный");
+    if obj.kind == ObjectKind::ChartOfCharacteristicTypes {
+        push_unique(&mut names, "ТипЗначения");
+    }
+    if mapped_object_hierarchical(db, obj) {
+        push_unique(&mut names, "Родитель");
+        push_unique(&mut names, "ЭтоГруппа");
+    }
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    names
+}
+
+fn mapped_object_fields(
+    obj: &MetadataObject,
+    item: &crate::core::db::ObjectItem,
+    hierarchical: bool,
+) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let reference = Value::Ref(Ref::new(&obj.name, &item.code));
+    push_field(&mut out, "Ссылка", reference);
+    push_field(&mut out, "Код", Value::String(item.code.clone()));
+    push_field(
+        &mut out,
+        "Наименование",
+        Value::String(item.description.clone()),
+    );
+    let presentation = if item.description.trim().is_empty() {
+        item.code.clone()
+    } else {
+        item.description.clone()
+    };
+    push_field(&mut out, "Представление", Value::String(presentation));
+    push_field(&mut out, "Предопределенный", Value::Bool(false));
+    if obj.kind == ObjectKind::ChartOfCharacteristicTypes {
+        let type_value = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ТипЗначения"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| Value::String(String::new()));
+        push_field(&mut out, "ТипЗначения", type_value);
+    }
+    push_field(&mut out, "ПометкаУдаления", Value::Bool(item.marked));
+    if hierarchical {
+        let parent = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Родитель"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| Value::Ref(Ref::new(&obj.name, "")));
+        let is_folder = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ЭтоГруппа"))
+            .map(|(_, v)| v.truthy())
+            .unwrap_or(false);
+        push_field(&mut out, "Родитель", parent);
+        push_field(&mut out, "ЭтоГруппа", Value::Bool(is_folder));
+    }
+    for a in &obj.attributes {
+        if out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&a.name)) {
+            continue;
+        }
+        let value = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| a.ty.default_value());
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &item.attrs {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.to_string(), v.clone()));
+        }
+    }
+    out
+}
+
+fn build_mapped_object_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+) -> SourceData {
+    let ns_names = namespaces_for(&obj.name, alias);
+    let base_names = mapped_object_names(db, obj);
+    let hierarchical = mapped_object_hierarchical(db, obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for item in db.object_items(&obj.name) {
+        let fields = mapped_object_fields(obj, item, hierarchical);
         build_normal_row(&mut source, fields, &ns_names);
     }
     source
@@ -866,13 +1095,32 @@ fn build_register_source(
     source
 }
 
+fn binary_source_parent_fields(
+    db: &Db,
+    obj: &MetadataObject,
+    item: &crate::core::CatalogItem,
+) -> Vec<(String, Value)> {
+    match obj.kind {
+        ObjectKind::Catalog => catalog_fields(
+            obj,
+            item,
+            catalog_hierarchical(db, obj),
+            catalog_has_owners(db, obj),
+        ),
+        _ => document_fields(obj, &crate::core::DocumentObject::default()),
+    }
+}
+
 fn build_tabular_source(
     db: &Db,
     doc: &MetadataObject,
     ts: &TabularSection,
     alias: Option<&str>,
 ) -> SourceData {
-    let parent_names = document_names(doc);
+    let parent_names = match doc.kind {
+        ObjectKind::Catalog => catalog_names(db, doc),
+        _ => document_names(doc),
+    };
     let row_names = tabular_names(ts);
     let mut combined_names = row_names.clone();
     for n in &parent_names {
@@ -903,9 +1151,32 @@ fn build_tabular_source(
         rows: Vec::new(),
     };
 
-    for document in db.documents(&doc.name) {
-        let parent_fields = document_fields(doc, document);
-        for (row_no, tab_row) in document.tabular_rows(&ts.name).iter().enumerate() {
+    let parent_rows: Vec<Vec<(String, Value)>> = match doc.kind {
+        ObjectKind::Catalog => db
+            .catalog_items(&doc.name)
+            .iter()
+            .map(|item| binary_source_parent_fields(db, doc, item))
+            .collect(),
+        _ => db
+            .documents(&doc.name)
+            .iter()
+            .map(|document| document_fields(doc, document))
+            .collect(),
+    };
+    let item_tabular: Vec<&[crate::core::TabularRow]> = match doc.kind {
+        ObjectKind::Catalog => db
+            .catalog_items(&doc.name)
+            .iter()
+            .map(|item| item.tabular_rows(&ts.name))
+            .collect(),
+        _ => db
+            .documents(&doc.name)
+            .iter()
+            .map(|document| document.tabular_rows(&ts.name))
+            .collect(),
+    };
+    for (parent_fields, tab_rows) in parent_rows.into_iter().zip(item_tabular.into_iter()) {
+        for (row_no, tab_row) in tab_rows.iter().enumerate() {
             let row_fields = tabular_fields(ts, tab_row);
             let mut combined_fields = vec![(
                 "НомерСтроки".to_string(),
@@ -4234,6 +4505,14 @@ fn build_direct_source(
             ObjectKind::AccountingRegister if !db.accounting_entries(&obj.name).is_empty() => {
                 Some(build_accounting_source(db, obj, alias))
             }
+            ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes
+            | ObjectKind::ExchangePlan
+                if db.config.object_table_of_kind(&obj.name, kind).is_none() =>
+            {
+                Some(build_mapped_object_source(db, obj, alias))
+            }
             _ => None,
         }
     };
@@ -4715,7 +4994,7 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
         // Tabular section of a typed document (priority when it has rows) or
         // a mapped object/raw sub-table.
         if let Some(obj) = target_obj {
-            if obj.kind == ObjectKind::Document {
+            if matches!(obj.kind, ObjectKind::Document | ObjectKind::Catalog) {
                 if let Some(ts) = obj
                     .tabular_sections
                     .iter()
@@ -4724,10 +5003,16 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                     // If the typed storage has no tabular rows (for example a
                     // .cf metadata configuration used with raw tables), fall
                     // back to the mapped raw sub-table when it is loaded.
-                    let typed_has_rows = db
-                        .documents(&obj.name)
-                        .iter()
-                        .any(|d| !d.tabular_rows(&ts.name).is_empty());
+                    let typed_has_rows = match obj.kind {
+                        ObjectKind::Catalog => db
+                            .catalog_items(&obj.name)
+                            .iter()
+                            .any(|c| !c.tabular_rows(&ts.name).is_empty()),
+                        _ => db
+                            .documents(&obj.name)
+                            .iter()
+                            .any(|d| !d.tabular_rows(&ts.name).is_empty()),
+                    };
                     if !typed_has_rows {
                         if let Some(mapping) = target_mapping {
                             if let Some(tm) = mapping.tabular_section(tail0) {
@@ -4808,6 +5093,14 @@ fn resolve_field_canonical(
             .cloned()
             .ok_or_else(|| QueryError::UnknownField(path[0].clone()))
     } else {
+        let full = path
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Some(canonical) = schema.bare.get(&full) {
+            return Ok(canonical.clone());
+        }
         let ns = path[..path.len() - 1]
             .iter()
             .map(|s| s.to_lowercase())
@@ -4816,6 +5109,21 @@ fn resolve_field_canonical(
         let field = path[path.len() - 1].to_lowercase();
         if let Some(canonical) = schema.namespaces.get(&ns).and_then(|m| m.get(&field)) {
             return Ok(canonical.clone());
+        }
+        for split in 1..path.len() {
+            let ns = path[..split]
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(".");
+            let field = path[split..]
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(".");
+            if let Some(canonical) = schema.namespaces.get(&ns).and_then(|m| m.get(&field)) {
+                return Ok(canonical.clone());
+            }
         }
         // Dotted reference field (`Клиент.Наименование`) or alias-qualified
         // reference field (`Т.Клиент.Наименование`): the prefix is a known
@@ -5165,17 +5473,49 @@ fn lookup_field(row: &RowData, path: &[String]) -> Value {
             .cloned()
             .unwrap_or(Value::Undefined)
     } else {
+        let full = path
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Some(v) = row.bare.get(&full) {
+            return v.clone();
+        }
         let ns = path[..path.len() - 1]
             .iter()
             .map(|s| s.to_lowercase())
             .collect::<Vec<_>>()
             .join(".");
         let field = path[path.len() - 1].to_lowercase();
-        row.namespaces
+        if let Some(v) = row
+            .namespaces
             .get(&ns)
             .and_then(|m| m.get(&field))
             .cloned()
-            .unwrap_or(Value::Undefined)
+        {
+            return v;
+        }
+        for split in 1..path.len() {
+            let ns = path[..split]
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(".");
+            let field = path[split..]
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(".");
+            if let Some(v) = row
+                .namespaces
+                .get(&ns)
+                .and_then(|m| m.get(&field))
+                .cloned()
+            {
+                return v;
+            }
+        }
+        Value::Undefined
     }
 }
 
