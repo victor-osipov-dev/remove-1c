@@ -11174,6 +11174,140 @@ mod tests {
     }
 
     #[test]
+    fn dt_loader_keeps_form_type_guid_map_for_layout_resolution() {
+        let cfg_guid = "11111111-1111-1111-1111-111111111111";
+        let desc_guid = "22222222-2222-2222-2222-222222222222";
+        let type_guid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let catalog_guid = "33333333-3333-3333-3333-333333333333";
+        let root = format!(
+            r#"{{2,{{{cfg_guid}}},7,{{3,{{1,0,{desc_guid}}},"ТестDT",{{1,"ru","Тест DT"}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}"#
+        );
+        let version = "{{216,0,{80327,0}}}".to_string();
+        let versions = "{1,0}".to_string();
+        let catalog = r#"{1,{56,CODE_TYPE,CODE_TYPE,CODE_TYPE,{0,{1,{0,0,CAT_GUID},"ТестСправочникDT",{1,"ru","Тест справочник DT"},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,0,0,0},0,0}"#
+            .replace("CODE_TYPE", type_guid)
+            .replace("CAT_GUID", catalog_guid);
+        let items: Vec<(&str, &[u8])> = vec![
+            ("root", root.as_bytes()),
+            ("version", version.as_bytes()),
+            ("versions", versions.as_bytes()),
+            (catalog_guid, catalog.as_bytes()),
+        ];
+        let entries: Vec<crate::storage::dt::DtEntry> = items
+            .iter()
+            .map(|(name, bytes)| crate::storage::dt::DtEntry {
+                name: (*name).to_string(),
+                data: crate::storage::deflate::encode(bytes),
+            })
+            .collect();
+        let mut document = crate::storage::dt::DtDocument::new();
+        document.set_folder("Config", entries);
+        let bytes = document.to_bytes();
+        let config = load_configuration_from_dt(bytes.as_slice()).expect("load synthetic .dt");
+        assert_eq!(config.name, "ТестDT");
+        assert_eq!(config.objects.len(), 1);
+        assert_eq!(
+            config
+                .form_type_guids()
+                .and_then(|map| map.get(type_guid))
+                .map(String::as_str),
+            Some("ТестСправочникDT")
+        );
+        assert_eq!(
+            config.resolve_form_type_guid(&format!("#{}", type_guid.to_ascii_uppercase())),
+            Some("ТестСправочникDT")
+        );
+    }
+
+    /// Guarded real-base check: the `.dt` loader exposes the same metadata
+    /// type-GUID resolution coverage as the `.cf` loader on UAT.
+    #[test]
+    fn guarded_uat_dt_cf_form_type_guid_coverage() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            let entries = std::fs::read_dir(dir).ok()?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                } else if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let root = std::env::var("REMOVE1C_REAL_CONFIG_DIR").unwrap_or_else(|_| {
+            r"C:\Users\victor\Desktop\Projects\1c\configs".to_string()
+        });
+        let Some(cf_path) = find_file(std::path::Path::new(&root), "UATProf_2.2.31.1.cf") else {
+            return;
+        };
+        let dt_path = std::env::var("UATPRO_DT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| cf_path.with_file_name("UATProf_2.2.31.1_new_unlock.dt"));
+        if !dt_path.exists() {
+            return;
+        }
+        fn coverage(config: &Configuration) -> (usize, usize) {
+            let mut total = 0usize;
+            let mut resolved = 0usize;
+            let mut check = |hint: &Option<String>| {
+                let Some(hint) = hint else { return };
+                if !hint
+                    .split('|')
+                    .any(|part| part.trim().starts_with('#'))
+                {
+                    return;
+                }
+                total += 1;
+                let ty = crate::meta::FormType::from_hint_with_resolver(hint, |guid| {
+                    config.resolve_form_type_guid(guid).map(str::to_string)
+                });
+                if ty.unresolved_guid().is_none() {
+                    resolved += 1;
+                }
+            };
+            for obj in &config.objects {
+                for form in &obj.forms {
+                    if let Some(layout) = form.layout.as_ref() {
+                        for attr in &layout.attributes {
+                            check(&attr.ty_hint);
+                        }
+                        for param in &layout.parameters {
+                            check(&param.ty_hint);
+                        }
+                    }
+                }
+            }
+            (total, resolved)
+        }
+        let cf = load_configuration_from_cf(&cf_path).expect("load UAT .cf");
+        let cf_map_len = cf.form_type_guids().map(HashMap::len).unwrap_or(0);
+        let (cf_total, cf_resolved) = coverage(&cf);
+        let mut file = std::fs::File::open(&dt_path).expect("open UAT .dt");
+        let plans = load_dt_plans(&mut file).expect("load UAT .dt");
+        let dt = plans.config;
+        let dt_map_len = dt.form_type_guids().map(HashMap::len).unwrap_or(0);
+        let (dt_total, dt_resolved) = coverage(&dt);
+        eprintln!(
+            "REAL_TYPE_GUIDS cf_map={} dt_map={} cf_hints={} cf_resolved={} dt_hints={} dt_resolved={}",
+            cf_map_len, dt_map_len, cf_total, cf_resolved, dt_total, dt_resolved
+        );
+        assert!(cf_map_len > 0 && dt_map_len > 0);
+        assert_eq!(dt_map_len, cf_map_len);
+        assert!(dt_total > 0 && cf_total > 0);
+        assert!(dt_resolved * 10 >= dt_total * 9, "dt {}/{}", dt_resolved, dt_total);
+        assert!(cf_resolved * 10 >= cf_total * 9, "cf {}/{}", cf_resolved, cf_total);
+        assert!(dt_resolved + 5 >= cf_resolved);
+    }
+
+    #[test]
     fn cf_loader_reports_errors_for_empty_and_garbage_files() {
         let empty_path = test_temp_cf_path("empty");
         std::fs::write(&empty_path, b"").unwrap();

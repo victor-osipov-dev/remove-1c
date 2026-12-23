@@ -158,7 +158,9 @@ fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
     if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
         return Err(FormError::BadField(name.to_string()));
     }
-    let mut model = default_forms::item_form(obj);
+    let mut model = default_forms::item_form_with_resolver(obj, |guid| {
+        db.config.resolve_form_type_guid(guid).map(str::to_string)
+    });
     let _ = db.apply_form_extensions(&mut model);
     Ok(model)
 }
@@ -1714,7 +1716,9 @@ impl ListForm {
         }
         db.check_right(object_name, Right::Read)?;
         // Configured list form first; a generated default form otherwise.
-        let mut model = default_forms::list_form(obj);
+        let mut model = default_forms::list_form_with_resolver(obj, |guid| {
+            db.config.resolve_form_type_guid(guid).map(str::to_string)
+        });
         let _ = db.apply_form_extensions(&mut model);
         let mut form = ListForm {
             object: model.object.clone(),
@@ -2711,7 +2715,9 @@ impl RegisterListForm {
             )));
         }
         db.check_right(register_name, Right::Read)?;
-        let mut model = default_forms::register_list_form(obj);
+        let mut model = default_forms::register_list_form_with_resolver(obj, |guid| {
+            db.config.resolve_form_type_guid(guid).map(str::to_string)
+        });
         let _ = db.apply_form_extensions(&mut model);
         let mut form = RegisterListForm {
             list: ListForm {
@@ -3685,7 +3691,9 @@ impl ChoiceForm {
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
         db.check_right(object_name, Right::Read)?;
         let mut list = ListForm::open(db, object_name)?;
-        let mut model = default_forms::choice_form(obj);
+        let mut model = default_forms::choice_form_with_resolver(obj, |guid| {
+            db.config.resolve_form_type_guid(guid).map(str::to_string)
+        });
         let _ = db.apply_form_extensions(&mut model);
         list.model = model;
         list.invalidate_layout();
@@ -6678,5 +6686,81 @@ mod tests {
                 }),
         );
         assert_eq!(reg.cell_display_text(qty, &qty_col), "1 234,50");
+    }
+
+    #[test]
+    fn list_choice_and_register_forms_resolve_metadata_type_guids() {
+        use crate::meta::form_layout::{FormLayout, FormLayoutAttribute};
+        use crate::meta::{FormKind, FormMeta, TypeDef};
+        let guid = "aabbcccc-1111-1111-1111-111111111111";
+        let layout = || FormLayout {
+            attributes: vec![FormLayoutAttribute {
+                id: 1,
+                name: "Ссылка".into(),
+                title: Some("Ссылка".into()),
+                ty_hint: Some(format!("#{}", guid)),
+                main: false,
+                columns: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let mut db = demo_db();
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(guid.to_string(), "Номенклатура".to_string());
+        db.config.set_form_type_guids(guids);
+        let attr_ty = |model: &FormModel| {
+            model
+                .attributes
+                .iter()
+                .find(|a| a.name == "Ссылка")
+                .and_then(|a| a.ty.clone())
+        };
+        let expected = Some(TypeDef::Ref {
+            object: "Номенклатура".into(),
+        });
+        // Catalog list form.
+        if let Some(obj) = db.config.objects.iter_mut().find(|o| o.name == "Номенклатура") {
+            obj.forms.retain(|f| !matches!(f.kind, FormKind::List | FormKind::Choice));
+            obj.forms.push(FormMeta {
+                name: "ФормаСписка".into(),
+                kind: FormKind::List,
+                module: String::new(),
+                layout: Some(layout()),
+            });
+            obj.forms.push(FormMeta {
+                name: "ФормаВыбора".into(),
+                kind: FormKind::Choice,
+                module: String::new(),
+                layout: Some(layout()),
+            });
+        }
+        let list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(attr_ty(&list.model), expected);
+        let choice = ChoiceForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(attr_ty(&choice.list.model), expected);
+        // Register list form.
+        let register = db
+            .config
+            .objects
+            .iter()
+            .find(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::InformationRegister | ObjectKind::AccumulationRegister
+                )
+            })
+            .map(|o| o.name.clone())
+            .expect("demo register");
+        if let Some(obj) = db.config.objects.iter_mut().find(|o| o.name == register) {
+            obj.forms.retain(|f| f.kind != FormKind::List);
+            obj.forms.push(FormMeta {
+                name: "ФормаСписка".into(),
+                kind: FormKind::List,
+                module: String::new(),
+                layout: Some(layout()),
+            });
+        }
+        let reg = RegisterListForm::open(&db, &register).unwrap();
+        assert_eq!(attr_ty(&reg.list.model), expected);
     }
 }
