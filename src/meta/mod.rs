@@ -12,6 +12,7 @@ pub mod config_headers;
 pub mod demo;
 pub mod form_layout;
 pub mod loader;
+pub use loader::CompiledModule;
 pub mod mxl;
 pub mod v8text;
 pub mod forms;
@@ -20,6 +21,7 @@ pub mod extension;
 pub mod external;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -567,6 +569,15 @@ pub const COMMON_FORMS_EXTRAS_KEY: &str = "$common_forms";
 /// collide with an object.
 pub const FORM_TYPE_GUIDS_EXTRAS_KEY: &str = "$form_type_guids";
 
+/// Reserved `object_extras` entry holding the configuration's parsed compiled
+/// common modules (CONFIG class 12 modules whose `<guid>.0` resource is an
+/// `image`/`info` container, W28-10): metadata module name ->
+/// [`CompiledModule`]. Only populated on the configuration-level entry and
+/// exposed via [`Configuration::compiled_module`] /
+/// [`Configuration::compiled_common_modules`]. Object names in configurations
+/// are metadata identifiers, so this key cannot collide with an object.
+pub const COMPILED_COMMON_MODULES_EXTRAS_KEY: &str = "$compiled_common_modules";
+
 /// Object-specific metadata decoded from CONFIG beyond the core
 /// [`MetadataObject`] snapshot: commands, templates, functional options,
 /// catalog owners/hierarchy/input fields, based-on links, document movements,
@@ -633,6 +644,20 @@ pub struct ObjectExtras {
     /// [`Configuration::form_type_guids`] / [`Configuration::resolve_form_type_guid`];
     /// per-object extras leave it empty.
     pub form_type_guids: HashMap<String, String>,
+    /// Parsed compiled common modules (metadata module name -> parsed `image`
+    /// stream) decoded while loading a configuration. Only populated on the
+    /// configuration-level entry [`COMPILED_COMMON_MODULES_EXTRAS_KEY`] and
+    /// exposed via [`Configuration::compiled_module`] /
+    /// [`Configuration::compiled_common_modules`]; per-object extras leave it
+    /// empty. Ordinary BSL common modules are not stored here (their source
+    /// lives in [`CommonModule::module`]).
+    pub compiled_common_modules: BTreeMap<String, Arc<CompiledModule>>,
+    /// Errors from malformed compiled common module `image` streams seen while
+    /// loading the configuration. Recorded instead of failing the load; only
+    /// populated on the configuration-level entry
+    /// [`COMPILED_COMMON_MODULES_EXTRAS_KEY`] and exposed via
+    /// [`Configuration::compiled_module_errors`].
+    pub compiled_common_module_errors: Vec<String>,
 }
 
 /// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
@@ -858,6 +883,84 @@ impl Configuration {
         self.common_modules
             .iter()
             .find(|m| eq_ignore_case(&m.name, name))
+    }
+    /// Finds the parsed compiled common module attached to this configuration
+    /// by metadata name (case-insensitive, trimmed, as in 1C). Compiled modules
+    /// are CONFIG class 12 common modules whose `<guid>.0` resource is an
+    /// `image`/`info` container; their BSL [`CommonModule::module`] stays empty
+    /// (no source is fabricated). `None` for ordinary BSL common modules and
+    /// when the image failed to parse (see [`Self::compiled_module_errors`]).
+    pub fn compiled_module(&self, name: &str) -> Option<&CompiledModule> {
+        let want = name.trim();
+        if want.is_empty() {
+            return None;
+        }
+        let modules = &self
+            .object_extras
+            .get(COMPILED_COMMON_MODULES_EXTRAS_KEY)?
+            .compiled_common_modules;
+        modules
+            .get(want)
+            .or_else(|| {
+                modules
+                    .iter()
+                    .find(|(key, _)| eq_ignore_case(key, want))
+                    .map(|(_, module)| module)
+            })
+            .map(|module| module.as_ref())
+    }
+    /// Whether a parsed compiled common module with this name is attached.
+    pub fn has_compiled_module(&self, name: &str) -> bool {
+        self.compiled_module(name).is_some()
+    }
+    /// All parsed compiled common modules attached to this configuration in
+    /// metadata-name order as `(name, module)`.
+    pub fn compiled_common_modules(&self) -> impl Iterator<Item = (&str, &CompiledModule)> {
+        self.object_extras
+            .get(COMPILED_COMMON_MODULES_EXTRAS_KEY)
+            .into_iter()
+            .flat_map(|extras| {
+                extras
+                    .compiled_common_modules
+                    .iter()
+                    .map(|(name, module)| (name.as_str(), module.as_ref()))
+            })
+    }
+    /// Errors recorded while parsing compiled common module images during the
+    /// configuration load (empty when every image parsed or none were present).
+    pub fn compiled_module_errors(&self) -> &[String] {
+        self.object_extras
+            .get(COMPILED_COMMON_MODULES_EXTRAS_KEY)
+            .map(|extras| extras.compiled_common_module_errors.as_slice())
+            .unwrap_or(&[])
+    }
+    /// Replaces the configuration-level compiled common module map and parse
+    /// errors. Empty inputs remove the reserved extras entry.
+    pub fn set_compiled_common_modules(
+        &mut self,
+        modules: BTreeMap<String, Arc<CompiledModule>>,
+        errors: Vec<String>,
+    ) {
+        let normalized: BTreeMap<String, Arc<CompiledModule>> = modules
+            .into_iter()
+            .filter(|(name, _)| !name.trim().is_empty())
+            .collect();
+        if normalized.is_empty() && errors.is_empty() {
+            if let Some(extras) = self.object_extras.get_mut(COMPILED_COMMON_MODULES_EXTRAS_KEY) {
+                extras.compiled_common_modules.clear();
+                extras.compiled_common_module_errors.clear();
+                if extras == &ObjectExtras::default() {
+                    self.object_extras.remove(COMPILED_COMMON_MODULES_EXTRAS_KEY);
+                }
+            }
+            return;
+        }
+        let extras = self
+            .object_extras
+            .entry(COMPILED_COMMON_MODULES_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.compiled_common_modules = normalized;
+        extras.compiled_common_module_errors = errors;
     }
     /// Common forms (общие формы, CONFIG metadata class 4) decoded from the
     /// configuration, in name order (empty for demo/modeled configurations).
@@ -1203,6 +1306,7 @@ impl Configuration {
             extras.rls_templates.shrink_to_fit();
             extras.common_forms.shrink_to_fit();
             extras.form_type_guids.shrink_to_fit();
+            extras.compiled_common_module_errors.shrink_to_fit();
             extras.manager_module.shrink_to_fit();
             extras.record_set_module.shrink_to_fit();
             for form in &mut extras.common_forms {

@@ -62,6 +62,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::meta::config_headers::{
     collect_all_named_descs, collect_guid_tokens, find_named_desc, is_guid_token, named_desc,
@@ -72,8 +73,8 @@ use crate::meta::{
     Attribute, AttributeRole, CommonFormDef, CommonModule, Configuration,
     ConfigurationRlsTemplate, DcsTemplateDef, FormKind, FormMeta, MetaCommand, MetaTemplate,
     MetadataObject, MetadataRef, ObjectExtras, ObjectKind, COMMON_FORMS_EXTRAS_KEY,
-    FORM_TYPE_GUIDS_EXTRAS_KEY, RLS_TEMPLATES_EXTRAS_KEY, PrintTemplateDef, RoleRights, Subsystem,
-    TabularSection, TypeDef,
+    COMPILED_COMMON_MODULES_EXTRAS_KEY, FORM_TYPE_GUIDS_EXTRAS_KEY, RLS_TEMPLATES_EXTRAS_KEY,
+    PrintTemplateDef, RoleRights, Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
@@ -2012,7 +2013,7 @@ pub fn load_compiled_common_modules_from_cf(
             return Ok(None);
         };
         cf.read_entry_at(index)
-            .map(Some)
+            .map(|data| Some(std::borrow::Cow::Owned(data)))
             .map_err(|e| format!("read .cf resource '{}': {}", candidate, e))
     })
 }
@@ -2028,6 +2029,24 @@ pub fn compiled_common_modules_from_entries(
         .filter(|entry| !entry.name.contains('.'))
         .filter_map(|entry| decode_config_file(entry.name.clone(), &entry.data))
         .collect();
+    let (modules, errors) = compiled_common_modules_from_files_and_entries(&files, entries);
+    match errors.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(modules),
+    }
+}
+
+/// Extracts compiled common modules from already-decoded metadata `files` and
+/// already-read CONFIG `entries` (any mix of metadata/resource rows; only
+/// `.0` resource rows are looked up).
+///
+/// Unlike the strict public APIs this tolerates malformed images: parsing and
+/// read errors are returned alongside the successfully parsed modules so
+/// configuration loading can record them without failing the whole load.
+fn compiled_common_modules_from_files_and_entries(
+    files: &[ConfigFile],
+    entries: &[crate::storage::dt::DtEntry],
+) -> (Vec<CompiledCommonModule>, Vec<String>) {
     let mut zero_indices: HashMap<String, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if entry.name.ends_with(".0") {
@@ -2036,19 +2055,56 @@ pub fn compiled_common_modules_from_entries(
                 .or_insert(index);
         }
     }
-    collect_compiled_common_modules(&files, |candidate| {
+    collect_compiled_common_modules_impl(files, |candidate| {
         Ok(zero_indices
             .get(&candidate.to_ascii_lowercase())
-            .map(|&index| entries[index].data.clone()))
+            .map(|&index| std::borrow::Cow::Borrowed(entries[index].data.as_slice())))
     })
 }
 
-fn collect_compiled_common_modules<F>(
+/// Cheap check whether a raw CONFIG `.0` payload could be a legacy named
+/// module/container block. Ordinary BSL module resources are rejected after
+/// inflating only a short prefix, so compiled-module extraction does not
+/// re-inflate every common module source during a configuration load.
+fn raw_may_be_module_container(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.starts_with(&MODULE_CONTAINER_MAGIC) {
+        return true;
+    }
+    if raw_starts_like_module(raw) {
+        return false;
+    }
+    const PREFIX: usize = 256;
+    match inflate_raw_prefix(raw, PREFIX) {
+        Ok((prefix, _)) => prefix.starts_with(&MODULE_CONTAINER_MAGIC),
+        // Not raw DEFLATE at the start: plain text/layout or another
+        // encoding; let the full decoder decide.
+        Err(_) => true,
+    }
+}
+
+fn collect_compiled_common_modules<'a, F>(
     files: &[ConfigFile],
-    mut read_resource: F,
+    read_resource: F,
 ) -> Result<Vec<CompiledCommonModule>, String>
 where
-    F: FnMut(&str) -> Result<Option<Vec<u8>>, String>,
+    F: FnMut(&str) -> Result<Option<std::borrow::Cow<'a, [u8]>>, String>,
+{
+    let (modules, errors) = collect_compiled_common_modules_impl(files, read_resource);
+    match errors.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(modules),
+    }
+}
+
+fn collect_compiled_common_modules_impl<'a, F>(
+    files: &[ConfigFile],
+    mut read_resource: F,
+) -> (Vec<CompiledCommonModule>, Vec<String>)
+where
+    F: FnMut(&str) -> Result<Option<std::borrow::Cow<'a, [u8]>>, String>,
 {
     let mut targets: Vec<(String, String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2063,6 +2119,7 @@ where
         targets.push((guid, desc.name, cf.filename.to_ascii_lowercase()));
     }
     let mut out: Vec<CompiledCommonModule> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     for (guid, name, filename) in targets {
         let mut candidates: Vec<String> = Vec::new();
         for candidate in [
@@ -2075,23 +2132,29 @@ where
             }
         }
         for candidate in candidates {
-            let Some(raw) = read_resource(&candidate)
-                .map_err(|e| format!("compiled common module {}: {}", name, e))?
-            else {
-                continue;
+            let raw = match read_resource(&candidate) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => continue,
+                Err(e) => {
+                    errors.push(format!("compiled common module {}: {}", name, e));
+                    break;
+                }
             };
-            if let Some(result) = compiled_module_from_resource(&raw) {
-                let module = result.map_err(|e| {
-                    format!(
-                        "compiled common module {} ({}): {}",
-                        name, candidate, e
-                    )
-                })?;
-                out.push(CompiledCommonModule {
-                    guid: guid.clone(),
-                    name: name.clone(),
-                    module,
-                });
+            let raw = raw.as_ref();
+            if raw_may_be_module_container(raw) {
+                if let Some(result) = compiled_module_from_resource(raw) {
+                    match result {
+                        Ok(module) => out.push(CompiledCommonModule {
+                            guid: guid.clone(),
+                            name: name.clone(),
+                            module,
+                        }),
+                        Err(e) => errors.push(format!(
+                            "compiled common module {} ({}): {}",
+                            name, candidate, e
+                        )),
+                    }
+                }
             }
             break;
         }
@@ -2102,7 +2165,136 @@ where
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.guid.cmp(&b.guid))
     });
-    Ok(out)
+    (out, errors)
+}
+
+/// Metadata class-12 common module resource targets for the main load pass:
+/// maps the first existing `<guid>.0`/`<filename>.0`/`<name>.0` resource name
+/// to the common module it belongs to.
+struct CompiledModuleTargets {
+    /// `(guid, name)` in deterministic metadata-file order.
+    targets: Vec<(String, String)>,
+    /// Lower-case candidate resource name -> target index.
+    by_resource: HashMap<String, usize>,
+}
+
+fn compiled_module_targets(
+    files: &[ConfigFile],
+    entries: &[crate::storage::dt::DtEntry],
+) -> CompiledModuleTargets {
+    let mut zero_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.name.ends_with(".0") {
+            zero_names.insert(entry.name.to_ascii_lowercase());
+        }
+    }
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut candidates_per_target: Vec<Vec<String>> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cf in files {
+        let Some((desc, _)) = decode_common_module_metadata(&cf.value) else {
+            continue;
+        };
+        let guid = desc.guid.to_ascii_lowercase();
+        if !seen.insert(guid.clone()) {
+            continue;
+        }
+        let filename = cf.filename.to_ascii_lowercase();
+        let name = desc.name;
+        candidates_per_target.push(vec![
+            format!("{guid}.0"),
+            format!("{filename}.0"),
+            format!("{}.0", name.to_ascii_lowercase()),
+        ]);
+        targets.push((guid, name));
+    }
+    let mut by_resource: HashMap<String, usize> = HashMap::new();
+    for (index, candidates) in candidates_per_target.into_iter().enumerate() {
+        for candidate in candidates {
+            if candidate.is_empty() || !zero_names.contains(&candidate) {
+                continue;
+            }
+            by_resource.entry(candidate).or_insert(index);
+            break;
+        }
+    }
+    CompiledModuleTargets {
+        targets,
+        by_resource,
+    }
+}
+
+/// One compiled module parse result produced while the main resource pass
+/// decodes a candidate `.0` resource (reusing the decoded bytes).
+struct CompiledCapture {
+    target_index: usize,
+    module_name: String,
+    entry_name: String,
+    result: Result<CompiledModule, String>,
+}
+
+/// Decodes one `.0` resource for module extraction. When the resource is the
+/// chosen candidate of a metadata class-12 common module, also inspects the
+/// same decoded bytes for a compiled `image` stream instead of inflating the
+/// resource a second time.
+fn decode_module_entry_with_compiled(
+    entry: &crate::storage::dt::DtEntry,
+    targets: Option<&CompiledModuleTargets>,
+) -> (Option<(String, String)>, Option<CompiledCapture>) {
+    let target_index = targets.and_then(|targets| {
+        targets
+            .by_resource
+            .get(&entry.name.to_ascii_lowercase())
+            .copied()
+    });
+    let Some(target_index) = target_index else {
+        return (module_from_entry(entry), None);
+    };
+    let Some(decoded) = decode_module_like_entry(entry) else {
+        return (None, None);
+    };
+    let module = module_text_from_decoded(&decoded).map(|source| {
+        let base = entry
+            .name
+            .split('.')
+            .next()
+            .unwrap_or(&entry.name)
+            .to_ascii_lowercase();
+        (base, source)
+    });
+    let module_name = targets
+        .and_then(|targets| targets.targets.get(target_index))
+        .map(|(_, name)| name.clone())
+        .unwrap_or_default();
+    let compiled = compiled_module_from_decoded_resource(&decoded).map(|result| CompiledCapture {
+        target_index,
+        module_name,
+        entry_name: entry.name.clone(),
+        result,
+    });
+    (module, compiled)
+}
+
+fn finish_compiled_captures(
+    mut captures: Vec<CompiledCapture>,
+) -> (BTreeMap<String, Arc<CompiledModule>>, Vec<String>) {
+    captures.sort_by_key(|capture| capture.target_index);
+    let mut modules: BTreeMap<String, Arc<CompiledModule>> = BTreeMap::new();
+    let mut errors: Vec<String> = Vec::new();
+    for capture in captures {
+        match capture.result {
+            Ok(module) => {
+                modules
+                    .entry(capture.module_name)
+                    .or_insert_with(|| Arc::new(module));
+            }
+            Err(error) => errors.push(format!(
+                "compiled common module {} ({}): {}",
+                capture.module_name, capture.entry_name, error
+            )),
+        }
+    }
+    (modules, errors)
 }
 
 fn module_from_container(decoded: &[u8]) -> Option<String> {
@@ -2220,37 +2412,23 @@ fn raw_starts_like_module(data: &[u8]) -> bool {
         .any(|kw| rest.starts_with(kw.as_bytes()))
 }
 
-fn full_module_from_entry(
-    entry: &crate::storage::dt::DtEntry,
-) -> Option<(String, String)> {
-    let decoded = decode_config_resource(&entry.data);
-    let source = module_text_from_decoded(&decoded)?;
-    let base = entry
-        .name
-        .split('.')
-        .next()
-        .unwrap_or(&entry.name)
-        .to_ascii_lowercase();
-    Some((base, source))
-}
-
-/// Detects whether a `.0` resource carries BSL module source. Most `.0`
-/// resources in a real base are large binary templates/layouts whose first
-/// bytes already rule out a module keyword, so only a short prefix is
-/// inflated for them.
-fn module_from_entry(entry: &crate::storage::dt::DtEntry) -> Option<(String, String)> {
+/// Decoded bytes of a `.0` resource when it carries a BSL module source or a
+/// legacy named-stream module container; `None` for binary/layout resources.
+/// The same decoded buffer can be inspected for a compiled `image` stream
+/// without inflating the resource twice.
+fn decode_module_like_entry(entry: &crate::storage::dt::DtEntry) -> Option<Vec<u8>> {
     if raw_starts_like_module(&entry.data)
         || entry.data.starts_with(&MODULE_CONTAINER_MAGIC)
     {
-        return full_module_from_entry(entry);
+        return Some(decode_config_resource(&entry.data));
     }
     const PREFIX: usize = 256;
     let (prefix, _) = match inflate_raw_prefix(&entry.data, PREFIX) {
         Ok(result) => result,
-        Err(_) => return full_module_from_entry(entry),
+        Err(_) => return Some(decode_config_resource(&entry.data)),
     };
     if prefix.starts_with(&MODULE_CONTAINER_MAGIC) {
-        return full_module_from_entry(entry);
+        return Some(decode_config_resource(&entry.data));
     }
     let text_prefix = match std::str::from_utf8(&prefix) {
         Ok(s) => s,
@@ -2268,7 +2446,7 @@ fn module_from_entry(entry: &crate::storage::dt::DtEntry) -> Option<(String, Str
     if trimmed.is_empty() {
         // Only BOM/whitespace in the prefix (or a cut multi-byte character):
         // fall back to the full decode to be certain.
-        return full_module_from_entry(entry);
+        return Some(decode_config_resource(&entry.data));
     }
     let ambiguous = MODULE_KEYWORDS
         .iter()
@@ -2276,9 +2454,25 @@ fn module_from_entry(entry: &crate::storage::dt::DtEntry) -> Option<(String, Str
     if ambiguous {
         // Either a module (must validate the whole UTF-8 stream and keep the
         // full source) or a prefix that ends inside a keyword.
-        return full_module_from_entry(entry);
+        return Some(decode_config_resource(&entry.data));
     }
     None
+}
+
+/// Detects whether a `.0` resource carries BSL module source. Most `.0`
+/// resources in a real base are large binary templates/layouts whose first
+/// bytes already rule out a module keyword, so only a short prefix is
+/// inflated for them.
+fn module_from_entry(entry: &crate::storage::dt::DtEntry) -> Option<(String, String)> {
+    let decoded = decode_module_like_entry(entry)?;
+    let source = module_text_from_decoded(&decoded)?;
+    let base = entry
+        .name
+        .split('.')
+        .next()
+        .unwrap_or(&entry.name)
+        .to_ascii_lowercase();
+    Some((base, source))
 }
 
 fn process_config_entry(
@@ -4998,6 +5192,22 @@ fn build_configuration_with_resources(
             .or_default();
         extras.form_type_guids = type_map;
     }
+    // Attach compiled common modules parsed from the same CONFIG resource
+    // payloads during loading (malformed images are recorded on the entry,
+    // never failing the load).
+    if let Some(resources) = resources.as_deref_mut() {
+        if !resources.compiled_common_modules.is_empty()
+            || !resources.compiled_common_module_errors.is_empty()
+        {
+            let extras = object_extras
+                .entry(COMPILED_COMMON_MODULES_EXTRAS_KEY.to_string())
+                .or_default();
+            extras.compiled_common_modules =
+                std::mem::take(&mut resources.compiled_common_modules);
+            extras.compiled_common_module_errors =
+                std::mem::take(&mut resources.compiled_common_module_errors);
+        }
+    }
     let mut top_subsystems: Vec<String> = subsystem_defs
         .iter()
         .filter(|s| s.parent.is_none())
@@ -5226,6 +5436,11 @@ struct DecodedConfigResources {
     templates: Vec<PrintTemplateDef>,
     /// Data composition schema (СКД) templates with raw XML documents.
     dcs_templates: Vec<DcsTemplateDef>,
+    /// Parsed compiled common modules (metadata class 12 `image` containers)
+    /// keyed by metadata module name.
+    compiled_common_modules: BTreeMap<String, Arc<CompiledModule>>,
+    /// Malformed compiled common module images recorded during loading.
+    compiled_common_module_errors: Vec<String>,
 }
 
 /// Decodes template metadata (CONFIG class 2 `Template`) and wraps the
@@ -5520,9 +5735,11 @@ fn decode_config_resources(
     file_to_guid: &HashMap<String, String>,
     form_file_to_guid: &HashMap<String, String>,
     cache: Option<&crate::core::cache::Cache>,
+    compiled_targets: Option<&CompiledModuleTargets>,
 ) -> DecodedConfigResources {
     let mut object_modules: HashMap<String, String> = HashMap::new();
     let mut form_resources: HashMap<String, FormResource> = HashMap::new();
+    let mut compiled_captures: Vec<CompiledCapture> = Vec::new();
     for entry in config_entries {
         if !entry.name.ends_with(".0") {
             continue;
@@ -5537,24 +5754,34 @@ fn decode_config_resources(
             if let Some(layout) = layout {
                 resource.layout = Some(layout);
             }
-        } else if let Some(module) = module_from_entry(entry) {
-            record_module_resource(
-                module,
-                file_to_guid,
-                form_file_to_guid,
-                &mut object_modules,
-                &mut form_resources,
-            );
+        } else {
+            let (module, compiled) = decode_module_entry_with_compiled(entry, compiled_targets);
+            if let Some(module) = module {
+                record_module_resource(
+                    module,
+                    file_to_guid,
+                    form_file_to_guid,
+                    &mut object_modules,
+                    &mut form_resources,
+                );
+            }
+            if let Some(capture) = compiled {
+                compiled_captures.push(capture);
+            }
         }
     }
     let suffix_modules =
         decode_suffix_module_resources(config_entries, file_to_guid, form_file_to_guid);
+    let (compiled_common_modules, compiled_common_module_errors) =
+        finish_compiled_captures(compiled_captures);
     DecodedConfigResources {
         object_modules,
         suffix_modules,
         form_resources,
         templates: Vec::new(),
         dcs_templates: Vec::new(),
+        compiled_common_modules,
+        compiled_common_module_errors,
     }
 }
 
@@ -5605,12 +5832,14 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
                 });
             }
         }
+        let compiled_targets = compiled_module_targets(&files, &resource_entries);
         let layout_cache = form_layout_cache_for_base(None);
         let decoded = decode_config_resources(
             &resource_entries,
             &file_to_guid,
             &form_file_to_guid,
             layout_cache.as_ref(),
+            Some(&compiled_targets),
         );
         drop(resource_entries);
         decoded
@@ -5715,12 +5944,14 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     }
     append_role_rights_files(&mut files, &config_entries);
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
+    let compiled_targets = compiled_module_targets(&files, &config_entries);
     let layout_cache = form_layout_cache_for_base(None);
     let mut resources = decode_config_resources(
         &config_entries,
         &file_to_guid,
         &form_file_to_guid,
         layout_cache.as_ref(),
+        Some(&compiled_targets),
     );
     resources.dcs_templates = decode_dcs_templates(&files, &config_entries);
     resources.templates = decode_templates(&files, &mut config_entries);
@@ -5883,17 +6114,20 @@ fn build_configuration_from_cf_entries(
     ));
     let started = std::time::Instant::now();
     let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
+    let compiled_targets = compiled_module_targets(&files, &config_entries);
     let zero_entries: Vec<(usize, &crate::storage::dt::DtEntry)> = config_entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.name.ends_with(".0"))
         .collect();
-    let (modules, form_layouts): (
+    let (modules, form_layouts, compiled_captures): (
         Vec<(String, String)>,
         Vec<(String, crate::meta::form_layout::FormLayout)>,
+        Vec<CompiledCapture>,
     ) = if workers <= 1 {
         let mut modules = Vec::new();
         let mut layouts = Vec::new();
+        let mut compiled = Vec::new();
         for (_, entry) in &zero_entries {
             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
             if let Some(guid) = form_file_to_guid.get(&base) {
@@ -5904,11 +6138,18 @@ fn build_configuration_from_cf_entries(
                 if let Some(layout) = layout {
                     layouts.push((guid.clone(), layout));
                 }
-            } else if let Some(module) = module_from_entry(entry) {
-                modules.push(module);
+            } else {
+                let (module, capture) =
+                    decode_module_entry_with_compiled(entry, Some(&compiled_targets));
+                if let Some(module) = module {
+                    modules.push(module);
+                }
+                if let Some(capture) = capture {
+                    compiled.push(capture);
+                }
             }
         }
-        (modules, layouts)
+        (modules, layouts, compiled)
     } else {
         let mut buckets: Vec<Vec<(usize, &crate::storage::dt::DtEntry)>> =
             (0..workers).map(|_| Vec::new()).collect();
@@ -5917,6 +6158,7 @@ fn build_configuration_from_cf_entries(
         }
         let form_map = &form_file_to_guid;
         let worker_cache = layout_cache;
+        let worker_targets = &compiled_targets;
         std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .into_iter()
@@ -5927,6 +6169,7 @@ fn build_configuration_from_cf_entries(
                             usize,
                             (String, crate::meta::form_layout::FormLayout),
                         )> = Vec::new();
+                        let mut compiled: Vec<CompiledCapture> = Vec::new();
                         for (index, entry) in bucket {
                             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
                             if let Some(guid) = form_map.get(&base) {
@@ -5938,20 +6181,31 @@ fn build_configuration_from_cf_entries(
                                 if let Some(layout) = layout {
                                     layouts.push((index, (guid.clone(), layout)));
                                 }
-                            } else if let Some(module) = module_from_entry(entry) {
-                                modules.push((index, module));
+                            } else {
+                                let (module, capture) = decode_module_entry_with_compiled(
+                                    entry,
+                                    Some(worker_targets),
+                                );
+                                if let Some(module) = module {
+                                    modules.push((index, module));
+                                }
+                                if let Some(capture) = capture {
+                                    compiled.push(capture);
+                                }
                             }
                         }
-                        (modules, layouts)
+                        (modules, layouts, compiled)
                     })
                 })
                 .collect();
             let mut modules = Vec::new();
             let mut layouts = Vec::new();
+            let mut compiled = Vec::new();
             for handle in handles {
-                if let Ok((mut m, mut l)) = handle.join() {
+                if let Ok((mut m, mut l, mut c)) = handle.join() {
                     modules.append(&mut m);
                     layouts.append(&mut l);
+                    compiled.append(&mut c);
                 }
             }
             modules.sort_by_key(|(index, _)| *index);
@@ -5959,6 +6213,7 @@ fn build_configuration_from_cf_entries(
             (
                 modules.into_iter().map(|(_, module)| module).collect(),
                 layouts.into_iter().map(|(_, layout)| layout).collect(),
+                compiled,
             )
         })
     };
@@ -6000,6 +6255,14 @@ fn build_configuration_from_cf_entries(
         aux_count
     ));
     let started = std::time::Instant::now();
+    let compiled_started = std::time::Instant::now();
+    let (compiled_modules, compiled_errors) = finish_compiled_captures(compiled_captures);
+    crate::core::dt_load::timing_log(&format!(
+        "timing cf.compiled_modules: {:.2}s ({} compiled, {} errors; parsed during form_layout_modules)",
+        compiled_started.elapsed().as_secs_f64(),
+        compiled_modules.len(),
+        compiled_errors.len()
+    ));
     let dcs_templates = decode_dcs_templates(&files, &config_entries);
     let templates = decode_templates(&files, &mut config_entries);
     let decoded_templates = templates
@@ -6024,6 +6287,8 @@ fn build_configuration_from_cf_entries(
         form_resources,
         templates,
         dcs_templates,
+        compiled_common_modules: compiled_modules,
+        compiled_common_module_errors: compiled_errors,
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -6318,18 +6583,21 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     // Decode every `.0` resource once: form layouts (full parse) and BSL
     // module sources (prefix check for other binary resources).
     let layout_started = std::time::Instant::now();
+    let compiled_targets = compiled_module_targets(&files, &config_entries);
     let zero_entries: Vec<(usize, &crate::storage::dt::DtEntry)> = config_entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.name.ends_with(".0"))
         .collect();
     let mut form_layout_entries = 0usize;
-    let (modules, form_modules): (
+    let (modules, form_modules, compiled_captures): (
         Vec<(String, String)>,
         Vec<(String, crate::meta::form_layout::FormLayout)>,
+        Vec<CompiledCapture>,
     ) = if workers <= 1 {
         let mut modules = Vec::new();
         let mut layouts = Vec::new();
+        let mut compiled = Vec::new();
         for (_, entry) in &zero_entries {
             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
             if let Some(guid) = form_file_to_guid.get(&base) {
@@ -6341,11 +6609,18 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                 if let Some(layout) = layout {
                     layouts.push((guid.clone(), layout));
                 }
-            } else if let Some(module) = module_from_entry(entry) {
-                modules.push(module);
+            } else {
+                let (module, capture) =
+                    decode_module_entry_with_compiled(entry, Some(&compiled_targets));
+                if let Some(module) = module {
+                    modules.push(module);
+                }
+                if let Some(capture) = capture {
+                    compiled.push(capture);
+                }
             }
         }
-        (modules, layouts)
+        (modules, layouts, compiled)
     } else {
         let mut buckets: Vec<Vec<(usize, &crate::storage::dt::DtEntry)>> =
             (0..workers).map(|_| Vec::new()).collect();
@@ -6354,6 +6629,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         }
         let form_map = &form_file_to_guid;
         let worker_cache = layout_cache.as_ref();
+        let worker_targets = &compiled_targets;
         std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .into_iter()
@@ -6362,6 +6638,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                         let mut modules: Vec<(usize, (String, String))> = Vec::new();
                         let mut layouts: Vec<(usize, (String, crate::meta::form_layout::FormLayout))> =
                             Vec::new();
+                        let mut compiled: Vec<CompiledCapture> = Vec::new();
                         let mut layout_count = 0usize;
                         for (index, entry) in bucket {
                             let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
@@ -6375,20 +6652,31 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                                 if let Some(layout) = layout {
                                     layouts.push((index, (guid.clone(), layout)));
                                 }
-                            } else if let Some(module) = module_from_entry(entry) {
-                                modules.push((index, module));
+                            } else {
+                                let (module, capture) = decode_module_entry_with_compiled(
+                                    entry,
+                                    Some(worker_targets),
+                                );
+                                if let Some(module) = module {
+                                    modules.push((index, module));
+                                }
+                                if let Some(capture) = capture {
+                                    compiled.push(capture);
+                                }
                             }
                         }
-                        (modules, layouts, layout_count)
+                        (modules, layouts, layout_count, compiled)
                     })
                 })
                 .collect();
             let mut modules = Vec::new();
             let mut layouts = Vec::new();
+            let mut compiled = Vec::new();
             for handle in handles {
-                if let Ok((mut m, mut l, count)) = handle.join() {
+                if let Ok((mut m, mut l, count, mut c)) = handle.join() {
                     modules.append(&mut m);
                     layouts.append(&mut l);
+                    compiled.append(&mut c);
                     // Only used for the timing log; exact count is stable.
                     form_layout_entries += count;
                 }
@@ -6398,6 +6686,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
             (
                 modules.into_iter().map(|(_, module)| module).collect(),
                 layouts.into_iter().map(|(_, layout)| layout).collect(),
+                compiled,
             )
         })
     };
@@ -6442,6 +6731,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     let started = std::time::Instant::now();
     drop(metadata_entries);
     drop(zero_entries);
+    let (compiled_modules, compiled_errors) = finish_compiled_captures(compiled_captures);
     let dcs_templates = decode_dcs_templates(&files, &config_entries);
     let templates = decode_templates(&files, &mut config_entries);
     let mut resources = DecodedConfigResources {
@@ -6450,6 +6740,8 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         form_resources,
         templates,
         dcs_templates,
+        compiled_common_modules: compiled_modules,
+        compiled_common_module_errors: compiled_errors,
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -7958,7 +8250,7 @@ mod tests {
         }];
         let file_to_guid: HashMap<String, String> = [(guid.to_string(), guid.to_string())].into();
         let empty = HashMap::new();
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &empty, None);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &empty, None, None);
         let config =
             build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
         assert_eq!(config.common_modules.len(), 1);
@@ -8144,6 +8436,339 @@ mod tests {
         }
     }
 
+    fn w28_10_compiled_container(image: &str) -> Vec<u8> {
+        build_legacy_named_streams_container(
+            &[
+                ("image", image.as_bytes()),
+                ("info", b"\xEF\xBB\xBF{3,2,0,\"\",0}"),
+            ],
+            b"\r\n{0}",
+        )
+    }
+
+    fn w28_10_common_module_meta(guid: &str, name: &str) -> String {
+        format!(
+            "\u{feff}{{1,{{12,{},{}}},0}}",
+            desc_v8(guid, name, &format!("{name} synonym")),
+            "1,1,0,0,1,0,0,0"
+        )
+    }
+
+    fn w28_10_root() -> String {
+        let cfg_guid = "11111111-1111-1111-1111-111111111111";
+        let desc_guid = "22222222-2222-2222-2222-222222222222";
+        format!(
+            r#"{{2,{{{cfg_guid}}},7,{{3,{{1,0,{desc_guid}}},"ТестW2810",{{1,"ru","Тест W28-10"}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}"#
+        )
+    }
+
+    #[test]
+    fn w28_10_cf_loader_attaches_compiled_common_modules() {
+        let compiled_guid = "50000000-0000-0000-0000-0000000000c1";
+        let text_guid = "50000000-0000-0000-0000-0000000000c2";
+        let compiled_meta = w28_10_common_module_meta(compiled_guid, "ЗащищенныйМодуль");
+        let text_meta = w28_10_common_module_meta(text_guid, "ОбычныйМодуль");
+        let container = w28_10_compiled_container(&w28_4_compiled_image());
+        let source = "Функция Тест() Экспорт\r\n\tВозврат 1;\r\nКонецФункции";
+        let text_payload = format!("\u{feff}{source}");
+        let compiled_res = format!("{compiled_guid}.0");
+        let text_res = format!("{text_guid}.0");
+        let root = w28_10_root();
+        let version = "{{216,0,{80327,0}}}";
+        let versions = "{1,0}";
+        let items: Vec<(&str, &[u8])> = vec![
+            ("root", root.as_bytes()),
+            ("version", version.as_bytes()),
+            ("versions", versions.as_bytes()),
+            (compiled_guid, compiled_meta.as_bytes()),
+            (&compiled_res, &container),
+            (text_guid, text_meta.as_bytes()),
+            (&text_res, text_payload.as_bytes()),
+        ];
+        let bytes = build_test_cf(&items);
+        let path = test_temp_cf_path("w28_10_compiled");
+        std::fs::write(&path, &bytes).expect("write synthetic .cf");
+        let config =
+            load_configuration_from_cf(&path).expect("load synthetic .cf with compiled module");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(config.name, "ТестW2810");
+        assert_eq!(config.common_modules.len(), 2);
+        assert!(config.compiled_module_errors().is_empty());
+        assert_eq!(config.compiled_common_modules().count(), 1);
+        let compiled = config
+            .compiled_module("ЗащищенныйМодуль")
+            .expect("compiled module attached to Configuration");
+        assert_eq!(compiled.version, 1);
+        assert_eq!(compiled.commands.len(), 3);
+        assert_eq!(compiled.counts().compiled_procs, 1);
+        assert_eq!(
+            compiled.info.as_ref().map(|i| i.text.as_str()),
+            Some("{3,2,0,\"\",0}")
+        );
+        assert!(config.has_compiled_module("защищенныймодуль"));
+        assert_eq!(
+            config
+                .compiled_module("  ЗАЩИЩЕННЫЙМОДУЛЬ ")
+                .map(|m| m.version),
+            Some(1)
+        );
+        assert!(config.compiled_module("ОбычныйМодуль").is_none());
+        assert!(!config.has_compiled_module("ОбычныйМодуль"));
+        // Compiled image must not fabricate BSL source; text module keeps its source.
+        assert!(config
+            .common_module("ЗащищенныйМодуль")
+            .unwrap()
+            .module
+            .is_empty());
+        assert_eq!(config.common_module("ОбычныйМодуль").unwrap().module, source);
+
+        let mut replaced = config.clone();
+        let modules: BTreeMap<String, Arc<CompiledModule>> = config
+            .compiled_common_modules()
+            .map(|(name, module)| (name.to_string(), Arc::new(module.clone())))
+            .collect();
+        replaced.set_compiled_common_modules(modules, vec!["synthetic error".into()]);
+        assert_eq!(replaced.compiled_module_errors().len(), 1);
+        assert!(replaced.has_compiled_module("ЗащищенныйМодуль"));
+        replaced.set_compiled_common_modules(BTreeMap::new(), Vec::new());
+        assert!(!replaced.has_compiled_module("ЗащищенныйМодуль"));
+        assert!(!replaced
+            .object_extras
+            .contains_key(COMPILED_COMMON_MODULES_EXTRAS_KEY));
+    }
+
+    #[test]
+    fn w28_10_dt_loader_attaches_compiled_and_records_malformed() {
+        let compiled_guid = "50000000-0000-0000-0000-0000000000c3";
+        let text_guid = "50000000-0000-0000-0000-0000000000c4";
+        let bad_guid = "50000000-0000-0000-0000-0000000000c5";
+        let compiled_name = "ЗащищенныйМодульDT";
+        let text_name = "ОбычныйМодульDT";
+        let bad_name = "БитыйМодульDT";
+        let source = "Функция ТестDT() Экспорт\r\n\tВозврат 2;\r\nКонецФункции";
+        let text_payload = format!("\u{feff}{source}");
+        let bad_image = "\u{feff}{1,{\"Cmd\",2,4294967295,{1,1}}}";
+        let entries = vec![
+            crate::storage::dt::DtEntry {
+                name: "root".into(),
+                data: crate::storage::deflate::encode(w28_10_root().as_bytes()),
+            },
+            crate::storage::dt::DtEntry {
+                name: "version".into(),
+                data: crate::storage::deflate::encode(b"{{216,0,{80327,0}}}"),
+            },
+            crate::storage::dt::DtEntry {
+                name: "versions".into(),
+                data: crate::storage::deflate::encode(b"{1,0}"),
+            },
+            crate::storage::dt::DtEntry {
+                name: compiled_guid.into(),
+                data: crate::storage::deflate::encode(
+                    w28_10_common_module_meta(compiled_guid, compiled_name).as_bytes(),
+                ),
+            },
+            crate::storage::dt::DtEntry {
+                name: format!("{compiled_guid}.0"),
+                data: crate::storage::deflate::encode(&w28_10_compiled_container(
+                    &w28_4_compiled_image(),
+                )),
+            },
+            crate::storage::dt::DtEntry {
+                name: text_guid.into(),
+                data: crate::storage::deflate::encode(
+                    w28_10_common_module_meta(text_guid, text_name).as_bytes(),
+                ),
+            },
+            crate::storage::dt::DtEntry {
+                name: format!("{text_guid}.0"),
+                data: crate::storage::deflate::encode(text_payload.as_bytes()),
+            },
+            crate::storage::dt::DtEntry {
+                name: bad_guid.into(),
+                data: crate::storage::deflate::encode(
+                    w28_10_common_module_meta(bad_guid, bad_name).as_bytes(),
+                ),
+            },
+            crate::storage::dt::DtEntry {
+                name: format!("{bad_guid}.0"),
+                data: crate::storage::deflate::encode(&w28_10_compiled_container(bad_image)),
+            },
+        ];
+        let mut document = crate::storage::dt::DtDocument::new();
+        document.set_folder("Config", entries);
+        let bytes = document.to_bytes();
+        let config = load_configuration_from_dt(bytes.as_slice()).expect("load synthetic .dt");
+        assert_eq!(config.common_modules.len(), 3);
+        assert_eq!(config.compiled_common_modules().count(), 1);
+        assert!(config.has_compiled_module(compiled_name));
+        assert!(config.compiled_module(bad_name).is_none());
+        assert_eq!(config.compiled_module_errors().len(), 1);
+        assert!(config.compiled_module_errors()[0].contains(bad_name));
+        assert!(config.compiled_module_errors()[0].contains("Cmd count mismatch"));
+        assert!(config
+            .common_module(compiled_name)
+            .unwrap()
+            .module
+            .is_empty());
+        assert_eq!(config.common_module(text_name).unwrap().module, source);
+        assert!(config.common_module(bad_name).unwrap().module.is_empty());
+    }
+
+    #[test]
+    fn w28_10_1cd_style_entries_attach_compiled_modules() {
+        let guid = "50000000-0000-0000-0000-0000000000c6";
+        let name = "ЗащищенныйМодуль1CD";
+        let meta = w28_10_common_module_meta(guid, name);
+        let files = vec![ConfigFile {
+            filename: guid.into(),
+            value: parse_v8_json(&meta).unwrap(),
+            has_config_name: false,
+        }];
+        // The 1CD loader keeps metadata files decoded separately and resolves
+        // only `.0`/suffix resources into entries; mirror that entry shape.
+        let entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{guid}.0"),
+            data: crate::storage::deflate::encode(&w28_10_compiled_container(
+                &w28_4_compiled_image(),
+            )),
+        }];
+        let (modules, errors) = compiled_common_modules_from_files_and_entries(&files, &entries);
+        assert!(errors.is_empty());
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].name, name);
+        let file_to_guid: HashMap<String, String> = [(guid.to_string(), guid.to_string())].into();
+        // Mirror the 1CD/main loader: decoded metadata files plus `.0` resource
+        // entries feed one shared decode pass that captures compiled modules.
+        let compiled_targets = compiled_module_targets(&files, &entries);
+        let mut resources = decode_config_resources(
+            &entries,
+            &file_to_guid,
+            &HashMap::new(),
+            None,
+            Some(&compiled_targets),
+        );
+        assert_eq!(resources.compiled_common_modules.len(), 1);
+        assert!(resources.compiled_common_module_errors.is_empty());
+        let config =
+            build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
+        assert!(config.has_compiled_module(name));
+        assert!(config.has_compiled_module(&name.to_lowercase()));
+        assert!(config.common_module(name).unwrap().module.is_empty());
+        assert!(config.compiled_module_errors().is_empty());
+    }
+
+    #[test]
+    fn w28_10_real_configuration_compiled_modules_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                } else if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let config_dir = std::env::var("REMOVE1C_REAL_CONFIG_DIR").unwrap_or_else(|_| {
+            r"C:\Users\victor\Desktop\Projects\1c\configs".to_string()
+        });
+        for (label, file_name, expect_count, expect_name) in [
+            (
+                "UAT",
+                "UATProf_2.2.31.1.cf",
+                23usize,
+                "уатЗащищенныеФункцииСервер",
+            ),
+            (
+                "UPP",
+                "Enterprise_1_3_290_1_cf.cf",
+                1usize,
+                "СверкаДанныхУчетаНДС",
+            ),
+        ] {
+            let Some(path) = find_file(Path::new(&config_dir), file_name) else {
+                println!("W28-10 REAL {}: skipped ({} not found)", label, file_name);
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let config = load_configuration_from_cf(&path).expect("load real .cf");
+            let elapsed = started.elapsed().as_secs_f64();
+            assert_eq!(
+                config.compiled_common_modules().count(),
+                expect_count,
+                "{}: compiled modules attached to Configuration",
+                label
+            );
+            assert!(
+                config.compiled_module_errors().is_empty(),
+                "{}: unexpected compiled module errors: {:?}",
+                label,
+                config.compiled_module_errors()
+            );
+            let module = config.compiled_module(expect_name).unwrap_or_else(|| {
+                let mut names: Vec<&str> = config
+                    .compiled_common_modules()
+                    .map(|(name, _)| name)
+                    .collect();
+                names.sort_unstable();
+                panic!(
+                    "{}: compiled module {} not attached; got {:?}",
+                    label, expect_name, names
+                );
+            });
+            let counts = module.counts();
+            println!(
+                "W28-10 REAL {}: compiled_modules={} commands={} procs={} compiled_procs={} external_procs={} consts={} vars={} configured_module={} elapsed={:.2}s",
+                label,
+                config.compiled_common_modules().count(),
+                counts.commands,
+                counts.procs,
+                counts.compiled_procs,
+                counts.external_procs,
+                counts.consts,
+                counts.vars,
+                expect_name,
+                elapsed,
+            );
+            assert!(counts.procs > 0 && counts.commands > 0, "{}", label);
+            if label == "UAT" {
+                assert_eq!(counts.commands, 7233, "UAT configured module commands");
+                assert_eq!(counts.procs, 74, "UAT configured module procs");
+                assert_eq!(counts.compiled_procs, 64, "UAT compiled procs");
+                assert_eq!(counts.external_procs, 10, "UAT external procs");
+                assert_eq!(counts.consts, 349, "UAT configured module consts");
+                assert_eq!(counts.vars, 28, "UAT configured module vars");
+            } else if label == "UPP" {
+                assert_eq!(counts.commands, 2272, "UPP configured module commands");
+                assert_eq!(counts.procs, 24, "UPP configured module procs");
+                assert_eq!(counts.compiled_procs, 13, "UPP compiled procs");
+                assert_eq!(counts.external_procs, 11, "UPP external procs");
+            }
+            let common = config
+                .common_module(expect_name)
+                .unwrap_or_else(|| panic!("{}: CommonModule {} missing", label, expect_name));
+            assert!(
+                common.module.is_empty(),
+                "{}: compiled module {} must not fabricate BSL source",
+                label,
+                expect_name
+            );
+            assert!(
+                config.common_modules.iter().any(|m| !m.module.is_empty()),
+                "{}: ordinary text common modules keep their source",
+                label
+            );
+        }
+    }
+
     #[test]
     fn build_configuration_attaches_object_and_form_modules_from_resources() {
         let files = sample_config_files();
@@ -8187,7 +8812,7 @@ mod tests {
             form_file_to_guid.get(form_guid),
             Some(&form_guid.to_string())
         );
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None, None);
         assert!(resources
             .suffix_modules
             .get(&3)
@@ -8249,7 +8874,7 @@ mod tests {
             },
         ];
         let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None, None);
         let config = build_configuration_with_resources(
             &files,
             &[],
@@ -8304,7 +8929,7 @@ mod tests {
             data: crate::storage::deflate::encode(module_source.as_bytes()),
         }];
         let (file_to_guid, form_file_to_guid) = config_resource_guid_maps(&files);
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None, None);
         assert!(resources.object_modules.contains_key(aux_guid));
         let config = build_configuration_with_resources(
             &files,
@@ -8436,7 +9061,7 @@ mod tests {
         assert!(form_file_to_guid.contains_key(report_form_guid));
         assert!(form_file_to_guid.contains_key(report_form14_guid));
         assert!(form_file_to_guid.contains_key(dp_form_guid));
-        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None);
+        let mut resources = decode_config_resources(&entries, &file_to_guid, &form_file_to_guid, None, None);
         let config = build_configuration_with_resources(&files, &[], None, Some(&mut resources)).unwrap();
         let report = config.object("ОтчетТест").expect("report loaded");
         assert_eq!(report.kind, ObjectKind::Report);
