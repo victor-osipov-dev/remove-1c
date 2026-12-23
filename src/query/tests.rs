@@ -5914,3 +5914,58 @@ fn catalog_tabular_section_source_and_nested_tabular_field_aggregate() {
     .unwrap();
     assert_eq!(aggregate.rows, vec![vec![Value::Number(1.0)]]);
 }
+
+#[test]
+fn ref_type_operator_matches_reference_kind_and_object() {
+    let db = demo_db();
+    // Every tabular row's `Номенклатура` is a catalog reference.
+    let rows = execute(
+        &db,
+        "ВЫБРАТЬ Т.Номенклатура КАК Н ИЗ Заказы.Товары КАК Т \
+         ГДЕ Т.Номенклатура ССЫЛКА Справочник.Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(rows.rows.len(), 3);
+    // Whole-kind form (`Справочник`) matches as well.
+    let kind_only = execute(
+        &db,
+        "ВЫБРАТЬ КОЛИЧЕСТВО(*) КАК К ИЗ Заказы.Товары КАК Т \
+         ГДЕ Т.Номенклатура ССЫЛКА Справочник",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(kind_only.rows, vec![vec![Value::Number(3.0)]]);
+    // A different object/kind, negation and a non-reference value.
+    let none = execute(
+        &db,
+        "ВЫБРАТЬ Т.Номенклатура КАК Н ИЗ Заказы.Товары КАК Т \
+         ГДЕ Т.Номенклатура ССЫЛКА Документ.Заказы",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+    let negated = execute(
+        &db,
+        "ВЫБРАТЬ КОЛИЧЕСТВО(*) КАК К ИЗ Заказы.Товары КАК Т \
+         ГДЕ НЕ Т.Номенклатура ССЫЛКА Документ.Заказы",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(negated.rows, vec![vec![Value::Number(3.0)]]);
+    let scalar = execute(
+        &db,
+        "ВЫБРАТЬ ВЫБОР КОГДА 1 ССЫЛКА Справочник.Номенклатура ТОГДА \"да\" ИНАЧЕ \"нет\" КОНЕЦ КАК Р",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(scalar.rows, vec![vec![Value::String("нет".into())]]);
+    // NULL never matches.
+    let null = execute(
+        &db,
+        "ВЫБРАТЬ ВЫБОР КОГДА NULL ССЫЛКА Справочник.Номенклатура ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Р",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(null.rows, vec![vec![Value::Number(0.0)]]);
+}

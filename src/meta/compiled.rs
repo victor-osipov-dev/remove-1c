@@ -34,11 +34,17 @@
 //! The parser here is pure, bounded by the shared V8 parser and validates
 //! every count/index shape; malformed data is returned as `Err`, never
 //! guessed. `pretty_dump` prints a readable disassembly with constant,
-//! variable, procedure and jump-target annotations. `CompiledVm` evaluates a
-//! deliberately small subset of procedures (constants, locals/globals,
-//! assignment, arithmetic/comparison/logic, jumps, local calls, defaults,
-//! return) and returns an explicit error for every unsupported opcode or
-//! runtime routine instead of fabricating a result.
+//! variable, procedure and jump-target annotations.
+//!
+//! `CompiledVm` executes the threaded code: constants, locals/globals/
+//! temporaries, assignment, arithmetic/comparison/logic, jumps, local calls,
+//! external routine calls, property/index access, method calls, constructors,
+//! `Для Каждого` iteration, `Попытка`/`ВызватьИсключение` and the documented
+//! platform built-in opcodes (string, date, math). Platform objects and
+//! configuration-specific globals are delegated to an optional
+//! [`CompiledHost`]. Anything the VM or host cannot do is returned as an
+//! explicit error instead of a fabricated result; [`CompiledModule::support_stats`]
+//! measures static opcode coverage of real modules.
 
 use super::{parse_v8_json, V8Value};
 
@@ -1170,7 +1176,12 @@ fn parse_proc(value: &V8Value, what: &str) -> Result<CompiledProc, String> {
     })
 }
 
-/// Runtime value of the minimal compiled-module evaluator.
+/// Runtime value of the compiled-module evaluator.
+///
+/// Primitive 1C values plus the collection/object shapes the VM can model
+/// without a host (`Массив`, `Соответствие`, `Структура`, `КлючИЗначение`,
+/// iterator handles) and opaque host values ([`HostValueRef`], references,
+/// platform objects) produced by a [`CompiledHost`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompiledValue {
     Undefined,
@@ -1180,6 +1191,22 @@ pub enum CompiledValue {
     Number(f64),
     String(String),
     Date(i64),
+    /// `Массив` / `СписокЗначений` element storage.
+    Array(Vec<CompiledValue>),
+    /// `Соответствие` entries in insertion order.
+    Map(Vec<(CompiledValue, CompiledValue)>),
+    /// `Структура` fields in insertion order.
+    Structure(Vec<(String, CompiledValue)>),
+    /// `КлючИЗначение` pair (properties `Ключ`/`Значение`).
+    KeyValue(Box<CompiledValue>, Box<CompiledValue>),
+    /// `Тип` value identified by its 1C type name (`Число`, `Строка`, ...).
+    Type(String),
+    /// Shared iterator state produced by `Iter`.
+    Iterator(IteratorRef),
+    /// Opaque value owned by a [`CompiledHost`].
+    Host(HostValueRef),
+    /// A caught/propagated 1C exception description.
+    Error(String),
 }
 
 impl CompiledValue {
@@ -1194,6 +1221,27 @@ impl CompiledValue {
             CompiledConst::Other { kind, .. } => Err(CompiledEvalError::UnsupportedConstant {
                 kind: kind.clone(),
             }),
+        }
+    }
+
+    /// 1C type name used by `ТипЗнч`/`Тип` and diagnostics.
+    pub fn type_name(&self) -> &str {
+        match self {
+            CompiledValue::Undefined => "Неопределено",
+            CompiledValue::Null => "Null",
+            CompiledValue::Empty => "Неопределено",
+            CompiledValue::Bool(_) => "Булево",
+            CompiledValue::Number(_) => "Число",
+            CompiledValue::String(_) => "Строка",
+            CompiledValue::Date(_) => "Дата",
+            CompiledValue::Array(_) => "Массив",
+            CompiledValue::Map(_) => "Соответствие",
+            CompiledValue::Structure(_) => "Структура",
+            CompiledValue::KeyValue(..) => "КлючИЗначение",
+            CompiledValue::Type(_) => "Тип",
+            CompiledValue::Iterator(_) => "Итератор",
+            CompiledValue::Host(v) => v.type_name(),
+            CompiledValue::Error(_) => "ИнформацияОбОшибке",
         }
     }
 
@@ -1213,13 +1261,247 @@ impl CompiledValue {
             }
             CompiledValue::String(s) => s.clone(),
             CompiledValue::Date(d) => d.to_string(),
+            CompiledValue::Array(_) => "Массив".to_string(),
+            CompiledValue::Map(_) => "Соответствие".to_string(),
+            CompiledValue::Structure(_) => "Структура".to_string(),
+            CompiledValue::KeyValue(..) => "КлючИЗначение".to_string(),
+            CompiledValue::Type(name) => name.clone(),
+            CompiledValue::Iterator(_) => "Итератор".to_string(),
+            CompiledValue::Host(v) => v.display(),
+            CompiledValue::Error(message) => message.clone(),
+        }
+    }
+
+    /// Value used by `Булево()`: false for empty/zero values, true otherwise.
+    fn to_bool(&self) -> bool {
+        match self {
+            CompiledValue::Undefined | CompiledValue::Null | CompiledValue::Empty => false,
+            CompiledValue::Bool(b) => *b,
+            CompiledValue::Number(n) => *n != 0.0,
+            CompiledValue::String(s) => !s.is_empty(),
+            CompiledValue::Date(d) => *d != 0,
+            CompiledValue::Array(a) => !a.is_empty(),
+            CompiledValue::Map(m) => !m.is_empty(),
+            CompiledValue::Structure(s) => !s.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Value used by `ЗначениеЗаполнено()`.
+    fn is_filled(&self) -> bool {
+        match self {
+            CompiledValue::Undefined | CompiledValue::Null | CompiledValue::Empty => false,
+            CompiledValue::Bool(b) => *b,
+            CompiledValue::Number(n) => *n != 0.0,
+            CompiledValue::String(s) => !s.is_empty(),
+            CompiledValue::Date(d) => *d != 0,
+            CompiledValue::Array(a) => !a.is_empty(),
+            CompiledValue::Map(m) => !m.is_empty(),
+            CompiledValue::Structure(s) => !s.is_empty(),
+            _ => true,
         }
     }
 }
 
-/// Errors returned by the minimal compiled-module evaluator. Every
-/// unsupported instruction/routine is an explicit error, never a made-up
-/// result.
+/// A platform object exposed to the VM by a [`CompiledHost`].
+pub trait HostValue: std::fmt::Debug + Send + Sync {
+    /// 1C type name (`СправочникСсылка.Номенклатура`, `ТаблицаЗначений`, ...).
+    fn type_name(&self) -> &str;
+    /// Downcast hook so hosts can recover their own payload.
+    fn as_any(&self) -> &dyn std::any::Any;
+    /// Text used by `Строка()`/display; defaults to the type name.
+    fn display(&self) -> String {
+        self.type_name().to_string()
+    }
+}
+
+/// Cloneable handle to a [`HostValue`] (equality is handle identity).
+#[derive(Clone)]
+pub struct HostValueRef(std::sync::Arc<dyn HostValue>);
+
+impl HostValueRef {
+    pub fn new<T>(value: T) -> Self
+    where
+        T: HostValue + 'static,
+    {
+        HostValueRef(std::sync::Arc::new(value))
+    }
+
+    pub fn type_name(&self) -> &str {
+        self.0.type_name()
+    }
+
+    pub fn display(&self) -> String {
+        self.0.display()
+    }
+
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.as_any().downcast_ref::<T>()
+    }
+}
+
+impl std::fmt::Debug for HostValueRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostValue({})", self.0.type_name())
+    }
+}
+
+impl PartialEq for HostValueRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Debug, Default)]
+struct IterState {
+    items: Vec<CompiledValue>,
+    pos: usize,
+}
+
+/// Shared iterator state for `Для Каждого` loops.
+///
+/// The compiled code copies the iterator handle between a temporary and a
+/// local variable and calls `Next` on the copy; sharing the state through an
+/// `Arc` keeps both handles in sync, exactly as the 1C VM does.
+#[derive(Clone)]
+pub struct IteratorRef(std::sync::Arc<std::sync::Mutex<IterState>>);
+
+impl IteratorRef {
+    fn new(items: Vec<CompiledValue>) -> Self {
+        IteratorRef(std::sync::Arc::new(std::sync::Mutex::new(IterState {
+            items,
+            pos: 0,
+        })))
+    }
+
+    fn next(&self) -> Option<CompiledValue> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pos < state.items.len() {
+            let value = state.items[state.pos].clone();
+            state.pos += 1;
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn position(&self) -> (usize, usize) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.pos, state.items.len())
+    }
+}
+
+impl std::fmt::Debug for IteratorRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (pos, len) = self.position();
+        write!(f, "Iterator({}/{})", pos, len)
+    }
+}
+
+impl PartialEq for IteratorRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Host services for compiled-module evaluation.
+///
+/// The VM calls these for platform features it cannot model itself: global
+/// context values, object properties/indexes, method calls, external
+/// routines, constructors and iteration over host collections. Every method
+/// returns `Option`/`bool` so a host can decline an operation; the VM then
+/// raises an explicit error instead of inventing a result.
+pub trait CompiledHost {
+    /// Value of a global context name (for example `Метаданные`) used when a
+    /// module variable has not been initialized yet.
+    fn get_global(&mut self, name: &str) -> Option<CompiledValue> {
+        let _ = name;
+        None
+    }
+
+    fn get_property(
+        &mut self,
+        receiver: &CompiledValue,
+        name: &str,
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let _ = (receiver, name);
+        Ok(None)
+    }
+
+    fn set_property(
+        &mut self,
+        receiver: &CompiledValue,
+        name: &str,
+        value: CompiledValue,
+    ) -> Result<bool, CompiledEvalError> {
+        let _ = (receiver, name, value);
+        Ok(false)
+    }
+
+    fn get_index(
+        &mut self,
+        receiver: &CompiledValue,
+        index: &CompiledValue,
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let _ = (receiver, index);
+        Ok(None)
+    }
+
+    fn set_index(
+        &mut self,
+        receiver: &CompiledValue,
+        index: &CompiledValue,
+        value: CompiledValue,
+    ) -> Result<bool, CompiledEvalError> {
+        let _ = (receiver, index, value);
+        Ok(false)
+    }
+
+    fn call_method(
+        &mut self,
+        receiver: &CompiledValue,
+        name: &str,
+        args: &[CompiledValue],
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let _ = (receiver, name, args);
+        Ok(None)
+    }
+
+    fn call_function(
+        &mut self,
+        name: &str,
+        args: &[CompiledValue],
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let _ = (name, args);
+        Ok(None)
+    }
+
+    fn new_object(
+        &mut self,
+        class: &str,
+        args: &[CompiledValue],
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let _ = (class, args);
+        Ok(None)
+    }
+
+    fn iterate(
+        &mut self,
+        value: &CompiledValue,
+    ) -> Result<Option<Vec<CompiledValue>>, CompiledEvalError> {
+        let _ = value;
+        Ok(None)
+    }
+}
+
+/// Errors returned by the compiled-module evaluator. Every unsupported
+/// instruction/routine is an explicit error, never a made-up result.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompiledEvalError {
     UnknownProcedure {
@@ -1238,6 +1520,15 @@ pub enum CompiledEvalError {
     },
     UnsupportedConstant {
         kind: String,
+    },
+    /// A platform feature was needed but no [`CompiledHost`] (or a host
+    /// without that feature) is attached.
+    HostUnavailable {
+        operation: String,
+    },
+    /// A built-in function/constructor is not implemented.
+    UnsupportedBuiltin {
+        name: String,
     },
     MissingArgNum {
         at: usize,
@@ -1276,6 +1567,16 @@ pub enum CompiledEvalError {
     InvalidAssignTarget {
         at: usize,
     },
+    InvalidOperation {
+        at: usize,
+        op: &'static str,
+        detail: String,
+    },
+    IndexOutOfRange {
+        at: usize,
+        index: i64,
+        len: usize,
+    },
     TypeError {
         at: usize,
         op: &'static str,
@@ -1293,6 +1594,24 @@ pub enum CompiledEvalError {
     FellOffEnd {
         at: usize,
     },
+    /// An exception (`ВызватьИсключение`) that no `Попытка` caught.
+    Raised {
+        value: CompiledValue,
+    },
+}
+
+impl CompiledEvalError {
+    /// Errors a 1C `Попытка ... Исключение` block may catch. Implementation
+    /// gaps (unsupported opcodes/routines/methods) are never silently caught.
+    pub fn is_catchable(&self) -> bool {
+        matches!(
+            self,
+            CompiledEvalError::Raised { .. }
+                | CompiledEvalError::DivisionByZero { .. }
+                | CompiledEvalError::IndexOutOfRange { .. }
+                | CompiledEvalError::TypeError { .. }
+        )
+    }
 }
 
 impl std::fmt::Display for CompiledEvalError {
@@ -1322,6 +1641,14 @@ impl std::fmt::Display for CompiledEvalError {
             ),
             CompiledEvalError::UnsupportedConstant { kind } => {
                 write!(f, "unsupported constant kind `{}`", kind)
+            }
+            CompiledEvalError::HostUnavailable { operation } => write!(
+                f,
+                "no compiled-module host provides {}",
+                operation
+            ),
+            CompiledEvalError::UnsupportedBuiltin { name } => {
+                write!(f, "built-in `{}` is not supported", name)
             }
             CompiledEvalError::MissingArgNum { at } => {
                 write!(f, "call at command {} has no preceding ArgNum", at)
@@ -1360,6 +1687,12 @@ impl std::fmt::Display for CompiledEvalError {
             CompiledEvalError::InvalidAssignTarget { at } => {
                 write!(f, "assignment target at command {} is not a variable", at)
             }
+            CompiledEvalError::InvalidOperation { at, op, detail } => {
+                write!(f, "invalid {} at command {}: {}", op, at, detail)
+            }
+            CompiledEvalError::IndexOutOfRange { at, index, len } => {
+                write!(f, "index {} out of range ({} items) at command {}", index, len, at)
+            }
             CompiledEvalError::TypeError { at, op, detail } => {
                 write!(f, "type error in {} at command {}: {}", op, at, detail)
             }
@@ -1375,32 +1708,105 @@ impl std::fmt::Display for CompiledEvalError {
             CompiledEvalError::FellOffEnd { at } => {
                 write!(f, "execution fell off the command stream at {}", at)
             }
+            CompiledEvalError::Raised { value } => {
+                write!(f, "uncaught exception: {}", value.display_1c())
+            }
         }
     }
 }
 
 impl std::error::Error for CompiledEvalError {}
 
-/// Minimal stack-VM evaluator for compiled modules.
+/// Static coverage of a module's compiled procedures.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompiledSupportStats {
+    /// Compiled (body-bearing) procedures.
+    pub compiled_procs: usize,
+    /// Procedures whose every command uses an opcode the VM implements.
+    pub supported_procs: usize,
+    pub commands: usize,
+    pub supported_commands: usize,
+    /// Unsupported opcode mnemonic -> number of commands.
+    pub unsupported_opcodes: std::collections::BTreeMap<String, usize>,
+    /// External routine name -> number of call sites.
+    pub external_calls: std::collections::BTreeMap<String, usize>,
+}
+
+impl CompiledSupportStats {
+    pub fn proc_ratio(&self) -> f64 {
+        if self.compiled_procs == 0 {
+            0.0
+        } else {
+            self.supported_procs as f64 / self.compiled_procs as f64
+        }
+    }
+
+    pub fn command_ratio(&self) -> f64 {
+        if self.commands == 0 {
+            0.0
+        } else {
+            self.supported_commands as f64 / self.commands as f64
+        }
+    }
+}
+
+/// Whether the VM implements this opcode (regardless of host availability).
 ///
-/// Supported subset: `LdConst`, `LdFalse`, `LdTrue`, `LdUndef`, `LdNull`,
-/// `LdNone`, `LdVar`, `LdLoc`, `Assign`, `LdRet`, `Ret`, `ArgNum`, `CallLoc`
-/// (compiled local routines only), `LineNum`, arithmetic (`Add`, `Sub`,
-/// `Mul`, `Div`, `Mod`, `Minus`, `Inc`), comparisons (`Cmp`, `Ne`, `Gt`, `Lt`,
-/// `Gte`, `Lte`), logic (`Not`, `And`, `Or`), jumps (`Jmp`, `JmpFalse`,
-/// `JmpTrue`), `Nop`, `BlckEnd 0`, `End`.
-///
-/// Deliberately not implemented (returns `UnsupportedOpcode`/`UnsupportedRoutine`
-/// instead of guessing): property/index access, object construction, method
-/// calls, iteration, exceptions, temporary stack ops, external platform
-/// routines, built-in string/date/math opcodes. Parameters are passed by value;
-/// by-reference (`non-Знач`) parameter mutation is not modeled.
-pub struct CompiledVm<'a> {
-    module: &'a CompiledModule,
-    globals: Vec<CompiledValue>,
-    steps: usize,
-    step_limit: usize,
-    max_depth: usize,
+/// `Формат` (110) is implemented only for a documented numeric subset
+/// (`ЧДЦ`/`ЧРД`/`ЧГР`) and is therefore not counted as fully supported.
+pub fn opcode_is_supported(opcode: u32) -> bool {
+    matches!(opcode,
+        0..=10
+        | 12..=31
+        | 33..=51
+        | 53..=108
+        | 111..=122
+        | 128)
+}
+
+impl CompiledModule {
+    /// Static support measurement: counts compiled procedures whose whole
+    /// body uses implemented opcodes, and collects unsupported mnemonics and
+    /// external routine call sites.
+    pub fn support_stats(&self) -> CompiledSupportStats {
+        let mut stats = CompiledSupportStats::default();
+        for (index, proc) in self.procs.iter().enumerate() {
+            if proc.is_external() {
+                continue;
+            }
+            stats.compiled_procs += 1;
+            let Some(range) = self.body_range(index) else {
+                continue;
+            };
+            let mut supported = true;
+            for cmd in &self.commands[range] {
+                stats.commands += 1;
+                if opcode_is_supported(cmd.opcode) {
+                    stats.supported_commands += 1;
+                } else {
+                    supported = false;
+                    *stats
+                        .unsupported_opcodes
+                        .entry(cmd.mnemonic())
+                        .or_default() += 1;
+                }
+                if cmd.opcode == 19 {
+                    if let Some(target) = self.procs.get(cmd.arg as usize) {
+                        if target.is_external() {
+                            *stats
+                                .external_calls
+                                .entry(target.name.clone())
+                                .or_default() += 1;
+                        }
+                    }
+                }
+            }
+            if supported {
+                stats.supported_procs += 1;
+            }
+        }
+        stats
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1408,6 +1814,21 @@ enum StackItem {
     Value(CompiledValue),
     Local(usize),
     Global(usize),
+    Temp(usize),
+    Property {
+        receiver: Box<StackItem>,
+        name: String,
+    },
+    Index {
+        receiver: Box<StackItem>,
+        index: CompiledValue,
+    },
+}
+
+struct Handler {
+    ip: usize,
+    stack_len: usize,
+    temps_len: usize,
 }
 
 struct Frame {
@@ -1415,17 +1836,57 @@ struct Frame {
     result: CompiledValue,
     last_return: CompiledValue,
     pending_args: Option<usize>,
+    temps: Vec<CompiledValue>,
+    handlers: Vec<Handler>,
+    last_error: Option<CompiledValue>,
+}
+
+enum Step {
+    Next,
+    Jump(usize),
+    Return(CompiledValue),
+}
+
+/// Stack-VM evaluator for compiled modules.
+///
+/// Supported instructions: constants/locals/globals/temporaries, assignment,
+/// arithmetic/comparison/logic, jumps, local calls, external routine calls,
+/// property/index access, method calls, constructors, iteration
+/// (`Iter`/`Next`), exceptions (`BeginTry`/`EndTry`/`Raise`/`BlckEnd`) and the
+/// documented platform built-in opcodes (`СтрДлина`, `Лев`, `Найти`, date
+/// component functions, math functions, ...).
+///
+/// Platform objects, configuration-specific globals and external routines are
+/// delegated to an optional [`CompiledHost`]. Everything the VM (or host)
+/// cannot do is an explicit error; no result is guessed. Parameters are
+/// passed by value; by-reference (`non-Знач`) parameter mutation is not
+/// modeled.
+pub struct CompiledVm<'a> {
+    module: &'a CompiledModule,
+    host: Option<&'a mut dyn CompiledHost>,
+    globals: Vec<CompiledValue>,
+    steps: usize,
+    step_limit: usize,
+    max_depth: usize,
 }
 
 impl<'a> CompiledVm<'a> {
     pub fn new(module: &'a CompiledModule) -> Self {
         CompiledVm {
             module,
+            host: None,
             globals: vec![CompiledValue::Undefined; module.vars.len()],
             steps: 0,
             step_limit: 1_000_000,
             max_depth: 64,
         }
+    }
+
+    /// Attach a host providing platform globals/objects/methods.
+    pub fn with_host(module: &'a CompiledModule, host: &'a mut dyn CompiledHost) -> Self {
+        let mut vm = Self::new(module);
+        vm.host = Some(host);
+        vm
     }
 
     pub fn with_step_limit(module: &'a CompiledModule, step_limit: usize) -> Self {
@@ -1513,12 +1974,12 @@ impl<'a> CompiledVm<'a> {
             }
         }
         let start = proc.entry as usize;
-        let commands = &self.module.commands;
-        if start >= commands.len() {
+        let commands_len = self.module.commands.len();
+        if start >= commands_len {
             return Err(CompiledEvalError::BadJumpTarget {
                 at: start,
                 target: start as i64,
-                len: commands.len(),
+                len: commands_len,
             });
         }
         let mut frame = Frame {
@@ -1526,203 +1987,1262 @@ impl<'a> CompiledVm<'a> {
             result: CompiledValue::Undefined,
             last_return: CompiledValue::Undefined,
             pending_args: None,
+            temps: Vec::new(),
+            handlers: Vec::new(),
+            last_error: None,
         };
         let mut stack: Vec<StackItem> = Vec::new();
         let mut ip = start;
-        while ip < commands.len() {
+        loop {
+            if ip >= commands_len {
+                return Err(CompiledEvalError::FellOffEnd { at: ip });
+            }
             self.steps += 1;
             if self.steps > self.step_limit {
                 return Err(CompiledEvalError::StepLimitExceeded {
                     limit: self.step_limit,
                 });
             }
-            let cmd = commands[ip];
-            let op = cmd.opcode;
-            let arg = cmd.arg;
-            match op {
-                0 => { /* Nop */ }
-                1 => { /* LineNum: debug source line */ }
-                2 => {
-                    if arg < 0 || arg as usize >= self.globals.len() {
-                        return Err(CompiledEvalError::BadGlobalIndex {
-                            at: ip,
-                            index: arg,
-                        });
+            match self.step(ip, &mut frame, &mut stack, depth) {
+                Ok(Step::Next) => ip += 1,
+                Ok(Step::Jump(target)) => ip = target,
+                Ok(Step::Return(value)) => return Ok(value),
+                Err(error) => {
+                    if error.is_catchable() {
+                        if let Some(handler) = frame.handlers.pop() {
+                            stack.truncate(handler.stack_len);
+                            frame.temps.truncate(handler.temps_len);
+                            frame.last_error =
+                                Some(CompiledValue::Error(error.to_string()));
+                            ip = handler.ip;
+                            continue;
+                        }
                     }
-                    stack.push(StackItem::Global(arg as usize));
+                    return Err(error);
                 }
-                3 => {
-                    if arg < 0 || arg as usize >= frame.locals.len() {
-                        return Err(CompiledEvalError::BadLocalIndex {
-                            at: ip,
-                            index: arg,
-                        });
-                    }
-                    stack.push(StackItem::Local(arg as usize));
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        ip: usize,
+        frame: &mut Frame,
+        stack: &mut Vec<StackItem>,
+        depth: usize,
+    ) -> Result<Step, CompiledEvalError> {
+        let cmd = self.module.commands[ip];
+        let op = cmd.opcode;
+        let arg = cmd.arg;
+        match op {
+            0 => { /* Nop */ }
+            1 => { /* LineNum: debug source line */ }
+            2 => {
+                if arg < 0 || arg as usize >= self.globals.len() {
+                    return Err(CompiledEvalError::BadGlobalIndex { at: ip, index: arg });
                 }
-                4 => {
-                    let c = if arg < 0 {
-                        None
-                    } else {
-                        self.module.consts.get(arg as usize)
-                    };
-                    let c = c.ok_or(CompiledEvalError::BadConstIndex {
-                        at: ip,
-                        index: arg,
-                    })?;
-                    stack.push(StackItem::Value(CompiledValue::from_const(c)?));
-                }
-                5 => stack.push(StackItem::Value(frame.last_return.clone())),
-                6 => stack.push(StackItem::Value(CompiledValue::Bool(false))),
-                7 => stack.push(StackItem::Value(CompiledValue::Bool(true))),
-                8 => stack.push(StackItem::Value(CompiledValue::Undefined)),
-                9 => stack.push(StackItem::Value(CompiledValue::Null)),
-                10 => stack.push(StackItem::Value(CompiledValue::Empty)),
-                16 => {
-                    let rhs = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let target = stack.pop().ok_or(CompiledEvalError::StackUnderflow {
-                        at: ip,
-                        need: 2,
-                        have: 1,
-                    })?;
-                    match target {
-                        StackItem::Local(slot) => frame.locals[slot] = rhs,
-                        StackItem::Global(slot) => self.globals[slot] = rhs,
-                        StackItem::Value(_) => {
-                            return Err(CompiledEvalError::InvalidAssignTarget { at: ip });
+                let slot = arg as usize;
+                if matches!(self.globals[slot], CompiledValue::Undefined) {
+                    let name = self.module.vars[slot].name.clone();
+                    if let Some(host) = self.host.as_deref_mut() {
+                        if let Some(value) = host.get_global(&name) {
+                            self.globals[slot] = value;
                         }
                     }
                 }
-                17 => {
-                    frame.result = pop_value(&mut stack, &frame, &self.globals, ip)?;
+                stack.push(StackItem::Global(slot));
+            }
+            3 => {
+                if arg < 0 || arg as usize >= frame.locals.len() {
+                    return Err(CompiledEvalError::BadLocalIndex { at: ip, index: arg });
                 }
-                18 => {
-                    if arg < 0 {
-                        return Err(CompiledEvalError::TypeError {
-                            at: ip,
-                            op: "ArgNum",
-                            detail: format!("negative argument count {}", arg),
-                        });
+                stack.push(StackItem::Local(arg as usize));
+            }
+            4 => {
+                let value = self.const_value(arg, ip)?;
+                stack.push(StackItem::Value(value));
+            }
+            5 => stack.push(StackItem::Value(frame.last_return.clone())),
+            6 => stack.push(StackItem::Value(CompiledValue::Bool(false))),
+            7 => stack.push(StackItem::Value(CompiledValue::Bool(true))),
+            8 => stack.push(StackItem::Value(CompiledValue::Undefined)),
+            9 => stack.push(StackItem::Value(CompiledValue::Null)),
+            10 => stack.push(StackItem::Value(CompiledValue::Empty)),
+            11 => return Err(self.unsupported(ip)),
+            12 => {
+                let receiver = pop_item(stack, ip)?;
+                let name = self.const_string(arg, ip)?;
+                stack.push(StackItem::Property {
+                    receiver: Box::new(receiver),
+                    name,
+                });
+            }
+            13 => {
+                let index = self.pop_value(stack, frame, ip)?;
+                let receiver = pop_item(stack, ip)?;
+                stack.push(StackItem::Index {
+                    receiver: Box::new(receiver),
+                    index,
+                });
+            }
+            14 => {
+                let value = self.pop_value(stack, frame, ip)?;
+                let items = self.iterate_items(&value, ip)?;
+                stack.push(StackItem::Value(CompiledValue::Iterator(IteratorRef::new(
+                    items,
+                ))));
+            }
+            15 => {
+                let item = pop_item(stack, ip)?;
+                let iterator = match &item {
+                    StackItem::Value(CompiledValue::Iterator(it)) => it.clone(),
+                    other => match self.resolve_item(other.clone(), frame, ip)? {
+                        CompiledValue::Iterator(it) => it,
+                        other => {
+                            return Err(CompiledEvalError::TypeError {
+                                at: ip,
+                                op: "Next",
+                                detail: format!(
+                                    "expected iterator, got {}",
+                                    other.type_name()
+                                ),
+                            })
+                        }
+                    },
+                };
+                match iterator.next() {
+                    Some(value) => {
+                        if !matches!(&item, StackItem::Value(_)) {
+                            self.store_item(item, value, frame, ip)?;
+                        }
+                        stack.push(StackItem::Value(CompiledValue::Bool(true)));
                     }
-                    frame.pending_args = Some(arg as usize);
+                    None => stack.push(StackItem::Value(CompiledValue::Bool(false))),
                 }
-                19 => {
-                    let n = frame
-                        .pending_args
-                        .take()
-                        .ok_or(CompiledEvalError::MissingArgNum { at: ip })?;
-                    let mut args = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        args.push(pop_value(&mut stack, &frame, &self.globals, ip)?);
-                    }
-                    args.reverse();
-                    if arg < 0 || arg as usize >= self.module.procs.len() {
-                        return Err(CompiledEvalError::BadProcedureIndex { at: ip, index: arg });
-                    }
-                    let target = &self.module.procs[arg as usize];
-                    if target.is_external() {
-                        return Err(CompiledEvalError::UnsupportedRoutine {
-                            name: target.name.clone(),
-                        });
-                    }
+            }
+            16 => {
+                let value = self.pop_value(stack, frame, ip)?;
+                let target = pop_item(stack, ip)?;
+                self.store_item(target, value, frame, ip)?;
+            }
+            17 => {
+                frame.result = self.pop_value(stack, frame, ip)?;
+            }
+            18 => {
+                if arg < 0 {
+                    return Err(CompiledEvalError::TypeError {
+                        at: ip,
+                        op: "ArgNum",
+                        detail: format!("negative argument count {}", arg),
+                    });
+                }
+                frame.pending_args = Some(arg as usize);
+            }
+            19 => {
+                let args = self.take_args(frame, stack, ip)?;
+                if arg < 0 || arg as usize >= self.module.procs.len() {
+                    return Err(CompiledEvalError::BadProcedureIndex { at: ip, index: arg });
+                }
+                let target = &self.module.procs[arg as usize];
+                if target.is_external() {
+                    let name = target.name.clone();
+                    let result = self.call_external(&name, &args, frame, ip)?;
+                    frame.last_return = result;
+                } else {
                     let result = self.run_proc(arg as usize, &args, depth + 1)?;
                     frame.last_return = result;
                 }
-                20 | 21 => {
-                    let method = self.const_string(arg).ok_or(CompiledEvalError::BadConstIndex {
-                        at: ip,
-                        index: arg,
-                    })?;
-                    return Err(CompiledEvalError::UnsupportedMethod {
-                        method: method.to_string(),
-                    });
-                }
-                22 => {
-                    return Ok(frame.result);
-                }
-                23 => {
-                    let value = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let n = expect_number(&value, ip, "Minus")?;
-                    stack.push(StackItem::Value(CompiledValue::Number(-n)));
-                }
-                24 | 25 | 26 | 27 | 28 => {
-                    let rhs = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let lhs = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let value = eval_arith(op, lhs, rhs, ip)?;
-                    stack.push(StackItem::Value(value));
-                }
-                29 => {
-                    let value = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let b = expect_bool(&value, ip, "Not")?;
-                    stack.push(StackItem::Value(CompiledValue::Bool(!b)));
-                }
-                30 | 31 => {
-                    // And/Or short-circuit: the jump target is relative to
-                    // the Cmd stream; the top value is kept on jump and
-                    // consumed when evaluation continues with the rhs.
-                    let target = check_jump(ip, arg, commands.len())?;
-                    let value = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let b = expect_bool(&value, ip, if op == 30 { "And" } else { "Or" })?;
-                    let jump = if op == 30 { !b } else { b };
-                    if jump {
-                        stack.push(StackItem::Value(CompiledValue::Bool(b)));
-                        ip = target;
-                        continue;
-                    }
-                }
-                33..=38 => {
-                    let rhs = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let lhs = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let result = eval_compare(op, &lhs, &rhs, ip)?;
-                    stack.push(StackItem::Value(CompiledValue::Bool(result)));
-                }
-                39 => {
-                    ip = check_jump(ip, arg, commands.len())?;
-                    continue;
-                }
-                40 | 41 => {
-                    let target = check_jump(ip, arg, commands.len())?;
-                    let value = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let b = expect_bool(&value, ip, if op == 40 { "JmpFalse" } else { "JmpTrue" })?;
-                    let jump = if op == 40 { !b } else { b };
-                    if jump {
-                        ip = target;
-                        continue;
-                    }
-                }
-                43 => {
-                    let value = pop_value(&mut stack, &frame, &self.globals, ip)?;
-                    let n = expect_number(&value, ip, "Inc")?;
-                    stack.push(StackItem::Value(CompiledValue::Number(n + 1.0)));
-                }
-                45 => {
-                    if arg == 0 {
-                        return Ok(frame.result);
-                    }
-                    return Err(CompiledEvalError::UnsupportedOpcode {
-                        opcode: op,
-                        mnemonic: format!("BlckEnd({})", arg),
-                        at: ip,
-                    });
-                }
-                _ => {
-                    return Err(CompiledEvalError::UnsupportedOpcode {
-                        opcode: op,
-                        mnemonic: commands[ip].mnemonic(),
-                        at: ip,
-                    });
+            }
+            20 | 21 => {
+                let args = self.take_args(frame, stack, ip)?;
+                let receiver = pop_item(stack, ip)?;
+                let name = self.const_string(arg, ip)?;
+                let want_result = op == 21;
+                let result =
+                    self.invoke_method(receiver, &name, &args, want_result, ip, frame)?;
+                frame.last_return = result.unwrap_or(CompiledValue::Undefined);
+            }
+            22 => return Ok(Step::Return(frame.result.clone())),
+            23 => {
+                let value = self.pop_value(stack, frame, ip)?;
+                let n = expect_number(&value, ip, "Minus")?;
+                stack.push(StackItem::Value(CompiledValue::Number(-n)));
+            }
+            24..=28 => {
+                let rhs = self.pop_value(stack, frame, ip)?;
+                let lhs = self.pop_value(stack, frame, ip)?;
+                let value = eval_arith(op, lhs, rhs, ip)?;
+                stack.push(StackItem::Value(value));
+            }
+            29 => {
+                let value = self.pop_value(stack, frame, ip)?;
+                let b = expect_bool(&value, ip, "Not")?;
+                stack.push(StackItem::Value(CompiledValue::Bool(!b)));
+            }
+            30 | 31 => {
+                // And/Or short-circuit: the jump target is absolute; the
+                // top value is kept on jump and consumed otherwise.
+                let target = check_jump(ip, arg, self.module.commands.len())?;
+                let value = self.pop_value(stack, frame, ip)?;
+                let b = expect_bool(&value, ip, if op == 30 { "And" } else { "Or" })?;
+                let jump = if op == 30 { !b } else { b };
+                if jump {
+                    stack.push(StackItem::Value(CompiledValue::Bool(b)));
+                    return Ok(Step::Jump(target));
                 }
             }
-            ip += 1;
+            32 => return Err(self.unsupported(ip)),
+            33..=38 => {
+                let rhs = self.pop_value(stack, frame, ip)?;
+                let lhs = self.pop_value(stack, frame, ip)?;
+                let result = eval_compare(op, &lhs, &rhs, ip)?;
+                stack.push(StackItem::Value(CompiledValue::Bool(result)));
+            }
+            39 => return Ok(Step::Jump(check_jump(ip, arg, self.module.commands.len())?)),
+            40 | 41 => {
+                let target = check_jump(ip, arg, self.module.commands.len())?;
+                let value = self.pop_value(stack, frame, ip)?;
+                let b = expect_bool(&value, ip, if op == 40 { "JmpFalse" } else { "JmpTrue" })?;
+                let jump = if op == 40 { !b } else { b };
+                if jump {
+                    return Ok(Step::Jump(target));
+                }
+            }
+            42 => return Ok(Step::Jump(check_jump(ip, arg, self.module.commands.len())?)),
+            43 => {
+                let item = pop_item(stack, ip)?;
+                let value = self.resolve_item(item.clone(), frame, ip)?;
+                let n = expect_number(&value, ip, "Inc")?;
+                self.store_item(item, CompiledValue::Number(n + 1.0), frame, ip)?;
+            }
+            44 => {
+                let target = check_jump(ip, arg, self.module.commands.len())?;
+                frame.handlers.push(Handler {
+                    ip: target,
+                    stack_len: stack.len(),
+                    temps_len: frame.temps.len(),
+                });
+            }
+            45 => {
+                if arg < 0 {
+                    return Err(CompiledEvalError::InvalidOperation {
+                        at: ip,
+                        op: "BlckEnd",
+                        detail: format!("negative block count {}", arg),
+                    });
+                }
+                for _ in 0..arg {
+                    frame.handlers.pop();
+                }
+                return Ok(Step::Return(frame.result.clone()));
+            }
+            46 => {
+                frame.handlers.pop();
+            }
+            47 => {
+                let value = self.pop_value(stack, frame, ip)?;
+                frame.last_error = Some(value.clone());
+                if let Some(handler) = frame.handlers.pop() {
+                    stack.truncate(handler.stack_len);
+                    frame.temps.truncate(handler.temps_len);
+                    return Ok(Step::Jump(handler.ip));
+                }
+                return Err(CompiledEvalError::Raised { value });
+            }
+            48 => {
+                // Allocate temporary slot(s); the value is stored later via
+                // `LdTmp` used as an assignment target.
+                if arg < 0 {
+                    return Err(CompiledEvalError::InvalidOperation {
+                        at: ip,
+                        op: "PutTmp",
+                        detail: format!("negative temporary index {}", arg),
+                    });
+                }
+                let slot = arg as usize;
+                if frame.temps.len() <= slot {
+                    frame.temps.resize(slot + 1, CompiledValue::Undefined);
+                }
+            }
+            49 => {
+                if arg < 0 {
+                    return Err(CompiledEvalError::InvalidOperation {
+                        at: ip,
+                        op: "LdTmp",
+                        detail: format!("negative temporary index {}", arg),
+                    });
+                }
+                let slot = arg as usize;
+                if frame.temps.len() <= slot {
+                    frame.temps.resize(slot + 1, CompiledValue::Undefined);
+                }
+                stack.push(StackItem::Temp(slot));
+            }
+            50 => {
+                if arg < 0 {
+                    return Err(CompiledEvalError::InvalidOperation {
+                        at: ip,
+                        op: "PopTmp",
+                        detail: format!("negative temporary count {}", arg),
+                    });
+                }
+                if arg == 0 {
+                    frame.temps.clear();
+                } else {
+                    let keep = frame.temps.len().saturating_sub(arg as usize);
+                    frame.temps.truncate(keep);
+                }
+            }
+            51 => {
+                let args = self.take_args(frame, stack, ip)?;
+                let class = self.const_string(arg, ip)?;
+                let value = self.construct(&class, &args, ip)?;
+                stack.push(StackItem::Value(value));
+            }
+            52 => return Err(self.unsupported(ip)),
+            53..=110 | 111..=122 | 128 => {
+                self.builtin_opcode(op, frame, stack, ip)?;
+            }
+            _ => return Err(self.unsupported(ip)),
         }
-        Err(CompiledEvalError::FellOffEnd { at: ip })
+        Ok(Step::Next)
     }
 
-    fn const_string(&self, index: i64) -> Option<&str> {
-        if index < 0 {
-            return None;
+    fn unsupported(&self, ip: usize) -> CompiledEvalError {
+        let cmd = self.module.commands[ip];
+        CompiledEvalError::UnsupportedOpcode {
+            opcode: cmd.opcode,
+            mnemonic: cmd.mnemonic(),
+            at: ip,
         }
-        self.module.consts.get(index as usize)?.as_str()
+    }
+
+    fn const_value(
+        &self,
+        index: i64,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        if index < 0 {
+            return Err(CompiledEvalError::BadConstIndex { at: ip, index });
+        }
+        let constant = self
+            .module
+            .consts
+            .get(index as usize)
+            .ok_or(CompiledEvalError::BadConstIndex { at: ip, index })?;
+        CompiledValue::from_const(constant)
+    }
+
+    fn const_string(&self, index: i64, ip: usize) -> Result<String, CompiledEvalError> {
+        if index < 0 {
+            return Err(CompiledEvalError::BadConstIndex { at: ip, index });
+        }
+        self.module
+            .consts
+            .get(index as usize)
+            .and_then(|c| c.as_str())
+            .map(str::to_string)
+            .ok_or(CompiledEvalError::BadConstIndex { at: ip, index })
+    }
+
+    fn take_args(
+        &mut self,
+        frame: &mut Frame,
+        stack: &mut Vec<StackItem>,
+        ip: usize,
+    ) -> Result<Vec<CompiledValue>, CompiledEvalError> {
+        let count = frame
+            .pending_args
+            .take()
+            .ok_or(CompiledEvalError::MissingArgNum { at: ip })?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            args.push(self.pop_value(stack, frame, ip)?);
+        }
+        args.reverse();
+        Ok(args)
+    }
+
+    fn pop_value(
+        &mut self,
+        stack: &mut Vec<StackItem>,
+        frame: &Frame,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        let item = pop_item(stack, ip)?;
+        self.resolve_item(item, frame, ip)
+    }
+
+    fn resolve_item(
+        &mut self,
+        item: StackItem,
+        frame: &Frame,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        match item {
+            StackItem::Value(value) => Ok(value),
+            StackItem::Local(slot) => Ok(frame
+                .locals
+                .get(slot)
+                .cloned()
+                .unwrap_or(CompiledValue::Undefined)),
+            StackItem::Global(slot) => Ok(self
+                .globals
+                .get(slot)
+                .cloned()
+                .unwrap_or(CompiledValue::Undefined)),
+            StackItem::Temp(slot) => Ok(frame
+                .temps
+                .get(slot)
+                .cloned()
+                .unwrap_or(CompiledValue::Undefined)),
+            StackItem::Property { receiver, name } => {
+                let receiver = self.resolve_item(*receiver, frame, ip)?;
+                self.read_property(&receiver, &name, ip)
+            }
+            StackItem::Index { receiver, index } => {
+                let receiver = self.resolve_item(*receiver, frame, ip)?;
+                self.read_index(&receiver, &index, ip)
+            }
+        }
+    }
+
+    fn store_item(
+        &mut self,
+        item: StackItem,
+        value: CompiledValue,
+        frame: &mut Frame,
+        ip: usize,
+    ) -> Result<(), CompiledEvalError> {
+        match item {
+            StackItem::Value(_) => Err(CompiledEvalError::InvalidAssignTarget { at: ip }),
+            StackItem::Local(slot) => {
+                if slot >= frame.locals.len() {
+                    return Err(CompiledEvalError::BadLocalIndex {
+                        at: ip,
+                        index: slot as i64,
+                    });
+                }
+                frame.locals[slot] = value;
+                Ok(())
+            }
+            StackItem::Global(slot) => {
+                if slot >= self.globals.len() {
+                    return Err(CompiledEvalError::BadGlobalIndex {
+                        at: ip,
+                        index: slot as i64,
+                    });
+                }
+                self.globals[slot] = value;
+                Ok(())
+            }
+            StackItem::Temp(slot) => {
+                if slot >= frame.temps.len() {
+                    frame.temps.resize(slot + 1, CompiledValue::Undefined);
+                }
+                frame.temps[slot] = value;
+                Ok(())
+            }
+            StackItem::Property { receiver, name } => {
+                let receiver_item = *receiver;
+                let base = self.resolve_item(receiver_item.clone(), frame, ip)?;
+                if let Some(updated) = self.write_property(&base, &name, value, ip)? {
+                    self.store_item(receiver_item, updated, frame, ip)?;
+                }
+                Ok(())
+            }
+            StackItem::Index { receiver, index } => {
+                let receiver_item = *receiver;
+                let base = self.resolve_item(receiver_item.clone(), frame, ip)?;
+                if let Some(updated) = self.write_index(&base, &index, value, ip)? {
+                    self.store_item(receiver_item, updated, frame, ip)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_property(
+        &mut self,
+        receiver: &CompiledValue,
+        name: &str,
+        _ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        match receiver {
+            CompiledValue::KeyValue(key, value) => {
+                if crate::meta::eq_ignore_case(name, "Ключ") || crate::meta::eq_ignore_case(name, "Key") {
+                    return Ok((**key).clone());
+                }
+                if crate::meta::eq_ignore_case(name, "Значение")
+                    || crate::meta::eq_ignore_case(name, "Value")
+                {
+                    return Ok((**value).clone());
+                }
+            }
+            CompiledValue::Structure(fields) => {
+                if let Some((_, value)) = fields
+                    .iter()
+                    .find(|(field, _)| crate::meta::eq_ignore_case(field, name))
+                {
+                    return Ok(value.clone());
+                }
+            }
+            CompiledValue::Map(entries) => {
+                let key = CompiledValue::String(name.to_string());
+                if let Some((_, value)) = entries.iter().find(|(k, _)| *k == key) {
+                    return Ok(value.clone());
+                }
+            }
+            CompiledValue::Type(type_name) => {
+                if crate::meta::eq_ignore_case(name, "Имя") {
+                    return Ok(CompiledValue::String(type_name.clone()));
+                }
+            }
+            CompiledValue::Error(message) => {
+                if crate::meta::eq_ignore_case(name, "Описание") {
+                    return Ok(CompiledValue::String(message.clone()));
+                }
+            }
+            _ => {}
+        }
+        if let Some(host) = self.host.as_deref_mut() {
+            if let Some(value) = host.get_property(receiver, name)? {
+                return Ok(value);
+            }
+        }
+        Err(CompiledEvalError::HostUnavailable {
+            operation: format!("property {}.{}", receiver.type_name(), name),
+        })
+    }
+
+    fn write_property(
+        &mut self,
+        receiver: &CompiledValue,
+        name: &str,
+        value: CompiledValue,
+        ip: usize,
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let _ = ip;
+        match receiver {
+            CompiledValue::Structure(fields) => {
+                let mut fields = fields.clone();
+                if let Some((_, slot)) = fields
+                    .iter_mut()
+                    .find(|(field, _)| crate::meta::eq_ignore_case(field, name))
+                {
+                    *slot = value;
+                } else {
+                    fields.push((name.to_string(), value));
+                }
+                return Ok(Some(CompiledValue::Structure(fields)));
+            }
+            CompiledValue::Map(entries) => {
+                let mut entries = entries.clone();
+                let key = CompiledValue::String(name.to_string());
+                if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                    *slot = value;
+                } else {
+                    entries.push((key, value));
+                }
+                return Ok(Some(CompiledValue::Map(entries)));
+            }
+            _ => {}
+        }
+        if let Some(host) = self.host.as_deref_mut() {
+            if host.set_property(receiver, name, value)? {
+                return Ok(None);
+            }
+        }
+        Err(CompiledEvalError::HostUnavailable {
+            operation: format!("assignment to {}.{}", receiver.type_name(), name),
+        })
+    }
+
+    fn read_index(
+        &mut self,
+        receiver: &CompiledValue,
+        index: &CompiledValue,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        match (receiver, index) {
+            (CompiledValue::Array(items), CompiledValue::Number(n)) => {
+                let position = *n as i64;
+                if position < 0 || position as usize >= items.len() {
+                    return Err(CompiledEvalError::IndexOutOfRange {
+                        at: ip,
+                        index: position,
+                        len: items.len(),
+                    });
+                }
+                return Ok(items[position as usize].clone());
+            }
+            (CompiledValue::Map(entries), key) => {
+                if let Some((_, value)) = entries.iter().find(|(k, _)| k == key) {
+                    return Ok(value.clone());
+                }
+                return Ok(CompiledValue::Undefined);
+            }
+            (CompiledValue::Structure(fields), CompiledValue::String(key)) => {
+                if let Some((_, value)) = fields
+                    .iter()
+                    .find(|(field, _)| crate::meta::eq_ignore_case(field, key))
+                {
+                    return Ok(value.clone());
+                }
+                return Ok(CompiledValue::Undefined);
+            }
+            _ => {}
+        }
+        if let Some(host) = self.host.as_deref_mut() {
+            if let Some(value) = host.get_index(receiver, index)? {
+                return Ok(value);
+            }
+        }
+        Err(CompiledEvalError::HostUnavailable {
+            operation: format!("index {}[{}]", receiver.type_name(), index.type_name()),
+        })
+    }
+
+    fn write_index(
+        &mut self,
+        receiver: &CompiledValue,
+        index: &CompiledValue,
+        value: CompiledValue,
+        ip: usize,
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        match (receiver, index) {
+            (CompiledValue::Array(items), CompiledValue::Number(n)) => {
+                let position = *n as i64;
+                if position < 0 || position as usize >= items.len() {
+                    return Err(CompiledEvalError::IndexOutOfRange {
+                        at: ip,
+                        index: position,
+                        len: items.len(),
+                    });
+                }
+                let mut items = items.clone();
+                items[position as usize] = value;
+                return Ok(Some(CompiledValue::Array(items)));
+            }
+            (CompiledValue::Map(entries), key) => {
+                let mut entries = entries.clone();
+                if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                    *slot = value;
+                } else {
+                    entries.push((key.clone(), value));
+                }
+                return Ok(Some(CompiledValue::Map(entries)));
+            }
+            (CompiledValue::Structure(fields), CompiledValue::String(key)) => {
+                let mut fields = fields.clone();
+                if let Some((_, slot)) = fields
+                    .iter_mut()
+                    .find(|(field, _)| crate::meta::eq_ignore_case(field, key))
+                {
+                    *slot = value;
+                } else {
+                    fields.push((key.clone(), value));
+                }
+                return Ok(Some(CompiledValue::Structure(fields)));
+            }
+            _ => {}
+        }
+        if let Some(host) = self.host.as_deref_mut() {
+            if host.set_index(receiver, index, value)? {
+                return Ok(None);
+            }
+        }
+        Err(CompiledEvalError::HostUnavailable {
+            operation: format!("assignment to {}[{}]", receiver.type_name(), index.type_name()),
+        })
+    }
+
+    fn invoke_method(
+        &mut self,
+        receiver_item: StackItem,
+        name: &str,
+        args: &[CompiledValue],
+        want_result: bool,
+        ip: usize,
+        frame: &mut Frame,
+    ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+        let mut receiver = self.resolve_item(receiver_item.clone(), frame, ip)?;
+        if let Some(result) = native_method(&mut receiver, name, args, ip) {
+            let result = result?;
+            self.store_item(receiver_item, receiver, frame, ip)?;
+            return Ok(if want_result { Some(result) } else { None });
+        }
+        if let Some(host) = self.host.as_deref_mut() {
+            if let Some(result) = host.call_method(&receiver, name, args)? {
+                return Ok(if want_result { Some(result) } else { None });
+            }
+        }
+        Err(CompiledEvalError::UnsupportedMethod {
+            method: name.to_string(),
+        })
+    }
+
+    fn iterate_items(
+        &mut self,
+        value: &CompiledValue,
+        ip: usize,
+    ) -> Result<Vec<CompiledValue>, CompiledEvalError> {
+        match value {
+            CompiledValue::Array(items) => Ok(items.clone()),
+            CompiledValue::Map(entries) => Ok(entries
+                .iter()
+                .map(|(key, value)| {
+                    CompiledValue::KeyValue(Box::new(key.clone()), Box::new(value.clone()))
+                })
+                .collect()),
+            CompiledValue::Structure(fields) => Ok(fields
+                .iter()
+                .map(|(key, value)| {
+                    CompiledValue::KeyValue(
+                        Box::new(CompiledValue::String(key.clone())),
+                        Box::new(value.clone()),
+                    )
+                })
+                .collect()),
+            _ => {
+                if let Some(host) = self.host.as_deref_mut() {
+                    if let Some(items) = host.iterate(value)? {
+                        return Ok(items);
+                    }
+                }
+                Err(CompiledEvalError::TypeError {
+                    at: ip,
+                    op: "Iter",
+                    detail: format!("{} is not iterable", value.type_name()),
+                })
+            }
+        }
+    }
+
+    fn call_external(
+        &mut self,
+        name: &str,
+        args: &[CompiledValue],
+        frame: &Frame,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        if let Some(host) = self.host.as_deref_mut() {
+            if let Some(value) = host.call_function(name, args)? {
+                return Ok(value);
+            }
+        }
+        if crate::meta::eq_ignore_case(name, "ОписаниеОшибки") {
+            return Ok(CompiledValue::String(match &frame.last_error {
+                Some(error) => error.display_1c(),
+                None => String::new(),
+            }));
+        }
+        if crate::meta::eq_ignore_case(name, "ИнформацияОбОшибке") {
+            return Ok(frame.last_error.clone().unwrap_or(CompiledValue::Undefined));
+        }
+        match call_builtin_function(name, args, ip) {
+            Some(result) => result,
+            None => Err(CompiledEvalError::UnsupportedRoutine {
+                name: name.to_string(),
+            }),
+        }
+    }
+
+    fn construct(
+        &mut self,
+        class: &str,
+        args: &[CompiledValue],
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        if crate::meta::eq_ignore_case(class, "Массив") {
+            if args.is_empty() {
+                return Ok(CompiledValue::Array(Vec::new()));
+            }
+            if let Some(CompiledValue::Number(n)) = args.first() {
+                if args.len() == 1 && *n >= 0.0 && n.fract() == 0.0 {
+                    return Ok(CompiledValue::Array(vec![
+                        CompiledValue::Undefined;
+                        *n as usize
+                    ]));
+                }
+            }
+            return Err(CompiledEvalError::UnsupportedBuiltin {
+                name: format!("Массив({} args)", args.len()),
+            });
+        }
+        if crate::meta::eq_ignore_case(class, "Соответствие") {
+            if args.is_empty() {
+                return Ok(CompiledValue::Map(Vec::new()));
+            }
+        }
+        if crate::meta::eq_ignore_case(class, "Структура") {
+            if args.is_empty() {
+                return Ok(CompiledValue::Structure(Vec::new()));
+            }
+            if let Some(first) = args.first() {
+                if args.len() == 1 {
+                    let fields = match first {
+                        CompiledValue::Structure(fields) => fields.clone(),
+                        CompiledValue::Map(entries) => entries
+                            .iter()
+                            .map(|(k, v)| (k.display_1c(), v.clone()))
+                            .collect(),
+                        _ => {
+                            return Err(CompiledEvalError::UnsupportedBuiltin {
+                                name: format!("Структура({})", first.type_name()),
+                            })
+                        }
+                    };
+                    return Ok(CompiledValue::Structure(fields));
+                }
+            }
+        }
+        if crate::meta::eq_ignore_case(class, "КлючИЗначение") && args.len() == 2 {
+            return Ok(CompiledValue::KeyValue(
+                Box::new(args[0].clone()),
+                Box::new(args[1].clone()),
+            ));
+        }
+        if let Some(host) = self.host.as_deref_mut() {
+            if let Some(value) = host.new_object(class, args)? {
+                return Ok(value);
+            }
+        }
+        let _ = ip;
+        Err(CompiledEvalError::UnsupportedBuiltin {
+            name: class.to_string(),
+        })
+    }
+
+    fn builtin_opcode(
+        &mut self,
+        op: u32,
+        frame: &mut Frame,
+        stack: &mut Vec<StackItem>,
+        ip: usize,
+    ) -> Result<(), CompiledEvalError> {
+        let value = match op {
+            53..=65 | 71 | 100..=102 | 105 => self.string_builtin(op, frame, stack, ip)?,
+            66..=70 => self.numeric_builtin(op, frame, stack, ip)?,
+            72..=99 => self.date_builtin(op, frame, stack, ip)?,
+            103 | 104 => {
+                let rhs = self.pop_value(stack, frame, ip)?;
+                let lhs = self.pop_value(stack, frame, ip)?;
+                min_max(op == 104, lhs, rhs, ip)?
+            }
+            106 => {
+                let text = match &frame.last_error {
+                    Some(error) => error.display_1c(),
+                    None => String::new(),
+                };
+                CompiledValue::String(text)
+            }
+            107 => {
+                let arg = self.pop_value(stack, frame, ip)?;
+                CompiledValue::Type(arg.type_name().to_string())
+            }
+            108 => {
+                let arg = self.pop_value(stack, frame, ip)?;
+                match arg {
+                    CompiledValue::String(name) => CompiledValue::Type(name),
+                    CompiledValue::Type(name) => CompiledValue::Type(name),
+                    other => {
+                        return Err(CompiledEvalError::TypeError {
+                            at: ip,
+                            op: "Тип",
+                            detail: format!("expected String, got {}", other.type_name()),
+                        })
+                    }
+                }
+            }
+            109 => {
+                return Err(CompiledEvalError::UnsupportedBuiltin {
+                    name: "Вычислить".to_string(),
+                })
+            }
+            110 => {
+                let format_value = self.pop_value(stack, frame, ip)?;
+                let value = self.pop_value(stack, frame, ip)?;
+                let format = match format_value {
+                    CompiledValue::String(s) => s,
+                    other => {
+                        return Err(CompiledEvalError::TypeError {
+                            at: ip,
+                            op: "Формат",
+                            detail: format!("expected String format, got {}", other.type_name()),
+                        })
+                    }
+                };
+                format_1c(&value, &format, ip)?
+            }
+            111 => {
+                let args = self.take_args(frame, stack, ip)?;
+                let type_value = self.pop_value(stack, frame, ip)?;
+                let class = match type_value {
+                    CompiledValue::Type(name) => name,
+                    CompiledValue::String(name) => name,
+                    other => other.display_1c(),
+                };
+                self.construct(&class, &args, ip)?
+            }
+            112..=122 => {
+                let (arity, name) = match op {
+                    119 => (2, "Pow"),
+                    _ => (1, opcode_name(op).unwrap_or("math")),
+                };
+                let mut args = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    args.push(self.pop_value(stack, frame, ip)?);
+                }
+                args.reverse();
+                math_builtin(op, &args, ip).map_err(|detail| CompiledEvalError::TypeError {
+                    at: ip,
+                    op: name,
+                    detail,
+                })?
+            }
+            128 => frame.last_error.clone().unwrap_or(CompiledValue::Undefined),
+            _ => return Err(self.unsupported(ip)),
+        };
+        stack.push(StackItem::Value(value));
+        Ok(())
+    }
+
+    fn string_builtin(
+        &mut self,
+        op: u32,
+        frame: &mut Frame,
+        stack: &mut Vec<StackItem>,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        let take = |vm: &mut Self, stack: &mut Vec<StackItem>, frame: &mut Frame| {
+            vm.pop_value(stack, frame, ip)
+        };
+        match op {
+            53 => {
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "СтрДлина")?;
+                Ok(CompiledValue::Number(text.chars().count() as f64))
+            }
+            54 => {
+                let s = take(self, stack, frame)?;
+                Ok(CompiledValue::String(string_arg(&s, ip, "СокрЛ")?.trim_start().to_string()))
+            }
+            55 => {
+                let s = take(self, stack, frame)?;
+                Ok(CompiledValue::String(string_arg(&s, ip, "СокрП")?.trim_end().to_string()))
+            }
+            56 => {
+                let s = take(self, stack, frame)?;
+                Ok(CompiledValue::String(string_arg(&s, ip, "СокрЛП")?.trim().to_string()))
+            }
+            57 | 58 => {
+                let count = take(self, stack, frame)?;
+                let s = take(self, stack, frame)?;
+                let op_name = if op == 57 { "Лев" } else { "Прав" };
+                let text = string_arg(&s, ip, op_name)?;
+                let chars: Vec<char> = text.chars().collect();
+                let n = int_arg(&count, ip, op_name)?.max(0) as usize;
+                let result = if op == 57 {
+                    chars.iter().take(n).collect::<String>()
+                } else {
+                    let start = chars.len().saturating_sub(n);
+                    chars[start..].iter().collect::<String>()
+                };
+                Ok(CompiledValue::String(result))
+            }
+            59 => {
+                let length = take(self, stack, frame)?;
+                let start = take(self, stack, frame)?;
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "Сред")?;
+                let start = (int_arg(&start, ip, "Сред")? - 1).max(0) as usize;
+                let length = int_arg(&length, ip, "Сред")?.max(0) as usize;
+                Ok(CompiledValue::String(
+                    text.chars().skip(start).take(length).collect(),
+                ))
+            }
+            60 => {
+                let needle = take(self, stack, frame)?;
+                let haystack = take(self, stack, frame)?;
+                let hay = string_arg(&haystack, ip, "Найти")?;
+                let needle = string_arg(&needle, ip, "Найти")?;
+                let position = hay.find(needle).map(|byte| hay[..byte].chars().count() + 1).unwrap_or(0);
+                Ok(CompiledValue::Number(position as f64))
+            }
+            61 | 62 => {
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, if op == 61 { "Врег" } else { "Нрег" })?;
+                Ok(CompiledValue::String(if op == 61 {
+                    text.to_uppercase()
+                } else {
+                    text.to_lowercase()
+                }))
+            }
+            63 => {
+                let code = take(self, stack, frame)?;
+                let code = int_arg(&code, ip, "Символ")?;
+                let ch = u32::try_from(code)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| CompiledEvalError::TypeError {
+                        at: ip,
+                        op: "Символ",
+                        detail: format!("invalid character code {}", code),
+                    })?;
+                Ok(CompiledValue::String(ch.to_string()))
+            }
+            64 => {
+                let position = if stack.len() > 1 { Some(take(self, stack, frame)?) } else { None };
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "КодСимвола")?;
+                let pos = match position {
+                    Some(v) => int_arg(&v, ip, "КодСимвола")?.max(1) as usize,
+                    None => 1,
+                };
+                let code = text.chars().nth(pos - 1).map(|c| c as i64).unwrap_or(0);
+                Ok(CompiledValue::Number(code as f64))
+            }
+            65 => {
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "ПустаяСтрока")?;
+                Ok(CompiledValue::Bool(text.trim().is_empty()))
+            }
+            71 => {
+                let s = take(self, stack, frame)?;
+                Ok(CompiledValue::String(s.display_1c()))
+            }
+            100 => {
+                let to = take(self, stack, frame)?;
+                let from = take(self, stack, frame)?;
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "СтрЗаменить")?;
+                let from = string_arg(&from, ip, "СтрЗаменить")?;
+                let to = string_arg(&to, ip, "СтрЗаменить")?;
+                Ok(CompiledValue::String(text.replace(from, to)))
+            }
+            101 => {
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "СтрЧислоСтрок")?;
+                Ok(CompiledValue::Number(text.lines().count() as f64))
+            }
+            102 => {
+                let line = take(self, stack, frame)?;
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "СтрПолучитьСтроку")?;
+                let n = int_arg(&line, ip, "СтрПолучитьСтроку")?;
+                if n < 1 {
+                    return Ok(CompiledValue::String(String::new()));
+                }
+                Ok(CompiledValue::String(
+                    text.lines().nth((n - 1) as usize).unwrap_or("").to_string(),
+                ))
+            }
+            105 => {
+                let needle = take(self, stack, frame)?;
+                let s = take(self, stack, frame)?;
+                let text = string_arg(&s, ip, "СтрЧислоВхождений")?;
+                let needle = string_arg(&needle, ip, "СтрЧислоВхождений")?;
+                let count = if needle.is_empty() { 0 } else { text.matches(needle).count() };
+                Ok(CompiledValue::Number(count as f64))
+            }
+            _ => Err(self.unsupported(ip)),
+        }
+    }
+
+    fn numeric_builtin(
+        &mut self,
+        op: u32,
+        frame: &Frame,
+        stack: &mut Vec<StackItem>,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        match op {
+            66 => {
+                let v = self.pop_value(stack, frame, ip)?;
+                let n = expect_number(&v, ip, "Цел")?;
+                Ok(CompiledValue::Number(n.trunc()))
+            }
+            67 => {
+                let v = self.pop_value(stack, frame, ip)?;
+                let n = expect_number(&v, ip, "Окр")?;
+                Ok(CompiledValue::Number(n.round()))
+            }
+            68 => {
+                let digits = self.pop_value(stack, frame, ip)?;
+                let v = self.pop_value(stack, frame, ip)?;
+                let n = expect_number(&v, ip, "Окр")?;
+                let d = int_arg(&digits, ip, "Окр")?;
+                let factor = 10f64.powi(d.clamp(-15, 15) as i32);
+                Ok(CompiledValue::Number((n * factor).round() / factor))
+            }
+            69 => {
+                let v = self.pop_value(stack, frame, ip)?;
+                Ok(CompiledValue::Bool(v.to_bool()))
+            }
+            70 => {
+                let v = self.pop_value(stack, frame, ip)?;
+                let n = match &v {
+                    CompiledValue::Number(n) => *n,
+                    CompiledValue::String(s) => s
+                        .trim()
+                        .replace(',', ".")
+                        .parse::<f64>()
+                        .map_err(|_| CompiledEvalError::TypeError {
+                            at: ip,
+                            op: "Число",
+                            detail: format!("cannot parse {:?} as a number", s),
+                        })?,
+                    CompiledValue::Bool(b) => {
+                        if *b {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    other => {
+                        return Err(CompiledEvalError::TypeError {
+                            at: ip,
+                            op: "Число",
+                            detail: format!("cannot convert {}", other.type_name()),
+                        })
+                    }
+                };
+                Ok(CompiledValue::Number(n))
+            }
+            _ => Err(self.unsupported(ip)),
+        }
+    }
+
+    fn date_builtin(
+        &mut self,
+        op: u32,
+        frame: &Frame,
+        stack: &mut Vec<StackItem>,
+        ip: usize,
+    ) -> Result<CompiledValue, CompiledEvalError> {
+        let pop = |vm: &mut Self, stack: &mut Vec<StackItem>| {
+            vm.pop_value(stack, frame, ip)
+        };
+        match op {
+            72 => {
+                let v = pop(self, stack)?;
+                match v {
+                    CompiledValue::Date(d) => Ok(CompiledValue::Date(d)),
+                    CompiledValue::Number(n) => Ok(CompiledValue::Date(n as i64)),
+                    CompiledValue::String(s) => Ok(CompiledValue::Date(parse_date_string(&s, ip)?)),
+                    other => Err(CompiledEvalError::TypeError {
+                        at: ip,
+                        op: "Дата",
+                        detail: format!("cannot convert {}", other.type_name()),
+                    }),
+                }
+            }
+            73 => {
+                let day = pop(self, stack)?;
+                let month = pop(self, stack)?;
+                let year = pop(self, stack)?;
+                Ok(CompiledValue::Date(make_date(
+                    int_arg(&year, ip, "Дата")?,
+                    int_arg(&month, ip, "Дата")?,
+                    int_arg(&day, ip, "Дата")?,
+                    0,
+                    0,
+                    0,
+                    ip,
+                )?))
+            }
+            74 => {
+                let second = pop(self, stack)?;
+                let minute = pop(self, stack)?;
+                let hour = pop(self, stack)?;
+                let day = pop(self, stack)?;
+                let month = pop(self, stack)?;
+                let year = pop(self, stack)?;
+                Ok(CompiledValue::Date(make_date(
+                    int_arg(&year, ip, "Дата")?,
+                    int_arg(&month, ip, "Дата")?,
+                    int_arg(&day, ip, "Дата")?,
+                    int_arg(&hour, ip, "Дата")?,
+                    int_arg(&minute, ip, "Дата")?,
+                    int_arg(&second, ip, "Дата")?,
+                    ip,
+                )?))
+            }
+            75 => {
+                let months = pop(self, stack)?;
+                let date = pop(self, stack)?;
+                Ok(CompiledValue::Date(add_months(
+                    date_arg(&date, ip, "ДобавитьМесяц")?,
+                    int_arg(&months, ip, "ДобавитьМесяц")?,
+                )))
+            }
+            76..=81 => {
+                let date = pop(self, stack)?;
+                let date = date_arg(&date, ip, "НачалоКонецПериода")?;
+                let (y, m, _, _, _, _) = date_parts(date);
+                let result = match op {
+                    76 => join_date(y, m, 1, 0, 0, 0),
+                    77 => join_date(y, m, days_in_month(y, m), 23, 59, 59),
+                    78 => join_date(y, ((m - 1) / 3) * 3 + 1, 1, 0, 0, 0),
+                    79 => {
+                        let qm = ((m - 1) / 3) * 3 + 3;
+                        join_date(y, qm, days_in_month(y, qm), 23, 59, 59)
+                    }
+                    80 => join_date(y, 1, 1, 0, 0, 0),
+                    _ => join_date(y, 12, 31, 23, 59, 59),
+                };
+                Ok(CompiledValue::Date(result))
+            }
+            82..=90 => {
+                let date = pop(self, stack)?;
+                let date = date_arg(&date, ip, "КомпонентДаты")?;
+                let (y, m, d, h, mi, s) = date_parts(date);
+                let number = match op {
+                    82 => y,
+                    83 => m,
+                    84 => d,
+                    85 => h,
+                    86 => mi,
+                    87 => s,
+                    88 => day_of_year(y, m, d),
+                    89 => iso_week(y, m, d).1,
+                    _ => ((days_from_civil(y, m, d) + 3).rem_euclid(7)) + 1,
+                };
+                Ok(CompiledValue::Number(number as f64))
+            }
+            91 | 92 => {
+                let date = pop(self, stack)?;
+                let date = date_arg(&date, ip, "Неделя")?;
+                let (y, m, d, _, _, _) = date_parts(date);
+                let days = days_from_civil(y, m, d);
+                let dow = (days + 3).rem_euclid(7);
+                let monday = days - dow;
+                if op == 91 {
+                    let (y, m, d) = civil_from_days(monday);
+                    Ok(CompiledValue::Date(join_date(y, m, d, 0, 0, 0)))
+                } else {
+                    let (y, m, d) = civil_from_days(monday + 6);
+                    Ok(CompiledValue::Date(join_date(y, m, d, 23, 59, 59)))
+                }
+            }
+            93..=98 => {
+                let date = pop(self, stack)?;
+                let date = date_arg(&date, ip, "ГраницаПериода")?;
+                let (y, m, d, h, mi, _) = date_parts(date);
+                let result = match op {
+                    93 => join_date(y, m, d, 0, 0, 0),
+                    94 => join_date(y, m, d, 23, 59, 59),
+                    95 => join_date(y, m, d, h, 0, 0),
+                    96 => join_date(y, m, d, h, 59, 59),
+                    97 => join_date(y, m, d, h, mi, 0),
+                    _ => join_date(y, m, d, h, mi, 59),
+                };
+                Ok(CompiledValue::Date(result))
+            }
+            99 => Ok(CompiledValue::Date(current_date_1c())),
+            _ => Err(self.unsupported(ip)),
+        }
     }
 }
 
@@ -1732,19 +3252,6 @@ fn pop_item(stack: &mut Vec<StackItem>, at: usize) -> Result<StackItem, Compiled
         need: 1,
         have: 0,
     })
-}
-
-fn pop_value(
-    stack: &mut Vec<StackItem>,
-    frame: &Frame,
-    globals: &[CompiledValue],
-    at: usize,
-) -> Result<CompiledValue, CompiledEvalError> {
-    match pop_item(stack, at)? {
-        StackItem::Value(v) => Ok(v),
-        StackItem::Local(slot) => Ok(frame.locals[slot].clone()),
-        StackItem::Global(slot) => Ok(globals[slot].clone()),
-    }
 }
 
 fn check_jump(at: usize, target: i64, len: usize) -> Result<usize, CompiledEvalError> {
@@ -1764,7 +3271,7 @@ fn expect_bool(
         other => Err(CompiledEvalError::TypeError {
             at,
             op,
-            detail: format!("expected Boolean, got {:?}", other),
+            detail: format!("expected Boolean, got {}", other.type_name()),
         }),
     }
 }
@@ -1779,9 +3286,48 @@ fn expect_number(
         other => Err(CompiledEvalError::TypeError {
             at,
             op,
-            detail: format!("expected Number, got {:?}", other),
+            detail: format!("expected Number, got {}", other.type_name()),
         }),
     }
+}
+
+fn expect_string<'v>(
+    value: &'v CompiledValue,
+    at: usize,
+    op: &'static str,
+) -> Result<&'v str, CompiledEvalError> {
+    match value {
+        CompiledValue::String(s) => Ok(s),
+        other => Err(CompiledEvalError::TypeError {
+            at,
+            op,
+            detail: format!("expected String, got {}", other.type_name()),
+        }),
+    }
+}
+
+fn string_arg<'v>(
+    value: &'v CompiledValue,
+    at: usize,
+    op: &'static str,
+) -> Result<&'v str, CompiledEvalError> {
+    expect_string(value, at, op)
+}
+
+fn int_arg(
+    value: &CompiledValue,
+    at: usize,
+    op: &'static str,
+) -> Result<i64, CompiledEvalError> {
+    let n = expect_number(value, at, op)?;
+    if !n.is_finite() {
+        return Err(CompiledEvalError::TypeError {
+            at,
+            op,
+            detail: "expected a finite number".to_string(),
+        });
+    }
+    Ok(n.trunc() as i64)
 }
 
 fn eval_arith(
@@ -1797,7 +3343,9 @@ fn eval_arith(
         27 => "Div",
         _ => "Mod",
     };
-    if op == 24 && (matches!(lhs, CompiledValue::String(_)) || matches!(rhs, CompiledValue::String(_))) {
+    if op == 24
+        && (matches!(lhs, CompiledValue::String(_)) || matches!(rhs, CompiledValue::String(_)))
+    {
         return Ok(CompiledValue::String(format!(
             "{}{}",
             lhs.display_1c(),
@@ -1840,16 +3388,7 @@ fn eval_compare(
         37 => "Gte",
         _ => "Lte",
     };
-    let equal = match (lhs, rhs) {
-        (CompiledValue::Number(a), CompiledValue::Number(b)) => a == b,
-        (CompiledValue::String(a), CompiledValue::String(b)) => a == b,
-        (CompiledValue::Bool(a), CompiledValue::Bool(b)) => a == b,
-        (CompiledValue::Date(a), CompiledValue::Date(b)) => a == b,
-        (CompiledValue::Null, CompiledValue::Null) => true,
-        (CompiledValue::Undefined, CompiledValue::Undefined) => true,
-        (CompiledValue::Empty, CompiledValue::Empty) => true,
-        _ => false,
-    };
+    let equal = lhs == rhs;
     match op {
         33 => Ok(equal),
         34 => Ok(!equal),
@@ -1868,7 +3407,7 @@ fn eval_compare(
                     return Err(CompiledEvalError::TypeError {
                         at,
                         op: name,
-                        detail: format!("cannot order {:?} and {:?}", lhs, rhs),
+                        detail: format!("cannot order {} and {}", lhs.type_name(), rhs.type_name()),
                     });
                 }
             };
@@ -1881,6 +3420,695 @@ fn eval_compare(
         }
         _ => unreachable!(),
     }
+}
+
+fn min_max(
+    max: bool,
+    lhs: CompiledValue,
+    rhs: CompiledValue,
+    at: usize,
+) -> Result<CompiledValue, CompiledEvalError> {
+    let op = if max { "Макс" } else { "Мин" };
+    let lhs_cmp = match (&lhs, &rhs) {
+        (CompiledValue::Number(a), CompiledValue::Number(b)) => a.partial_cmp(b),
+        (CompiledValue::String(a), CompiledValue::String(b)) => Some(a.cmp(b)),
+        (CompiledValue::Date(a), CompiledValue::Date(b)) => Some(a.cmp(b)),
+        _ => {
+            return Err(CompiledEvalError::TypeError {
+                at,
+                op,
+                detail: format!("cannot compare {} and {}", lhs.type_name(), rhs.type_name()),
+            });
+        }
+    };
+    let ord = lhs_cmp.ok_or_else(|| CompiledEvalError::TypeError {
+        at,
+        op,
+        detail: "NaN comparison".to_string(),
+    })?;
+    let take_lhs = if max { ord.is_ge() } else { ord.is_le() };
+    Ok(if take_lhs { lhs } else { rhs })
+}
+
+fn math_builtin(op: u32, args: &[CompiledValue], at: usize) -> Result<CompiledValue, String> {
+    let name = opcode_name(op).unwrap_or("math");
+    let x = expect_number(&args[0], at, name).map_err(|e| e.to_string())?;
+    let result = match op {
+        112 => x.acos(),
+        113 => x.asin(),
+        114 => x.atan(),
+        115 => x.cos(),
+        116 => x.exp(),
+        117 => x.ln(),
+        118 => x.log10(),
+        119 => x.powf(expect_number(&args[1], at, name).map_err(|e| e.to_string())?),
+        120 => x.sin(),
+        121 => x.sqrt(),
+        _ => x.tan(),
+    };
+    Ok(CompiledValue::Number(result))
+}
+
+fn format_1c(
+    value: &CompiledValue,
+    format: &str,
+    at: usize,
+) -> Result<CompiledValue, CompiledEvalError> {
+    if format.trim().is_empty() {
+        return Ok(CompiledValue::String(value.display_1c()));
+    }
+    let mut digits: Option<usize> = None;
+    let mut decimal_separator = ".".to_string();
+    let mut group_separator: Option<String> = None;
+    for part in format.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (key, raw) = part.split_once('=').ok_or_else(|| {
+            CompiledEvalError::UnsupportedBuiltin {
+                name: format!("Формат: {}", part),
+            }
+        })?;
+        let key = key.trim().to_uppercase();
+        let raw = raw.trim().trim_matches('"');
+        match key.as_str() {
+            "ЧДЦ" => {
+                digits = Some(raw.parse().map_err(|_| CompiledEvalError::UnsupportedBuiltin {
+                    name: format!("Формат: ЧДЦ={}", raw),
+                })?)
+            }
+            "ЧРД" => decimal_separator = raw.to_string(),
+            "ЧГР" => group_separator = Some(raw.to_string()),
+            other => {
+                return Err(CompiledEvalError::UnsupportedBuiltin {
+                    name: format!("Формат: {}", other),
+                })
+            }
+        }
+    }
+    let _ = at;
+    match value {
+        CompiledValue::Number(n) => {
+            let digits = digits.unwrap_or(2);
+            let mut text = format!("{:.*}", digits, n.abs());
+            if let Some(separator) = group_separator.as_deref() {
+                if !separator.is_empty() {
+                    let (integer, fraction) = match text.split_once('.') {
+                        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+                        None => (text.clone(), None),
+                    };
+                    let mut grouped = String::new();
+                    for (i, ch) in integer.chars().rev().enumerate() {
+                        if i > 0 && i % 3 == 0 {
+                            grouped.push_str(separator);
+                        }
+                        grouped.push(ch);
+                    }
+                    let integer: String = grouped.chars().rev().collect();
+                    text = match fraction {
+                        Some(fraction) => format!("{}.{}", integer, fraction),
+                        None => integer,
+                    };
+                }
+            }
+            text = text.replacen('.', &decimal_separator, 1);
+            if *n < 0.0 {
+                text = format!("-{}", text);
+            }
+            Ok(CompiledValue::String(text))
+        }
+        other => Err(CompiledEvalError::UnsupportedBuiltin {
+            name: format!("Формат({})", other.type_name()),
+        }),
+    }
+}
+
+fn native_method(
+    receiver: &mut CompiledValue,
+    name: &str,
+    args: &[CompiledValue],
+    at: usize,
+) -> Option<Result<CompiledValue, CompiledEvalError>> {
+    let eq = |candidate: &str| crate::meta::eq_ignore_case(name, candidate);
+    match receiver {
+        CompiledValue::Array(items) => {
+            if eq("Добавить") {
+                if args.len() != 1 {
+                    return Some(Err(arity("Добавить", 1, args.len())));
+                }
+                items.push(args[0].clone());
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Количество") {
+                return Some(Ok(CompiledValue::Number(items.len() as f64)));
+            }
+            if eq("ВГраница") {
+                return Some(Ok(CompiledValue::Number(items.len() as f64 - 1.0)));
+            }
+            if eq("Получить") || eq("Установить") || eq("Вставить") || eq("Удалить") {
+                let index = match args.first() {
+                    Some(CompiledValue::Number(n)) => *n as i64,
+                    _ => {
+                        return Some(Err(CompiledEvalError::TypeError {
+                            at,
+                            op: "метод Массив",
+                            detail: "expected numeric index".to_string(),
+                        }))
+                    }
+                };
+                let len = items.len();
+                let inserting = eq("Вставить");
+                if index < 0 || index as usize > len || (!inserting && index as usize == len) {
+                    return Some(Err(CompiledEvalError::IndexOutOfRange { at, index, len }));
+                }
+                let position = index as usize;
+                if eq("Получить") {
+                    return Some(Ok(items[position].clone()));
+                }
+                if eq("Удалить") {
+                    let removed = items.remove(position);
+                    return Some(Ok(removed));
+                }
+                if eq("Установить") {
+                    if args.len() != 2 {
+                        return Some(Err(arity("Установить", 2, args.len())));
+                    }
+                    items[position] = args[1].clone();
+                    return Some(Ok(CompiledValue::Undefined));
+                }
+                if args.len() != 2 {
+                    return Some(Err(arity("Вставить", 2, args.len())));
+                }
+                items.insert(position, args[1].clone());
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Очистить") {
+                items.clear();
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Найти") {
+                let index = args
+                    .first()
+                    .and_then(|needle| items.iter().position(|item| item == needle));
+                return Some(Ok(match index {
+                    Some(index) => CompiledValue::Number(index as f64),
+                    None => CompiledValue::Undefined,
+                }));
+            }
+            if eq("СКопировать") {
+                return Some(Ok(CompiledValue::Array(items.clone())));
+            }
+            None
+        }
+        CompiledValue::Map(entries) => {
+            if eq("Вставить") {
+                if args.len() != 2 {
+                    return Some(Err(arity("Вставить", 2, args.len())));
+                }
+                if let Some((_, value)) = entries.iter_mut().find(|(key, _)| *key == args[0]) {
+                    *value = args[1].clone();
+                } else {
+                    entries.push((args[0].clone(), args[1].clone()));
+                }
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Получить") {
+                if args.len() != 1 {
+                    return Some(Err(arity("Получить", 1, args.len())));
+                }
+                let value = entries
+                    .iter()
+                    .find(|(key, _)| *key == args[0])
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or(CompiledValue::Undefined);
+                return Some(Ok(value));
+            }
+            if eq("Количество") {
+                return Some(Ok(CompiledValue::Number(entries.len() as f64)));
+            }
+            if eq("Удалить") {
+                if args.len() != 1 {
+                    return Some(Err(arity("Удалить", 1, args.len())));
+                }
+                if let Some(position) = entries.iter().position(|(key, _)| *key == args[0]) {
+                    entries.remove(position);
+                }
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Очистить") {
+                entries.clear();
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Найти") {
+                if args.len() != 1 {
+                    return Some(Err(arity("Найти", 1, args.len())));
+                }
+                let found = entries
+                    .iter()
+                    .find(|(key, _)| *key == args[0])
+                    .map(|(key, value)| {
+                        CompiledValue::KeyValue(Box::new(key.clone()), Box::new(value.clone()))
+                    })
+                    .unwrap_or(CompiledValue::Undefined);
+                return Some(Ok(found));
+            }
+            None
+        }
+        CompiledValue::Structure(fields) => {
+            if eq("Вставить") || eq("Свойство") {
+                if args.len() != 2 && eq("Вставить") {
+                    return Some(Err(arity("Вставить", 2, args.len())));
+                }
+                let key = match args.first() {
+                    Some(CompiledValue::String(key)) => key.clone(),
+                    _ => {
+                        return Some(Err(CompiledEvalError::TypeError {
+                            at,
+                            op: "метод Структура",
+                            detail: "expected string key".to_string(),
+                        }))
+                    }
+                };
+                if eq("Вставить") {
+                    if let Some((_, value)) = fields
+                        .iter_mut()
+                        .find(|(field, _)| crate::meta::eq_ignore_case(field, &key))
+                    {
+                        *value = args[1].clone();
+                    } else {
+                        fields.push((key, args[1].clone()));
+                    }
+                    return Some(Ok(CompiledValue::Undefined));
+                }
+                let value = fields
+                    .iter()
+                    .find(|(field, _)| crate::meta::eq_ignore_case(field, &key))
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or(CompiledValue::Undefined);
+                return Some(Ok(value));
+            }
+            if eq("Количество") {
+                return Some(Ok(CompiledValue::Number(fields.len() as f64)));
+            }
+            if eq("Удалить") {
+                if let Some(CompiledValue::String(key)) = args.first() {
+                    fields.retain(|(field, _)| !crate::meta::eq_ignore_case(field, key));
+                }
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            if eq("Очистить") {
+                fields.clear();
+                return Some(Ok(CompiledValue::Undefined));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn arity(name: &str, expected: usize, got: usize) -> CompiledEvalError {
+    CompiledEvalError::Arity {
+        name: name.to_string(),
+        expected,
+        got,
+    }
+}
+
+fn call_builtin_function(
+    name: &str,
+    args: &[CompiledValue],
+    at: usize,
+) -> Option<Result<CompiledValue, CompiledEvalError>> {
+    let eq = |candidate: &str| crate::meta::eq_ignore_case(name, candidate);
+    if eq("НСтр") {
+        let result = (|| {
+            let text = match args.first() {
+                Some(CompiledValue::String(s)) => s,
+                _ => return Err(CompiledEvalError::TypeError {
+                    at,
+                    op: "НСтр",
+                    detail: "expected the source string".to_string(),
+                }),
+            };
+            let language = match args.get(1) {
+                Some(CompiledValue::String(s)) => s.as_str(),
+                _ => "ru",
+            };
+            let fallback = match args.get(2) {
+                Some(CompiledValue::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            Ok(CompiledValue::String(nstr(text, language, fallback)))
+        })();
+        return Some(result);
+    }
+    if eq("ЗначениеЗаполнено") {
+        return Some(Ok(CompiledValue::Bool(
+            args.first().map(|v| v.is_filled()).unwrap_or(false),
+        )));
+    }
+    if eq("СтрНайти") {
+        let haystack = args.first().and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let needle = args.get(1).and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let (Some(haystack), Some(needle)) = (haystack, needle) else {
+            return Some(Err(CompiledEvalError::TypeError {
+                at,
+                op: "СтрНайти",
+                detail: "expected two strings".to_string(),
+            }));
+        };
+        let position = haystack
+            .find(needle)
+            .map(|byte| haystack[..byte].chars().count() + 1)
+            .unwrap_or(0);
+        return Some(Ok(CompiledValue::Number(position as f64)));
+    }
+    if eq("СтрШаблон") {
+        let template = args.first().and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.clone()),
+            _ => None,
+        });
+        let Some(template) = template else {
+            return Some(Err(CompiledEvalError::TypeError {
+                at,
+                op: "СтрШаблон",
+                detail: "expected a template string".to_string(),
+            }));
+        };
+        let mut result = String::new();
+        let chars: Vec<char> = template.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '%' {
+                result.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= chars.len() {
+                result.push('%');
+                break;
+            }
+            if chars[i] == '%' {
+                result.push('%');
+                i += 1;
+                continue;
+            }
+            if chars[i].is_ascii_digit() {
+                let mut number = 0usize;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    number = number * 10 + chars[i].to_digit(10).unwrap() as usize;
+                    i += 1;
+                }
+                let Some(value) = args.get(number.wrapping_sub(1)) else {
+                    return Some(Err(CompiledEvalError::TypeError {
+                        at,
+                        op: "СтрШаблон",
+                        detail: format!("missing argument %{}", number),
+                    }));
+                };
+                result.push_str(&value.display_1c());
+                continue;
+            }
+            result.push('%');
+            result.push(chars[i]);
+            i += 1;
+        }
+        return Some(Ok(CompiledValue::String(result)));
+    }
+    if eq("СтрРазделить") {
+        let text = args.first().and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let separator = args.get(1).and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let (Some(text), Some(separator)) = (text, separator) else {
+            return Some(Err(CompiledEvalError::TypeError {
+                at,
+                op: "СтрРазделить",
+                detail: "expected two strings".to_string(),
+            }));
+        };
+        let include_empty = matches!(args.get(2), Some(CompiledValue::Bool(true)));
+        let parts: Vec<CompiledValue> = if separator.is_empty() {
+            text.chars().map(|c| CompiledValue::String(c.to_string())).collect()
+        } else {
+            text.split(separator)
+                .filter(|part| include_empty || !part.is_empty())
+                .map(|part| CompiledValue::String(part.to_string()))
+                .collect()
+        };
+        return Some(Ok(CompiledValue::Array(parts)));
+    }
+    if eq("СтрСоединить") {
+        let items = match args.first() {
+            Some(CompiledValue::Array(items)) => items,
+            _ => {
+                return Some(Err(CompiledEvalError::TypeError {
+                    at,
+                    op: "СтрСоединить",
+                    detail: "expected an array".to_string(),
+                }))
+            }
+        };
+        let separator = match args.get(1) {
+            Some(CompiledValue::String(s)) => s.as_str(),
+            None => " ",
+            Some(other) => {
+                return Some(Err(CompiledEvalError::TypeError {
+                    at,
+                    op: "СтрСоединить",
+                    detail: format!("expected separator String, got {}", other.type_name()),
+                }))
+            }
+        };
+        let text = items.iter().map(|v| v.display_1c()).collect::<Vec<_>>().join(separator);
+        return Some(Ok(CompiledValue::String(text)));
+    }
+    if eq("СтрНачинаетсяС") || eq("СтрЗаканчиваетсяНа") {
+        let text = args.first().and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let part = args.get(1).and_then(|v| match v {
+            CompiledValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let (Some(text), Some(part)) = (text, part) else {
+            return Some(Err(CompiledEvalError::TypeError {
+                at,
+                op: "СтрНачинаетсяС",
+                detail: "expected two strings".to_string(),
+            }));
+        };
+        let result = if eq("СтрНачинаетсяС") {
+            text.starts_with(part)
+        } else {
+            text.ends_with(part)
+        };
+        return Some(Ok(CompiledValue::Bool(result)));
+    }
+    None
+}
+
+fn nstr(text: &str, language: &str, fallback: Option<&str>) -> String {
+    // Multi-language string: `ru = '...'; en = '...'` (1C uses fragments in
+    // single or double quotes separated by ';').
+    let mut first: Option<String> = None;
+    let mut parsed_any = false;
+    for fragment in text.split(';') {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            continue;
+        }
+        let Some((code, value)) = fragment.split_once('=') else {
+            continue;
+        };
+        parsed_any = true;
+        let code = code.trim();
+        let value = value.trim().trim_matches('\'').trim_matches('"');
+        if first.is_none() {
+            first = Some(value.to_string());
+        }
+        if code.eq_ignore_ascii_case(language) {
+            return value.to_string();
+        }
+    }
+    if !parsed_any {
+        return text.to_string();
+    }
+    first
+        .or_else(|| fallback.map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn date_parts(value: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let year = value / 10_000_000_000;
+    let month = (value / 100_000_000) % 100;
+    let day = (value / 1_000_000) % 100;
+    let hour = (value / 10_000) % 100;
+    let minute = (value / 100) % 100;
+    let second = value % 100;
+    (year, month, day, hour, minute, second)
+}
+
+fn join_date(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    year * 10_000_000_000
+        + month * 100_000_000
+        + day * 1_000_000
+        + hour * 10_000
+        + minute * 100
+        + second
+}
+
+fn make_date(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    at: usize,
+) -> Result<i64, CompiledEvalError> {
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return Err(CompiledEvalError::TypeError {
+            at,
+            op: "Дата",
+            detail: format!(
+                "invalid date components {}-{}-{} {}:{}:{}",
+                year, month, day, hour, minute, second
+            ),
+        });
+    }
+    Ok(join_date(year, month, day, hour, minute, second))
+}
+
+fn parse_date_string(text: &str, at: usize) -> Result<i64, CompiledEvalError> {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    let value = match digits.len() {
+        8 => format!("{}000000", digits),
+        12 => format!("{}00", digits),
+        14 => digits,
+        _ => {
+            return Err(CompiledEvalError::TypeError {
+                at,
+                op: "Дата",
+                detail: format!("cannot parse date string {:?}", text),
+            })
+        }
+    };
+    value.parse::<i64>().map_err(|_| CompiledEvalError::TypeError {
+        at,
+        op: "Дата",
+        detail: format!("cannot parse date string {:?}", text),
+    })
+}
+
+fn date_arg(
+    value: &CompiledValue,
+    at: usize,
+    op: &'static str,
+) -> Result<i64, CompiledEvalError> {
+    match value {
+        CompiledValue::Date(d) => Ok(*d),
+        CompiledValue::Number(n) => Ok(*n as i64),
+        other => Err(CompiledEvalError::TypeError {
+            at,
+            op,
+            detail: format!("expected Date, got {}", other.type_name()),
+        }),
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    days_from_civil(next_year, next_month, 1) - days_from_civil(year, month, 1)
+}
+
+fn add_months(value: i64, months: i64) -> i64 {
+    let (year, month, day, hour, minute, second) = date_parts(value);
+    let total = year * 12 + (month - 1) + months;
+    let new_year = total.div_euclid(12);
+    let new_month = total.rem_euclid(12) + 1;
+    let new_day = day.min(days_in_month(new_year, new_month));
+    join_date(new_year, new_month, new_day, hour, minute, second)
+}
+
+fn day_of_year(year: i64, month: i64, day: i64) -> i64 {
+    days_from_civil(year, month, day) - days_from_civil(year, 1, 1) + 1
+}
+
+fn iso_week(year: i64, month: i64, day: i64) -> (i64, i64) {
+    let days = days_from_civil(year, month, day);
+    let dow = (days + 3).rem_euclid(7);
+    let thursday = days - dow + 3;
+    let (iso_year, _, _) = civil_from_days(thursday);
+    let week = (thursday - days_from_civil(iso_year, 1, 1)) / 7 + 1;
+    (iso_year, week)
+}
+
+/// `ТекущаяДата()` as a packed 1C date. Modeled as UTC: the crate has no
+/// local-timezone database, so the result may differ from 1C by the local
+/// offset (documented limitation, not a guessed local time).
+fn current_date_1c() -> i64 {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    join_date(
+        year,
+        month,
+        day,
+        remainder / 3600,
+        remainder / 60 % 60,
+        remainder % 60,
+    )
 }
 
 #[cfg(test)]
@@ -2459,33 +4687,28 @@ mod tests {
             err
         );
 
-        // Unsupported opcode (LdProp) is reported with its mnemonic.
-        let procs = vec![proc_entry("Prop", 17, 0, 0, &[], &[])];
-        let image = build_image(
-            &[(12, 0), (45, 0)],
-            &[s_const("x")],
-            &[],
-            &procs,
-        );
+        // Unsupported opcode (`Exec`, 52) is reported with its mnemonic.
+        let procs = vec![proc_entry("Exec", 17, 0, 0, &[], &[])];
+        let image = build_image(&[(52, 0), (45, 0)], &[], &[], &procs);
         let m = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
-        let err = m.eval_proc("Prop", &[]).unwrap_err();
+        let err = m.eval_proc("Exec", &[]).unwrap_err();
         assert!(
             matches!(
                 &err,
                 CompiledEvalError::UnsupportedOpcode {
-                    opcode: 12,
+                    opcode: 52,
                     mnemonic,
                     ..
-                } if mnemonic == "LdProp"
+                } if mnemonic == "Exec"
             ),
             "unexpected error: {}",
             err
         );
-        // Unsupported method call is explicit.
+        // Unknown method call on a value without a host is explicit.
         let procs = vec![proc_entry("Method", 17, 0, 0, &[], &[])];
         let image = build_image(
-            &[(18, 0), (21, 0), (45, 0)],
-            &[s_const("Найти")],
+            &[(4, 0), (18, 0), (21, 1), (45, 0)],
+            &[s_const("obj"), s_const("Найти")],
             &[],
             &procs,
         );
@@ -2573,5 +4796,614 @@ mod tests {
         );
         let err = m.eval_proc("НетЗначения", &[]).unwrap_err();
         assert!(matches!(err, CompiledEvalError::Arity { .. }), "{}", err);
+    }
+
+    /// Real compiled common modules from УАТ/ЗУП/УПП (read-only). Prints
+    /// before/after opcode-support shares and checks the VM covers the bulk of
+    /// the compiled procedures. Enabled by `REMOVE1C_REAL_BASE_TEST=1`
+    /// (optionally `REMOVE1C_REAL_CONFIG_DIR`).
+    #[test]
+    fn w28_12_real_compiled_modules_support_guarded() {
+        if std::env::var("REMOVE1C_REAL_BASE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                } else if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        // Opcodes the minimal VM supported before W28-12.
+        fn legacy_supported(module: &CompiledModule, index: usize) -> bool {
+            let Some(body) = module.body(index) else {
+                return false;
+            };
+            body.iter().all(|c| {
+                matches!(
+                    c.opcode,
+                    0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 16 | 17 | 18 | 19 | 22
+                        | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 33 | 34 | 35 | 36
+                        | 37 | 38 | 39 | 40 | 41 | 43
+                ) || (c.opcode == 45 && c.arg == 0)
+            })
+        }
+        let config_dir = std::env::var("REMOVE1C_REAL_CONFIG_DIR").unwrap_or_else(|_| {
+            r"C:\Users\victor\Desktop\Projects\1с\configs".to_string()
+        });
+        let mut checked = 0;
+        for (label, file_name) in [
+            ("UAT", "UATProf_2.2.31.1.cf"),
+            ("ZUP", "HRM_3_1_40_24_cf.cf"),
+            ("UPP", "Enterprise_1_3_290_1_cf.cf"),
+        ] {
+            let Some(path) = find_file(std::path::Path::new(&config_dir), file_name) else {
+                println!("W28-12 REAL {}: skipped ({} not found)", label, file_name);
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let modules = crate::meta::loader::load_compiled_common_modules_from_cf(&path)
+                .expect("load real compiled common modules");
+            let mut stats = CompiledSupportStats::default();
+            let mut legacy = 0usize;
+            for m in &modules {
+                let module_stats = m.module.support_stats();
+                stats.compiled_procs += module_stats.compiled_procs;
+                stats.supported_procs += module_stats.supported_procs;
+                stats.commands += module_stats.commands;
+                stats.supported_commands += module_stats.supported_commands;
+                for (name, count) in module_stats.unsupported_opcodes {
+                    *stats.unsupported_opcodes.entry(name).or_default() += count;
+                }
+                for (name, count) in module_stats.external_calls {
+                    *stats.external_calls.entry(name).or_default() += count;
+                }
+                for (index, proc) in m.module.procs.iter().enumerate() {
+                    if !proc.is_external() && legacy_supported(&m.module, index) {
+                        legacy += 1;
+                    }
+                }
+            }
+            println!(
+                "W28-12 REAL {}: {} compiled modules, compiled procs {}, legacy-supported {} ({:.1}%), \
+                 supported now {} ({:.1}%), commands {}/{} ({:.1}%), unsupported {:?}, external routines {}, load {:.1}s",
+                label,
+                modules.len(),
+                stats.compiled_procs,
+                legacy,
+                if stats.compiled_procs == 0 { 0.0 } else { legacy as f64 * 100.0 / stats.compiled_procs as f64 },
+                stats.supported_procs,
+                stats.proc_ratio() * 100.0,
+                stats.supported_commands,
+                stats.commands,
+                stats.command_ratio() * 100.0,
+                stats.unsupported_opcodes,
+                stats.external_calls.len(),
+                started.elapsed().as_secs_f64(),
+            );
+            if stats.compiled_procs == 0 {
+                println!("W28-12 REAL {}: no compiled common modules", label);
+                continue;
+            }
+            assert!(
+                stats.supported_procs >= legacy,
+                "{}: support regressed ({} < {})",
+                label,
+                stats.supported_procs,
+                legacy
+            );
+            assert!(
+                stats.proc_ratio() >= 0.8,
+                "{}: supported procedure share {:.1}% is below 80%",
+                label,
+                stats.proc_ratio() * 100.0
+            );
+            checked += 1;
+        }
+        if checked == 0 {
+            println!("W28-12 REAL: no configurations found under {}", config_dir);
+        }
+    }
+
+
+    fn d_const(value: i64) -> String {
+        format!("{{\"D\",{}}}", value)
+    }
+
+    struct TestHost {
+        field: CompiledValue,
+        globals: Vec<(String, CompiledValue)>,
+        calls: Vec<String>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            TestHost {
+                field: CompiledValue::Undefined,
+                globals: Vec::new(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl CompiledHost for TestHost {
+        fn get_global(&mut self, name: &str) -> Option<CompiledValue> {
+            self.calls.push(format!("global:{}", name));
+            self.globals
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+
+        fn get_property(
+            &mut self,
+            _receiver: &CompiledValue,
+            name: &str,
+        ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+            self.calls.push(format!("get:{}", name));
+            match name {
+                "Имя" => Ok(Some(CompiledValue::String("объект".into()))),
+                "Поле" => Ok(Some(self.field.clone())),
+                _ => Ok(None),
+            }
+        }
+
+        fn set_property(
+            &mut self,
+            _receiver: &CompiledValue,
+            name: &str,
+            value: CompiledValue,
+        ) -> Result<bool, CompiledEvalError> {
+            self.calls.push(format!("set:{}", name));
+            if name == "Поле" {
+                self.field = value;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn call_method(
+            &mut self,
+            _receiver: &CompiledValue,
+            name: &str,
+            args: &[CompiledValue],
+        ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+            self.calls.push(format!("method:{}", name));
+            if name == "Умножить" {
+                if let Some(CompiledValue::Number(n)) = args.first() {
+                    return Ok(Some(CompiledValue::Number(n * 2.0)));
+                }
+            }
+            Ok(None)
+        }
+
+        fn call_function(
+            &mut self,
+            name: &str,
+            args: &[CompiledValue],
+        ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+            self.calls.push(format!("function:{}", name));
+            if name == "Внешняя" {
+                return Ok(Some(CompiledValue::String(format!("ext{}", args.len()))));
+            }
+            Ok(None)
+        }
+
+        fn new_object(
+            &mut self,
+            class: &str,
+            _args: &[CompiledValue],
+        ) -> Result<Option<CompiledValue>, CompiledEvalError> {
+            self.calls.push(format!("new:{}", class));
+            if class == "Класс" {
+                return Ok(Some(CompiledValue::Structure(vec![(
+                    "Имя".into(),
+                    CompiledValue::String("создан".into()),
+                )])));
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn evaluator_dispatches_properties_methods_calls_and_new_to_host() {
+        let mut c: Vec<(u32, i64)> = Vec::new();
+        // 0: read property "Имя"
+        let read_name = c.len();
+        c.extend([(2, 0), (12, 0), (17, 0), (45, 0)]);
+        // 4: write then read "Поле"
+        let write_field = c.len();
+        c.extend([
+            (2, 0),
+            (12, 1),
+            (4, 2),
+            (16, 0),
+            (2, 0),
+            (12, 1),
+            (17, 0),
+            (45, 0),
+        ]);
+        // 12: method "Умножить"(10)
+        let method = c.len();
+        c.extend([
+            (2, 0),
+            (4, 3),
+            (18, 1),
+            (21, 4),
+            (5, 0),
+            (17, 0),
+            (45, 0),
+        ]);
+        // 19: New "Класс"
+        let construct = c.len();
+        c.extend([(4, 5), (18, 0), (51, 5), (17, 0), (45, 0)]);
+        // 24: external "Внешняя"()
+        let external = c.len();
+        c.extend([(18, 0), (19, 1), (5, 0), (17, 0), (45, 0)]);
+        // 29: uninitialized global "Глобал" resolved by the host
+        let global = c.len();
+        c.extend([(2, 1), (17, 0), (45, 0)]);
+        // 32: New "КлючИЗначение"("k", 5).Значение
+        let key_value = c.len();
+        c.extend([
+            (4, 6),
+            (4, 7),
+            (4, 8),
+            (18, 2),
+            (51, 6),
+            (12, 9),
+            (17, 0),
+            (45, 0),
+        ]);
+
+        let consts = vec![
+            s_const("Имя"),
+            s_const("Поле"),
+            n_const(42),
+            n_const(10),
+            s_const("Умножить"),
+            s_const("Класс"),
+            s_const("КлючИЗначение"),
+            s_const("k"),
+            n_const(5),
+            s_const("Значение"),
+        ];
+        let vars = vec![var_entry("Объект", 2, -1), var_entry("Глобал", 2, -1)];
+        let procs = vec![
+            proc_entry("Тест", 17, 0, read_name, &[], &[]),
+            proc_entry("Внешняя", 33, 0, 0, &[], &[]),
+            proc_entry("Поле", 17, 0, write_field, &[], &[]),
+            proc_entry("Метод", 17, 0, method, &[], &[]),
+            proc_entry("Новый", 17, 0, construct, &[], &[]),
+            proc_entry("Внешний", 17, 0, external, &[], &[]),
+            proc_entry("Глобал", 17, 0, global, &[], &[]),
+            proc_entry("Пара", 17, 0, key_value, &[], &[]),
+        ];
+        let image = build_image(&c, &consts, &vars, &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+
+        let mut host = TestHost::new();
+        host.globals
+            .push(("Глобал".to_string(), CompiledValue::Number(7.0)));
+        let mut vm = CompiledVm::with_host(&module, &mut host);
+        vm.globals_mut()[0] = CompiledValue::String("obj".into());
+        assert_eq!(
+            vm.call("Тест", &[]).unwrap(),
+            CompiledValue::String("объект".into())
+        );
+        assert_eq!(
+            vm.call("Поле", &[]).unwrap(),
+            CompiledValue::Number(42.0)
+        );
+        assert_eq!(
+            vm.call("Метод", &[]).unwrap(),
+            CompiledValue::Number(20.0)
+        );
+        assert_eq!(
+            vm.call("Новый", &[]).unwrap(),
+            CompiledValue::Structure(vec![(
+                "Имя".into(),
+                CompiledValue::String("создан".into())
+            )])
+        );
+        assert_eq!(
+            vm.call("Внешний", &[]).unwrap(),
+            CompiledValue::String("ext0".into())
+        );
+        assert_eq!(
+            vm.call("Глобал", &[]).unwrap(),
+            CompiledValue::Number(7.0)
+        );
+        assert_eq!(
+            vm.call("Пара", &[]).unwrap(),
+            CompiledValue::Number(5.0)
+        );
+    }
+
+    #[test]
+    fn evaluator_iterates_with_shared_iterator_and_temporaries() {
+        // Mirrors the real 1C pattern:
+        //   PutTmp; LdTmp; collection; Iter; Assign   (temp = iterator)
+        //   loop: iterCopy = temp; Next; JmpFalse end; item = iterCopy;
+        //         sum = sum + item; iterCopy = Undefined; Jmp loop
+        let commands: Vec<(u32, i64)> = vec![
+            (3, 0),
+            (48, 0),
+            (49, 0),
+            (3, 0),
+            (14, 0),
+            (16, 0),
+            (3, 3),
+            (4, 0),
+            (16, 0),
+            (3, 2),
+            (49, 0),
+            (16, 0),
+            (3, 2),
+            (15, 0),
+            (40, 27),
+            (3, 1),
+            (3, 2),
+            (16, 0),
+            (3, 3),
+            (3, 3),
+            (3, 1),
+            (24, 0),
+            (16, 0),
+            (3, 2),
+            (8, 0),
+            (16, 0),
+            (39, 9),
+            (50, 1),
+            (3, 3),
+            (17, 0),
+            (45, 0),
+        ];
+        let procs = vec![proc_entry(
+            "Сумма",
+            1,
+            1,
+            0,
+            &[
+                var_entry("Коллекция", 5, -1),
+                var_entry("Элемент", 1, -1),
+                var_entry("Итератор", 1, -1),
+                var_entry("Сумма", 1, -1),
+            ],
+            &[no_value()],
+        )];
+        let image = build_image(&commands, &[n_const(0)], &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        assert_eq!(
+            module
+                .eval_proc(
+                    "Сумма",
+                    &[CompiledValue::Array(vec![
+                        CompiledValue::Number(1.0),
+                        CompiledValue::Number(2.0),
+                        CompiledValue::Number(3.0),
+                    ])]
+                )
+                .unwrap(),
+            CompiledValue::Number(6.0)
+        );
+        // Strings are not iterable in 1C; the VM says so explicitly.
+        let err = module
+            .eval_proc("Сумма", &[CompiledValue::String("abc".into())])
+            .unwrap_err();
+        assert!(matches!(err, CompiledEvalError::TypeError { op: "Iter", .. }), "{}", err);
+    }
+
+    #[test]
+    fn evaluator_handles_exceptions_and_uncaught_raise() {
+        // Caught raise: BeginTry handler; Raise; handler: ИнформацияОбОшибке; Ret
+        let commands = [
+            (44, 6),
+            (4, 0),
+            (47, 1),
+            (45, 0),
+            (39, 10),
+            (0, 0),
+            (128, 0),
+            (17, 0),
+            (45, 0),
+            (0, 0),
+            (22, 0),
+        ];
+        let procs = vec![proc_entry("Ловить", 1, 0, 0, &[], &[])];
+        let image = build_image(&commands, &[s_const("boom")], &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        assert_eq!(
+            module.eval_proc("Ловить", &[]).unwrap(),
+            CompiledValue::String("boom".into())
+        );
+
+        // Uncaught raise propagates as an explicit error.
+        let commands = [(4, 0), (47, 1), (45, 0)];
+        let procs = vec![proc_entry("Бросить", 1, 0, 0, &[], &[])];
+        let image = build_image(&commands, &[s_const("boom")], &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        let err = module.eval_proc("Бросить", &[]).unwrap_err();
+        assert!(
+            matches!(&err, CompiledEvalError::Raised { value } if *value == CompiledValue::String("boom".into())),
+            "{}",
+            err
+        );
+
+        // Runtime division by zero is caught and described.
+        let commands = [
+            (44, 7),
+            (4, 0),
+            (4, 1),
+            (27, 0),
+            (45, 0),
+            (39, 11),
+            (0, 0),
+            (106, 0),
+            (17, 0),
+            (45, 0),
+            (0, 0),
+            (22, 0),
+        ];
+        let procs = vec![proc_entry("Делить", 1, 0, 0, &[], &[])];
+        let image = build_image(&commands, &[n_const(1), n_const(0)], &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        match module.eval_proc("Делить", &[]).unwrap() {
+            CompiledValue::String(text) => {
+                assert!(text.contains("division by zero"), "{}", text)
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn evaluator_runs_string_date_and_math_builtins() {
+        let mut c: Vec<(u32, i64)> = Vec::new();
+        let routines: Vec<(&str, Vec<(u32, i64)>)> = vec![
+            ("Найти", vec![(4, 0), (4, 1), (60, 0), (17, 0), (45, 0)]),
+            ("Лев", vec![(4, 2), (4, 3), (57, 0), (17, 0), (45, 0)]),
+            ("Месяц", vec![(4, 4), (83, 0), (17, 0), (45, 0)]),
+            ("ДобМесяц", vec![(4, 4), (4, 5), (75, 0), (17, 0), (45, 0)]),
+            ("Pow", vec![(4, 6), (4, 7), (119, 0), (17, 0), (45, 0)]),
+            ("Сред", vec![(4, 2), (4, 6), (4, 3), (59, 0), (17, 0), (45, 0)]),
+            ("Заменить", vec![(4, 0), (4, 1), (4, 8), (100, 0), (17, 0), (45, 0)]),
+            ("Тип", vec![(4, 6), (107, 0), (17, 0), (45, 0)]),
+            (
+                "ВызватьНСтр",
+                vec![(4, 9), (18, 1), (19, 9), (5, 0), (17, 0), (45, 0)],
+            ),
+        ];
+        let mut procs = Vec::new();
+        for (name, body) in routines {
+            let entry = c.len();
+            c.extend(body);
+            procs.push(proc_entry(name, 1, 0, entry, &[], &[]));
+        }
+        procs.push(proc_entry("НСтр", 33, 0, 0, &[], &[]));
+        let consts = vec![
+            s_const("abcabc"),
+            s_const("b"),
+            s_const("Hello"),
+            n_const(2),
+            d_const(20240131120000),
+            n_const(1),
+            n_const(2),
+            n_const(3),
+            s_const("X"),
+            s_const("ru = 'текст'; en = 'text'"),
+        ];
+        let image = build_image(&c, &consts, &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        assert_eq!(
+            module.eval_proc("Найти", &[]).unwrap(),
+            CompiledValue::Number(2.0)
+        );
+        assert_eq!(
+            module.eval_proc("Лев", &[]).unwrap(),
+            CompiledValue::String("He".into())
+        );
+        assert_eq!(
+            module.eval_proc("Месяц", &[]).unwrap(),
+            CompiledValue::Number(1.0)
+        );
+        assert_eq!(
+            module.eval_proc("ДобМесяц", &[]).unwrap(),
+            CompiledValue::Date(20240229120000)
+        );
+        assert_eq!(
+            module.eval_proc("Pow", &[]).unwrap(),
+            CompiledValue::Number(8.0)
+        );
+        assert_eq!(
+            module.eval_proc("Сред", &[]).unwrap(),
+            CompiledValue::String("el".into())
+        );
+        assert_eq!(
+            module.eval_proc("Заменить", &[]).unwrap(),
+            CompiledValue::String("aXcaXc".into())
+        );
+        assert_eq!(
+            module.eval_proc("Тип", &[]).unwrap(),
+            CompiledValue::Type("Число".into())
+        );
+        assert_eq!(
+            module.eval_proc("ВызватьНСтр", &[]).unwrap(),
+            CompiledValue::String("текст".into())
+        );
+    }
+
+    #[test]
+    fn evaluator_reports_unimplemented_builtins_and_missing_host_explicitly() {
+        let procs = vec![
+            proc_entry("Вычислить", 1, 0, 0, &[], &[]),
+            proc_entry("Метод", 1, 0, 3, &[], &[]),
+            proc_entry("Свойство", 1, 0, 7, &[], &[]),
+        ];
+        let commands = [
+            (4, 0),
+            (109, 0),
+            (45, 0),
+            (4, 1),
+            (18, 0),
+            (20, 1),
+            (45, 0),
+            (4, 2),
+            (12, 3),
+            (17, 0),
+            (45, 0),
+        ];
+        let consts = vec![
+            s_const("1+1"),
+            s_const("НеизвестныйМетод"),
+            s_const("obj"),
+            s_const("Поле"),
+        ];
+        let image = build_image(&commands, &consts, &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        let err = module.eval_proc("Вычислить", &[]).unwrap_err();
+        assert!(
+            matches!(&err, CompiledEvalError::UnsupportedBuiltin { name } if name == "Вычислить"),
+            "{}",
+            err
+        );
+        let err = module.eval_proc("Метод", &[]).unwrap_err();
+        assert!(
+            matches!(&err, CompiledEvalError::UnsupportedMethod { method } if method == "НеизвестныйМетод"),
+            "{}",
+            err
+        );
+        let err = module.eval_proc("Свойство", &[]).unwrap_err();
+        assert!(
+            matches!(&err, CompiledEvalError::HostUnavailable { operation } if operation.contains("Поле")),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn support_stats_reports_supported_and_unsupported_procedures() {
+        let procs = vec![
+            proc_entry("Ок", 1, 0, 0, &[], &[]),
+            proc_entry("Плохо", 1, 0, 3, &[], &[]),
+            proc_entry("Внешняя", 33, 0, 0, &[], &[]),
+        ];
+        let commands = [(4, 0), (17, 0), (45, 0), (4, 0), (109, 0), (45, 0)];
+        let image = build_image(&commands, &[n_const(1)], &[], &procs);
+        let module = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        let stats = module.support_stats();
+        assert_eq!(stats.compiled_procs, 2);
+        assert_eq!(stats.supported_procs, 1);
+        assert_eq!(stats.commands, 6);
+        assert_eq!(stats.supported_commands, 5);
+        assert_eq!(stats.unsupported_opcodes.get("Вычислить"), Some(&1));
+        assert!((stats.proc_ratio() - 0.5).abs() < f64::EPSILON);
     }
 }

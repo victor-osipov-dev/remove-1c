@@ -2019,6 +2019,9 @@ pub struct ParameterDef {
 pub struct DcsSchema {
     pub name: String,
     pub data_sources: Vec<String>,
+    /// Types of `data_sources` (`<dataSourceType>`, e.g. `Local`), parallel to
+    /// the names. Empty entries mean the type was not declared.
+    pub data_source_types: Vec<String>,
     pub data_sets: Vec<DataSetDef>,
     /// Links/relations between data sets (`dataSetLink` / `dataSetRelation`).
     pub relations: Vec<DataSetRelationDef>,
@@ -3721,6 +3724,9 @@ pub fn parse_data_composition_schema(xml: &str) -> Result<DcsSchema, DcsError> {
         if let Some(name) = child_text(source, "name").filter(|name| !name.is_empty()) {
             if !schema.data_sources.iter().any(|existing| existing == &name) {
                 schema.data_sources.push(name);
+                schema
+                    .data_source_types
+                    .push(child_text(source, "dataSourceType").unwrap_or_default());
             }
         }
     }

@@ -174,6 +174,130 @@ pub struct ObjectForm {
     params_by_name: BTreeMap<String, Vec<String>>,
     /// Source of the report/data-processor object module (`Модуль объекта`).
     object_module_source: String,
+    /// Kind of the configured form (`List`/`Item`/`Choice`), `None` for a
+    /// generated default form.
+    form_kind: Option<crate::meta::FormKind>,
+}
+
+/// Resolves a metadata object by name, preferring the one that owns the
+/// requested form. Object names are not unique across kinds (a UAT
+/// `Справочник.ВидыБюджетов` and `Перечисление.ВидыБюджетов` coexist), and
+/// `Configuration::object` returns the first match, which may be the wrong
+/// object (e.g. an enumeration without forms).
+fn resolve_metadata_object<'a>(
+    config: &'a crate::meta::Configuration,
+    object_name: &str,
+    form_name: Option<&str>,
+) -> Option<&'a MetadataObject> {
+    let mut candidates = config
+        .objects
+        .iter()
+        .filter(|o| names_eq(&o.name, object_name));
+    let first = candidates.next()?;
+    let mut best: Option<&MetadataObject> = None;
+    let mut all = vec![first];
+    all.extend(candidates);
+    if let Some(form) = form_name {
+        if let Some(found) = all
+            .iter()
+            .find(|o| o.forms.iter().any(|f| names_eq(&f.name, form)))
+        {
+            return Some(found);
+        }
+    }
+    for obj in &all {
+        if !obj.forms.is_empty() {
+            return Some(obj);
+        }
+        if best.is_none() {
+            best = Some(obj);
+        }
+    }
+    best
+}
+
+/// Standard form parameters declared by the platform for a form kind. They
+/// are always present in `Параметры` even when the layout does not list them,
+/// and standard subsystems test them with `Параметры.Свойство("...")`.
+fn standard_form_parameters(
+    kind: crate::meta::FormKind,
+    object_kind: &ObjectKind,
+) -> Vec<(&'static str, Value)> {
+    use crate::meta::FormKind;
+    match kind {
+        FormKind::List | FormKind::Choice => vec![
+            ("Отбор", Value::Structure(BTreeMap::new())),
+            ("ТекущаяСтрока", Value::Undefined),
+            ("ПараметрыПросмотра", Value::Undefined),
+        ],
+        FormKind::Item => {
+            // Object forms (catalogs, documents, ...) carry the standard
+            // `Ключ`/`Основание`/`Копировать` parameters. Report and data
+            // processor forms are not object forms and must not get them.
+            if matches!(
+                object_kind,
+                ObjectKind::Catalog
+                    | ObjectKind::Document
+                    | ObjectKind::BusinessProcess
+                    | ObjectKind::Task
+                    | ObjectKind::ChartOfAccounts
+                    | ObjectKind::ChartOfCharacteristicTypes
+                    | ObjectKind::ChartOfCalculationTypes
+                    | ObjectKind::ExchangePlan
+            ) {
+                vec![
+                    ("Ключ", Value::Undefined),
+                    ("Основание", Value::Undefined),
+                    ("Копировать", Value::Undefined),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Form parameters referenced directly from the module as
+/// `Параметры.<name>` (method calls such as `Параметры.Свойство(...)` are
+/// excluded). The platform guarantees that every directly referenced parameter
+/// exists, even when the layout parameter table could not be decoded.
+fn referenced_form_parameters(module: &str) -> Vec<String> {
+    let lower = module.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for prefix in ["параметры.", "parameters."] {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(prefix) {
+            let start = from + pos;
+            let mut at = start + prefix.len();
+            if lower[..start]
+                .chars()
+                .next_back()
+                .map(|c| c.is_alphanumeric() || c == '_')
+                .unwrap_or(false)
+            {
+                from = at;
+                continue;
+            }
+            let ident_start = at;
+            while at < module.len() {
+                let ch = module[at..].chars().next().unwrap();
+                if ch.is_alphanumeric() || ch == '_' {
+                    at += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if at > ident_start {
+                let ident = &module[ident_start..at];
+                let is_method = module[at..].trim_start().starts_with('(');
+                if !is_method && !out.iter().any(|n| names_eq(n, ident)) {
+                    out.push(ident.to_string());
+                }
+            }
+            from = at.max(start + prefix.len());
+        }
+    }
+    out
 }
 
 /// Form attributes bound to the modeled owner object marker.
@@ -756,13 +880,17 @@ impl ObjectForm {
         form_name: Option<&str>,
         parameters: BTreeMap<String, Value>,
     ) -> Result<ObjectForm, FormError> {
-        let obj = db
-            .config
-            .object(object_name)
+        let obj = resolve_metadata_object(&db.config, object_name, form_name)
             .cloned()
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
         let (model, chosen, default_form, hints, declared_parameters, attribute_titles, parameter_titles) =
             build_model_for(&obj, form_name, &db.config)?;
+        let form_kind = chosen.as_deref().and_then(|name| {
+            obj.forms
+                .iter()
+                .find(|f| names_eq(&f.name, name))
+                .map(|f| f.kind)
+        });
         let mut form = ObjectForm {
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
@@ -790,6 +918,7 @@ impl ObjectForm {
             internal: BTreeMap::new(),
             params_by_name: BTreeMap::new(),
             object_module_source: obj.module.clone(),
+            form_kind,
         };
         for name in declared_parameters {
             if !name.trim().is_empty() {
@@ -798,6 +927,18 @@ impl ObjectForm {
         }
         for (name, value) in parameters {
             form.set_parameter(&name, value);
+        }
+        if let Some(kind) = form.form_kind {
+            for (name, value) in standard_form_parameters(kind, &form.object_kind) {
+                if !form.parameters.keys().any(|k| names_eq(k, name)) {
+                    form.parameters.insert(name.to_string(), value);
+                }
+            }
+        }
+        for name in referenced_form_parameters(&form.model.module) {
+            if !form.parameters.keys().any(|k| names_eq(k, &name)) {
+                form.parameters.insert(name, Value::Undefined);
+            }
         }
         form.init_state(&hints);
         form.init_object_binding(&obj);
@@ -809,9 +950,7 @@ impl ObjectForm {
     /// fields, tabular sections as tables, zero-argument module procedures as
     /// commands), even when the object has configured forms.
     pub fn open_default(db: &mut Db, object_name: &str) -> Result<ObjectForm, FormError> {
-        let obj = db
-            .config
-            .object(object_name)
+        let obj = resolve_metadata_object(&db.config, object_name, None)
             .cloned()
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
         let model = build_default_model(&obj);
@@ -842,6 +981,7 @@ impl ObjectForm {
             internal: BTreeMap::new(),
             params_by_name: BTreeMap::new(),
             object_module_source: obj.module.clone(),
+            form_kind: None,
         };
         form.init_state(&BTreeMap::new());
         form.init_object_binding(&obj);
@@ -872,6 +1012,37 @@ impl ObjectForm {
             self.object_properties
                 .entry(attr.name.clone())
                 .or_insert(value);
+        }
+        // Standard owner-object properties of referenceable objects. Forms
+        // commonly test `Объект.Ссылка.Пустая()` or read `ПометкаУдаления` /
+        // `ЭтоГруппа` before any record is bound; without them the marker
+        // property lookup fails with `поле не найдено`.
+        if matches!(
+            obj.kind,
+            ObjectKind::Catalog
+                | ObjectKind::Document
+                | ObjectKind::BusinessProcess
+                | ObjectKind::Task
+                | ObjectKind::ChartOfAccounts
+                | ObjectKind::ChartOfCharacteristicTypes
+                | ObjectKind::ChartOfCalculationTypes
+                | ObjectKind::ExchangePlan
+        ) {
+            for (name, value) in [
+                (
+                    "Ссылка",
+                    Value::Ref(crate::core::Ref::new(&obj.name, "")),
+                ),
+                ("ПометкаУдаления", Value::Bool(false)),
+                ("Предопределенный", Value::Bool(false)),
+                ("ЭтоГруппа", Value::Bool(false)),
+                ("Владелец", Value::Undefined),
+                ("Родитель", Value::Undefined),
+            ] {
+                self.object_properties
+                    .entry(name.to_string())
+                    .or_insert(value);
+            }
         }
         // Modeled default for object tabular sections: an empty collection so
         // `Для Каждого ... Из Объект.<ТабличнаяЧасть>` behaves like an empty
@@ -3096,6 +3267,83 @@ mod tests {
         assert!(!form.default_form);
         assert!(form.model.find_element_named("Параметр").is_some());
         assert_eq!(form.get("Параметр"), Some(&Value::Number(0.0)));
+    }
+
+    #[test]
+    fn duplicated_object_name_resolves_the_form_owner_and_seeds_standard_parameters() {
+        let module = r#"
+        Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+            Если Параметры.Отбор.Свойство("Владелец") Тогда
+                Значение = Параметры.МойПараметр;
+            КонецЕсли;
+            Параметры.Свойство("АвтоТест");
+        КонецПроцедуры
+        "#;
+        let catalog = MetadataObject {
+            name: "Дубликат".into(),
+            synonym: "Дубликат".into(),
+            kind: ObjectKind::Catalog,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "ФормаСписка".into(),
+                kind: FormKind::List,
+                module: module.to_string(),
+                layout: Some(FormLayout::default()),
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let enumeration = MetadataObject {
+            name: "Дубликат".into(),
+            synonym: "Дубликат".into(),
+            kind: ObjectKind::Enumeration,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![enumeration, catalog],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut db = db_with(cfg);
+        let form = ObjectForm::open(&mut db, "Дубликат", Some("ФормаСписка")).expect("open");
+        // The enumeration with the same name has no forms; the catalog owns
+        // the requested form and must be picked instead of the first match.
+        assert_eq!(form.object_kind, ObjectKind::Catalog);
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        // Standard list-form parameters are present even without a layout
+        // parameter table.
+        assert!(matches!(form.parameter("Отбор"), Some(Value::Structure(_))));
+        // A parameter referenced directly from the module is injected.
+        assert_eq!(form.parameter("МойПараметр"), Some(&Value::Undefined));
+        // Method calls (`Параметры.Свойство(...)`) are not parameters.
+        assert!(form.parameter("Свойство").is_none());
+        assert!(form.parameter("АвтоТест").is_none());
+        // Standard owner-object properties are seeded for referenceable
+        // objects, so `Объект.Ссылка.Пустая()` works before a record is bound.
+        assert_eq!(
+            form.object_property("Ссылка"),
+            Some(&Value::Ref(crate::core::Ref::new("Дубликат", "")))
+        );
+        assert_eq!(form.object_property("ПометкаУдаления"), Some(&Value::Bool(false)));
     }
 
     #[test]

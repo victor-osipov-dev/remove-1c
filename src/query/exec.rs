@@ -2241,6 +2241,44 @@ fn build_raw_source(table: &RawTable, alias: Option<&str>) -> SourceData {
 
 /// Recognizes a 1C query object-kind prefix (`Справочник`/`Catalog`,
 /// `РегистрБухгалтерии`/`AccountingRegister`, ...).
+/// Splits a reference object name into an explicit metadata kind prefix
+/// (`Перечисление.ВидыТуров`) and the bare object name.
+fn ref_object_parts(object: &str) -> (Option<ObjectKind>, &str) {
+    if let Some((prefix, rest)) = object.split_once('.') {
+        if let Some(kind) = kind_prefix_kind(prefix) {
+            return (Some(kind), rest);
+        }
+    }
+    (None, object)
+}
+
+/// Evaluates `выражение ССЫЛКА <ИмяТаблицы>`: true when `value` is a reference
+/// to the metadata table (`Документ.Заказ`) or the whole kind (`Документ`).
+/// NULL/Неопределено and non-reference values never match (1C semantics).
+fn ref_matches_type(db: &Db, value: &Value, type_path: &[String]) -> bool {
+    let Value::Ref(r) = value else {
+        return false;
+    };
+    let (prefixed_kind, object_name) = ref_object_parts(&r.object);
+    if object_name.is_empty() {
+        return false;
+    }
+    let Some((first, rest)) = type_path.split_first() else {
+        return false;
+    };
+    let Some(wanted_kind) = kind_prefix_kind(first) else {
+        return rest.is_empty() && object_name.eq_ignore_ascii_case(first);
+    };
+    let actual_kind = prefixed_kind.or_else(|| find_object(db, object_name).map(|o| o.kind.clone()));
+    if actual_kind.as_ref() != Some(&wanted_kind) {
+        return false;
+    }
+    match rest.first() {
+        Some(expected) => object_name.eq_ignore_ascii_case(expected),
+        None => true,
+    }
+}
+
 fn kind_prefix_kind(name: &str) -> Option<ObjectKind> {
     match name.to_lowercase().as_str() {
         "справочник" | "catalog" => Some(ObjectKind::Catalog),
@@ -5928,6 +5966,10 @@ fn eval_expr(
             let v = eval_expr(expr, row, env)?;
             apply_cast(v, type_name)
         }
+        Expr::RefType { expr, type_path } => {
+            let v = eval_expr(expr, row, env)?;
+            Ok(Value::Bool(ref_matches_type(env.db, &v, type_path)))
+        }
         Expr::Unary { op, expr } => {
             let v = eval_expr(expr, row, env)?;
             apply_unary(*op, v)
@@ -6691,6 +6733,10 @@ fn eval_group_expr(
         Expr::Cast { expr, type_name } => {
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
             apply_cast(v, type_name)
+        }
+        Expr::RefType { expr, type_path } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            Ok(Value::Bool(ref_matches_type(env.db, &v, type_path)))
         }
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {

@@ -142,6 +142,9 @@ pub enum Expr {
     ValueRef(Vec<String>),
     /// `ВЫРАЗИТЬ(выражение КАК Тип)` (modeled cast).
     Cast { expr: Box<Expr>, type_name: String },
+    /// `выражение ССЫЛКА <ИмяТаблицы>`: checks that a value is a reference to
+    /// the given metadata table (`Документ.Заказ`) or kind (`Документ`).
+    RefType { expr: Box<Expr>, type_path: Vec<String> },
     InList { expr: Box<Expr>, list: Vec<Expr> },
     /// `expr В (ВЫБРАТЬ ...)`; subquery must return one column.
     InSubquery { expr: Box<Expr>, query: Box<Query> },
@@ -817,7 +820,16 @@ impl Parser {
                         let next_is_predicate = match self.tokens.get(self.pos + 1) {
                             Some(Tok::Ident(next)) => words_include(
                                 next,
-                                &["в", "in", "между", "between", "подобно", "like"],
+                                &[
+                                    "в",
+                                    "in",
+                                    "между",
+                                    "between",
+                                    "подобно",
+                                    "like",
+                                    "ссылка",
+                                    "ref",
+                                ],
                             ),
                             _ => false,
                         };
@@ -892,6 +904,18 @@ impl Parser {
                         let pred = Expr::Like {
                             expr: Box::new(left),
                             pattern: Box::new(pattern),
+                        };
+                        left = maybe_negate(pred, negated);
+                        continue;
+                    }
+                    if self.eat_word(&["ссылка", "ref"]) {
+                        let mut type_path = vec![self.expect_ident("metadata table after ССЫЛКА")?];
+                        while self.eat_tok(&Tok::Dot) {
+                            type_path.push(self.expect_ident("name after '.' in ССЫЛКА")?);
+                        }
+                        let pred = Expr::RefType {
+                            expr: Box::new(left),
+                            type_path,
                         };
                         left = maybe_negate(pred, negated);
                         continue;

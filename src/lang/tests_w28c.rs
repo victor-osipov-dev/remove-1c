@@ -9,7 +9,7 @@
 //! - `ДинамическийСписок` properties (`ОсновнаяТаблица`,
 //!   `КомпоновщикНастроек`, `УсловноеОформление`).
 
-use super::{parse_module, run_module, run_module_with_db, run_module_with_db_mut_with_form, FormContext};
+use super::{parse_module, run_module, run_module_with_db, run_module_with_db_mut, run_module_with_db_mut_with_form, FormContext};
 use crate::core::{Db, Value};
 use crate::meta::ObjectKind;
 
@@ -714,4 +714,115 @@ fn structure_alias_rebind_detaches_without_changing_other_name() {
     )
     .unwrap();
     assert_eq!(res.output, vec!["Да", "Нет|Да|Да", "1|Нет|7"]);
+}
+
+#[test]
+fn dcs_schema_data_sources_collection_exposes_names_and_types() {
+    let res = run_module(
+        r#"
+        XML = "<dataCompositionSchema xmlns=""http://v8.1c.ru/8.1/data-composition-system/schema"">"
+            + "<dataSource><name>ИсточникДанных1</name><dataSourceType>Local</dataSourceType></dataSource>"
+            + "<dataSource><name>ВнешнийИсточник</name><dataSourceType>External</dataSourceType></dataSource>"
+            + "</dataCompositionSchema>";
+        Схема = Новый СхемаКомпоновкиДанных(XML);
+        Источники = Схема.ИсточникиДанных;
+        Сообщить(ТипЗнч(Источники) + "|" + Строка(Источники.Количество()));
+        Первый = Источники.Получить(0);
+        Сообщить(Первый.Имя + "|" + Первый.Тип);
+        Второй = Источники.Найти("ВнешнийИсточник");
+        Сообщить(Второй.Имя + "|" + Строка(Источники.Получить(9) = Неопределено));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        res.output,
+        vec![
+            "источникиданныхсхемыкомпоновкиданных|2",
+            "ИсточникДанных1|Локальный",
+            "ВнешнийИсточник|Да",
+        ]
+    );
+}
+
+#[test]
+fn standard_period_edit_dialog_is_modeled() {
+    let res = run_module(
+        r#"
+        Диалог = Новый ДиалогРедактированияСтандартногоПериода;
+        Диалог.Период = Новый СтандартныйПериод(Дата(2024, 2, 1), Дата(2024, 2, 29));
+        Сообщить(Строка(Диалог.Редактировать()));
+        Сообщить(ТипЗнч(Диалог.Период));
+        Оповещение = Новый ОписаниеОповещения("ПослеВыбора", ЭтотОбъект);
+        Сообщить(Строка(Диалог.Показать(Оповещение)));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["Да", "стандартныйпериод", ""]);
+}
+
+#[test]
+fn constant_get_without_stored_value_returns_type_default() {
+    use crate::meta::{Attribute, AttributeRole, MetadataObject, TypeDef};
+
+    let mut config = crate::meta::demo::demo_configuration();
+    config.objects.push(MetadataObject {
+        name: "ТестоваяКонстанта".into(),
+        synonym: "Тестовая константа".into(),
+        kind: ObjectKind::Constant,
+        attributes: vec![Attribute {
+            name: "Значение".into(),
+            synonym: "Значение".into(),
+            ty: TypeDef::String { length: 10 },
+            required: false,
+            role: AttributeRole::Attribute,
+        }],
+        tabular_sections: vec![],
+        forms: vec![],
+        module: String::new(),
+        posting: false,
+        number_length: 0,
+        number_auto: false,
+        periodic: false,
+    });
+    let mut db = Db::new(config);
+    let res = run_module_with_db_mut(
+        &mut db,
+        r#"
+        Значение = Константы.ТестоваяКонстанта.Получить();
+        Сообщить(ТипЗнч(Значение) + "|" + Значение);
+        Константы.ТестоваяКонстанта.Установить("задано");
+        Сообщить(Константы.ТестоваяКонстанта.Получить());
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["Строка|", "задано"]);
+}
+
+#[test]
+fn record_manager_selected_checks_register_record_existence() {
+    let mut config = crate::meta::demo::demo_configuration();
+    let mut register = crate::meta::demo::demo_information_register();
+    register.periodic = false;
+    config.objects.push(register);
+    let mut db = Db::new(config);
+    let res = run_module_with_db_mut(
+        &mut db,
+        r#"
+        Менеджер = РегистрыСведений.КурсыВалют.СоздатьМенеджерЗаписи();
+        Менеджер.Валюта = "USD";
+        Менеджер.Курс = 90;
+        Менеджер.Кратность = 1;
+        Менеджер.Записать();
+        Проверка = РегистрыСведений.КурсыВалют.СоздатьМенеджерЗаписи();
+        Проверка.Валюта = "USD";
+        Сообщить(Строка(Проверка.Выбран()));
+        Другая = РегистрыСведений.КурсыВалют.СоздатьМенеджерЗаписи();
+        Другая.Валюта = "EUR";
+        Сообщить(Строка(Другая.Выбран()));
+        Пустая = РегистрыСведений.КурсыВалют.СоздатьМенеджерЗаписи();
+        Сообщить(Строка(Пустая.Выбран()));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["Да", "Нет", "Нет"]);
 }
