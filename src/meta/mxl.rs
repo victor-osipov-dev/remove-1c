@@ -81,6 +81,9 @@
 use crate::meta::loader::{parse_v8_json, V8Value};
 use crate::report::{escape_html, ReportTable};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 /// Parameter values for template rendering (name -> presentation string).
 pub type MxlParams = BTreeMap<String, String>;
@@ -104,8 +107,230 @@ const MAX_HTML_CELLS: usize = 2_000_000;
 /// text or embedded image in the decoded template.
 pub const PICTURE_PLACEHOLDER: &str = "[Рисунок]";
 
+/// Reference-counted, cheaply cloneable template string (W27-13).
+///
+/// Shared by repeated cell texts inside one template so equal strings point
+/// to the same allocation; the empty string uses one shared instance. It
+/// derefs to `&str`, so existing read paths keep working unchanged.
+#[derive(Clone)]
+pub struct MxlString(Arc<str>);
+
+impl MxlString {
+    fn empty_arc() -> Arc<str> {
+        static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+        EMPTY.get_or_init(|| Arc::from("")).clone()
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// True when both values point to the same shared allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for MxlString {
+    fn default() -> Self {
+        Self(Self::empty_arc())
+    }
+}
+
+impl From<&str> for MxlString {
+    fn from(s: &str) -> Self {
+        if s.is_empty() {
+            Self::default()
+        } else {
+            Self(Arc::from(s))
+        }
+    }
+}
+
+impl From<String> for MxlString {
+    fn from(s: String) -> Self {
+        if s.is_empty() {
+            Self::default()
+        } else {
+            Self(Arc::from(s))
+        }
+    }
+}
+
+impl From<Arc<str>> for MxlString {
+    fn from(s: Arc<str>) -> Self {
+        if s.is_empty() {
+            Self::default()
+        } else {
+            Self(s)
+        }
+    }
+}
+
+impl Deref for MxlString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for MxlString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for MxlString {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for MxlString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for MxlString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl PartialEq for MxlString {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+impl Eq for MxlString {}
+impl PartialEq<str> for MxlString {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+impl PartialEq<&str> for MxlString {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+impl PartialEq<String> for MxlString {
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+impl PartialEq<MxlString> for str {
+    fn eq(&self, other: &MxlString) -> bool {
+        self == &*other.0
+    }
+}
+impl PartialEq<MxlString> for &str {
+    fn eq(&self, other: &MxlString) -> bool {
+        *self == &*other.0
+    }
+}
+impl PartialEq<MxlString> for String {
+    fn eq(&self, other: &MxlString) -> bool {
+        self.as_str() == &*other.0
+    }
+}
+impl std::hash::Hash for MxlString {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+impl PartialOrd for MxlString {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MxlString {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&*self.0).cmp(&*other.0)
+    }
+}
+
+/// Per-template interning pool: equal strings share one `Arc<str>`.
+struct StringPool {
+    seen: std::collections::HashSet<MxlString>,
+}
+
+impl StringPool {
+    fn new() -> Self {
+        StringPool {
+            seen: std::collections::HashSet::new(),
+        }
+    }
+
+    fn intern(&mut self, s: String) -> MxlString {
+        if s.is_empty() {
+            return MxlString::default();
+        }
+        if let Some(existing) = self.seen.get(s.as_str()) {
+            return existing.clone();
+        }
+        let out = MxlString::from(s);
+        self.seen.insert(out.clone());
+        out
+    }
+}
+
+/// Compressed/raw MXL source used for lazy, memoized decoding (W27-13).
+///
+/// `raw` keeps the payload exactly as stored in the CONFIG resource (usually
+/// raw DEFLATE of `MOXCEL...BOM...V8` text, or plain `MOXCEL` bytes for
+/// synthetic/compressed-less resources). The expensive V8 text parse happens
+/// on the first rendering/access call and is cached in `decoded`.
+pub struct MxlSource {
+    raw: Vec<u8>,
+    compressed: bool,
+    decoded: OnceLock<Option<Box<MxlTemplate>>>,
+}
+
+impl fmt::Debug for MxlSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MxlSource")
+            .field("raw_len", &self.raw.len())
+            .field("compressed", &self.compressed)
+            .field("decoded", &self.decoded.get().map(|d| d.is_some()))
+            .finish()
+    }
+}
+
+impl MxlSource {
+    fn decode(&self) -> Option<Box<MxlTemplate>> {
+        if self.compressed {
+            let inflated = crate::storage::deflate::inflate_raw(&self.raw).ok()?;
+            parse_mxl(&inflated).ok().map(Box::new)
+        } else {
+            parse_mxl(&self.raw).ok().map(Box::new)
+        }
+    }
+}
+
+/// Shared empty template returned when a lazy source could not be decoded.
+static EMPTY_MXL: MxlTemplate = MxlTemplate {
+    areas: Vec::new(),
+    rows: Vec::new(),
+    formats: Vec::new(),
+    fonts: Vec::new(),
+    colors: Vec::new(),
+    number_formats: Vec::new(),
+    merges: Vec::new(),
+    column_widths: BTreeMap::new(),
+    row_heights: BTreeMap::new(),
+    lazy: None,
+};
+
 /// A decoded spreadsheet template.
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// Templates loaded from a real configuration are created in a compact lazy
+/// form (`lazy = Some(...)`): the public decoded collections stay empty until
+/// [`MxlTemplate::decoded`] (called automatically by all rendering/lookup
+/// methods) parses and memoizes the payload. Templates built by
+/// [`parse_mxl`]/[`parse_mxl_text`] or constructed manually have `lazy = None`
+/// and are eagerly populated as before.
+#[derive(Debug, Clone, Default)]
 pub struct MxlTemplate {
     pub areas: Vec<MxlArea>,
     pub rows: Vec<MxlRow>,
@@ -127,6 +352,25 @@ pub struct MxlTemplate {
     pub column_widths: BTreeMap<usize, i64>,
     /// Row heights in 0.1 mm recovered from cell formats (mode per row).
     pub row_heights: BTreeMap<usize, i64>,
+    /// Optional compressed/raw source for lazy decoding; `None` for eagerly
+    /// decoded templates (including all templates built by `parse_mxl*`).
+    pub lazy: Option<Arc<MxlSource>>,
+}
+
+impl PartialEq for MxlTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.decoded();
+        let b = other.decoded();
+        a.areas == b.areas
+            && a.rows == b.rows
+            && a.formats == b.formats
+            && a.fonts == b.fonts
+            && a.colors == b.colors
+            && a.number_formats == b.number_formats
+            && a.merges == b.merges
+            && a.column_widths == b.column_widths
+            && a.row_heights == b.row_heights
+    }
 }
 
 /// A named area (область макета): an inclusive range of rows and/or columns.
@@ -164,20 +408,25 @@ pub enum MxlCellKind {
 }
 
 /// One cell of a spreadsheet template.
+///
+/// Compacted in W27-13: text and parameter share repeated strings via
+/// [`MxlString`], column/format indexes use `u32`, and the rare raw number is
+/// boxed (`Option<Box<f64>>`), shrinking the cell from 88 to 56 bytes while
+/// keeping the same field names and semantics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MxlCell {
     /// Column index (0-based).
-    pub col: usize,
+    pub col: u32,
     /// Presentation text; parameter placeholders stay as `[ИмяПараметра]`.
-    pub text: String,
+    pub text: MxlString,
     pub kind: MxlCellKind,
     /// Format record index referenced by the cell (`0` = default).
-    pub format: usize,
+    pub format: u32,
     /// Parameter name for `Parameter` cells (type 24/20), if any.
-    pub parameter: Option<String>,
+    pub parameter: Option<MxlString>,
     /// Raw numeric value for literal number cells (type 2 `{"N", v}`); used
     /// when applying the cell's number-format pattern during rendering.
-    pub number: Option<f64>,
+    pub number: Option<Box<f64>>,
 }
 
 impl MxlCell {
@@ -204,7 +453,7 @@ impl MxlCell {
             return PICTURE_PLACEHOLDER.to_string();
         }
         if let Some(p) = &self.parameter {
-            if let Some(value) = lookup_param(params, p) {
+            if let Some(value) = lookup_param(params, p.as_str()) {
                 return value.to_string();
             }
         }
@@ -383,35 +632,36 @@ impl MxlVAlign {
     }
 }
 
-/// One decoded format record (bitmask properties).
+/// One decoded format record (bitmask properties), compacted to 136 bytes
+/// (from 240) by using 32-bit indexes/values for the small decoded fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MxlFormat {
     pub mask: u64,
     /// All present `(bit, value)` pairs in ascending bit order.
     pub values: Vec<(u8, i64)>,
     /// Bit 0: font index.
-    pub font: Option<usize>,
+    pub font: Option<u32>,
     /// Bits 1..4: border thickness/style per side.
-    pub border_left: Option<i64>,
-    pub border_top: Option<i64>,
-    pub border_right: Option<i64>,
-    pub border_bottom: Option<i64>,
+    pub border_left: Option<i32>,
+    pub border_top: Option<i32>,
+    pub border_right: Option<i32>,
+    pub border_bottom: Option<i32>,
     /// Bit 5: border colour palette index.
-    pub border_color: Option<usize>,
+    pub border_color: Option<u32>,
     /// Bit 6: row height in 0.1 mm.
-    pub row_height: Option<i64>,
+    pub row_height: Option<i32>,
     /// Bit 7: column width in 0.1 mm.
-    pub column_width: Option<i64>,
+    pub column_width: Option<i32>,
     /// Bit 8: horizontal alignment (raw enum value).
-    pub horizontal: Option<i64>,
+    pub horizontal: Option<i32>,
     /// Bit 9: vertical alignment (raw enum value).
-    pub vertical: Option<i64>,
+    pub vertical: Option<i32>,
     /// Bit 10: text colour palette index.
-    pub text_color: Option<usize>,
+    pub text_color: Option<u32>,
     /// Bit 11: background colour palette index.
-    pub background: Option<usize>,
+    pub background: Option<u32>,
     /// Bit 23: number-format pattern index.
-    pub number_format: Option<usize>,
+    pub number_format: Option<u32>,
 }
 
 impl MxlFormat {
@@ -1049,6 +1299,57 @@ pub fn parse_mxl_text(text: &str) -> Result<MxlTemplate, String> {
     parse_mxl_value(&value)
 }
 
+/// Cheap MOXCEL header check: signature plus a UTF-8 BOM within the first
+/// 128 bytes (the same window [`parse_mxl`] uses).
+fn mxl_header_ok(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"MOXCEL") {
+        return false;
+    }
+    let limit = bytes.len().min(128);
+    bytes[..limit].windows(3).any(|w| w == [0xEF, 0xBB, 0xBF])
+}
+
+/// Creates a lazy template from already-validated raw bytes.
+fn make_lazy(raw: Vec<u8>, compressed: bool) -> MxlTemplate {
+    MxlTemplate {
+        lazy: Some(Arc::new(MxlSource {
+            raw,
+            compressed,
+            decoded: OnceLock::new(),
+        })),
+        ..Default::default()
+    }
+}
+
+/// Wraps a CONFIG resource payload (raw DEFLATE or plain `MOXCEL...` bytes)
+/// into a lazy template without inflating/parsing the V8 text up front.
+///
+/// Returns `None` when the payload is not an MXL template (non-MOXCEL or
+/// truncated header). The full parse happens on the first access through
+/// [`MxlTemplate::decoded`] or any rendering method and is memoized; a
+/// payload that fails the full parse behaves like an empty template.
+pub fn parse_mxl_lazy_owned(raw: Vec<u8>) -> Option<MxlTemplate> {
+    if raw.len() < 9 {
+        return None;
+    }
+    if raw.starts_with(b"MOXCEL") {
+        if !mxl_header_ok(&raw) {
+            return None;
+        }
+        return Some(make_lazy(raw, false));
+    }
+    let (prefix, _) = crate::meta::loader::inflate_raw_prefix(&raw, 128).ok()?;
+    if !mxl_header_ok(&prefix) {
+        return None;
+    }
+    Some(make_lazy(raw, true))
+}
+
+/// Borrowing variant of [`parse_mxl_lazy_owned`].
+pub fn parse_mxl_lazy(raw: &[u8]) -> Option<MxlTemplate> {
+    parse_mxl_lazy_owned(raw.to_vec())
+}
+
 /// Parses the already-decoded V8 value of an MXL template.
 pub fn parse_mxl_value(value: &V8Value) -> Result<MxlTemplate, String> {
     let root = value
@@ -1058,6 +1359,7 @@ pub fn parse_mxl_value(value: &V8Value) -> Result<MxlTemplate, String> {
     if let Some((start, end)) = detect_row_stream(root) {
         let mut pos = start;
         let mut total_cells = 0usize;
+        let mut pool = StringPool::new();
         while pos < end && pos + 3 <= root.len() {
             let coord = int_of(&root[pos]).unwrap_or(0).max(0) as usize;
             let count = int_of(&root[pos + 2]).unwrap_or(0).max(0) as usize;
@@ -1076,12 +1378,13 @@ pub fn parse_mxl_value(value: &V8Value) -> Result<MxlTemplate, String> {
                     .filter(|c| *c >= 0)
                     .map(|c| c as usize)
                     .unwrap_or(0);
-                if let Some(cell) = parse_cell(col, &root[pos + 4 + 2 * k]) {
+                if let Some(cell) = parse_cell(col, &root[pos + 4 + 2 * k], &mut pool) {
                     cells.push(cell);
                 }
             }
             total_cells += count;
             cells.sort_by_key(|c| c.col);
+            cells.shrink_to_fit();
             template.rows.push(MxlRow {
                 index: coord,
                 cells,
@@ -1089,6 +1392,7 @@ pub fn parse_mxl_value(value: &V8Value) -> Result<MxlTemplate, String> {
             pos = rec_end;
         }
         template.rows.sort_by_key(|r| r.index);
+        template.rows.shrink_to_fit();
     }
     template.areas = parse_areas(root);
     template.merges = parse_merges(root);
@@ -1096,6 +1400,12 @@ pub fn parse_mxl_value(value: &V8Value) -> Result<MxlTemplate, String> {
     let (cols, heights) = collect_dimensions(&template.rows, &template.formats);
     template.column_widths = cols;
     template.row_heights = heights;
+    template.areas.shrink_to_fit();
+    template.formats.shrink_to_fit();
+    template.fonts.shrink_to_fit();
+    template.colors.shrink_to_fit();
+    template.number_formats.shrink_to_fit();
+    template.merges.shrink_to_fit();
     Ok(template)
 }
 
@@ -1327,25 +1637,31 @@ fn parse_settings(root: &[V8Value], template: &mut MxlTemplate) {
         let get = |b: u8| -> Option<i64> {
             values.iter().find(|(x, _)| *x == b).map(|(_, v)| *v)
         };
-        let index = |b: u8| -> Option<usize> { get(b).filter(|v| *v >= 0).map(|v| v as usize) };
+        let index = |b: u8| -> Option<u32> {
+            get(b)
+                .filter(|v| *v >= 0 && *v <= u32::MAX as i64)
+                .map(|v| v as u32)
+        };
+        let small = |b: u8| -> Option<i32> { get(b).and_then(|v| i32::try_from(v).ok()) };
         formats.push(MxlFormat {
             mask,
             font: index(0),
-            border_left: get(1),
-            border_top: get(2),
-            border_right: get(3),
-            border_bottom: get(4),
+            border_left: small(1),
+            border_top: small(2),
+            border_right: small(3),
+            border_bottom: small(4),
             border_color: index(5),
-            row_height: get(6),
-            column_width: get(7),
-            horizontal: get(8),
-            vertical: get(9),
+            row_height: small(6),
+            column_width: small(7),
+            horizontal: small(8),
+            vertical: small(9),
             text_color: index(10),
             background: index(11),
             number_format: index(23),
             values,
         });
     }
+    formats.shrink_to_fit();
 
     let mut fonts = Vec::with_capacity(font_count);
     for item in &root[font_start..font_end] {
@@ -1525,24 +1841,24 @@ fn collect_dimensions(
     let mut row_counts: BTreeMap<usize, BTreeMap<i64, usize>> = BTreeMap::new();
     for row in rows {
         for cell in &row.cells {
-            if cell.format == 0 {
+            let Some(fmt_idx) = (cell.format as usize).checked_sub(1) else {
                 continue;
-            }
-            let Some(fmt) = formats.get(cell.format - 1) else {
+            };
+            let Some(fmt) = formats.get(fmt_idx) else {
                 continue;
             };
             if let Some(w) = fmt.column_width.filter(|v| *v > 0) {
                 *col_counts
-                    .entry(cell.col)
+                    .entry(cell.col as usize)
                     .or_default()
-                    .entry(w)
+                    .entry(i64::from(w))
                     .or_insert(0) += 1;
             }
             if let Some(h) = fmt.row_height.filter(|v| *v > 0) {
                 *row_counts
                     .entry(row.index)
                     .or_default()
-                    .entry(h)
+                    .entry(i64::from(h))
                     .or_insert(0) += 1;
             }
         }
@@ -1683,30 +1999,30 @@ fn detect_row_stream(root: &[V8Value]) -> Option<(usize, usize)> {
     best.map(|(start, end, _)| (start, end))
 }
 
-fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
+fn parse_cell(col: usize, value: &V8Value, pool: &mut StringPool) -> Option<MxlCell> {
     let list = value.as_list()?;
     let ty = list.first().and_then(int_of).unwrap_or(-1);
-    let format = list.get(1).and_then(int_of).unwrap_or(0).max(0) as usize;
-    let mut cell = MxlCell {
-        col,
-        text: String::new(),
-        kind: MxlCellKind::Empty,
-        format,
-        parameter: None,
-        number: None,
-    };
+    let format = list
+        .get(1)
+        .and_then(int_of)
+        .unwrap_or(0)
+        .max(0)
+        .min(u32::MAX as i64) as u32;
+    let mut kind = MxlCellKind::Empty;
+    let mut text = String::new();
+    let mut parameter: Option<String> = None;
+    let mut number: Option<f64> = None;
     match ty {
         0 => {}
         2 => {
-            let mut text = String::new();
-            let mut kind = MxlCellKind::Number;
+            let mut num_kind = MxlCellKind::Number;
             if let Some(v) = list.get(2) {
                 match v {
                     V8Value::List(parts) => {
                         let tag = parts.first().and_then(|x| x.as_str()).unwrap_or("");
                         let raw = parts.get(1);
                         if tag.eq_ignore_ascii_case("B") || tag.eq_ignore_ascii_case("BOOL") {
-                            kind = MxlCellKind::Boolean;
+                            num_kind = MxlCellKind::Boolean;
                             text = match raw {
                                 Some(V8Value::Bool(b)) => (if *b { "Да" } else { "Нет" }).to_string(),
                                 Some(other) => {
@@ -1715,32 +2031,31 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
                                 None => "Нет".to_string(),
                             };
                         } else if tag.eq_ignore_ascii_case("S") || tag.eq_ignore_ascii_case("STRING") {
-                            kind = MxlCellKind::Text;
+                            num_kind = MxlCellKind::Text;
                             text = raw.map(scalar_text).unwrap_or_default();
                         } else if let Some(n) = raw.and_then(num_of) {
-                            cell.number = Some(n);
+                            number = Some(n);
                             text = format_number(n);
                         } else if let Some(s) = raw.and_then(|x| x.as_str()) {
-                            kind = MxlCellKind::Text;
+                            num_kind = MxlCellKind::Text;
                             text = s.to_string();
                         }
                     }
                     V8Value::Num(n) => {
-                        cell.number = Some(*n);
+                        number = Some(*n);
                         text = format_number(*n);
                     }
                     other => {
-                        kind = MxlCellKind::Text;
+                        num_kind = MxlCellKind::Text;
                         text = scalar_text(other);
                     }
                 }
             }
-            cell.kind = if text.is_empty() { MxlCellKind::Empty } else { kind };
-            cell.text = text;
+            kind = if text.is_empty() { MxlCellKind::Empty } else { num_kind };
         }
         4 => {
-            cell.kind = MxlCellKind::Picture;
-            cell.text = list
+            kind = MxlCellKind::Picture;
+            text = list
                 .get(2)
                 .and_then(|v| match v {
                     V8Value::Str(s) | V8Value::Atom(s)
@@ -1753,16 +2068,16 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
                 .unwrap_or_default();
         }
         8 => {
-            cell.kind = MxlCellKind::Text;
-            cell.text = list.get(2).map(scalar_text).unwrap_or_default();
+            kind = MxlCellKind::Text;
+            text = list.get(2).map(scalar_text).unwrap_or_default();
         }
         16 => {
-            cell.kind = MxlCellKind::Text;
-            cell.text = list.get(2).map(localized_text).unwrap_or_default();
+            kind = MxlCellKind::Text;
+            text = list.get(2).map(localized_text).unwrap_or_default();
         }
         20 => {
-            cell.kind = MxlCellKind::Parameter;
-            let mut param = None;
+            kind = MxlCellKind::Parameter;
+            let mut param: Option<String> = None;
             if let Some(parts) = list.get(2).and_then(|v| v.as_list()) {
                 if parts.len() >= 2 {
                     if let Some(s) = parts[1].as_str() {
@@ -1771,42 +2086,42 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
                 }
             }
             let default_text = list.get(3).map(localized_text).unwrap_or_default();
-            cell.text = default_text;
+            text = default_text;
             if let Some(p) = param {
-                if cell.text.trim().is_empty() || cell.text == p {
-                    cell.text = format!("[{}]", p);
+                if text.trim().is_empty() || text == p {
+                    text = format!("[{}]", p);
                 }
-                cell.parameter = Some(p);
+                parameter = Some(p);
             }
         }
         24 => {
-            cell.kind = MxlCellKind::Parameter;
+            kind = MxlCellKind::Parameter;
             let param = list.get(2).map(scalar_text).unwrap_or_default();
             let default_text = list.get(3).map(localized_text).unwrap_or_default();
-            cell.text = if default_text.trim().is_empty() {
+            text = if default_text.trim().is_empty() {
                 format!("[{}]", param)
             } else {
                 default_text
             };
             if !param.trim().is_empty() {
-                cell.parameter = Some(param.trim().to_string());
+                parameter = Some(param.trim().to_string());
             }
         }
         28 => {
-            cell.kind = MxlCellKind::Field;
+            kind = MxlCellKind::Field;
             let title = list.get(3).map(scalar_text).unwrap_or_default();
             let note = list.get(4).map(localized_text).unwrap_or_default();
-            cell.text = if note.trim().is_empty() { title } else { note };
+            text = if note.trim().is_empty() { title } else { note };
         }
         48 | 56 => {
-            cell.kind = MxlCellKind::Field;
+            kind = MxlCellKind::Field;
             let title = list.get(2).map(localized_text).unwrap_or_default();
             let note = list.get(3).map(localized_text).unwrap_or_default();
-            cell.text = if title.trim().is_empty() { note } else { title };
+            text = if title.trim().is_empty() { note } else { title };
         }
         64 => {
-            cell.kind = MxlCellKind::Picture;
-            cell.text = list
+            kind = MxlCellKind::Picture;
+            text = list
                 .get(2)
                 .and_then(|v| match v {
                     V8Value::Str(s) | V8Value::Atom(s)
@@ -1819,8 +2134,8 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
                 .unwrap_or_default();
         }
         _ => {
-            cell.kind = MxlCellKind::Other;
-            cell.text = list
+            kind = MxlCellKind::Other;
+            text = list
                 .iter()
                 .skip(2)
                 .find_map(|v| match v {
@@ -1836,7 +2151,14 @@ fn parse_cell(col: usize, value: &V8Value) -> Option<MxlCell> {
                 .unwrap_or_default();
         }
     }
-    Some(cell)
+    Some(MxlCell {
+        col: col.min(u32::MAX as usize) as u32,
+        text: pool.intern(text),
+        kind,
+        format,
+        parameter: parameter.map(|p| pool.intern(p)),
+        number: number.map(Box::new),
+    })
 }
 
 /// Picks the best presentation from a localized-string wrapper
@@ -2017,29 +2339,66 @@ pub fn substitute_parameters(text: &str, params: &MxlParams) -> String {
 }
 
 impl MxlTemplate {
+    /// Returns the decoded view of this template.
+    ///
+    /// For eager templates (`lazy = None`) this is simply `&self`. For a lazy
+    /// template created from a CONFIG resource, the raw payload is inflated
+    /// and parsed on the first call and memoized in the shared source; if the
+    /// payload cannot be decoded, a shared empty template is returned.
+    pub fn decoded(&self) -> &MxlTemplate {
+        match &self.lazy {
+            None => self,
+            Some(source) => source
+                .decoded
+                .get_or_init(|| source.decode())
+                .as_deref()
+                .unwrap_or(&EMPTY_MXL),
+        }
+    }
+
+    /// True when the payload is still stored in its compact raw form.
+    pub fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    /// Size in bytes of the retained compressed/raw source, if lazy.
+    pub fn lazy_source_len(&self) -> Option<usize> {
+        self.lazy.as_ref().map(|source| source.raw.len())
+    }
+
+    /// True once a lazy payload has been decoded and cached.
+    pub fn is_materialized(&self) -> bool {
+        match &self.lazy {
+            None => true,
+            Some(source) => source.decoded.get().is_some(),
+        }
+    }
+
     /// Names of named areas in metadata order.
     pub fn area_names(&self) -> Vec<&str> {
-        self.areas.iter().map(|a| a.name.as_str()).collect()
+        let this = self.decoded();
+        this.areas.iter().map(|a| a.name.as_str()).collect()
     }
 
     /// Finds a named area (case-insensitive).
     pub fn area(&self, name: &str) -> Option<&MxlArea> {
+        let this = self.decoded();
         let want = name.trim().to_lowercase();
-        self.areas.iter().find(|a| a.name.trim().to_lowercase() == want)
+        this.areas.iter().find(|a| a.name.trim().to_lowercase() == want)
     }
 
     /// Highest row coordinate present in the template (0 for an empty one).
     pub fn max_row(&self) -> usize {
-        self.rows.iter().map(|r| r.index).max().unwrap_or(0)
+        let this = self.decoded();
+        this.rows.iter().map(|r| r.index).max().unwrap_or(0)
     }
 
     /// Decoded format record for a cell (`None` for default format 0 or an
     /// out-of-range index).
     pub fn cell_format(&self, cell: &MxlCell) -> Option<&MxlFormat> {
-        if cell.format == 0 {
-            return None;
-        }
-        self.formats.get(cell.format - 1)
+        let this = self.decoded();
+        let idx = (cell.format as usize).checked_sub(1)?;
+        this.formats.get(idx)
     }
 
     /// Resolved style of a cell (font, colours, borders, alignment).
@@ -2056,10 +2415,11 @@ impl MxlTemplate {
     }
 
     fn cell_style_impl(&self, cell: &MxlCell, resolve_modeled: bool) -> Option<MxlCellStyle> {
-        let fmt = self.cell_format(cell)?;
-        let font = fmt.font.and_then(|i| self.fonts.get(i));
-        let color_at = |idx: Option<usize>| -> Option<[u8; 3]> {
-            idx.and_then(|i| self.colors.get(i)).and_then(|c| {
+        let this = self.decoded();
+        let fmt = this.cell_format(cell)?;
+        let font = fmt.font.and_then(|i| this.fonts.get(i as usize));
+        let color_at = |idx: Option<u32>| -> Option<[u8; 3]> {
+            idx.and_then(|i| this.colors.get(i as usize)).and_then(|c| {
                 if resolve_modeled {
                     c.resolved_rgb()
                 } else {
@@ -2068,7 +2428,7 @@ impl MxlTemplate {
             })
         };
         Some(MxlCellStyle {
-            font_index: fmt.font,
+            font_index: fmt.font.map(|i| i as usize),
             font_name: font.map(|f| f.name.clone()),
             font_size_tenths: font.map(|f| f.size_tenths).unwrap_or(0),
             bold: font.map(|f| f.bold()).unwrap_or(false),
@@ -2082,20 +2442,21 @@ impl MxlTemplate {
             border_right: fmt.border_right.map(|v| v != 0).unwrap_or(false),
             border_bottom: fmt.border_bottom.map(|v| v != 0).unwrap_or(false),
             border_color: color_at(fmt.border_color),
-            horizontal: fmt.horizontal.and_then(MxlHAlign::from_raw),
-            vertical: fmt.vertical.and_then(MxlVAlign::from_raw),
-            number_format: fmt.number_format,
-            row_height: fmt.row_height,
-            column_width: fmt.column_width,
+            horizontal: fmt.horizontal.and_then(|v| MxlHAlign::from_raw(i64::from(v))),
+            vertical: fmt.vertical.and_then(|v| MxlVAlign::from_raw(i64::from(v))),
+            number_format: fmt.number_format.map(|v| v as usize),
+            row_height: fmt.row_height.map(i64::from),
+            column_width: fmt.column_width.map(i64::from),
         })
     }
 
     /// Decoded number-format pattern applied to `cell`, if its format record
     /// sets bit 23 and the pattern table entry exists.
     pub fn cell_number_format(&self, cell: &MxlCell) -> Option<MxlNumberFormat> {
-        let fmt = self.cell_format(cell)?;
-        let index = fmt.number_format?;
-        let desc = self.number_formats.get(index)?;
+        let this = self.decoded();
+        let fmt = this.cell_format(cell)?;
+        let index = fmt.number_format? as usize;
+        let desc = this.number_formats.get(index)?;
         Some(MxlNumberFormat::parse(desc))
     }
 
@@ -2107,7 +2468,11 @@ impl MxlTemplate {
         let base = cell.render(params);
         if let Some(format) = self.cell_number_format(cell) {
             if format.is_numeric() {
-                let number = cell.number.or_else(|| parse_rendered_number(&base));
+                let number = cell
+                    .number
+                    .as_deref()
+                    .copied()
+                    .or_else(|| parse_rendered_number(&base));
                 if let Some(number) = number {
                     if let Some(formatted) = format.format_number(number) {
                         return formatted;
@@ -2120,12 +2485,12 @@ impl MxlTemplate {
 
     /// Merged cell ranges decoded from the template.
     pub fn merged_ranges(&self) -> &[MergedRange] {
-        &self.merges
+        &self.decoded().merges
     }
 
     /// Merge range covering `(row, col)`, if any.
     pub fn merge_at(&self, row: usize, col: usize) -> Option<&MergedRange> {
-        self.merges.iter().find(|m| m.contains(row, col))
+        self.decoded().merges.iter().find(|m| m.contains(row, col))
     }
 
     /// Parameter names referenced in the whole template (or one named area).
@@ -2144,13 +2509,14 @@ impl MxlTemplate {
     }
 
     fn rows_in_area(&self, area: &str) -> Result<Vec<&MxlRow>, String> {
+        let this = self.decoded();
         if area.trim().is_empty() {
-            return Ok(self.rows.iter().collect());
+            return Ok(this.rows.iter().collect());
         }
-        let a = self
+        let a = this
             .area(area)
             .ok_or_else(|| format!("область макета не найдена: {}", area))?;
-        let max = self.max_row();
+        let max = this.max_row();
         let start = a.row_start.min(max);
         let end = a.row_end.min(max);
         let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
@@ -2159,7 +2525,7 @@ impl MxlTemplate {
             return Err(format!("область макета {} слишком большая ({} строк)", area, count));
         }
         let by_index: BTreeMap<usize, &MxlRow> =
-            self.rows.iter().map(|r| (r.index, r)).collect();
+            this.rows.iter().map(|r| (r.index, r)).collect();
         Ok((lo..=hi).filter_map(|idx| by_index.get(&idx).copied()).collect())
     }
 
@@ -2178,8 +2544,9 @@ impl MxlTemplate {
                 row.cells
                     .iter()
                     .filter_map(|cell| {
+                        let col = cell.col as usize;
                         if let Some((lo, hi)) = col_bounds {
-                            if cell.col < lo || cell.col > hi {
+                            if col < lo || col > hi {
                                 return None;
                             }
                         }
@@ -2187,7 +2554,7 @@ impl MxlTemplate {
                         if text.is_empty() {
                             None
                         } else {
-                            Some((cell.col, text))
+                            Some((col, text))
                         }
                     })
                     .collect()
@@ -2222,15 +2589,17 @@ impl MxlTemplate {
     /// Renders a named area (or the whole template for an empty name) into a
     /// rectangular grid of presented cell strings with parameters substituted.
     pub fn render_rows(&self, area: &str, params: &MxlParams) -> Result<Vec<Vec<String>>, String> {
-        let rows = self.rows_in_area(area)?;
-        let a = if area.trim().is_empty() { None } else { self.area(area) };
-        Ok(self.grid_from_rows(&rows, a, params))
+        let this = self.decoded();
+        let rows = this.rows_in_area(area)?;
+        let a = if area.trim().is_empty() { None } else { this.area(area) };
+        Ok(this.grid_from_rows(&rows, a, params))
     }
 
     /// Renders the whole template into a grid.
     pub fn render_all(&self, params: &MxlParams) -> Vec<Vec<String>> {
-        let rows: Vec<&MxlRow> = self.rows.iter().collect();
-        self.grid_from_rows(&rows, None, params)
+        let this = self.decoded();
+        let rows: Vec<&MxlRow> = this.rows.iter().collect();
+        this.grid_from_rows(&rows, None, params)
     }
 
     /// Renders a named area as tab-separated text lines (trailing empty cells
@@ -2270,20 +2639,22 @@ impl MxlTemplate {
         params: &MxlParams,
         title: &str,
     ) -> Result<String, String> {
-        let rows = self.rows_in_area(area)?;
-        let a = if area.trim().is_empty() { None } else { self.area(area) };
+        let this = self.decoded();
+        let rows = this.rows_in_area(area)?;
+        let a = if area.trim().is_empty() { None } else { this.area(area) };
         let col_bounds = a.and_then(area_col_bounds);
         let row_coords: Vec<usize> = rows.iter().map(|r| r.index).collect();
         let mut col_set: BTreeSet<usize> = BTreeSet::new();
         for row in &rows {
             for cell in &row.cells {
+                let col = cell.col as usize;
                 if let Some((lo, hi)) = col_bounds {
-                    if cell.col < lo || cell.col > hi {
+                    if col < lo || col > hi {
                         continue;
                     }
                 }
-                if cell.col <= 100_000 {
-                    col_set.insert(cell.col);
+                if col <= 100_000 {
+                    col_set.insert(col);
                 }
             }
         }
@@ -2296,7 +2667,7 @@ impl MxlTemplate {
                 }
             }
         }
-        for m in &self.merges {
+        for m in &this.merges {
             if let Some((lo, hi)) = col_bounds {
                 if m.col_start < lo || m.col_start > hi {
                     continue;
@@ -2344,7 +2715,7 @@ impl MxlTemplate {
 
         let mut merges_at: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
         let mut covered: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for m in &self.merges {
+        for m in &this.merges {
             if let Some((lo, hi)) = col_bounds {
                 if m.col_start < lo || m.col_start > hi {
                     continue;
@@ -2399,10 +2770,10 @@ impl MxlTemplate {
             out.push_str(&format!("<h1>{}</h1>\n", escape_html(title)));
         }
         out.push_str("<table>\n");
-        if !self.column_widths.is_empty() && !cols.is_empty() {
+        if !this.column_widths.is_empty() && !cols.is_empty() {
             out.push_str("<colgroup>");
             for c in &cols {
-                if let Some(w) = self.column_widths.get(c) {
+                if let Some(w) = this.column_widths.get(c) {
                     out.push_str(&format!("<col style=\"width:{}mm\">", fmt_mm(*w)));
                 } else {
                     out.push_str("<col>");
@@ -2412,7 +2783,7 @@ impl MxlTemplate {
         }
         for (ri, row) in rows.iter().enumerate() {
             out.push_str("<tr");
-            if let Some(h) = self.row_heights.get(&row.index) {
+            if let Some(h) = this.row_heights.get(&row.index) {
                 out.push_str(&format!(" style=\"height:{}mm\"", fmt_mm(*h)));
             }
             out.push('>');
@@ -2421,14 +2792,15 @@ impl MxlTemplate {
                     continue;
                 }
                 let cell = row.cells.iter().find(|c| {
-                    c.col == *col
+                    let ccol = c.col as usize;
+                    ccol == *col
                         && col_bounds
-                            .map(|(lo, hi)| c.col >= lo && c.col <= hi)
+                            .map(|(lo, hi)| ccol >= lo && ccol <= hi)
                             .unwrap_or(true)
                 });
                 let text = cell.map(|c| self.render_cell(c, params)).unwrap_or_default();
                 let css = cell
-                    .and_then(|c| self.cell_style_resolved(c))
+                    .and_then(|c| this.cell_style_resolved(c))
                     .map(|s| s.css())
                     .unwrap_or_default();
                 let (rs, cs) = merges_at.get(&(ri, ci)).copied().unwrap_or((1, 1));
@@ -2596,6 +2968,7 @@ fn grid_to_html(grid: &[Vec<String>], title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::size_of;
 
     fn sample_text() -> String {
         let rows = concat!(
@@ -3082,7 +3455,7 @@ mod tests {
     fn renders_number_formats_in_text_html_report_table_and_exports() {
         let tpl = parse_mxl_text(&numbered_text()).expect("parse numbered");
         assert_eq!(tpl.number_formats.len(), 5);
-        assert_eq!(tpl.rows[0].cells[0].number, Some(1234.5));
+        assert_eq!(tpl.rows[0].cells[0].number.as_deref(), Some(&1234.5));
         let mut params = MxlParams::new();
         params.insert("Сумма".into(), "42".into());
 
@@ -3190,6 +3563,108 @@ mod tests {
         assert!(html.contains("color:#000000"));
     }
 
+    fn repeated_cell_text_and_parameters_share_storage() {
+        // Two cells with identical text "A" and two parameter cells with the
+        // same parameter name; parse must intern both pairs.
+        let text = concat!(
+            "{8,1,11,{0},0,1,2,1,0,0,1,0,",
+            "0,0,3,0,{8,1,\"A\"},1,{8,1,\"A\"},2,{0,0},3,",
+            "1,0,1,0,{24,1,\"P\",{1,1,{\"ru\",\"\"}},0},",
+            "{0},{0},{0},",
+            "{1,\"Area\",{1,{1,-1,0,-1,0,00000000-0000-0000-0000-000000000000},0}}}"
+        );
+        let tpl = parse_mxl_text(text).expect("parse intern sample");
+        assert_eq!(tpl.rows.len(), 2);
+        let row0 = &tpl.rows[0].cells;
+        assert_eq!(row0[0].text, "A");
+        assert!(row0[0].text.ptr_eq(&row0[1].text));
+        let row1 = &tpl.rows[1].cells;
+        assert_eq!(row1[0].parameter.as_deref(), Some("P"));
+        // Interning deduplicates identical strings; distinct strings stay
+        // distinct.
+        let mut pool = StringPool::new();
+        let a1 = pool.intern("same".to_string());
+        let a2 = pool.intern("same".to_string());
+        let b = pool.intern("other".to_string());
+        assert!(a1.ptr_eq(&a2));
+        assert!(!a1.ptr_eq(&b));
+        assert_eq!(a1, "same");
+        assert_eq!(b.as_str(), "other");
+        // Empty strings share the single static allocation.
+        let e1 = pool.intern(String::new());
+        let e2 = MxlString::default();
+        assert!(e1.ptr_eq(&e2));
+        assert_eq!(e1.as_str(), "");
+        // Compact layout guarantees (W27-13): cell 56, format 136 bytes.
+        assert!(size_of::<MxlCell>() <= 64, "cell size {}", size_of::<MxlCell>());
+        assert!(size_of::<MxlFormat>() <= 144, "format size {}", size_of::<MxlFormat>());
+    }
+
+    #[test]
+    fn lazy_template_decodes_on_demand_and_matches_eager() {
+        let text = sample_text();
+        let mut bytes = b"MOXCEL".to_vec();
+        bytes.extend_from_slice(&[0, 8, 0, 1, 0, 11, 0]);
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        bytes.extend_from_slice(text.as_bytes());
+        let compressed = crate::storage::deflate::encode_best(&bytes);
+
+        let eager = parse_mxl(&bytes).expect("eager");
+        let mut lazy = parse_mxl_lazy_owned(compressed.clone()).expect("lazy compressed");
+        assert!(lazy.is_lazy());
+        assert!(!lazy.is_materialized());
+        assert_eq!(lazy.lazy_source_len(), Some(compressed.len()));
+        // Public decoded collections stay empty until materialization.
+        assert!(lazy.rows.is_empty());
+        // All methods transparently decode and memoize.
+        assert_eq!(lazy.area_names(), eager.area_names());
+        assert_eq!(lazy.rows.len(), 0, "method access uses decoded view");
+        assert!(lazy.is_materialized());
+        assert_eq!(lazy.decoded().rows.len(), 3);
+        assert_eq!(lazy.decoded(), &eager);
+        assert_eq!(lazy, eager);
+        let mut params = MxlParams::new();
+        params.insert("Организация".into(), "ООО Ромашка".into());
+        params.insert("ДатаДокумента".into(), "21.12.2026".into());
+        assert_eq!(lazy.render_text("", &params), eager.render_text("", &params));
+        assert_eq!(lazy.parameters(""), eager.parameters(""));
+
+        // Clones share the lazy source and its memoized decode cache.
+        let mut clone = parse_mxl_lazy_owned(compressed).expect("lazy clone source");
+        let shared = clone.clone();
+        assert!(!clone.is_materialized());
+        let _ = clone.decoded();
+        assert!(clone.is_materialized());
+        assert!(shared.is_materialized());
+        assert_eq!(shared.decoded().rows.len(), 3);
+
+        // Uncompressed MOXCEL and plain borrowed slices are accepted too.
+        let plain = parse_mxl_lazy(&bytes).expect("lazy plain");
+        assert!(plain.is_lazy());
+        assert_eq!(plain.decoded(), &eager);
+        assert_eq!(parse_mxl_lazy(&bytes[..4]), None);
+        assert!(parse_mxl_lazy_owned(b"not a template".to_vec()).is_none());
+        let mut plain_non_mxl = crate::storage::deflate::encode_best(b"plain text");
+        assert!(parse_mxl_lazy_owned(std::mem::take(&mut plain_non_mxl)).is_none());
+    }
+
+    #[test]
+    fn malformed_lazy_template_fails_closed_without_panicking() {
+        let mut bytes = b"MOXCEL".to_vec();
+        bytes.extend_from_slice(&[0, 8, 0, 1, 0, 11, 0]);
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        bytes.extend_from_slice(b"not valid v8 text {");
+        let lazy = parse_mxl_lazy_owned(bytes).expect("header accepted lazily");
+        assert!(lazy.is_lazy());
+        // Decoding fails gracefully: empty view, empty renders, no panic.
+        assert!(lazy.decoded().rows.is_empty());
+        assert!(lazy.is_materialized());
+        assert!(lazy.area_names().is_empty());
+        assert!(lazy.render_all_text(&MxlParams::new()).is_empty());
+        assert!(lazy.render_text("", &MxlParams::new()).unwrap().is_empty());
+        assert_eq!(lazy, MxlTemplate::default());
+    }
+
     #[test]
     fn real_accounting_base_mxl_numbers_and_pictures_parse_safely() {
         let enabled = std::env::var("REMOVE1C_REAL_BASE_TEST")
@@ -3216,6 +3691,11 @@ mod tests {
                 continue;
             }
             let tpl = parse_mxl(&decoded).expect("parse real MXL");
+            if parsed < 5 {
+                let lazy = parse_mxl_lazy_owned(entry.data.clone()).expect("lazy real MXL");
+                assert!(lazy.is_lazy());
+                assert_eq!(lazy.decoded(), &tpl);
+            }
             parsed += 1;
             if tpl
                 .number_formats
