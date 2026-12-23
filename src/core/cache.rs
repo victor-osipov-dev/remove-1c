@@ -1675,6 +1675,51 @@ mod tests {
     }
 
     #[test]
+    fn for_base_uses_global_storage_settings() {
+        let dir = TempDir::new("for-base");
+        let base = dir.path().join("Base.1CD");
+        fs::write(&base, b"fake base").unwrap();
+
+        let _guard = storage::GLOBAL_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = storage::storage_settings();
+        let settings = StorageSettings {
+            cache_dir: dir.path().join("global-root"),
+            cache_compression: false,
+            cache_max_mb: 7,
+            page_cache_mb: 2,
+            ..StorageSettings::default()
+        };
+        storage::set_storage_settings(settings.clone());
+
+        let cache = Cache::for_base(&base);
+        assert_eq!(cache.root(), settings.cache_dir_for(&base).as_path());
+        assert_eq!(
+            cache.root().file_name().unwrap().to_str().unwrap(),
+            crate::startup::base_hash(&base)
+        );
+        assert!(!cache.policy().compression);
+        assert_eq!(cache.policy().max_bytes, 7 * MIB);
+        assert_eq!(cache.policy().max_entries, 0);
+        assert_eq!(cache.policy().max_age, None);
+        // Global settings are also visible through the effective helpers.
+        assert_eq!(storage::effective_page_cache_bytes(), 2 * MIB);
+        assert_eq!(storage::cache_dir_for(&base), settings.cache_dir_for(&base));
+
+        // Writes land under the configured per-base root, uncompressed.
+        let src = SourceFingerprint::from_path(&base).unwrap();
+        cache.put("forms", "k", &src, b"payload").unwrap();
+        let path = cache.entry_path("forms", "k").unwrap();
+        assert!(path.starts_with(settings.cache_dir_for(&base)));
+        let entry = cache.read_entry("forms", "k").unwrap();
+        assert!(!entry.compressed);
+        assert_eq!(entry.payload, b"payload");
+
+        storage::set_storage_settings(previous);
+    }
+
+    #[test]
     fn stats_and_prune_ignore_foreign_files() {
         let dir = TempDir::new("foreign");
         let root = dir.path().join("cache");

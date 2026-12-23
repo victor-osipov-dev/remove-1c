@@ -29,7 +29,7 @@ use remove_1c::api::Session;
 use remove_1c::core::mem::{
     mb_delta_string, mb_string, memory_counters, PhaseTimer,
 };
-use remove_1c::core::storage::{memory_status, storage_settings};
+use remove_1c::core::storage::{check_memory_limit, memory_status, storage_settings};
 use remove_1c::startup::{init_storage_settings, is_cf_file, is_dt_file, resolve_base_source};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +49,8 @@ Environment:
   REMOVE1C_TIMING_LOG=<file>        append timing lines to a file
   REMOVE1C_STORAGE_MODE, REMOVE1C_MEMORY_LIMIT_MB, REMOVE1C_MEMORY_HARD_LIMIT_MB,
   REMOVE1C_PAGE_CACHE_MB, REMOVE1C_RAW_CACHE_MB, REMOVE1C_CACHE_DIR,
-  REMOVE1C_FORMS_CACHE, REMOVE1C_CACHE_COMPRESSION   storage settings";
+  REMOVE1C_FORMS_CACHE, REMOVE1C_CACHE_COMPRESSION, REMOVE1C_CACHE_MAX_MB
+  storage settings; REMOVE1C_CONFIG=<storage.ini>; REMOVE1C_RAW_MODE=full|compact";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -222,6 +223,11 @@ fn main() {
         mb_string(rss_before),
         mb_string(peak_before)
     );
+    println!("storage: {}", storage_settings().summary());
+    match check_memory_limit() {
+        Ok(status) => println!("memory: {}", status.summary()),
+        Err(e) => println!("memory: limit exceeded before load: {}", e),
+    }
 
     let timer = PhaseTimer::new(format!("mem_info.load.{}.{}", kind.as_str(), match mode {
         Mode::Full => "full",
@@ -269,8 +275,24 @@ fn main() {
                 "loaded: objects={} catalog_items={} documents={} information_records={}",
                 objects, catalog_items, documents, info_records
             );
-            println!("memory: {}", memory_status().summary());
-            println!("storage: {}", storage_settings().summary());
+            let settings = storage_settings();
+            let status = memory_status();
+            println!("memory: {}", status.summary());
+            println!("storage: {}", settings.summary());
+            println!(
+                "effective: mode={} page_cache={:.1}MB raw_cache={:.1}MB cache_max={:.1}MB cache_root={} forms_cache={} compression={}",
+                settings.resolved_mode().as_str(),
+                status.page_cache_bytes as f64 / remove_1c::core::mem::MIB as f64,
+                status.raw_cache_bytes as f64 / remove_1c::core::mem::MIB as f64,
+                settings.effective_cache_max_bytes() as f64 / remove_1c::core::mem::MIB as f64,
+                settings.cache_dir_for(&resolved).display(),
+                settings.forms_cache,
+                settings.cache_compression
+            );
+            match check_memory_limit() {
+                Ok(st) => println!("memory_check: ok ({})", st.summary()),
+                Err(e) => println!("memory_check: hard limit exceeded: {}", e),
+            }
         }
         Err(e) => {
             let (rss_now, peak_now) = memory_counters();

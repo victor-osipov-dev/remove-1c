@@ -438,9 +438,10 @@ impl Cd1Row {
     }
 }
 
-/// Default page cache budget in MiB. Overridden by the
-/// `REMOVE1C_PAGE_CACHE_MB` environment variable.
-const DEFAULT_PAGE_CACHE_MB: usize = 64;
+/// Environment override for the default page cache budget (MiB). When unset
+/// (or invalid/empty), [`Cd1File::open`] / [`Cd1File::from_bytes`] use
+/// `core::storage::effective_page_cache_bytes()` (storage INI/settings,
+/// default 64 MiB).
 const PAGE_CACHE_ENV: &str = "REMOVE1C_PAGE_CACHE_MB";
 
 /// Read exactly `buf.len()` bytes at `offset` without changing the file's
@@ -593,12 +594,38 @@ struct ObjectIndex {
     pages: Vec<u32>,
 }
 
+/// Parse an explicit `REMOVE1C_PAGE_CACHE_MB` value: MiB with an optional
+/// `m`/`mb` suffix (`64`, `64m`, `64MB`). Empty/invalid values return `None`
+/// so callers fall back to the storage settings.
+fn parse_page_cache_env(value: &str) -> Option<usize> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let number = lower
+        .strip_suffix("mb")
+        .or_else(|| lower.strip_suffix('m'))
+        .unwrap_or(lower.as_str())
+        .trim();
+    let mb = number.parse::<u64>().ok()?;
+    Some(usize::try_from(mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
+}
+
+/// Default page-cache capacity for new readers, clamped to at least one page.
+///
+/// Precedence: explicit `REMOVE1C_PAGE_CACHE_MB` environment variable (kept
+/// for backwards compatibility and for changing the budget after the global
+/// settings were loaded), then the process storage settings
+/// (`core::storage::effective_page_cache_bytes()`, which itself reads env/INI
+/// and defaults to 64 MiB; `0` disables the cache leaving one page).
 fn page_cache_capacity_bytes(page_size: u32) -> usize {
-    let mb = std::env::var(PAGE_CACHE_ENV)
+    let requested = std::env::var(PAGE_CACHE_ENV)
         .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_PAGE_CACHE_MB);
-    let requested = mb.saturating_mul(1024 * 1024);
+        .and_then(|v| parse_page_cache_env(&v))
+        .map(|bytes| bytes as u64)
+        .unwrap_or_else(crate::core::storage::effective_page_cache_bytes);
+    let requested = usize::try_from(requested).unwrap_or(usize::MAX);
     requested.max(page_size as usize)
 }
 
@@ -606,9 +633,12 @@ fn page_cache_capacity_bytes(page_size: u32) -> usize {
 ///
 /// The file is never loaded into memory as a whole: pages are fetched on
 /// demand with positional reads and kept in a bounded LRU page cache
-/// (`REMOVE1C_PAGE_CACHE_MB`, default 64 MiB), and object page lists are
-/// cached once per object. [`Cd1File::from_bytes`] keeps the same API for
-/// in-memory images (tests, freshly written buffers) over the same cache.
+/// (budget from storage settings / `REMOVE1C_PAGE_CACHE_MB`, default 64 MiB),
+/// and object page lists are cached once per object.
+/// [`Cd1File::open_with_cache_bytes`] / [`Cd1File::from_bytes_with_cache_bytes`]
+/// take an explicit budget that always wins. [`Cd1File::from_bytes`] keeps
+/// the same API for in-memory images (tests, freshly written buffers) over
+/// the same cache.
 pub struct Cd1File {
     backend: Backend,
     cache: Mutex<PageCache>,
@@ -3743,5 +3773,77 @@ mod tests {
             reloaded.value(t, &rows[live], "_AGENT_A_EXTRA").unwrap(),
             Cd1Value::Bool(false)
         );
+    }
+
+    #[test]
+    fn default_page_cache_follows_storage_settings_and_env() {
+        use crate::core::storage::{
+            set_storage_settings, storage_settings, StorageSettings, GLOBAL_SETTINGS_TEST_LOCK,
+        };
+        let _guard = GLOBAL_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous_settings = storage_settings();
+        let previous_env = std::env::var_os(PAGE_CACHE_ENV);
+        std::env::remove_var(PAGE_CACHE_ENV);
+
+        let base = open_test_file(&["_T1"]);
+        let image = Cd1Writer::new(&base).bytes().to_vec();
+        let path = unique_temp_path("cache-default");
+        let mut writer = Cd1Writer::new(&base);
+        writer.save(&path).unwrap();
+        let mib = 1024 * 1024usize;
+
+        // Without env override the default comes from storage settings.
+        let settings = StorageSettings {
+            page_cache_mb: 5,
+            cache_dir: previous_settings.cache_dir.clone(),
+            ..StorageSettings::default()
+        };
+        set_storage_settings(settings.clone());
+        let opened = Cd1File::open(&path).unwrap();
+        assert_eq!(opened.cache_capacity_bytes(), 5 * mib);
+        let from_bytes = Cd1File::from_bytes(image.clone()).unwrap();
+        assert_eq!(from_bytes.cache_capacity_bytes(), 5 * mib);
+
+        // Explicit budgets always take precedence (never rounded to settings).
+        let explicit = Cd1File::open_with_cache_bytes(&path, TEST_PAGE * 2).unwrap();
+        assert_eq!(explicit.cache_capacity_bytes(), TEST_PAGE * 2);
+        let explicit_mem =
+            Cd1File::from_bytes_with_cache_bytes(image.clone(), TEST_PAGE * 3).unwrap();
+        assert_eq!(explicit_mem.cache_capacity_bytes(), TEST_PAGE * 3);
+
+        // Env override still works, including m/mb suffixes, and wins over
+        // programmatic settings just like StorageSettings env precedence.
+        std::env::set_var(PAGE_CACHE_ENV, "3mb");
+        assert_eq!(Cd1File::open(&path).unwrap().cache_capacity_bytes(), 3 * mib);
+        assert_eq!(
+            Cd1File::from_bytes(image.clone())
+                .unwrap()
+                .cache_capacity_bytes(),
+            3 * mib
+        );
+
+        // Zero disables the cache logically but keeps room for one page.
+        std::env::set_var(PAGE_CACHE_ENV, "0");
+        let zero = Cd1File::open(&path).unwrap();
+        assert_eq!(zero.cache_capacity_bytes(), zero.page_size as usize);
+
+        // Invalid or blank env values fall back to storage settings.
+        std::env::set_var(PAGE_CACHE_ENV, "oops");
+        set_storage_settings(StorageSettings {
+            page_cache_mb: 2,
+            ..settings
+        });
+        assert_eq!(Cd1File::open(&path).unwrap().cache_capacity_bytes(), 2 * mib);
+        std::env::set_var(PAGE_CACHE_ENV, "   ");
+        assert_eq!(Cd1File::open(&path).unwrap().cache_capacity_bytes(), 2 * mib);
+
+        match previous_env {
+            Some(v) => std::env::set_var(PAGE_CACHE_ENV, v),
+            None => std::env::remove_var(PAGE_CACHE_ENV),
+        }
+        set_storage_settings(previous_settings);
+        let _ = std::fs::remove_file(&path);
     }
 }
