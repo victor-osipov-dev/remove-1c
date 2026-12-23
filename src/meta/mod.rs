@@ -69,6 +69,307 @@ impl TypeDef {
     }
 }
 
+/// Decoded value type of a managed form attribute/parameter.
+///
+/// Layout type patterns use `#<guid>` for platform and metadata reference
+/// types. `TypeDef` (the schema type stored in persisted metadata) cannot
+/// express form-only platform types or type unions, so form layouts decode
+/// into this richer enum first. `to_type_def` gives the lossy schema view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormType {
+    Any,
+    String { length: u32 },
+    Number { length: u32, precision: u32 },
+    Date,
+    Boolean,
+    Uuid,
+    ValueTable,
+    ValueList,
+    ValueTree,
+    SpreadsheetDocument,
+    DynamicList,
+    Structure,
+    FixedStructure,
+    Array,
+    FixedArray,
+    Map,
+    FixedMap,
+    Color,
+    Font,
+    TypeDescription,
+    FormattedString,
+    FormattedDocument,
+    TextDocument,
+    StandardPeriod,
+    /// Data-composition settings composer (`КомпоновщикНастроекКомпоновкиДанных`).
+    SettingsComposer,
+    /// Generic catalog reference (`СправочникСсылка` without an object).
+    CatalogRef,
+    /// Generic document reference (`ДокументСсылка` without an object).
+    DocumentRef,
+    /// Reference to an arbitrary metadata object (`СсылкаНаОбъект`).
+    ObjectRef,
+    /// Metadata reference resolved to a known configuration object name.
+    Ref { object: String },
+    /// `#<guid>` metadata reference whose type GUID was not resolved.
+    UnknownRef { guid: String },
+    /// Unrecognized textual pattern code, preserved for diagnostics.
+    UnknownText(String),
+    /// Union of several pattern types (`{"Pattern", t1, t2, ...}`).
+    Composite(Vec<FormType>),
+}
+
+impl Default for FormType {
+    fn default() -> Self {
+        Self::Any
+    }
+}
+
+/// Standard platform type GUIDs observed as `#<guid>` form layout hints.
+///
+/// The first five ids (`TableValue`/`ValueList`/`ValueTree`/
+/// `SpreadsheetDocument`/`UUID`) were already used by W26-17. The remaining
+/// entries are derived from real UAT/ZUP/UPP layouts and form modules and are
+/// marked *inferred*: their GUIDs recur with semantically matching attribute
+/// names and module operations across independent configurations:
+/// * `9cd510c7...` - attribute names `Цвет*`, modules use `ЦветаСтиля` and
+///   `Новый Цвет` (Color);
+/// * `9cd510c8...` - `Шрифт*`, `Новый Шрифт`, `ШрифтыСтиля` (Font);
+/// * `140b5ff4...` - `Представление*`, `Новый ФорматированнаяСтрока`;
+/// * `f5c65050...` - `Тип*`/`ОписаниеТипа`, `Новый ОписаниеТипов`;
+/// * `151f8778...` - `ФорматированныйДокумент`, `ПолучитьТекст`/`УстановитьHTML`;
+/// * `ebf766b1...` - `Текст*`, `ТекстЗапроса.ПолучитьТекст()` (TextDocument);
+/// * `2fdc88ec...` - `Период*`, `.ДатаНачала`/`.ДатаОкончания`/`.Вариант`
+///   (StandardPeriod);
+/// * `cab0d12b...` - `КомпоновщикНастроек*`, `.Инициализировать(Новый
+///   ИсточникДоступныхНастроекКомпоновкиДанных(...))` (SettingsComposer);
+/// * `e61ef7b8...` - attributes holding arbitrary catalog references;
+/// * `38bfd075...` - attributes holding arbitrary document references;
+/// * `280f5f0e...` - attributes holding references to arbitrary objects
+///   (`СсылкаНаОбъект`).
+///
+/// Metadata object type GUIDs (for example a particular catalog's reference
+/// type) are configuration-specific and intentionally not listed here; they
+/// must be resolved from the configuration's metadata type-GUID map.
+pub fn standard_form_type_guid(guid: &str) -> Option<FormType> {
+    let guid = guid.trim().trim_start_matches('#').to_ascii_lowercase();
+    match guid.as_str() {
+        // Observed platform type ids.
+        "acf6192e-81ca-46ef-93a6-5a6968b78663" => Some(FormType::ValueTable),
+        "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3" => Some(FormType::ValueList),
+        "e603c0f2-92fb-4d47-8f38-a44a381cf235" => Some(FormType::ValueTree),
+        "e603103e-a318-4edc-a014-b1c6cf94d49f" => Some(FormType::SpreadsheetDocument),
+        "fc01b5df-97fe-449b-83d4-218a090e681e" => Some(FormType::Uuid),
+        "65abad24-838b-4987-8b35-ed9e2bd4d9c8" => Some(FormType::DynamicList),
+        // Inferred standard platform types (see the list above).
+        "9cd510c7-abfc-11d4-9434-004095e12fc7" => Some(FormType::Color),
+        "9cd510c8-abfc-11d4-9434-004095e12fc7" => Some(FormType::Font),
+        "140b5ff4-37b1-4df5-b5ec-a0bfd2b94f8f" => Some(FormType::FormattedString),
+        "f5c65050-3bbb-11d5-b988-0050bae0a95d" => Some(FormType::TypeDescription),
+        "151f8778-e2d0-496a-9f02-d9ffd93b57ec" => Some(FormType::FormattedDocument),
+        "ebf766b1-f32c-11d3-9851-008048da1252" => Some(FormType::TextDocument),
+        "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88" => Some(FormType::StandardPeriod),
+        "cab0d12b-3c88-4993-8edc-8c3827cadc7d" => Some(FormType::SettingsComposer),
+        "e61ef7b8-f3e1-4f4b-8ac7-676e90524997" => Some(FormType::CatalogRef),
+        "38bfd075-3e63-4aaa-a93e-94521380d579" => Some(FormType::DocumentRef),
+        "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63" => Some(FormType::ObjectRef),
+        _ => None,
+    }
+}
+
+fn parse_number_hint(rest: &str) -> (u32, u32) {
+    let inner = rest.trim().trim_end_matches(')');
+    let mut parts = inner.split(',');
+    let length = parts
+        .next()
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let precision = parts
+        .next()
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    (length, precision)
+}
+
+fn parse_hint_part<F: FnMut(&str) -> Option<String>>(part: &str, resolve: &mut F) -> FormType {
+    let part = part.trim();
+    if part.is_empty() {
+        return FormType::Any;
+    }
+    if let Some(guid) = part.strip_prefix('#') {
+        let guid = guid.trim().to_ascii_lowercase();
+        if let Some(ty) = standard_form_type_guid(&guid) {
+            return ty;
+        }
+        if let Some(object) = resolve(&guid) {
+            if !object.trim().is_empty() {
+                return FormType::Ref { object };
+            }
+        }
+        return FormType::UnknownRef { guid };
+    }
+    let lower = part.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("string(") {
+        let length = rest
+            .trim_end_matches(')')
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0);
+        return FormType::String { length };
+    }
+    if let Some(rest) = lower.strip_prefix("number(") {
+        let (length, precision) = parse_number_hint(rest);
+        return FormType::Number { length, precision };
+    }
+    match lower.as_str() {
+        "any" | "произвольный" => FormType::Any,
+        "string" | "строка" => FormType::String { length: 0 },
+        "number" | "число" => FormType::Number {
+            length: 0,
+            precision: 0,
+        },
+        "date" | "дата" => FormType::Date,
+        "boolean" | "bool" | "булево" => FormType::Boolean,
+        "uuid" | "уникальныйидентификатор" => FormType::Uuid,
+        "valuetable" | "таблицазначений" => FormType::ValueTable,
+        "valuelist" | "списокзначений" => FormType::ValueList,
+        "valuetree" | "деревозначений" => FormType::ValueTree,
+        "spreadsheetdocument" | "табличныйдокумент" => FormType::SpreadsheetDocument,
+        "dynamiclist" | "динамическийсписок" => FormType::DynamicList,
+        "structure" | "структура" => FormType::Structure,
+        "fixedstructure" | "фиксированнаяструктура" => FormType::FixedStructure,
+        "array" | "массив" => FormType::Array,
+        "fixedarray" | "фиксированныймассив" => FormType::FixedArray,
+        "map" | "соответствие" => FormType::Map,
+        "fixedmap" | "фиксированноесоответствие" => FormType::FixedMap,
+        "color" | "цвет" => FormType::Color,
+        "font" | "шрифт" => FormType::Font,
+        "typedescription" | "описаниетипов" => FormType::TypeDescription,
+        "formattedstring" | "форматированнаястрока" => FormType::FormattedString,
+        "formatteddocument" | "форматированныйдокумент" => FormType::FormattedDocument,
+        "textdocument" | "текстовыйдокумент" => FormType::TextDocument,
+        "standardperiod" | "стандартныйпериод" => FormType::StandardPeriod,
+        "settingscomposer" | "компоновщикнастроек" | "компоновщикнастроеккомпоновкиданных" => {
+            FormType::SettingsComposer
+        }
+        "catalogref" | "справочникссылка" => FormType::CatalogRef,
+        "documentref" | "документссылка" => FormType::DocumentRef,
+        "objectref" | "object" | "ссылканаобъект" | "ссылка" => FormType::ObjectRef,
+        _ => FormType::UnknownText(part.to_string()),
+    }
+}
+
+impl FormType {
+    /// Decodes a layout type hint (`ty_hint`) into a semantic form type.
+    pub fn from_hint(hint: &str) -> Self {
+        Self::from_hint_with_resolver(hint, |_| None)
+    }
+
+    /// Like [`Self::from_hint`], resolving non-standard `#<guid>` metadata
+    /// references through `resolve(guid_lowercase)` -> object name.
+    pub fn from_hint_with_resolver<F: FnMut(&str) -> Option<String>>(
+        hint: &str,
+        mut resolve: F,
+    ) -> Self {
+        let hint = hint.trim();
+        if hint.is_empty() {
+            return FormType::Any;
+        }
+        let parts: Vec<&str> = hint
+            .split('|')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        match parts.len() {
+            0 => FormType::Any,
+            1 => parse_hint_part(parts[0], &mut resolve),
+            _ => {
+                let mut types = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let ty = parse_hint_part(part, &mut resolve);
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                    }
+                }
+                FormType::Composite(types)
+            }
+        }
+    }
+
+    /// Lossy schema type view. Returns `None` for form-only, composite,
+    /// union and unresolved metadata types; callers that need an explicit
+    /// placeholder should map `None` to `TypeDef::Any`.
+    pub fn to_type_def(&self) -> Option<TypeDef> {
+        match self {
+            FormType::Any => Some(TypeDef::Any),
+            FormType::String { length } => Some(TypeDef::String { length: *length }),
+            FormType::Number { length, precision } => Some(TypeDef::Number {
+                length: *length,
+                precision: *precision,
+            }),
+            FormType::Date => Some(TypeDef::Date),
+            FormType::Boolean => Some(TypeDef::Boolean),
+            FormType::Ref { object } => Some(TypeDef::Ref {
+                object: object.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// BSL type name of platform object types (used for runtime markers).
+    pub fn bsl_name(&self) -> &'static str {
+        match self {
+            FormType::Any => "Произвольный",
+            FormType::String { .. } => "Строка",
+            FormType::Number { .. } => "Число",
+            FormType::Date => "Дата",
+            FormType::Boolean => "Булево",
+            FormType::Uuid => "УникальныйИдентификатор",
+            FormType::ValueTable => "ТаблицаЗначений",
+            FormType::ValueList => "СписокЗначений",
+            FormType::ValueTree => "ДеревоЗначений",
+            FormType::SpreadsheetDocument => "ТабличныйДокумент",
+            FormType::DynamicList => "ДинамическийСписок",
+            FormType::Structure => "Структура",
+            FormType::FixedStructure => "ФиксированнаяСтруктура",
+            FormType::Array => "Массив",
+            FormType::FixedArray => "ФиксированныйМассив",
+            FormType::Map => "Соответствие",
+            FormType::FixedMap => "ФиксированноеСоответствие",
+            FormType::Color => "Цвет",
+            FormType::Font => "Шрифт",
+            FormType::TypeDescription => "ОписаниеТипов",
+            FormType::FormattedString => "ФорматированнаяСтрока",
+            FormType::FormattedDocument => "ФорматированныйДокумент",
+            FormType::TextDocument => "ТекстовыйДокумент",
+            FormType::StandardPeriod => "СтандартныйПериод",
+            FormType::SettingsComposer => "КомпоновщикНастроекКомпоновкиДанных",
+            FormType::CatalogRef => "СправочникСсылка",
+            FormType::DocumentRef => "ДокументСсылка",
+            FormType::ObjectRef => "СсылкаНаОбъект",
+            FormType::Ref { .. } => "Ссылка",
+            FormType::UnknownRef { .. }
+            | FormType::UnknownText(_)
+            | FormType::Composite(_) => "Неопределено",
+        }
+    }
+
+    /// Whether this is an unresolved union of several types.
+    pub fn is_composite(&self) -> bool {
+        matches!(self, FormType::Composite(_))
+    }
+
+    /// Whether the type is a `#<guid>` metadata reference that could not be
+    /// resolved to a configuration object.
+    pub fn unresolved_guid(&self) -> Option<&str> {
+        match self {
+            FormType::UnknownRef { guid } => Some(guid),
+            FormType::Composite(types) => types.iter().find_map(Self::unresolved_guid),
+            _ => None,
+        }
+    }
+}
+
 /// Role of a register attribute. `Attribute` means "not specified" and
 /// registers with only such attributes are classified by type (non-numeric
 /// = dimension, numeric = resource) as a modeled fallback.

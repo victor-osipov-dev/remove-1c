@@ -28,7 +28,7 @@ use super::runtime::FormError;
 use super::{ElementKind, FormAttribute, FormCommand, FormElement, FormModel};
 use crate::core::{Db, DbError, Value};
 use crate::lang::{FormEvent, RunResult};
-use crate::meta::{FormKind, FormMeta, MetadataObject, ObjectKind};
+use crate::meta::{FormKind, FormMeta, FormType, MetadataObject, MetadataRef, ObjectKind};
 use crate::report::{ReportTable, StyledReportTable};
 use std::collections::BTreeMap;
 
@@ -86,6 +86,9 @@ pub struct FormProcedureInfo {
 /// Hint decoded from a layout attribute (`ty_hint` and columns).
 #[derive(Debug, Clone, Default)]
 struct AttrHint {
+    /// Full semantic type decoded from the layout pattern (composites keep
+    /// all alternatives; unresolved metadata GUIDs remain `UnknownRef`).
+    ty: FormType,
     spreadsheet: bool,
     table: bool,
     dynamic_list: bool,
@@ -254,6 +257,95 @@ fn marker_value(kind: &str, name: &str) -> Value {
 
 fn dynamic_list_value(name: &str) -> Value {
     marker_value("ДинамическийСписок", name)
+}
+
+/// Marker structure with an explicit type kind and default properties.
+fn typed_marker_value(kind: &str, fields: &[(&str, Value)]) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+    for (key, value) in fields {
+        s.insert((*key).to_string(), value.clone());
+    }
+    Value::Structure(s)
+}
+
+/// Value the interpreter expects for an initialized form attribute of a
+/// decoded layout type. Platform objects are modeled as marker structures
+/// with their canonical BSL type kind; references default to an empty
+/// reference; primitives use their 1C defaults; unions, `Any` and unresolved
+/// metadata GUIDs intentionally stay `Неопределено` (explicit, not guessed).
+fn default_value_for_form_type(ty: &FormType, name: &str) -> Value {
+    const TYPES_KEY: &str = "\u{1}1c_types";
+    match ty {
+        FormType::Any
+        | FormType::UnknownRef { .. }
+        | FormType::UnknownText(_)
+        | FormType::Composite(_)
+        | FormType::ValueTable
+        | FormType::SpreadsheetDocument => Value::Undefined,
+        FormType::String { .. } => Value::String(String::new()),
+        FormType::Number { .. } => Value::Number(0.0),
+        FormType::Date => Value::Date(String::new()),
+        FormType::Boolean => Value::Bool(false),
+        FormType::Uuid => marker_value("УникальныйИдентификатор", name),
+        FormType::ValueList => marker_value("СписокЗначений", name),
+        FormType::ValueTree => marker_value("ДеревоЗначений", name),
+        FormType::DynamicList => dynamic_list_value(name),
+        FormType::Structure => Value::Structure(BTreeMap::new()),
+        FormType::FixedStructure => typed_marker_value("ФиксированнаяСтруктура", &[]),
+        FormType::Array | FormType::FixedArray => Value::Array(Vec::new()),
+        FormType::Map | FormType::FixedMap => Value::Map(Vec::new()),
+        FormType::Color => typed_marker_value(
+            "Цвет",
+            &[
+                ("Красный", Value::Number(0.0)),
+                ("Зеленый", Value::Number(0.0)),
+                ("Синий", Value::Number(0.0)),
+            ],
+        ),
+        FormType::Font => typed_marker_value(
+            "Шрифт",
+            &[
+                ("Имя", Value::String(String::new())),
+                ("Размер", Value::Number(0.0)),
+                ("Жирный", Value::Bool(false)),
+                ("Наклонный", Value::Bool(false)),
+                ("Подчеркнутый", Value::Bool(false)),
+                ("Зачеркнутый", Value::Bool(false)),
+            ],
+        ),
+        FormType::TypeDescription => typed_marker_value(
+            "ОписаниеТипов",
+            &[(TYPES_KEY, Value::Array(Vec::new()))],
+        ),
+        FormType::FormattedString => typed_marker_value(
+            "ФорматированнаяСтрока",
+            &[
+                ("Части", Value::Array(Vec::new())),
+                ("Текст", Value::String(String::new())),
+            ],
+        ),
+        FormType::FormattedDocument => typed_marker_value("ФорматированныйДокумент", &[]),
+        FormType::TextDocument => typed_marker_value(
+            "ТекстовыйДокумент",
+            &[("Текст", Value::String(String::new()))],
+        ),
+        FormType::StandardPeriod => typed_marker_value(
+            "СтандартныйПериод",
+            &[
+                ("ДатаНачала", Value::Date(String::new())),
+                ("ДатаОкончания", Value::Date(String::new())),
+                ("Вариант", Value::Undefined),
+            ],
+        ),
+        FormType::SettingsComposer => {
+            typed_marker_value("КомпоновщикНастроекКомпоновкиДанных", &[])
+        }
+        FormType::CatalogRef | FormType::DocumentRef | FormType::ObjectRef => {
+            Value::Ref(crate::core::Ref::new("", ""))
+        }
+        FormType::Ref { object } => Value::Ref(crate::core::Ref::new(object, "")),
+    }
 }
 
 /// Builds a marker structure equivalent to `Новый ТабличныйДокумент`.
@@ -425,29 +517,49 @@ fn add_module_command_handlers(model: &mut FormModel) {
     model.commands.extend(additions);
 }
 
-fn hints_from_form(form: Option<&FormMeta>) -> BTreeMap<String, AttrHint> {
+/// Resolves a layout `#<guid>` metadata reference when the configuration
+/// exposes the type GUID by its metadata reference table. Loader type-GUID
+/// aliases are not present in `metadata_refs` in the current CF loader, so
+/// real configuration-specific references typically stay unresolved.
+fn resolve_form_type_guid(guid: &str, metadata_refs: &[MetadataRef]) -> Option<String> {
+    metadata_refs
+        .iter()
+        .find(|r| r.guid.eq_ignore_ascii_case(guid))
+        .map(|r| r.name.clone())
+}
+
+fn hints_from_form(
+    form: Option<&FormMeta>,
+    metadata_refs: &[MetadataRef],
+) -> BTreeMap<String, AttrHint> {
     let mut hints = BTreeMap::new();
     let Some(layout) = form.and_then(|f| f.layout.as_ref()) else {
         return hints;
     };
     for attr in &layout.attributes {
         let hint_text = attr.ty_hint.clone().unwrap_or_default().to_lowercase();
+        let ty = attr.form_type_with_resolver(|guid| resolve_form_type_guid(guid, metadata_refs));
         let columns: Vec<String> = attr.columns.iter().map(|c| c.name.clone()).collect();
-        let spreadsheet = hint_text.contains("табличныйдокумент")
+        let spreadsheet = ty == FormType::SpreadsheetDocument
+            || hint_text.contains("табличныйдокумент")
             || hint_text.contains("spreadsheet")
             || hint_text == SPREADSHEET_TYPE_GUID;
-        let dynamic_list = hint_text.contains("dynamiclist")
+        let dynamic_list = ty == FormType::DynamicList
+            || hint_text.contains("dynamiclist")
             || hint_text.contains("динамическийсписок");
-        let value_list = hint_text.contains("списокзначений")
+        let value_list = ty == FormType::ValueList
+            || hint_text.contains("списокзначений")
             || hint_text.contains("valuelist")
             || hint_text == VALUE_LIST_TYPE_GUID;
-        let value_tree = hint_text.contains("деревозначений")
+        let value_tree = ty == FormType::ValueTree
+            || hint_text.contains("деревозначений")
             || hint_text.contains("valuetree")
             || hint_text == VALUE_TREE_TYPE_GUID;
-        let uuid = hint_text == UUID_TYPE_GUID || hint_text == "uuid";
+        let uuid = ty == FormType::Uuid || hint_text == UUID_TYPE_GUID || hint_text == "uuid";
         let table = !spreadsheet
             && !dynamic_list
-            && (hint_text.contains("таблицазначений")
+            && (ty == FormType::ValueTable
+                || hint_text.contains("таблицазначений")
                 || hint_text.contains("valuetable")
                 || hint_text == TABLE_VALUE_TYPE_GUID
                 || (!columns.is_empty()
@@ -456,6 +568,7 @@ fn hints_from_form(form: Option<&FormMeta>) -> BTreeMap<String, AttrHint> {
         hints.insert(
             attr.name.to_lowercase(),
             AttrHint {
+                ty,
                 spreadsheet,
                 table,
                 dynamic_list,
@@ -531,6 +644,7 @@ fn build_configured_model(obj: &MetadataObject, form: &FormMeta) -> FormModel {
 fn build_model_for(
     obj: &MetadataObject,
     form_name: Option<&str>,
+    metadata_refs: &[MetadataRef],
 ) -> Result<
     (
         FormModel,
@@ -555,7 +669,7 @@ fn build_model_for(
     match chosen_form {
         Some(form) => {
             let model = build_configured_model(obj, form);
-            let hints = hints_from_form(Some(form));
+            let hints = hints_from_form(Some(form), metadata_refs);
             let parameters = form
                 .layout
                 .as_ref()
@@ -603,7 +717,7 @@ impl ObjectForm {
             .cloned()
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
         let (model, chosen, default_form, hints, declared_parameters) =
-            build_model_for(&obj, form_name)?;
+            build_model_for(&obj, form_name, &db.config.metadata_refs)?;
         let mut form = ObjectForm {
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
@@ -793,33 +907,38 @@ impl ObjectForm {
                 continue;
             }
             let lower = name.to_lowercase();
-            let hint = hints.get(&lower).cloned().unwrap_or_default();
-            if hint.spreadsheet {
-                self.attributes
-                    .insert(name, spreadsheet_value(Vec::new()));
-            } else if hint.dynamic_list {
-                self.attributes.insert(name.clone(), dynamic_list_value(&name));
-            } else if hint.value_list {
-                self.attributes.insert(name.clone(), marker_value("СписокЗначений", &name));
-            } else if hint.value_tree {
-                self.attributes.insert(name.clone(), marker_value("ДеревоЗначений", &name));
-            } else if hint.uuid {
-                self.attributes
-                    .insert(name.clone(), marker_value("УникальныйИдентификатор", &name));
-            } else if hint.table {
-                let internal = internal_empty_table(&hint.columns);
-                self.internal.insert(lower, internal.clone());
-                if let Some(decoded) = parse_internal_table(&internal) {
-                    self.attribute_tables
-                        .insert(name.clone(), decoded);
+            let hint = hints.get(&lower).cloned();
+            if let Some(hint) = hint {
+                if hint.spreadsheet {
+                    self.attributes
+                        .insert(name, spreadsheet_value(Vec::new()));
+                } else if hint.dynamic_list {
+                    self.attributes.insert(name.clone(), dynamic_list_value(&name));
+                } else if hint.value_list {
+                    self.attributes.insert(name.clone(), marker_value("СписокЗначений", &name));
+                } else if hint.value_tree {
+                    self.attributes.insert(name.clone(), marker_value("ДеревоЗначений", &name));
+                } else if hint.uuid {
+                    self.attributes
+                        .insert(name.clone(), marker_value("УникальныйИдентификатор", &name));
+                } else if hint.table {
+                    let internal = internal_empty_table(&hint.columns);
+                    self.internal.insert(lower, internal.clone());
+                    if let Some(decoded) = parse_internal_table(&internal) {
+                        self.attribute_tables
+                            .insert(name.clone(), decoded);
+                    }
+                    self.attributes.insert(
+                        name,
+                        Value::String(format!(
+                            "ТаблицаЗначений: 0 строк, {} колонок",
+                            hint.columns.len()
+                        )),
+                    );
+                } else {
+                    self.attributes
+                        .insert(name.clone(), default_value_for_form_type(&hint.ty, &name));
                 }
-                self.attributes.insert(
-                    name,
-                    Value::String(format!(
-                        "ТаблицаЗначений: 0 строк, {} колонок",
-                        hint.columns.len()
-                    )),
-                );
             } else {
                 self.attributes
                     .insert(name, default.unwrap_or(Value::Undefined));
@@ -3998,8 +4117,22 @@ mod tests {
             ("ZUP", "HRM_3_1_40_24_cf.cf"),
             ("UPP", "Enterprise_1_3_290_1_cf.cf"),
         ];
+        let only_configs: Vec<String> = std::env::var("REMOVE1C_REAL_PROBE_CONFIGS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut any = false;
         for (label, file_name) in configs {
+            if !only_configs.is_empty()
+                && !only_configs.iter().any(|w| w.eq_ignore_ascii_case(label))
+            {
+                continue;
+            }
             let Some(path) = find_file(Path::new(&config_dir), file_name) else {
                 println!("REAL_PROBE {}: skipped ({} not found)", label, file_name);
                 continue;
@@ -4104,5 +4237,216 @@ mod tests {
         if !any {
             println!("REAL_PROBE: no real configuration files found under {}", config_dir);
         }
+    }
+
+    #[test]
+    fn decoded_layout_types_initialize_form_attributes_and_parameters() {
+        fn assert_marker(form: &ObjectForm, name: &str, kind: &str) -> BTreeMap<String, Value> {
+            let value = form.get(name).unwrap_or_else(|| panic!("missing {}", name));
+            let Value::Structure(s) = value else {
+                panic!("{} expected marker structure, got {:?}", name, value);
+            };
+            assert_eq!(
+                s.get(MARKER_KEY).and_then(|v| v.as_str()),
+                Some(kind),
+                "{} marker kind",
+                name
+            );
+            s.clone()
+        }
+        let resolved_guid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let unresolved_guid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let composite_hint = format!("{}|String(20)", TABLE_VALUE_TYPE_GUID);
+        let layout = FormLayout {
+            title: Some("Типы реквизитов".into()),
+            attributes: vec![
+                layout_attr("Строка", "String", false),
+                layout_attr("Число", "Number(10,2)", false),
+                layout_attr("Дата", "Date", false),
+                layout_attr("Флаг", "Boolean", false),
+                layout_attr("Таблица", TABLE_VALUE_TYPE_GUID, false),
+                layout_attr("СписокЗначений", VALUE_LIST_TYPE_GUID, false),
+                layout_attr("Дерево", VALUE_TREE_TYPE_GUID, false),
+                layout_attr("ТабДок", SPREADSHEET_TYPE_GUID, false),
+                layout_attr("Ид", UUID_TYPE_GUID, false),
+                layout_attr("ДинСписок", "DynamicList", true),
+                layout_attr("Структура", "Structure", false),
+                layout_attr("Массив", "Array", false),
+                layout_attr("Соответствие", "Map", false),
+                layout_attr(
+                    "Цвет",
+                    "#9cd510c7-abfc-11d4-9434-004095e12fc7",
+                    false,
+                ),
+                layout_attr(
+                    "Шрифт",
+                    "#9cd510c8-abfc-11d4-9434-004095e12fc7",
+                    false,
+                ),
+                layout_attr(
+                    "ФорматированнаяСтрока",
+                    "#140b5ff4-37b1-4df5-b5ec-a0bfd2b94f8f",
+                    false,
+                ),
+                layout_attr(
+                    "ФорматированныйДокумент",
+                    "#151f8778-e2d0-496a-9f02-d9ffd93b57ec",
+                    false,
+                ),
+                layout_attr(
+                    "ТекстовыйДокумент",
+                    "#ebf766b1-f32c-11d3-9851-008048da1252",
+                    false,
+                ),
+                layout_attr(
+                    "Период",
+                    "#2fdc88ec-7c9b-43cd-8ba5-873f043bdd88",
+                    false,
+                ),
+                layout_attr(
+                    "Компоновщик",
+                    "#cab0d12b-3c88-4993-8edc-8c3827cadc7d",
+                    false,
+                ),
+                layout_attr(
+                    "СсылкаСправочник",
+                    "#e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+                    false,
+                ),
+                layout_attr(
+                    "СсылкаДокумент",
+                    "#38bfd075-3e63-4aaa-a93e-94521380d579",
+                    false,
+                ),
+                layout_attr(
+                    "СсылкаНаОбъект",
+                    "#280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
+                    false,
+                ),
+                layout_attr("РешеннаяСсылка", &format!("#{}", resolved_guid), false),
+                layout_attr("НеизвестнаяСсылка", &format!("#{}", unresolved_guid), false),
+                layout_attr("Объединение", &composite_hint, false),
+            ],
+            parameters: vec![
+                crate::meta::form_layout::FormLayoutParameter {
+                    name: "Организация".into(),
+                    title: Some("Организация".into()),
+                    ty_hint: Some(format!("#{}", resolved_guid)),
+                },
+                crate::meta::form_layout::FormLayoutParameter {
+                    name: "СтрокаПараметр".into(),
+                    title: None,
+                    ty_hint: Some("String(20)".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            layout.attributes[0].form_type(),
+            FormType::String { length: 0 }
+        );
+        assert_eq!(
+            layout.attributes.iter().find(|a| a.name == "Цвет").unwrap().form_type(),
+            FormType::Color
+        );
+        assert_eq!(
+            layout.parameters.iter().find(|p| p.name == "Организация").unwrap().form_type(),
+            FormType::UnknownRef {
+                guid: resolved_guid.into()
+            }
+        );
+        assert_eq!(
+            layout.parameters[1].form_type(),
+            FormType::String { length: 20 }
+        );
+        let obj = MetadataObject {
+            name: "ОбработкаТипов".into(),
+            synonym: "Обработка типов".into(),
+            kind: ObjectKind::DataProcessor,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "Форма".into(),
+                kind: FormKind::Item,
+                module: String::new(),
+                layout: Some(layout),
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![obj],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: vec![MetadataRef {
+                guid: resolved_guid.into(),
+                kind_code: 56,
+                name: "КаталогТест".into(),
+                synonym: "Каталог тест".into(),
+            }],
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut db = db_with(cfg);
+        let form = ObjectForm::open(&mut db, "ОбработкаТипов", Some("Форма")).unwrap();
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        assert_eq!(form.get("Строка"), Some(&Value::String(String::new())));
+        assert_eq!(form.get("Число"), Some(&Value::Number(0.0)));
+        assert_eq!(form.get("Дата"), Some(&Value::Date(String::new())));
+        assert_eq!(form.get("Флаг"), Some(&Value::Bool(false)));
+        assert_eq!(
+            form.get("Таблица"),
+            Some(&Value::String("ТаблицаЗначений: 0 строк, 0 колонок".into()))
+        );
+        assert_marker(&form, "СписокЗначений", "СписокЗначений");
+        assert_marker(&form, "Дерево", "ДеревоЗначений");
+        let sheet = assert_marker(&form, "ТабДок", "ТабличныйДокумент");
+        assert!(matches!(sheet.get("Области"), Some(Value::Array(a)) if a.is_empty()));
+        assert_marker(&form, "Ид", "УникальныйИдентификатор");
+        assert_marker(&form, "ДинСписок", "ДинамическийСписок");
+        assert_eq!(form.get("Структура"), Some(&Value::Structure(BTreeMap::new())));
+        assert_eq!(form.get("Массив"), Some(&Value::Array(Vec::new())));
+        assert_eq!(form.get("Соответствие"), Some(&Value::Map(Vec::new())));
+        let color = assert_marker(&form, "Цвет", "Цвет");
+        assert_eq!(color.get("Красный"), Some(&Value::Number(0.0)));
+        assert_eq!(color.get("Зеленый"), Some(&Value::Number(0.0)));
+        assert_eq!(color.get("Синий"), Some(&Value::Number(0.0)));
+        assert_marker(&form, "Шрифт", "Шрифт");
+        let formatted = assert_marker(&form, "ФорматированнаяСтрока", "ФорматированнаяСтрока");
+        assert!(matches!(formatted.get("Части"), Some(Value::Array(a)) if a.is_empty()));
+        assert_eq!(formatted.get("Текст"), Some(&Value::String(String::new())));
+        assert_marker(&form, "ФорматированныйДокумент", "ФорматированныйДокумент");
+        assert_marker(&form, "ТекстовыйДокумент", "ТекстовыйДокумент");
+        let period = assert_marker(&form, "Период", "СтандартныйПериод");
+        assert_eq!(period.get("ДатаНачала"), Some(&Value::Date(String::new())));
+        assert_eq!(period.get("ДатаОкончания"), Some(&Value::Date(String::new())));
+        assert_marker(
+            &form,
+            "Компоновщик",
+            "КомпоновщикНастроекКомпоновкиДанных",
+        );
+        let empty_ref = Value::Ref(crate::core::Ref::new("", ""));
+        assert_eq!(form.get("СсылкаСправочник"), Some(&empty_ref));
+        assert_eq!(form.get("СсылкаДокумент"), Some(&empty_ref));
+        assert_eq!(form.get("СсылкаНаОбъект"), Some(&empty_ref));
+        assert_eq!(
+            form.get("РешеннаяСсылка"),
+            Some(&Value::Ref(crate::core::Ref::new("КаталогТест", "")))
+        );
+        assert_eq!(form.get("НеизвестнаяСсылка"), Some(&Value::Undefined));
+        assert_eq!(form.get("Объединение"), Some(&Value::Undefined));
+        // Declared parameters without a supplied value stay Неопределено (1C
+        // leaves unpassed form parameters undefined), while their layout type
+        // metadata is decoded above.
+        assert_eq!(form.parameter("Организация"), Some(&Value::Undefined));
+        assert_eq!(form.parameter("СтрокаПараметр"), Some(&Value::Undefined));
     }
 }
