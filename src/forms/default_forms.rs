@@ -351,39 +351,70 @@ fn enrich_from_meta(model: &mut FormModel, meta: &MetadataObject) {
     }
 }
 
-fn apply_configured_layout(model: &mut FormModel, meta: &MetadataObject, form: &FormMeta) {
+fn apply_configured_layout_with_resolver<F: FnMut(&str) -> Option<String>>(
+    model: &mut FormModel,
+    meta: &MetadataObject,
+    form: &FormMeta,
+    resolve: &mut F,
+) {
     model.title = form.name.clone();
-    model.apply_layout(form);
+    model.apply_layout_with_resolver(form, resolve);
     enrich_from_meta(model, meta);
 }
 
 /// Configured item form: the metadata structure titled by the form name.
 /// Its layout is not available here (see [`crate::meta::forms`]).
-fn configured_item_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
+fn configured_item_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    form: &FormMeta,
+    resolve: &mut F,
+) -> FormModel {
     let mut model = build_item_form(meta);
-    apply_configured_layout(&mut model, meta, form);
+    apply_configured_layout_with_resolver(&mut model, meta, form, resolve);
     model
 }
 
-fn configured_list_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
+fn configured_list_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    form: &FormMeta,
+    resolve: &mut F,
+) -> FormModel {
     let mut model = build_list_form(meta);
-    apply_configured_layout(&mut model, meta, form);
+    apply_configured_layout_with_resolver(&mut model, meta, form, resolve);
     model
 }
 
 /// Item form for the object: the configured form when the configuration
 /// defines one, otherwise the auto-generated default form.
 pub fn item_form(meta: &MetadataObject) -> FormModel {
+    item_form_with_resolver(meta, |_| None)
+}
+
+/// Like [`item_form`], resolving `#<guid>` layout type hints through
+/// `resolve(guid_lowercase)` -> metadata object name.
+pub fn item_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    mut resolve: F,
+) -> FormModel {
     match meta.form(FormKind::Item) {
-        Some(form) => configured_item_form(meta, form),
+        Some(form) => configured_item_form_with_resolver(meta, form, &mut resolve),
         None => build_item_form(meta),
     }
 }
 
 /// List form for the object: configured form first, generated default second.
 pub fn list_form(meta: &MetadataObject) -> FormModel {
+    list_form_with_resolver(meta, |_| None)
+}
+
+/// Like [`list_form`], resolving `#<guid>` layout type hints through
+/// `resolve(guid_lowercase)` -> metadata object name.
+pub fn list_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    mut resolve: F,
+) -> FormModel {
     match meta.form(FormKind::List) {
-        Some(form) => configured_list_form(meta, form),
+        Some(form) => configured_list_form_with_resolver(meta, form, &mut resolve),
         None => build_list_form(meta),
     }
 }
@@ -425,10 +456,19 @@ pub fn build_choice_form(meta: &MetadataObject) -> FormModel {
 /// Choice form for the object: the configured form when the configuration
 /// defines one, otherwise the auto-generated default choice form.
 pub fn choice_form(meta: &MetadataObject) -> FormModel {
+    choice_form_with_resolver(meta, |_| None)
+}
+
+/// Like [`choice_form`], resolving `#<guid>` layout type hints through
+/// `resolve(guid_lowercase)` -> metadata object name.
+pub fn choice_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    mut resolve: F,
+) -> FormModel {
     match meta.form(FormKind::Choice) {
         Some(form) => {
             let mut model = build_choice_form(meta);
-            apply_configured_layout(&mut model, meta, form);
+            apply_configured_layout_with_resolver(&mut model, meta, form, &mut resolve);
             model
         }
         None => build_choice_form(meta),
@@ -597,30 +637,56 @@ pub fn uses_default_register_record_form(meta: &MetadataObject) -> bool {
     meta.form(FormKind::Item).is_none()
 }
 
-fn configured_register_list_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
+fn configured_register_list_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    form: &FormMeta,
+    resolve: &mut F,
+) -> FormModel {
     let mut model = build_register_list_form(meta);
-    apply_configured_layout(&mut model, meta, form);
+    apply_configured_layout_with_resolver(&mut model, meta, form, resolve);
     model
 }
 
-fn configured_register_record_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
+fn configured_register_record_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    form: &FormMeta,
+    resolve: &mut F,
+) -> FormModel {
     let mut model = build_register_record_form(meta);
-    apply_configured_layout(&mut model, meta, form);
+    apply_configured_layout_with_resolver(&mut model, meta, form, resolve);
     model
 }
 
 /// List form of a register: configured form first, generated default second.
 pub fn register_list_form(meta: &MetadataObject) -> FormModel {
+    register_list_form_with_resolver(meta, |_| None)
+}
+
+/// Like [`register_list_form`], resolving `#<guid>` layout type hints through
+/// `resolve(guid_lowercase)` -> metadata object name.
+pub fn register_list_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    mut resolve: F,
+) -> FormModel {
     match meta.form(FormKind::List) {
-        Some(form) => configured_register_list_form(meta, form),
+        Some(form) => configured_register_list_form_with_resolver(meta, form, &mut resolve),
         None => build_register_list_form(meta),
     }
 }
 
 /// Record form of a register: configured form first, generated default second.
 pub fn register_record_form(meta: &MetadataObject) -> FormModel {
+    register_record_form_with_resolver(meta, |_| None)
+}
+
+/// Like [`register_record_form`], resolving `#<guid>` layout type hints
+/// through `resolve(guid_lowercase)` -> metadata object name.
+pub fn register_record_form_with_resolver<F: FnMut(&str) -> Option<String>>(
+    meta: &MetadataObject,
+    mut resolve: F,
+) -> FormModel {
     match meta.form(FormKind::Item) {
-        Some(form) => configured_register_record_form(meta, form),
+        Some(form) => configured_register_record_form_with_resolver(meta, form, &mut resolve),
         None => build_register_record_form(meta),
     }
 }

@@ -5749,12 +5749,19 @@ mod tests {
                     .collect()
             };
             assert_eq!(object_keys(&config_from_dt), object_keys(&config_before));
+            // Both `.dt` loaders expose the same metadata type-GUID map as the
+            // 1CD CF loader, so form layout `#guid` hints resolve identically.
+            assert_eq!(
+                config_from_dt.form_type_guids(),
+                config_before.form_type_guids()
+            );
 
             // Full database read from the exported `.dt`.
             let mut cursor = std::io::Cursor::new(&bytes);
             let (config_loaded, db_after, tables_after) =
                 crate::meta::loader::load_dt_database(&mut cursor)?;
             let plans = crate::meta::loader::load_dt_plans(&mut std::io::Cursor::new(&bytes))?;
+            assert_eq!(plans.config.form_type_guids(), config_before.form_type_guids());
             assert_eq!(plans.schema, schema);
             assert_eq!(plans.config.objects.len(), config_before.objects.len());
             assert_eq!(tables_after.len(), plans.tables.len());

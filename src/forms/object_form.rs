@@ -49,6 +49,13 @@ const NAME_KEY: &str = "\u{1}1c_name";
 /// `УникальныйИдентификатор` (UUID). The layout decoder reports platform
 /// type descriptions as GUIDs, so these well-known ids are resolved here.
 const TABLE_VALUE_TYPE_GUID: &str = "#acf6192e-81ca-46ef-93a6-5a6968b78663";
+/// Sentinel table handle carried by [`ObjectForm::attributes`] for a
+/// `ТаблицаЗначений` form attribute. Each form run gets a fresh interpreter,
+/// so the real table is re-created from [`ObjectForm::internal`] by the
+/// generated `ЗначениеИзСтрокиВнутр(...)` preamble; the sentinel only marks
+/// the attribute type for host-side descriptors/display and is chosen outside
+/// the range of interpreter table ids (`0..value_tables.len()`).
+const TABLE_ATTRIBUTE_PLACEHOLDER_ID: usize = usize::MAX;
 const VALUE_LIST_TYPE_GUID: &str = "#4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 const VALUE_TREE_TYPE_GUID: &str = "#e603c0f2-92fb-4d47-8f38-a44a381cf235";
 const SPREADSHEET_TYPE_GUID: &str = "#e603103e-a318-4edc-a014-b1c6cf94d49f";
@@ -122,6 +129,13 @@ pub struct ObjectForm {
     /// Form parameters (`Параметры.<name>`), initialized from the form layout
     /// parameters and/or supplied by the opener.
     pub parameters: BTreeMap<String, Value>,
+    /// Display titles/synonyms of form attributes decoded from the layout
+    /// (`Форма.ПолучитьРеквизиты()` / host descriptors); keyed by lowercase
+    /// attribute name.
+    pub attribute_titles: BTreeMap<String, String>,
+    /// Display titles/synonyms of form parameters decoded from the layout;
+    /// keyed by lowercase parameter name.
+    pub parameter_titles: BTreeMap<String, String>,
     /// Properties/variables of the modeled owner object (`ЭтотОбъект` /
     /// `ОбработкаОбъект` / `ОтчетОбъект`), persisted between runs.
     pub object_properties: BTreeMap<String, Value>,
@@ -652,6 +666,8 @@ fn build_model_for(
         bool,
         BTreeMap<String, AttrHint>,
         Vec<String>,
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
     ),
     FormError,
 > {
@@ -670,12 +686,39 @@ fn build_model_for(
         Some(form) => {
             let model = build_configured_model(obj, form, config);
             let hints = hints_from_form(Some(form), config);
-            let parameters = form
-                .layout
-                .as_ref()
-                .map(|layout| layout.parameters.iter().map(|p| p.name.clone()).collect())
-                .unwrap_or_default();
-            Ok((model, Some(form.name.clone()), false, hints, parameters))
+            let mut parameters = Vec::new();
+            let mut attribute_titles = BTreeMap::new();
+            let mut parameter_titles = BTreeMap::new();
+            if let Some(layout) = form.layout.as_ref() {
+                for attr in &layout.attributes {
+                    let title = attr
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(attr.name.as_str());
+                    attribute_titles.insert(attr.name.to_lowercase(), title.to_string());
+                }
+                for param in &layout.parameters {
+                    parameters.push(param.name.clone());
+                    let title = param
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(param.name.as_str());
+                    parameter_titles.insert(param.name.to_lowercase(), title.to_string());
+                }
+            }
+            Ok((
+                model,
+                Some(form.name.clone()),
+                false,
+                hints,
+                parameters,
+                attribute_titles,
+                parameter_titles,
+            ))
         }
         None => Ok((
             build_default_model(obj),
@@ -683,6 +726,8 @@ fn build_model_for(
             true,
             BTreeMap::new(),
             Vec::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
         )),
     }
 }
@@ -716,7 +761,7 @@ impl ObjectForm {
             .object(object_name)
             .cloned()
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
-        let (model, chosen, default_form, hints, declared_parameters) =
+        let (model, chosen, default_form, hints, declared_parameters, attribute_titles, parameter_titles) =
             build_model_for(&obj, form_name, &db.config)?;
         let mut form = ObjectForm {
             object: obj.name.clone(),
@@ -727,6 +772,8 @@ impl ObjectForm {
             attributes: BTreeMap::new(),
             attribute_tables: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            attribute_titles,
+            parameter_titles,
             object_properties: BTreeMap::new(),
             object_module_error: None,
             procedures: Vec::new(),
@@ -777,6 +824,8 @@ impl ObjectForm {
             attributes: BTreeMap::new(),
             attribute_tables: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            attribute_titles: BTreeMap::new(),
+            parameter_titles: BTreeMap::new(),
             object_properties: BTreeMap::new(),
             object_module_error: None,
             procedures: Vec::new(),
@@ -823,6 +872,16 @@ impl ObjectForm {
             self.object_properties
                 .entry(attr.name.clone())
                 .or_insert(value);
+        }
+        // Modeled default for object tabular sections: an empty collection so
+        // `Для Каждого ... Из Объект.<ТабличнаяЧасть>` behaves like an empty
+        // table instead of failing on Неопределено. The interpreter registry
+        // owns real `ТаблицаЗначений` handles per run, so the host-side object
+        // marker carries an empty Массив (iteration and Количество work).
+        for section in &obj.tabular_sections {
+            self.object_properties
+                .entry(section.name.clone())
+                .or_insert_with(|| Value::Array(Vec::new()));
         }
         for (name, value) in &self.object_properties {
             let key = name.to_lowercase();
@@ -928,12 +987,11 @@ impl ObjectForm {
                         self.attribute_tables
                             .insert(name.clone(), decoded);
                     }
+                    // Real `ТаблицаЗначений` runtime value (with the declared
+                    // columns from the layout) instead of a descriptive string.
                     self.attributes.insert(
                         name,
-                        Value::String(format!(
-                            "ТаблицаЗначений: 0 строк, {} колонок",
-                            hint.columns.len()
-                        )),
+                        Value::ValueTable(TABLE_ATTRIBUTE_PLACEHOLDER_ID),
                     );
                 } else {
                     self.attributes
@@ -952,6 +1010,28 @@ impl ObjectForm {
                     self.attributes.insert(v.clone(), Value::Undefined);
                 }
             }
+        }
+        // Standard managed-form properties (declared by the platform, not in
+        // the layout attribute table): modeled defaults `Модифицированность =
+        // Ложь`, `ТолькоПросмотр = Ложь`, `ОписаниеОповещенияОЗакрытии =
+        // Неопределено`. `РежимОткрытияОкнаФормы` is a global enumeration
+        // handled by the interpreter, not a form attribute.
+        for (name, default) in [
+            ("Модифицированность", Value::Bool(false)),
+            ("ТолькоПросмотр", Value::Bool(false)),
+            ("ОписаниеОповещенияОЗакрытии", Value::Undefined),
+        ] {
+            if let Some((_, existing)) = self
+                .attributes
+                .iter_mut()
+                .find(|(k, _)| names_eq(k, name))
+            {
+                if matches!(existing, Value::Undefined) && matches!(default, Value::Bool(_)) {
+                    *existing = default;
+                }
+                continue;
+            }
+            self.attributes.insert(name.to_string(), default);
         }
     }
 
@@ -1393,11 +1473,78 @@ impl ObjectForm {
         }
     }
 
+    /// Metadata kind prefix used in full managed-form names (as exposed by
+    /// `ИмяФормы`): `Справочник`, `Документ`, `Отчет`, `Обработка`, ...
+    fn kind_prefix(kind: &ObjectKind) -> Option<&'static str> {
+        Some(match kind {
+            ObjectKind::Catalog => "Справочник",
+            ObjectKind::Document => "Документ",
+            ObjectKind::DocumentJournal => "ЖурналДокументов",
+            ObjectKind::BusinessProcess => "БизнесПроцесс",
+            ObjectKind::Task => "Задача",
+            ObjectKind::Enumeration => "Перечисление",
+            ObjectKind::AccumulationRegister => "РегистрНакопления",
+            ObjectKind::InformationRegister => "РегистрСведений",
+            ObjectKind::Report => "Отчет",
+            ObjectKind::DataProcessor => "Обработка",
+            ObjectKind::Constant => "Константа",
+            ObjectKind::ChartOfAccounts => "ПланСчетов",
+            ObjectKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
+            ObjectKind::ChartOfCalculationTypes => "ПланВидовРасчета",
+            ObjectKind::AccountingRegister => "РегистрБухгалтерии",
+            ObjectKind::CalculationRegister => "РегистрРасчета",
+            ObjectKind::ExchangePlan => "ПланОбмена",
+            ObjectKind::FilterCriterion => "КритерийОтбора",
+            ObjectKind::Sequence => "Последовательность",
+            ObjectKind::ExternalDataSource => "ВнешнийИсточникДанных",
+        })
+    }
+
+    /// Full managed-form name (`<kind>.<object>.Форма.<form>`), e.g.
+    /// `Документ.Заказ.Форма.ФормаДокумента`, matching `ИмяФормы` in 1C.
+    /// Falls back to the short form name (or empty for generated forms) when
+    /// the owner object kind has no modeled prefix.
+    pub fn full_form_name(&self) -> String {
+        let Some(name) = self
+            .form_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return self.form_name.clone().unwrap_or_default();
+        };
+        if name.contains(".Форма.") {
+            return name.to_string();
+        }
+        match Self::kind_prefix(&self.object_kind) {
+            Some(prefix) => format!("{}.{}.Форма.{}", prefix, self.object, name),
+            None => name.to_string(),
+        }
+    }
+
+    /// Layout title/synonym of a form attribute (case-insensitive), falling
+    /// back to the attribute name when the layout declares none.
+    pub fn attribute_title(&self, name: &str) -> Option<&str> {
+        self.attribute_titles
+            .get(&name.trim().to_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Layout title/synonym of a form parameter (case-insensitive), falling
+    /// back to the parameter name when the layout declares none.
+    pub fn parameter_title(&self, name: &str) -> Option<&str> {
+        self.parameter_titles
+            .get(&name.trim().to_lowercase())
+            .map(String::as_str)
+    }
+
     /// Builds the managed-form context passed into the interpreter for one
     /// run: form name/title/object, parameters, attributes, elements, commands
     /// and the report/data-processor object module.
     fn form_context(&self) -> crate::lang::FormContext {
-        let mut ctx = crate::lang::FormContext::new(self.form_name.clone().unwrap_or_default());
+        // `ИмяФормы` in 1C is the full `<kind>.<object>.Форма.<form>` name;
+        // the short configured form name stays in `self.form_name`.
+        let mut ctx = crate::lang::FormContext::new(self.full_form_name());
         ctx.title = self.model.title.clone();
         ctx.object = Value::Undefined;
         ctx.object_name = self.object.clone();
@@ -1748,15 +1895,10 @@ impl ObjectForm {
         for (key_lower, internal) in &markers {
             let canonical = self.canonical_name(key_lower);
             self.internal.insert(key_lower.clone(), internal.clone());
-            if let Some(table) = parse_internal_table(internal) {
-                let rows = table.row_count();
-                let cols = table.columns.len();
+            if parse_internal_table(internal).is_some() {
                 self.attributes.insert(
                     canonical,
-                    Value::String(format!(
-                        "ТаблицаЗначений: {} строк, {} колонок",
-                        rows, cols
-                    )),
+                    Value::ValueTable(TABLE_ATTRIBUTE_PLACEHOLDER_ID),
                 );
             }
         }
@@ -2797,7 +2939,7 @@ mod tests {
         );
         assert!(form.messages.iter().any(|m| m.contains("Сформировано строк: 2")));
         assert!(form.table("Результат").is_some());
-        assert!(matches!(form.get("Результат"), Some(Value::String(_))));
+        assert!(matches!(form.get("Результат"), Some(Value::ValueTable(_))));
         // The value table survives into the next run through the internal
         // serialization preamble.
         form.apply_command("КомандаСформировать", &mut db)
@@ -3618,8 +3760,16 @@ mod tests {
         assert!(form.open_error.is_none(), "{:?}", form.open_error);
         assert_eq!(
             form.get("ВладелецФормы"),
-            Some(&Value::String("Владелец:ФормаОтчета".into()))
+            Some(&Value::String(
+                "Владелец:Отчет.ОтчетФормы.Форма.ФормаОтчета".into()
+            ))
         );
+        assert_eq!(
+            form.full_form_name(),
+            "Отчет.ОтчетФормы.Форма.ФормаОтчета"
+        );
+        assert_eq!(form.attribute_title("ВладелецФормы"), Some("ВладелецФормы"));
+        assert_eq!(form.parameter_title("Период"), Some("Период"));
         assert_eq!(
             form.get("КлючУникальности"),
             Some(&Value::String("Ключ:Отчёт с контекстом".into()))
@@ -3636,7 +3786,7 @@ mod tests {
         assert!(form
             .messages
             .iter()
-            .any(|m| m.contains("форма=ФормаОтчета;период=2026")));
+            .any(|m| m.contains("форма=Отчет.ОтчетФормы.Форма.ФормаОтчета;период=2026")));
         assert!(form
             .messages
             .iter()
@@ -4402,9 +4552,10 @@ mod tests {
         assert_eq!(form.get("Число"), Some(&Value::Number(0.0)));
         assert_eq!(form.get("Дата"), Some(&Value::Date(String::new())));
         assert_eq!(form.get("Флаг"), Some(&Value::Bool(false)));
+        assert!(matches!(form.get("Таблица"), Some(Value::ValueTable(_))));
         assert_eq!(
-            form.get("Таблица"),
-            Some(&Value::String("ТаблицаЗначений: 0 строк, 0 колонок".into()))
+            value_display(form.get("Таблица").unwrap()),
+            "ТаблицаЗначений"
         );
         assert_marker(&form, "СписокЗначений", "СписокЗначений");
         assert_marker(&form, "Дерево", "ДеревоЗначений");
@@ -4545,5 +4696,118 @@ mod tests {
         assert_eq!(form.get("Неизвестная"), Some(&Value::Undefined));
         assert_eq!(form.parameter("Организация"), Some(&Value::Undefined));
         assert_eq!(form.parameter("Режим"), Some(&Value::Undefined));
+    }
+
+    #[test]
+    fn table_attribute_is_value_table_with_columns_and_standard_form_properties() {
+        let module = r#"
+        Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+            Колонки = ЭтаФорма.ПолучитьРеквизиты("Таблица");
+            Сообщить("колонок=" + Строка(Колонки.Количество()));
+            Для Каждого Колонка Из Колонки Цикл
+                Сообщить("колонка=" + Колонка.Имя);
+            КонецЦикла;
+            Т = РеквизитФормыВЗначение("Таблица");
+            Сообщить("строк=" + Строка(Т.Количество()) + ";полей=" + Строка(Т.Колонки.Количество()));
+            ОписаниеОповещенияОЗакрытии = Новый ОписаниеОповещения("Закрытие", ЭтотОбъект);
+            Модифицированность = Истина;
+            ТолькоПросмотр = Истина;
+        КонецПроцедуры
+        Процедура Проверить()
+            Сообщить("м=" + Строка(Модифицированность) + ";т=" + Строка(ТолькоПросмотр) + ";о=" + Строка(ОписаниеОповещенияОЗакрытии <> Неопределено));
+        КонецПроцедуры
+        "#;
+        let table_attr = FormLayoutAttribute {
+            id: 1,
+            name: "Таблица".into(),
+            title: Some("Таблица данных".into()),
+            ty_hint: Some(TABLE_VALUE_TYPE_GUID.into()),
+            main: false,
+            columns: vec![
+                FormLayoutAttribute {
+                    id: 2,
+                    name: "Код".into(),
+                    title: Some("Код строки".into()),
+                    ty_hint: Some("String(10)".into()),
+                    main: false,
+                    columns: Vec::new(),
+                },
+                FormLayoutAttribute {
+                    id: 3,
+                    name: "Сумма".into(),
+                    title: Some("Сумма строки".into()),
+                    ty_hint: Some("Number(10,2)".into()),
+                    main: false,
+                    columns: Vec::new(),
+                },
+            ],
+        };
+        let layout = FormLayout {
+            title: Some("Обработка таблицы".into()),
+            attributes: vec![table_attr],
+            parameters: vec![crate::meta::form_layout::FormLayoutParameter {
+                name: "Отбор".into(),
+                title: Some("Отбор данных".into()),
+                ty_hint: Some("Structure".into()),
+            }],
+            ..Default::default()
+        };
+        let obj = MetadataObject {
+            name: "ОбработкаТаблицы".into(),
+            synonym: "Обработка таблицы".into(),
+            kind: ObjectKind::DataProcessor,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "Форма".into(),
+                kind: FormKind::Item,
+                module: module.to_string(),
+                layout: Some(layout),
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![obj],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut db = db_with(cfg);
+        let mut form = ObjectForm::open(&mut db, "ОбработкаТаблицы", Some("Форма")).unwrap();
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        assert!(matches!(form.get("Таблица"), Some(Value::ValueTable(_))));
+        let cols: Vec<String> = form
+            .table("Таблица")
+            .map(|t| t.columns.clone())
+            .unwrap_or_default();
+        assert_eq!(cols, vec!["Код".to_string(), "Сумма".to_string()]);
+        assert_eq!(form.attribute_title("таблица"), Some("Таблица данных"));
+        assert_eq!(form.parameter_title("отбор"), Some("Отбор данных"));
+        assert_eq!(form.parameter("Отбор"), Some(&Value::Undefined));
+        assert_eq!(form.full_form_name(), "Обработка.ОбработкаТаблицы.Форма.Форма");
+        assert_eq!(form.get("Модифицированность"), Some(&Value::Bool(true)));
+        assert_eq!(form.get("ТолькоПросмотр"), Some(&Value::Bool(true)));
+        assert_ne!(
+            form.get("ОписаниеОповещенияОЗакрытии"),
+            Some(&Value::Undefined)
+        );
+        let messages: Vec<&str> = form.messages.iter().map(String::as_str).collect();
+        assert!(messages.contains(&"колонок=2"), "{:?}", messages);
+        assert!(messages.contains(&"колонка=Код"), "{:?}", messages);
+        assert!(messages.contains(&"колонка=Сумма"), "{:?}", messages);
+        assert!(messages.contains(&"строк=0;полей=2"), "{:?}", messages);
+        form.run_procedure(&mut db, "Проверить").unwrap();
+        assert!(form.messages.iter().any(|m| m == "м=Да;т=Да;о=Да"), "{:?}", form.messages);
     }
 }

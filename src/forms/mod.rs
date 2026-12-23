@@ -975,6 +975,39 @@ fn layout_appearance_item(
     Some(item)
 }
 
+/// Applies layout attribute titles/synonyms as fallbacks to form elements
+/// that have no explicit element title.
+fn apply_layout_attribute_titles(
+    elements: &mut [FormElement],
+    layout: &crate::meta::form_layout::FormLayout,
+) {
+    for element in elements {
+        let has_explicit_title = !element.title.trim().is_empty()
+            && element.title != element.name;
+        if !has_explicit_title
+            && matches!(
+                element.kind,
+                ElementKind::Field | ElementKind::CheckBox | ElementKind::Table
+            )
+        {
+            let suffix = element.data_path.rsplit('.').next().unwrap_or("");
+            let attr = layout.attributes.iter().find(|attr| {
+                names_eq(&attr.name, &element.name)
+                    || names_eq(&attr.name, &element.data_path)
+                    || (!suffix.is_empty() && names_eq(&attr.name, suffix))
+            });
+            if let Some(title) = attr
+                .and_then(|attr| attr.title.as_deref())
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                element.title = title.to_string();
+            }
+        }
+        apply_layout_attribute_titles(&mut element.children, layout);
+    }
+}
+
 fn layout_attr_is_dynamic(attr: &crate::meta::form_layout::FormLayoutAttribute) -> bool {
     attr.form_type() == crate::meta::FormType::DynamicList
         || attr
@@ -1499,6 +1532,15 @@ impl FormModel {
                     } else {
                         self.attributes.push(mapped);
                     }
+                }
+            }
+            // Fill missing element titles from the layout attribute synonyms
+            // (same title/synonym source as `Форма.ПолучитьРеквизиты()`).
+            apply_layout_attribute_titles(&mut self.elements, layout);
+            for group in &mut self.groups {
+                apply_layout_attribute_titles(&mut group.children, layout);
+                for page in &mut group.pages {
+                    apply_layout_attribute_titles(&mut page.children, layout);
                 }
             }
             if let Some(title) = layout
@@ -2613,8 +2655,16 @@ mod tests {
             layout: Some(crate::meta::form_layout::FormLayout {
                 attributes: vec![crate::meta::form_layout::FormLayoutAttribute {
                     name: "Организация".into(),
+                    title: Some("Организация формы".into()),
                     ty_hint: Some(format!("#{}", metadata_guid)),
                     main: true,
+                    ..Default::default()
+                }],
+                elements: vec![crate::meta::form_layout::FormLayoutElement {
+                    tag: 35,
+                    name: "Организация".into(),
+                    kind: crate::meta::form_layout::FormLayoutElementKind::Field,
+                    data_path: Some("Организация".into()),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -2634,5 +2684,9 @@ mod tests {
                 object: "Организации".into()
             })
         );
+        assert!(model
+            .elements
+            .iter()
+            .any(|e| e.name == "Организация" && e.title == "Организация формы"));
     }
 }
