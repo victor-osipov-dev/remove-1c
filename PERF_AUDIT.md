@@ -168,3 +168,95 @@ $env:REMOVE1C_RAW_CACHE_MB = '128'
 
 Note: peak RSS is the process-lifetime peak from the OS (`GetProcessMemoryInfo` / `VmHWM`); run each
 measurement in a fresh `mem_info` process so previous loads do not inflate the peak.
+
+## W27 consolidated results (memory / time)
+
+Read-only measurements on this host, one heavy base at a time (never concurrently with other heavy
+loads/compiles), each in a fresh process. `mem_info` reports process RSS/peak from the OS; `--mode
+config` loads metadata only, `--mode full` loads data too. Real-base figures below are committed
+measurements from the W27 tasks (AccBase/УАТ/ЗУП/УПП); synthetic rows are unit/benchmark numbers.
+
+| Task | Scenario | Before | After | Notes |
+|---|---|---|---|---|
+| W27-1 | AccBase `1Cv8.1CD` full | ~10 GB / 441 s | baseline | W26-5 measurement; target for W27-7 |
+| W27-1 | УАТ 2.2.31.1 `.cf` config | ~1.16 GB | baseline | metadata only |
+| W27-1 | InfoBaseClone full (release) | 17.3 MB peak / 37.2 ms | baseline | 3.6 MB base; tooling sanity check |
+| W27-2 | AccBase open (file-backed reader) | 1081 MB / 3.805 s | **25.5 MB / 0.121 s** | no whole-file read |
+| W27-2 | AccBase config-only | 7763 MB / 588 s | **3975 MB / ~85–105 s** | 3114 objects; layout/MXL remain |
+| W27-2 | AccBase full `load_from_cd1` | ~10 GB / 441 s | **5162 MB / 109.5 s** | 22 610 catalog elements, 65 docs, 32 219 info records, 12 postings |
+| W27-2 | InfoBaseClone full (release) | 21.6 MB / 0.095 s | **12.9 MB / 0.025 s** | small-base regression check |
+| W27-3 | Raw store УАТ | 34.0 MB | **22.2 MB** (−35%) | compact lazy `RawTableStore` |
+| W27-3 | Raw store ЗУП | 977.6 MB | **185.1 MB** (−81%, 5.3×) | УПП after: 23.6 MB |
+| W27-3 | Raw phase УАТ / ЗУП | 0.84 s / 16.55 s | **0.73 s / 12.55 s** | same row/cell/table counts |
+| W27-6 | 8 server sessions (synthetic 20k catalog / 5k docs) | +51.1 MB / 55 ms | **+0.4 MB / 0 ms** | shared `Arc` config + COW `Db` |
+| W27-6 | InfoBaseClone 4/8 sessions | — | ~+0.1 MB | per-session overhead |
+| W27-9 | Snapshot save (72.5 MiB data snapshot) | 1371 ms / +97.7 MiB peak | **906 ms / +0.4 MiB peak** | streaming BufWriter + temp/rename |
+| W27-9 | Snapshot load | 1814 ms | 1776 ms (peak −72.5 MiB) | staging copy retained for atomic rollback |
+| W27-10 | GUI synthetic 30k list prep | 3.30 ms | **0.09 ms** (~36×) | cached visible rows/viewport |
+| W27-10 | GUI synthetic search `filtered_indices_view` 30k | 7.63 s | **0.02 ms** | cached fingerprint/indices |
+| W27-10 | GUI generic item 10k tabular clone | 183 ms | **1.43 ms** (~128×) | no full row/element clones per frame |
+| W27-10 | GUI command band 1.5k commands | 3 layouts/panel compute | **3 layouts once, 0/frame** | `view_cache.rs` |
+| W27-11 | УАТ `.cf` config-only peak/time | 1907 MB / 12.25 s | **1892 MB / 10.33 s** | layout parse/shrink/dedup |
+| W27-11 | УАТ `.dt` config-only peak/time | 2023 MB / 17.61 s | **2000 MB / 11.38 s** | |
+| W27-11 | ЗУП `.cf` config-only peak/time | 3821 MB / 87.58 s | **3797 MB / 72.04 s** | |
+| W27-11 | УПП `.dt` config-only peak | 10244 MB | **9482 MB** | |
+| W27-11 | Deduplicated live heap | duplicated modules | **59.7 MB (УАТ) / 146.9 MB (ЗУП) freed** | `deduplicate_module_storage` |
+| W27-12 | Typed `Db` memory УАТ | 91.8 MB | **89.8 MB** | `shrink_to_fit`/`compact_typed_storage` |
+| W27-12 | Typed `Db` memory ЗУП | 1776.6 MB | **1751.2 MB** | ~25 MB slack removed; `BTreeMap` rows still ~1.395 GB (69% empty slots, keys ~193 MB) |
+| W27-13 | MXL template memory (AccBase) | ~1.37 GB templates | **pending (agent-a)** | placeholder — fill from agent-a W27-13 measurement |
+| W27-14 | Compact typed row map (`BTreeMap` → sorted/compact map) | potential ~700+ MB ЗУП / ~60 MB УАТ, keys ~193 MB | **pending (agent-b)** | placeholder — fill from agent-b W27-14 measurement |
+| W27-15 | Storage settings integration + summary | settings framework only | wired into `Cd1File`/`RawTableStore`/`Cache` + `mem_info` | no new real-base load; test baselines unchanged |
+
+### W27-15 wiring (what the numbers depend on)
+
+- `Cd1File::open` / `Cd1File::from_bytes` default page-cache capacity:
+  1. explicit `REMOVE1C_PAGE_CACHE_MB` env value (MiB, optional `m`/`mb` suffix; `0` → one page)
+     if set and valid — kept for backwards compatibility and runtime overrides;
+  2. otherwise `core::storage::effective_page_cache_bytes()` (env/INI/storage settings, default 64 MiB);
+  3. `open_with_cache_bytes` / `from_bytes_with_cache_bytes` always take an explicit budget.
+- `RawTableStore`:
+  - `REMOVE1C_RAW_MODE` (`full`/`eager` vs `compact`/`lazy`) remains the explicit override;
+  - otherwise `RawStoreMode::from_settings(&storage_settings())` — `Compact` for every
+    `StorageMode` (`auto`/`memory`/`hybrid`/`disk`), preserving the W27-3 compact default;
+  - `raw_cache_mb` is reported through `memory_status`/`mem_info` (budget for decoded raw data) and
+    does **not** switch the store to the eager `Full` layout; use `REMOVE1C_RAW_MODE=full` for that.
+- `Cache::for_base` uses the process-global storage settings (`cache_dir_for(base_path)` =
+  `<cache_dir>/<base_hash>`, `cache_compression`, `cache_max_mb`); `Cache::with_settings` /
+  `Cache::for_base_with_settings` take explicit settings.
+- `mem_info` prints `storage:` before loading, and after loading `memory:` (`MemoryStatus`),
+  `storage:` (`StorageSettings::summary`) and `effective:` (resolved mode, page/raw cache bytes,
+  per-base cache root, forms cache/compression), plus `memory_check:` from `check_memory_limit()`
+  (diagnostic only; it never aborts the measurement).
+
+### How to measure
+
+```powershell
+$env:PATH = "C:\tmp\rea-tools\winlibs\app\mingw64\bin;" + $env:PATH
+cargo build --release --bin mem_info
+
+# one base at a time, fresh process, read-only source
+.\target\release\mem_info.exe --mode config "<path>\1Cv8.1CD"   # config-only
+.\target\release\mem_info.exe --mode full   "<path>\1Cv8.1CD"   # full load
+.\target\release\mem_info.exe --mode config "<path>\UATProf_2.2.31.1.cf"
+.\target\release\mem_info.exe --mode full   "<path>\UATProf_2.2.31.1_new_unlock.dt"
+
+# phase timings (stderr + optional log file)
+$env:REMOVE1C_TIMING = '1'
+$env:REMOVE1C_TIMING_LOG = "$env:TEMP\remove1c-timing.log"
+.\target\release\mem_info.exe --mode full "<path>\1Cv8.1CD"
+
+# storage settings smoke check (env overrides INI; INI defaults to %APPDATA%\remove-1c\storage.ini or REMOVE1C_CONFIG)
+$env:REMOVE1C_STORAGE_MODE = 'hybrid'
+$env:REMOVE1C_MEMORY_LIMIT_MB = '768'
+$env:REMOVE1C_MEMORY_HARD_LIMIT_MB = '1024'
+$env:REMOVE1C_PAGE_CACHE_MB = '64'
+$env:REMOVE1C_RAW_CACHE_MB = '128'
+$env:REMOVE1C_CACHE_MAX_MB = '512'
+.\target\release\mem_info.exe --mode config "C:\Users\victor\Documents\InfoBaseClone"
+
+# raw-store mode override for comparison
+$env:REMOVE1C_RAW_MODE = 'full'   # or 'compact' (default)
+```
+
+`mem_info` never writes to the source base. For repeatable storage/cache checks, point
+`REMOVE1C_CACHE_DIR` at a temporary directory and delete it afterwards.

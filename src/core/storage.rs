@@ -635,6 +635,10 @@ impl StorageSettings {
 
 static GLOBAL_SETTINGS: OnceLock<RwLock<StorageSettings>> = OnceLock::new();
 
+/// Serializes tests that replace the process-global settings.
+#[cfg(test)]
+pub(crate) static GLOBAL_SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn global_cell() -> &'static RwLock<StorageSettings> {
     GLOBAL_SETTINGS.get_or_init(|| {
         let (settings, warnings) = StorageSettings::from_env_with_fallback();
@@ -1001,6 +1005,9 @@ mod tests {
 
     #[test]
     fn global_settings_accessor_round_trips() {
+        let _guard = GLOBAL_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let previous = storage_settings();
         let custom = StorageSettings {
             mode: StorageMode::Hybrid,

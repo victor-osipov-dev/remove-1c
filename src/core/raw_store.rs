@@ -668,6 +668,12 @@ pub enum RawStoreMode {
     Full,
 }
 
+impl Default for RawStoreMode {
+    fn default() -> Self {
+        RawStoreMode::Compact
+    }
+}
+
 impl RawStoreMode {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -683,12 +689,31 @@ impl RawStoreMode {
         }
     }
 
-    /// Reads `REMOVE1C_RAW_MODE` (`full` or `compact`/`lazy`, default
-    /// `compact`).
+    /// Reads `REMOVE1C_RAW_MODE` (`full` or `compact`/`lazy`). An explicit,
+    /// non-empty value always wins (kept for backwards compatibility).
+    /// Otherwise the mode follows the storage settings via
+    /// [`RawStoreMode::from_settings`].
     pub fn from_env() -> RawStoreMode {
         match std::env::var("REMOVE1C_RAW_MODE") {
-            Ok(value) => RawStoreMode::parse(&value),
-            Err(_) => RawStoreMode::Compact,
+            Ok(value) if !value.trim().is_empty() => RawStoreMode::parse(&value),
+            _ => RawStoreMode::from_settings(&super::storage::storage_settings()),
+        }
+    }
+
+    /// Default mode implied by [`StorageSettings`](super::storage::StorageSettings).
+    ///
+    /// The compact encoding stays the default in every storage mode (W27-3):
+    /// it is smaller and decodes on demand, which matches `disk`/`hybrid`'s
+    /// bounded-memory policy as well as `memory`/`auto`. `raw_cache_mb`
+    /// budgets decoded raw data (reported through `memory_status`), it does
+    /// not switch the store to the eager `Full` layout; use the explicit
+    /// `REMOVE1C_RAW_MODE=full` override for that.
+    pub fn from_settings(settings: &super::storage::StorageSettings) -> RawStoreMode {
+        match settings.resolved_mode() {
+            super::storage::StorageMode::Disk
+            | super::storage::StorageMode::Hybrid
+            | super::storage::StorageMode::Memory
+            | super::storage::StorageMode::Auto => RawStoreMode::Compact,
         }
     }
 }
@@ -2211,7 +2236,8 @@ impl<'a> RawTableCollector<'a> {
 /// The schema must be the same `DBSchema` the dump was created with (see
 /// [`super::dt_load::flatten_schema_tables`] for the table order). All tables
 /// are decoded, including registers and object kinds that are not modeled.
-/// The storage policy follows `REMOVE1C_RAW_MODE` (default `compact`).
+/// The storage policy follows `REMOVE1C_RAW_MODE` (default `compact`, also
+/// the storage-settings default for every `StorageMode`).
 pub fn load_raw_tables<R: Read>(src: R, schema: &DbSchema) -> Result<RawTableStore, String> {
     let started = Instant::now();
     let mut collector = RawTableCollector::new(schema);
@@ -3692,6 +3718,74 @@ mod tests {
         assert_eq!(RawStoreMode::parse(""), RawStoreMode::Compact);
         assert_eq!(RawStoreMode::Compact.as_str(), "compact");
         assert_eq!(RawStoreMode::Full.as_str(), "full");
+        assert_eq!(RawStoreMode::default(), RawStoreMode::Compact);
+    }
+
+    #[test]
+    fn store_mode_defaults_to_compact_for_all_storage_settings() {
+        use crate::core::storage::{StorageMode, StorageSettings};
+        for mode in [
+            StorageMode::Auto,
+            StorageMode::Memory,
+            StorageMode::Hybrid,
+            StorageMode::Disk,
+        ] {
+            for raw_cache_mb in [0u64, 1, 128, 4096] {
+                for limit in [0u64, 256] {
+                    let settings = StorageSettings {
+                        mode,
+                        memory_limit_mb: limit,
+                        memory_hard_limit_mb: if limit > 0 { limit * 2 } else { 0 },
+                        raw_cache_mb,
+                        ..StorageSettings::default()
+                    };
+                    assert_eq!(
+                        RawStoreMode::from_settings(&settings),
+                        RawStoreMode::Compact,
+                        "mode={:?} limit={} raw_cache_mb={}",
+                        mode,
+                        limit,
+                        raw_cache_mb
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_mode_env_override_and_settings_fallback() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = std::env::var_os("REMOVE1C_RAW_MODE");
+
+        std::env::set_var("REMOVE1C_RAW_MODE", "full");
+        assert_eq!(RawStoreMode::from_env(), RawStoreMode::Full);
+        assert_eq!(RawStoreMode::parse("eager"), RawStoreMode::Full);
+
+        std::env::set_var("REMOVE1C_RAW_MODE", "compact");
+        assert_eq!(RawStoreMode::from_env(), RawStoreMode::Compact);
+
+        // Blank env values are ignored and fall back to storage settings.
+        let settings_guard = crate::core::storage::GLOBAL_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous_settings = crate::core::storage::storage_settings();
+        let mut disk = previous_settings.clone();
+        disk.mode = crate::core::storage::StorageMode::Disk;
+        crate::core::storage::set_storage_settings(disk);
+        std::env::set_var("REMOVE1C_RAW_MODE", "   ");
+        assert_eq!(RawStoreMode::from_env(), RawStoreMode::Compact);
+        std::env::remove_var("REMOVE1C_RAW_MODE");
+        assert_eq!(RawStoreMode::from_env(), RawStoreMode::Compact);
+        crate::core::storage::set_storage_settings(previous_settings);
+        drop(settings_guard);
+
+        match previous {
+            Some(v) => std::env::set_var("REMOVE1C_RAW_MODE", v),
+            None => std::env::remove_var("REMOVE1C_RAW_MODE"),
+        }
     }
 
     #[test]
