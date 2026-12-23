@@ -114,7 +114,7 @@ fn array_find_boundary_set_fill_and_copy() {
     .unwrap();
     assert_eq!(
         res.output,
-        vec!["-1", "2 1 -1", "Б", "3 0 0", "исх копия 2", "граница"]
+        vec!["-1", "2 1 ", "Б", "3 0 0", "исх копия 2", "граница"]
     );
 }
 

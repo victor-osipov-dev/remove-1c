@@ -542,6 +542,17 @@ const OBJ_KIND_KEY: &str = "\u{1}1c_object_collection";
 const XDTO_VALUE_KEY: &str = "\u{1}1c_xdto_value";
 const NODE_KEY: &str = "\u{1}1c_node";
 
+fn key_value_marker(key: Value, value: Value) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(
+        MARKER_KEY.to_string(),
+        Value::String("КлючИЗначение".into()),
+    );
+    s.insert("Ключ".to_string(), key);
+    s.insert("Значение".to_string(), value);
+    Value::Structure(s)
+}
+
 fn marker_with_args(kind: &str, vals: &[Value]) -> Value {
     let mut s = BTreeMap::new();
     s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
@@ -950,6 +961,14 @@ fn canonical_type_name(raw: &str) -> String {
         "таблицазначений" | "valuetable" => "ТаблицаЗначений".into(),
         "строкатаблицызначений" => "СтрокаТаблицыЗначений".into(),
         "колонкитаблицызначений" => "КолонкиТаблицыЗначений".into(),
+        "индексытаблицызначений" | "valuetableindexes" => "ИндексыТаблицыЗначений".into(),
+        "индекстаблицызначений" | "valuetableindex" => "ИндексТаблицыЗначений".into(),
+        "компоновщикнастроеккомпоновкиданных" | "settingscomposer" => {
+            "КомпоновщикНастроекКомпоновкиДанных".into()
+        }
+        "источникдоступныхнастроеккомпоновкиданных" | "settingscomposersource" => {
+            "ИсточникДоступныхНастроекКомпоновкиДанных".into()
+        }
         "списокзначений" | "valuelist" => "СписокЗначений".into(),
         "элементсписказначений" | "valuelistelement" => "ЭлементСпискаЗначений".into(),
         "деревозначений" | "valuetree" => "ДеревоЗначений".into(),
@@ -997,6 +1016,15 @@ fn canonical_type_name(raw: &str) -> String {
             "ПроцессорКомпоновкиДанных".into()
         }
         "построительотчета" | "reportbuilder" => "ПостроительОтчета".into(),
+        "отборкомпоновкиданных" | "datacompositionfilter" => "ОтборКомпоновкиДанных".into(),
+        "элементыотборакомпоновкиданных" | "datacompositionfilteritems" => {
+            "ЭлементыОтбораКомпоновкиДанных".into()
+        }
+        "элементотборакомпоновкиданных" | "datacompositionfilteritem" => {
+            "ЭлементОтбораКомпоновкиДанных".into()
+        }
+        "условноеоформление" | "conditionalappearance" => "УсловноеОформление".into(),
+        "ключизначение" | "keyvalue" => "КлючИЗначение".into(),
         "выборкаизрезультатакомпоновкиданных" | "datacompositionresultselection" => {
             "ВыборкаИзРезультатаКомпоновкиДанных".into()
         }
@@ -1096,6 +1124,20 @@ struct DcsSchemaState {
 #[derive(Debug, Clone, Default)]
 struct DcsSettingsState {
     settings: Settings,
+    /// Lazy `УсловноеОформлениеКомпоновкиДанных` node id in `dcs_appearance_nodes`.
+    appearance: Option<usize>,
+}
+
+/// Node of the modeled `УсловноеОформлениеКомпоновкиДанных` object tree
+/// (conditional appearance elements, their filter groups/items and formatting
+/// parameter values).
+#[derive(Debug, Clone, Default)]
+struct DcsAppearanceNodeState {
+    kind: String,
+    props: BTreeMap<String, Value>,
+    items: Vec<usize>,
+    links: BTreeMap<String, usize>,
+    parent: Option<usize>,
 }
 
 /// State of a modeled `ПроцессорКомпоновкиДанных` BSL object.
@@ -1313,6 +1355,10 @@ struct TabularRowState {
 struct ValueTableState {
     columns: Vec<String>,
     rows: Vec<BTreeMap<String, Value>>,
+    /// Modeled `ТаблицаЗначений.Индексы`: each index is its ordered column
+    /// list. Indexes are metadata only for the in-memory table (lookups still
+    /// scan rows), but they are validated against the table columns.
+    indexes: Vec<Vec<String>>,
 }
 
 /// Row handle of a value table; indexes into the owning table's row list, so
@@ -1990,6 +2036,11 @@ pub struct Interp {
     /// keyed by lowercase attribute name.
     dynamic_list_params: BTreeMap<String, BTreeMap<String, Value>>,
     dynamic_list_filters: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    /// Dynamically assigned `ДинамическийСписок` properties (e.g.
+    /// `ОсновнаяТаблица`) keyed by lowercase attribute name.
+    dynamic_list_props: BTreeMap<String, BTreeMap<String, Value>>,
+    /// `ДинамическийСписок.КомпоновщикНастроек` -> id in `dcs_settings`.
+    dynamic_list_composers: BTreeMap<String, usize>,
     /// User messages accumulated for `ПолучитьСообщенияПользователю`
     /// (modeled `СообщениеПользователю` structures).
     user_messages: Vec<Value>,
@@ -2045,6 +2096,8 @@ pub struct Interp {
     dcs_schemas: Vec<DcsSchemaState>,
     /// Modeled `НастройкиКомпоновкиДанных` objects.
     dcs_settings: Vec<DcsSettingsState>,
+    /// Nodes of modeled `УсловноеОформлениеКомпоновкиДанных` trees.
+    dcs_appearance_nodes: Vec<DcsAppearanceNodeState>,
     /// Modeled `ПроцессорКомпоновкиДанных` objects.
     dcs_processors: Vec<DcsProcessorState>,
     /// Selections returned by `ПроцессорКомпоновкиДанных.Выбрать()`.
@@ -2185,6 +2238,8 @@ impl Interp {
             conditional_appearance_items: Vec::new(),
             dynamic_list_params: BTreeMap::new(),
             dynamic_list_filters: BTreeMap::new(),
+            dynamic_list_props: BTreeMap::new(),
+            dynamic_list_composers: BTreeMap::new(),
             user_messages: Vec::new(),
             lock_manager: LockManager::new("remove1c"),
             lock_owner: "default".to_string(),
@@ -2213,6 +2268,7 @@ impl Interp {
             xpath_results: Vec::new(),
             dcs_schemas: Vec::new(),
             dcs_settings: Vec::new(),
+            dcs_appearance_nodes: Vec::new(),
             dcs_processors: Vec::new(),
             dcs_selections: Vec::new(),
             report_builders: Vec::new(),
@@ -2703,7 +2759,7 @@ impl Interp {
             "заголовок" | "title" => Some(Value::String(self.form_title.clone())),
             "объект" | "object" => Some(self.form_object_marker()),
             "имя" | "имяформы" | "name" | "formname" => {
-                Some(Value::String(self.form_name.clone()))
+                Some(Value::String(self.full_form_name()))
             }
             _ => self
                 .form_attribute_current_value(&key)
@@ -2802,6 +2858,222 @@ impl Interp {
     /// `ОтчетОбъект`). When the host bound a concrete object handle it is
     /// returned as is; a modeled object marker is refreshed with the current
     /// properties and object-module variables.
+    /// Full managed-form name as exposed by `ИмяФормы` on form objects:
+    /// `<kind prefix>.<object>.Форма.<form>` (e.g.
+    /// `Документ.Заказ.Форма.ФормаДокумента`). Falls back to the bare form
+    /// name when the owner metadata object is unknown.
+    fn full_form_name(&self) -> String {
+        if self.form_name.is_empty()
+            || self.form_object_name.is_empty()
+            || self.form_name.contains(".Форма.")
+        {
+            return self.form_name.clone();
+        }
+        let prefix = match self.form_object_kind.as_ref() {
+            Some(ObjectKind::Catalog) => "Справочник",
+            Some(ObjectKind::Document) => "Документ",
+            Some(ObjectKind::DocumentJournal) => "ЖурналДокументов",
+            Some(ObjectKind::BusinessProcess) => "БизнесПроцесс",
+            Some(ObjectKind::Task) => "Задача",
+            Some(ObjectKind::Enumeration) => "Перечисление",
+            Some(ObjectKind::AccumulationRegister) => "РегистрНакопления",
+            Some(ObjectKind::InformationRegister) => "РегистрСведений",
+            Some(ObjectKind::Report) => "Отчет",
+            Some(ObjectKind::DataProcessor) => "Обработка",
+            Some(ObjectKind::Constant) => "Константа",
+            Some(ObjectKind::ChartOfAccounts) => "ПланСчетов",
+            Some(ObjectKind::ChartOfCharacteristicTypes) => "ПланВидовХарактеристик",
+            Some(ObjectKind::ChartOfCalculationTypes) => "ПланВидовРасчета",
+            Some(ObjectKind::AccountingRegister) => "РегистрБухгалтерии",
+            Some(ObjectKind::CalculationRegister) => "РегистрРасчета",
+            Some(ObjectKind::ExchangePlan) => "ПланОбмена",
+            Some(ObjectKind::FilterCriterion) => "КритерийОтбора",
+            Some(ObjectKind::Sequence) => "Последовательность",
+            Some(ObjectKind::ExternalDataSource) => "ВнешнийИсточникДанных",
+            None => return self.form_name.clone(),
+        };
+        format!("{}.{}.Форма.{}", prefix, self.form_object_name, self.form_name)
+    }
+
+    /// Value of a form attribute/object property by name (`РеквизитФормыВЗначение`).
+    fn form_marker_attribute_value(&self, name: &str) -> Value {
+        let key = norm(name);
+        if matches!(key.as_str(), "объект" | "object") {
+            return self.form_object_marker();
+        }
+        self.form_attribute_current_value(&key)
+            .or_else(|| self.form_object_props.get(&key).cloned())
+            .or_else(|| self.form_props.get(&key).cloned())
+            .unwrap_or(Value::Undefined)
+    }
+
+    /// Modeled form attribute descriptors for `Форма.ПолучитьРеквизиты()`.
+    fn form_attributes_descriptors(&self) -> Value {
+        let items = self
+            .form_attributes
+            .values()
+            .filter(|state| !state.kind.eq_ignore_ascii_case("ЭлементФормы"))
+            .map(|state| {
+                let current = self
+                    .form_attribute_current_value(&norm(&state.name))
+                    .unwrap_or(Value::Undefined);
+                let types = Self::described_type_names(&current);
+                let mut fields = BTreeMap::new();
+                fields.insert("Имя".to_string(), Value::String(state.name.clone()));
+                fields.insert(
+                    "Синоним".to_string(),
+                    Value::String(state.name.clone()),
+                );
+                fields.insert(
+                    "Заголовок".to_string(),
+                    Value::String(state.name.clone()),
+                );
+                fields.insert(
+                    "ТипЗначения".to_string(),
+                    Self::described_type_marker(&types),
+                );
+                fields.insert("Значение".to_string(), current);
+                fields.insert(
+                    "ПутьКДанным".to_string(),
+                    Value::String(state.name.clone()),
+                );
+                Value::Structure(fields)
+            })
+            .collect();
+        Value::Array(items)
+    }
+
+    /// Modeled `Форма.ПолучитьРеквизиты(<table attribute>)`: columns of a
+    /// table attribute. Returns an empty array when the attribute is not a
+    /// modeled value table (matches non-table attributes in 1C).
+    fn form_table_columns_descriptors(&self, name: &str) -> Value {
+        let key = norm(name);
+        let Some(state) = self.form_attributes.get(&key) else {
+            return Value::Array(Vec::new());
+        };
+        let value = self
+            .form_attribute_current_value(&key)
+            .or_else(|| state.props.get("значение").cloned())
+            .unwrap_or(Value::Undefined);
+        let Value::ValueTable(id) = value else {
+            return Value::Array(Vec::new());
+        };
+        let Some(table) = self.value_tables.get(id) else {
+            return Value::Array(Vec::new());
+        };
+        Value::Array(
+            table
+                .columns
+                .iter()
+                .map(|col| {
+                    let mut fields = BTreeMap::new();
+                    fields.insert("Имя".to_string(), Value::String(col.clone()));
+                    fields.insert("Синоним".to_string(), Value::String(col.clone()));
+                    fields.insert("Заголовок".to_string(), Value::String(col.clone()));
+                    fields.insert(
+                        "ТипЗначения".to_string(),
+                        Self::described_type_marker(&[]),
+                    );
+                    fields.insert(
+                        "ПутьКДанным".to_string(),
+                        Value::String(format!("{}.{}", name, col)),
+                    );
+                    Value::Structure(fields)
+                })
+                .collect(),
+        )
+    }
+
+    /// Type names inferred from a modeled form attribute value.
+    fn described_type_names(v: &Value) -> Vec<String> {
+        let one = match v {
+            Value::Undefined | Value::Null => return Vec::new(),
+            Value::Bool(_) => "Булево",
+            Value::Number(_) => "Число",
+            Value::String(s) if s.starts_with("ТаблицаЗначений:") => "ТаблицаЗначений",
+            Value::String(_) => "Строка",
+            Value::Date(_) => "Дата",
+            Value::Array(_) => "Массив",
+            Value::Map(_) => "Соответствие",
+            Value::ValueTable(_) => "ТаблицаЗначений",
+            Value::ValueTableRow(_) => "СтрокаТаблицыЗначений",
+            Value::ValueTableColumns(_) => "КолонкиТаблицыЗначений",
+            Value::Structure(s) => match s
+                .get(MARKER_KEY)
+                .and_then(|v| v.as_str())
+                .map(norm)
+                .unwrap_or_default()
+                .as_str()
+            {
+                "списокзначений" | "valuelist" => "СписокЗначений",
+                "деревозначений" | "valuetree" => "ДеревоЗначений",
+                "табличныйдокумент" | "spreadsheetdocument" => "ТабличныйДокумент",
+                "динамическийсписок" | "dynamiclist" => "ДинамическийСписок",
+                "уникальныйидентификатор" => "УникальныйИдентификатор",
+                "описаниетипов" => "ОписаниеТипов",
+                "хранилищезначения" => "ХранилищеЗначения",
+                "картинка" | "picture" | "image" => "Картинка",
+                "форма" | "form" => "Форма",
+                "объектформы" | "formobject" => "ОбъектФормы",
+                _ => "Структура",
+            },
+            Value::Ref(r) => {
+                if r.object.starts_with("Справочник.") {
+                    return vec![format!("СправочникСсылка.{}", &r.object[12..])];
+                }
+                if r.object.starts_with("Документ.") {
+                    return vec![format!("ДокументСсылка.{}", &r.object[9..])];
+                }
+                return vec!["Ссылка".into()];
+            }
+            _ => "Строка",
+        };
+        vec![one.to_string()]
+    }
+
+    fn described_type_marker(types: &[String]) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ОписаниеТипов".into()),
+        );
+        s.insert(
+            MARKER_KEY_TYPES.to_string(),
+            Value::Array(types.iter().cloned().map(Value::String).collect()),
+        );
+        Value::Structure(s)
+    }
+
+    /// Modeled `ПараметрыСеанса` values. Platform session parameters that are
+    /// always initialized by the thin/thick client have modeled defaults so
+    /// standard subsystems checking client launch parameters keep working.
+    fn session_parameter_value(&self, name: &str) -> Value {
+        let key = norm(name);
+        if let Some(v) = self.session_params.get(&key) {
+            return v.clone();
+        }
+        match key.as_str() {
+            "параметрыклиентанасервере" | "clientsessionparameters" => {
+                let bool_entry = |k: &str, v: bool| {
+                    (
+                        Value::String(k.to_string()),
+                        Value::Bool(v),
+                    )
+                };
+                Value::Map(vec![
+                    bool_entry("ПервыйСерверныйВызовВыполнен", true),
+                    bool_entry("ЭтоВебКлиент", false),
+                    bool_entry("ЭтоМобильныйКлиент", false),
+                    bool_entry("ЭтоWindowsКлиент", true),
+                    bool_entry("ЭтоLinuxКлиент", false),
+                    bool_entry("ЭтоMacOSКлиент", false),
+                    bool_entry("ПривилегированныйРежимУстановленПриЗапуске", false),
+                ])
+            }
+            _ => Value::Undefined,
+        }
+    }
+
     fn form_object_marker(&self) -> Value {
         if let Value::Structure(s) = &self.form_object {
             let kind = s.get(MARKER_KEY).and_then(|v| v.as_str()).unwrap_or("");
@@ -2844,7 +3116,7 @@ impl Interp {
         s.insert(MARKER_KEY.to_string(), Value::String("Форма".into()));
         s.insert(NAME_KEY.to_string(), Value::String(self.form_name.clone()));
         s.insert("Имя".to_string(), Value::String(self.form_name.clone()));
-        s.insert("ИмяФормы".to_string(), Value::String(self.form_name.clone()));
+        s.insert("ИмяФормы".to_string(), Value::String(self.full_form_name()));
         s.insert("Заголовок".to_string(), Value::String(self.form_title.clone()));
         s.insert("Объект".to_string(), self.form_object_marker());
         s.insert("Открыта".to_string(), Value::Bool(true));
@@ -4671,6 +4943,11 @@ impl Interp {
                                 | "datacompositionschemadatasets"
                                 | "параметрысхемыкомпоновкиданных"
                                 | "datacompositionschemaparameters"
+                                | "элементыотборадинамическогосписка"
+                                | "dynamiclistfilteritems"
+                                | "элементыусловногооформления"
+                                | "conditionalappearanceitems"
+                                | "элементыусловногооформлениякд"
                         );
                         if matches!(
                             collection_kind.as_str(),
@@ -4692,38 +4969,25 @@ impl Interp {
                                 .to_string();
                             self.form_collection_items(&collection_kind, &own)
                         } else if collection_kind == "фиксированнаяструктура" {
-                            let mut out = Vec::new();
-                            for (k, v) in &s {
-                                if !k.starts_with('\u{1}') {
-                                    out.push(v.clone());
-                                }
-                            }
-                            out
+                            // 1C: iterating a structure yields `КлючИЗначение`
+                            // pairs (`Ключ`, `Значение`), not bare values.
+                            Self::key_value_pairs_from_structure(&s)
                         } else if iter_items {
                             if collection_kind == "строкадеревазначений" {
                                 Vec::new()
-                            } else if collection_kind == "списокзначений" {
-                                self.marker_collection_items(&s)
-                            } else if collection_kind == "строкидеревазначений" {
-                                self.marker_collection_items(&s)
-                            } else if collection_kind == "колонкидеревазначений" {
-                                self.marker_collection_items(&s)
-                            } else if collection_kind == "списокузловdom"
-                                || collection_kind == "коллекцияатрибутовdom"
-                            {
-                                self.marker_collection_items(&s)
                             } else {
-                                match s.get(ITEMS_KEY) {
-                                    Some(Value::Array(items)) => items.clone(),
-                                    _ => Vec::new(),
-                                }
+                                self.marker_collection_items(&s)
                             }
                         } else {
-                            s.into_values().collect()
+                            Self::key_value_pairs_from_structure(&s)
                         }
                     }
-                    // 1C: `Для Каждого Ключ Из Соответствие` iterates keys.
-                    Value::Map(m) => m.into_iter().map(|(k, _)| k).collect(),
+                    // 1C: `Для Каждого КлючИЗначение Из Соответствие` yields
+                    // `КлючИЗначение` pairs (`Ключ`, `Значение`).
+                    Value::Map(m) => m
+                        .into_iter()
+                        .map(|(k, v)| key_value_marker(k, v))
+                        .collect(),
                     // 1C: iterating a value table yields row handles.
                     Value::ValueTable(id) => {
                         let n = self
@@ -4918,6 +5182,11 @@ impl Interp {
                             "параметры" | "parameters" => {
                                 let key = idx.to_1c_string();
                                 self.set_form_parameter(&key, value);
+                                return Ok(());
+                            }
+                            "этотобъект" | "thisobject" | "этаформа" | "thisform" => {
+                                let key = idx.to_1c_string();
+                                self.set_form_attribute(&key, value);
                                 return Ok(());
                             }
                             _ => {}
@@ -5208,6 +5477,55 @@ impl Interp {
                     "типкнопки" | "buttontype" => {
                         Ok(named_marker("Перечисление", "ТипКнопки"))
                     }
+                    "видполяформы" | "formfieldtype" => {
+                        Ok(named_marker("Перечисление", "ВидПоляФормы"))
+                    }
+                    "отображениестраницформы" | "formpagesrepresentation" => Ok(named_marker(
+                        "Перечисление",
+                        "ОтображениеСтраницФормы",
+                    )),
+                    "отображениепредупрежденияприредактировании"
+                    | "openwarningrepresentation" => Ok(named_marker(
+                        "Перечисление",
+                        "ОтображениеПредупрежденияПриРедактировании",
+                    )),
+                    "типгруппыэлементовотборакомпоновкиданных"
+                    | "datacompositionfilteritemgrouptype" => Ok(named_marker(
+                        "Перечисление",
+                        "ТипГруппыЭлементовОтбораКомпоновкиДанных",
+                    )),
+                    "режимотображенияэлементанастройкикомпоновкиданных"
+                    | "datacompositionsettingitemdisplaymode" => Ok(named_marker(
+                        "Перечисление",
+                        "РежимОтображенияЭлементаНастройкиКомпоновкиДанных",
+                    )),
+                    "уровеньжурналарегистрации" | "eventloglevel" => Ok(named_marker(
+                        "Перечисление",
+                        "УровеньЖурналаРегистрации",
+                    )),
+                    "типплатформы" | "platformtype" => {
+                        Ok(named_marker("Перечисление", "ТипПлатформы"))
+                    }
+                    "частидаты" | "dateparts" => {
+                        Ok(named_marker("Перечисление", "ЧастиДаты"))
+                    }
+                    "допустимаядлина" | "allowedlength" => {
+                        Ok(named_marker("Перечисление", "ДопустимаяДлина"))
+                    }
+                    "допустимыйзнак" | "allowedsign" | "sign" => {
+                        Ok(named_marker("Перечисление", "ДопустимыйЗнак"))
+                    }
+                    "режимоткрытияокнаформы" | "formwindowopeningmode" => {
+                        Ok(named_marker("Перечисление", "РежимОткрытияОкнаФормы"))
+                    }
+                    "положениезаголовкаэлементаформы"
+                    | "formitemtitleposition" => Ok(named_marker(
+                        "Перечисление",
+                        "ПоложениеЗаголовкаЭлементаФормы",
+                    )),
+                    "типстрокидерева" | "treerowtype" => {
+                        Ok(named_marker("Перечисление", "ТипСтрокиДерева"))
+                    }
                     "этотобъект" | "thisobject" => Ok(self.form_object_marker()),
                     "этотменеджер" | "thismanager" => Ok(Value::Undefined),
                     _ => Err(LangError::Runtime(format!(
@@ -5390,11 +5708,17 @@ impl Interp {
                     Value::QuerySelection(id) => self.selection_field(id, name),
                     Value::CatalogsRoot => self.catalogs_root_property(name),
                     Value::DocumentsRoot => self.documents_root_property(name),
+                    Value::CatalogManager(catalog) => {
+                        // `Справочники.X.<PredefinedName>` returns a reference to
+                        // the predefined catalog item (modeled key = item name).
+                        Ok(Value::Ref(Ref::new(&catalog, name)))
+                    }
                     Value::CatalogObject(id) => self.get_catalog_property(id, name),
                     Value::DocumentObject(id) => self.get_document_property(id, name),
                     Value::TabularRow(id) => self.get_row_property(id, name),
                     Value::ValueTable(id) => match norm(name).as_str() {
                         "колонки" | "columns" => Ok(Value::ValueTableColumns(id)),
+                        "индексы" | "indexes" => Ok(Self::vt_indexes_marker(id)),
                         _ => Err(LangError::Runtime(format!(
                             "у таблицы значений нет свойства {}",
                             name
@@ -5541,11 +5865,7 @@ impl Interp {
                             return self.tree_row_get_by_marker(&marker, &k);
                         }
                         if kind == "параметрысеанса" || kind == "sessionparameters" {
-                            Ok(self
-                                .session_params
-                                .get(&norm(&k))
-                                .cloned()
-                                .unwrap_or(Value::Undefined))
+                            Ok(self.session_parameter_value(&k))
                         } else if matches!(kind.as_str(), "параметрыприложения" | "applicationsettings")
                         {
                             Ok(Value::Undefined)
@@ -5608,6 +5928,26 @@ impl Interp {
                                 )));
                             }
                             return Ok(Value::Number(data[idx as usize] as f64));
+                        }
+                        if kind == "элементыусловногооформлениякд" {
+                            let parent = streaming_id(&Value::Structure(s.clone()))
+                                .filter(|id| *id < self.dcs_appearance_nodes.len())
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "коллекция условного оформления не найдена".into(),
+                                    )
+                                })?;
+                            let idx = n.max(0.0) as usize;
+                            let child = self.dcs_appearance_nodes[parent]
+                                .items
+                                .get(idx)
+                                .copied()
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "индекс вне границ коллекции условного оформления".into(),
+                                    )
+                                })?;
+                            return Ok(self.dcs_appearance_marker(child));
                         }
                         if kind == "страницыформы" || kind == "formpages" {
                             let idx = n.max(0.0) as usize;
@@ -7914,6 +8254,234 @@ impl Interp {
             })
     }
 
+    fn settings_composer_marker(settings_id: usize) -> Value {
+        streaming_marker("КомпоновщикНастроекКомпоновкиДанных", settings_id)
+    }
+
+    fn call_settings_composer_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_settings.len())
+            .ok_or_else(|| {
+                LangError::Runtime("объект КомпоновщикНастроекКомпоновкиДанных не найден".into())
+            })?;
+        match norm(m).as_str() {
+            "инициализировать" | "initialize" => Ok(Value::Undefined),
+            "получитьнастройки" | "getsettings" | "настройки" | "settings" => {
+                Ok(Self::dcs_settings_marker(id))
+            }
+            "загрузитьнастройки" | "loadsettings" => {
+                if let Some(arg) = args.first() {
+                    if let Value::Structure(vs) = arg {
+                        if names_eq(marker_kind(arg).unwrap_or(""), "НастройкиКомпоновкиДанных") {
+                            let src = dcs_settings_state_id(vs)?;
+                            if let Some(state) = self.dcs_settings.get(src).cloned() {
+                                self.dcs_settings[id] = state;
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "сохранитьнастройки" | "savesettings" => Ok(Value::Undefined),
+            "скопировать" | "copy" => {
+                let state = self.dcs_settings[id].clone();
+                let new_id = self.dcs_settings.len();
+                self.dcs_settings.push(state);
+                Ok(Self::settings_composer_marker(new_id))
+            }
+            "тип" | "type" => Ok(Value::String(
+                "КомпоновщикНастроекКомпоновкиДанных".into(),
+            )),
+            _ => Err(LangError::Runtime(format!(
+                "метод КомпоновщикНастроекКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn vt_indexes_marker(table_id: usize) -> Value {
+        streaming_marker("ИндексыТаблицыЗначений", table_id)
+    }
+
+    fn vt_index_marker(table_id: usize, index: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ИндексТаблицыЗначений".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(table_id as f64));
+        s.insert(INDEX_KEY.to_string(), Value::Number(index as f64));
+        Value::Structure(s)
+    }
+
+    fn call_vt_indexes_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let Some(table_id) = streaming_id(target).filter(|id| *id < self.value_tables.len())
+        else {
+            return Err(LangError::Runtime(
+                "индексы таблицы значений не найдены".into(),
+            ));
+        };
+        let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+        match m {
+            "добавить" | "add" => {
+                let raw_columns: Vec<String> = match &arg0 {
+                    Value::Array(items) => {
+                        items.iter().map(|v| v.to_1c_string()).collect()
+                    }
+                    Value::Undefined => Vec::new(),
+                    other => other
+                        .to_1c_string()
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                };
+                if raw_columns.is_empty() {
+                    return Err(LangError::Runtime(
+                        "ИндексыТаблицыЗначений.Добавить: не указаны колонки индекса".into(),
+                    ));
+                }
+                let mut resolved = Vec::with_capacity(raw_columns.len());
+                for col in raw_columns {
+                    let found = self
+                        .vt_table(table_id)?
+                        .columns
+                        .iter()
+                        .find(|c| names_eq(c, &col))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в таблице значений (добавление индекса)",
+                                col
+                            ))
+                        })?;
+                    resolved.push(found);
+                }
+                let table = self.vt_table_mut(table_id)?;
+                table.indexes.push(resolved);
+                let idx = table.indexes.len() - 1;
+                Ok(Self::vt_index_marker(table_id, idx))
+            }
+            "количество" | "count" => {
+                Ok(Value::Number(self.vt_table(table_id)?.indexes.len() as f64))
+            }
+            "очистить" | "clear" => {
+                self.vt_table_mut(table_id)?.indexes.clear();
+                Ok(Value::Undefined)
+            }
+            "удалить" | "delete" => {
+                let mut idx = arg0.as_number().map(|n| n as isize);
+                if let Value::Structure(s) = &arg0 {
+                    if names_eq(marker_kind(&arg0).unwrap_or(""), "ИндексТаблицыЗначений") {
+                        if s.get(ID_KEY).and_then(|v| v.as_number()) != Some(table_id as f64) {
+                            return Err(LangError::Runtime(
+                                "ИндексыТаблицыЗначений.Удалить: индекс принадлежит другой таблице"
+                                    .into(),
+                            ));
+                        }
+                        idx = s.get(INDEX_KEY).and_then(|v| v.as_number()).map(|n| n as isize);
+                    }
+                }
+                let i = idx.unwrap_or(-1);
+                let table = self.vt_table_mut(table_id)?;
+                if i < 0 || i as usize >= table.indexes.len() {
+                    return Err(LangError::Runtime(format!(
+                        "ИндексыТаблицыЗначений.Удалить: индекс {} вне границ (размер {})",
+                        i,
+                        table.indexes.len()
+                    )));
+                }
+                table.indexes.remove(i as usize);
+                Ok(Value::Undefined)
+            }
+            "получить" | "get" => {
+                let i = arg0.as_number().unwrap_or(-1.0) as isize;
+                let len = self.vt_table(table_id)?.indexes.len();
+                if i >= 0 && (i as usize) < len {
+                    Ok(Self::vt_index_marker(table_id, i as usize))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "индекс" | "index" => {
+                let s = match &arg0 {
+                    Value::Structure(s) => s,
+                    _ => return Ok(Value::Number(-1.0)),
+                };
+                if names_eq(marker_kind(&arg0).unwrap_or(""), "ИндексТаблицыЗначений")
+                    && s.get(ID_KEY).and_then(|v| v.as_number()) == Some(table_id as f64)
+                {
+                    if let Some(i) = s.get(INDEX_KEY).and_then(|v| v.as_number()) {
+                        let i = i as isize;
+                        if i >= 0 && (i as usize) < self.vt_table(table_id)?.indexes.len() {
+                            return Ok(Value::Number(i as f64));
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ИндексыТаблицыЗначений.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_vt_index_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let Some((table_id, index)) = Self::vt_index_parts(target) else {
+            return Err(LangError::Runtime(
+                "индекс таблицы значений не найден".into(),
+            ));
+        };
+        let _ = args;
+        match m {
+            "скопировать" | "copy" => Ok(target.clone()),
+            "удалить" | "delete" => {
+                let table = self.vt_table_mut(table_id)?;
+                if index >= table.indexes.len() {
+                    return Err(LangError::Runtime(
+                        "индекс таблицы значений не найден".into(),
+                    ));
+                }
+                table.indexes.remove(index);
+                Ok(Value::Undefined)
+            }
+            "тип" | "type" => Ok(Value::String("ИндексТаблицыЗначений".into())),
+            _ => Err(LangError::Runtime(format!(
+                "метод ИндексТаблицыЗначений.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn vt_index_parts(target: &Value) -> Option<(usize, usize)> {
+        let Value::Structure(s) = target else {
+            return None;
+        };
+        let table_id = s.get(ID_KEY).and_then(|v| v.as_number())? as usize;
+        let index = s.get(INDEX_KEY).and_then(|v| v.as_number())? as usize;
+        Some((table_id, index))
+    }
+
     fn vt_new_table(&mut self) -> Value {
         let id = self.value_tables.len();
         self.value_tables.push(ValueTableState::default());
@@ -8310,6 +8878,7 @@ impl Interp {
         let mut new_table = ValueTableState {
             columns: source.columns.clone(),
             rows: Vec::new(),
+            indexes: Vec::new(),
         };
         let mut groups: Vec<(Vec<Value>, usize)> = Vec::new();
         for row in &source.rows {
@@ -8986,6 +9555,30 @@ impl Interp {
                         "реквизитформы" | "formattribute" => "РеквизитФормы".into(),
                         "панельформы" | "formpanel" => "Панель".into(),
                         "форма" | "form" => "Форма".into(),
+                        "условноеоформлениекд" => {
+                            "УсловноеОформлениеКомпоновкиДанных".into()
+                        }
+                        "элементусловногооформлениякд" => {
+                            "ЭлементУсловногоОформленияКомпоновкиДанных".into()
+                        }
+                        "элементыусловногооформлениякд" => {
+                            "КоллекцияЭлементовУсловногоОформленияКомпоновкиДанных".into()
+                        }
+                        "отборэлементаусловногооформлениякд" => {
+                            "ОтборКомпоновкиДанных".into()
+                        }
+                        "группаэлементовотбораусловногооформлениякд" => {
+                            "ГруппаЭлементовОтбораКомпоновкиДанных".into()
+                        }
+                        "элементотбораусловногооформлениякд" => {
+                            "ЭлементОтбораКомпоновкиДанных".into()
+                        }
+                        "оформлениеэлементаусловногооформлениякд" => {
+                            "ОформлениеЭлементаУсловногоОформленияКомпоновкиДанных".into()
+                        }
+                        "параметроформленияэлементаусловногооформлениякд" => {
+                            "ЗначениеПараметраНастроекКомпоновкиДанных".into()
+                        }
                         "кнопкиформы" | "formbuttons" | "колонкиэлементаформы"
                         | "formitemcolumns" => "КоллекцияЭлементовФормы".into(),
                         other => canonical_type_name(other),
@@ -9257,6 +9850,15 @@ impl Interp {
 
     /// Items of a metadata collection marker (either stored in its `ITEMS_KEY`
     /// or derived from `Configuration.objects` for object collections).
+    fn key_value_pairs_from_structure(s: &BTreeMap<String, Value>) -> Vec<Value> {
+        s.iter()
+            .filter(|(k, _)| !k.starts_with('\u{1}'))
+            .map(|(k, v)| {
+                key_value_marker(Value::String(k.clone()), v.clone())
+            })
+            .collect()
+    }
+
     fn marker_collection_items(&self, s: &BTreeMap<String, Value>) -> Vec<Value> {
         let marker_kind_text = s
             .get(MARKER_KEY)
@@ -9283,6 +9885,28 @@ impl Interp {
                 }
             }
             return Vec::new();
+        }
+        if marker_kind_text == "элементыусловногооформлениякд" {
+            let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize)
+            else {
+                return Vec::new();
+            };
+            return self
+                .dcs_appearance_nodes
+                .get(id)
+                .map(|node| {
+                    node.items
+                        .iter()
+                        .filter_map(|child| {
+                            if *child < self.dcs_appearance_nodes.len() {
+                                Some(self.dcs_appearance_marker(*child))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         if marker_kind_text == "элементыотборадинамическогосписка"
             || marker_kind_text == "dynamiclistfilteritems"
@@ -9474,6 +10098,27 @@ impl Interp {
     }
 
     fn make_layout_area_marker(name: &str, rows: &[Vec<String>], parameters: &[String]) -> Value {
+        let height = rows.len().max(1);
+        let width = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+        let text = rows
+            .first()
+            .and_then(|r| r.first())
+            .cloned()
+            .unwrap_or_default();
+        Self::make_layout_area_at(name, rows, parameters, 1, 1, height, width, text)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_layout_area_at(
+        name: &str,
+        rows: &[Vec<String>],
+        parameters: &[String],
+        top: usize,
+        left: usize,
+        height: usize,
+        width: usize,
+        text: String,
+    ) -> Value {
         let mut a = BTreeMap::new();
         a.insert(MARKER_KEY.to_string(), Value::String("ОбластьМакета".into()));
         a.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
@@ -9484,7 +10129,169 @@ impl Interp {
             params.insert(p.clone(), Value::Undefined);
         }
         a.insert("Параметры".to_string(), Value::Structure(params));
+        a.insert("Верх".to_string(), Value::Number(top as f64));
+        a.insert("Лево".to_string(), Value::Number(left as f64));
+        a.insert("Высота".to_string(), Value::Number(height as f64));
+        a.insert("Ширина".to_string(), Value::Number(width as f64));
+        a.insert("Текст".to_string(), Value::String(text));
+        a.insert(
+            "Низ".to_string(),
+            Value::Number((top + height.saturating_sub(1)) as f64),
+        );
+        a.insert(
+            "Право".to_string(),
+            Value::Number((left + width.saturating_sub(1)) as f64),
+        );
         Value::Structure(a)
+    }
+
+    fn layout_grid_bounds(grid: &[Vec<String>]) -> (usize, usize) {
+        let height = grid.len();
+        let width = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+        (height, width)
+    }
+
+    fn layout_grid_cell(grid: &[Vec<String>], row1: usize, col1: usize) -> String {
+        if row1 == 0 || col1 == 0 {
+            return String::new();
+        }
+        grid.get(row1 - 1)
+            .and_then(|r| r.get(col1 - 1))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn layout_extract_area(
+        grid: &[Vec<String>],
+        top1: usize,
+        left1: usize,
+        height: usize,
+        width: usize,
+    ) -> Vec<Vec<String>> {
+        let top = top1.saturating_sub(1);
+        let left = left1.saturating_sub(1);
+        let (grid_h, grid_w) = Self::layout_grid_bounds(grid);
+        let mut out = Vec::with_capacity(height);
+        for r in top..top.saturating_add(height) {
+            let mut row = Vec::with_capacity(width);
+            for c in left..left.saturating_add(width) {
+                let cell = if r < grid_h && c < grid_w {
+                    grid.get(r)
+                        .and_then(|row| row.get(c))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                row.push(cell);
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    fn make_subgrid_area(
+        name: &str,
+        grid: &[Vec<String>],
+        top1: usize,
+        left1: usize,
+        height: usize,
+        width: usize,
+    ) -> Value {
+        let rows = Self::layout_extract_area(grid, top1, left1, height, width);
+        let params = mxl::collect_grid_parameters(&rows);
+        let text = Self::layout_grid_cell(grid, top1, left1);
+        Self::make_layout_area_at(name, &rows, &params, top1, left1, height, width, text)
+    }
+
+    fn layout_area_coords(marker: &Value) -> Option<(usize, usize, usize, usize)> {
+        let Value::Structure(s) = marker else {
+            return None;
+        };
+        let num = |key: &str, default: usize| {
+            s.get(key)
+                .and_then(|v| v.as_number())
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or(default)
+        };
+        Some((
+            num("Верх", 1).max(1),
+            num("Лево", 1).max(1),
+            num("Высота", 1).max(1),
+            num("Ширина", 1).max(1),
+        ))
+    }
+
+    fn layout_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let grid = Self::grid_from_value(s.get("СтрокиВсего"));
+        let (grid_h, grid_w) = Self::layout_grid_bounds(&grid);
+        match m {
+            "область" | "area" => {
+                let pos = |i: usize, default: usize| {
+                    args.get(i)
+                        .and_then(|v| v.as_number())
+                        .map(|n| n.max(0.0) as usize)
+                        .filter(|n| *n > 0)
+                        .unwrap_or(default)
+                };
+                let top = pos(0, 1);
+                let left = pos(1, 1);
+                let mut height = pos(2, 1);
+                let mut width = pos(3, 1);
+                if let Some(n) = args.get(2).and_then(|v| v.as_number()) {
+                    if n <= 0.0 {
+                        height = 1;
+                    }
+                }
+                if let Some(n) = args.get(3).and_then(|v| v.as_number()) {
+                    if n <= 0.0 {
+                        width = 1;
+                    }
+                }
+                // Clamp to the remaining grid extent (a bounded range).
+                let height = height.min(grid_h.saturating_add(1).saturating_sub(top));
+                let width = width.min(grid_w.saturating_add(1).saturating_sub(left));
+                Ok(Self::make_subgrid_area(
+                    "", &grid, top, left, height.max(1), width.max(1),
+                ))
+            }
+            "найтитекст" | "findtext" => {
+                let needle = args.first().map(|v| v.to_1c_string()).unwrap_or_default();
+                if needle.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                let (mut top, mut left, height, width) = args
+                    .get(2)
+                    .and_then(Self::layout_area_coords)
+                    .unwrap_or((1, 1, grid_h.max(1), grid_w.max(1)));
+                if top == 0 {
+                    top = 1;
+                }
+                if left == 0 {
+                    left = 1;
+                }
+                for r in top..top.saturating_add(height.max(1)) {
+                    for c in left..left.saturating_add(width.max(1)) {
+                        let cell = Self::layout_grid_cell(&grid, r, c);
+                        if cell.contains(&needle) {
+                            return Ok(Self::make_subgrid_area("", &grid, r, c, 1, 1));
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод Макет.{} не поддерживается (макет {})",
+                name,
+                s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("")
+            ))),
+        }
     }
 
     /// Builds a `Макет` marker. When the configuration has a decoded MXL
@@ -9766,6 +10573,15 @@ impl Interp {
                     self.system_settings.get(&key).cloned()
                 };
                 Ok(result.unwrap_or(Value::Undefined))
+            }
+            "выбрать" | "select" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ВыборкаХранилищаНастроек".into()),
+                );
+                m.insert(ID_KEY.to_string(), Value::Number(0.0));
+                Ok(Value::Structure(m))
             }
             "удалить" | "delete" => {
                 let map = if is_common {
@@ -10362,6 +11178,38 @@ impl Interp {
                 }
                 Ok(named_marker("МетаданныеКоллекция", canonical))
             }
+            "метаданныеопределяемыетипы" | "definedtypes" | "метаданныеопределяемыхтипов" => {
+                let mut st = BTreeMap::new();
+                let type_name = match norm(name).as_str() {
+                    "организация" | "organization" => "СправочникСсылка.Организации".to_string(),
+                    "контрагентбэд" => "СправочникСсылка.Контрагенты".to_string(),
+                    "контрагент" => "СправочникСсылка.Контрагенты".to_string(),
+                    "номенклатура" => "СправочникСсылка.Номенклатура".to_string(),
+                    // Modeled: undefined-type names are not loaded from CONFIG
+                    // metadata yet; expose a deterministic reference type so
+                    // `.Тип.Типы()`/`ПривестиЗначение()` keep working.
+                    _ => format!("СправочникСсылка.{}", name),
+                };
+                st.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ОбъектМетаданных".into()),
+                );
+                st.insert("Имя".to_string(), Value::String(name.to_string()));
+                st.insert("Синоним".to_string(), Value::String(name.to_string()));
+                st.insert(
+                    "ПолноеИмя".to_string(),
+                    Value::String(format!("ОпределяемыйТип.{}", name)),
+                );
+                st.insert(
+                    "ИмяКоллекции".to_string(),
+                    Value::String("ОпределяемыеТипы".into()),
+                );
+                st.insert(
+                    "Тип".to_string(),
+                    Self::described_type_marker(&[type_name.to_string()]),
+                );
+                Ok(Value::Structure(st))
+            }
             "метаданныеобщиемодули" | "метаданныеобщихмодулей" => {
                 let db = self
                     .db
@@ -10373,7 +11221,7 @@ impl Interp {
                 Ok(self.common_module_meta_marker(module))
             }
             "параметрысеанса" | "sessionparameters" => {
-                Ok(self.session_params.get(&norm(name)).cloned().unwrap_or(Value::Undefined))
+                Ok(self.session_parameter_value(name))
             }
             "символы" | "symbols" => Ok(match norm(name).as_str() {
                 "пс" | "lf" => Value::String("\n".into()),
@@ -10433,6 +11281,21 @@ impl Interp {
                 "естьмакет" => Ok(Value::Bool(
                     s.get("ЕстьМакет").map(|v| v.truthy()).unwrap_or(false),
                 )),
+                "высотатаблицы" | "height" => {
+                    let grid = Self::grid_from_value(s.get("СтрокиВсего"));
+                    Ok(Value::Number(Self::layout_grid_bounds(&grid).0 as f64))
+                }
+                "ширинатаблицы" | "width" => {
+                    let grid = Self::grid_from_value(s.get("СтрокиВсего"));
+                    Ok(Value::Number(Self::layout_grid_bounds(&grid).1 as f64))
+                }
+                "строки" | "rows" => {
+                    let grid = Self::grid_from_value(s.get("СтрокиВсего"));
+                    Ok(Self::grid_to_value(&grid))
+                }
+                "области" | "areas" => {
+                    Ok(s.get("Области").cloned().unwrap_or_else(|| Value::Array(Vec::new())))
+                }
                 _ => {
                     if s.get("ЕстьМакет").map(|v| v.truthy()).unwrap_or(false) {
                         Ok(Value::Undefined)
@@ -10444,14 +11307,58 @@ impl Interp {
                     }
                 }
             },
-            "динамическийсписок" | "dynamiclist" => match norm(name).as_str() {
-                "параметры" | "parameters" => Ok(self.dynamic_list_params_marker(own_name)),
-                "отбор" | "filter" => Ok(self.dynamic_list_filter_marker(own_name)),
-                "имя" | "name" => Ok(Value::String(own_name.to_string())),
-                _ => Err(LangError::Runtime(format!(
-                    "у ДинамическогоСписка нет свойства {}",
-                    name
-                ))),
+            "динамическийсписок" | "dynamiclist" => {
+                let list = own_name.to_lowercase();
+                let stored = |prop: &str| {
+                    self.dynamic_list_props
+                        .get(&list)
+                        .and_then(|props| props.get(prop))
+                        .cloned()
+                };
+                match norm(name).as_str() {
+                    "параметры" | "parameters" => Ok(self.dynamic_list_params_marker(own_name)),
+                    "отбор" | "filter" => Ok(self.dynamic_list_filter_marker(own_name)),
+                    "имя" | "name" => Ok(Value::String(own_name.to_string())),
+                    "основнаятаблица" | "maintable" => Ok(stored("основнаятаблица")
+                        .or_else(|| stored("maintable"))
+                        .unwrap_or_else(|| Value::String(String::new()))),
+                    "условноеоформление" | "conditionalappearance" => {
+                        if let Some(v) = stored("условноеоформление")
+                            .or_else(|| stored("conditionalappearance"))
+                        {
+                            if !matches!(v, Value::Undefined | Value::Null) {
+                                return Ok(v);
+                            }
+                        }
+                        Ok(self.conditional_appearance_marker())
+                    }
+                    "текстзапроса" | "querytext" => Ok(stored("текстзапроса")
+                        .or_else(|| stored("querytext"))
+                        .unwrap_or_else(|| Value::String(String::new()))),
+                    "компоновщикнастроек" | "settingscomposer" => {
+                        if let Some(v) = stored("компоновщикнастроек")
+                            .or_else(|| stored("settingscomposer"))
+                        {
+                            if !matches!(v, Value::Undefined | Value::Null) {
+                                return Ok(v);
+                            }
+                        }
+                        let settings_id = if let Some(id) = self.dynamic_list_composers.get(&list)
+                        {
+                            *id
+                        } else {
+                            let id = self.dcs_settings.len();
+                            self.dcs_settings.push(DcsSettingsState::default());
+                            self.dynamic_list_composers.insert(list.clone(), id);
+                            id
+                        };
+                        Ok(Self::settings_composer_marker(settings_id))
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у ДинамическогоСписка нет свойства {}",
+                        name
+                    ))),
+                }
             },
             "параметрыдинамическогосписка" | "dynamiclistparameters" => Ok(self
                 .dynamic_list_params
@@ -10485,6 +11392,116 @@ impl Interp {
                     name
                 ))),
             },
+            "индекстаблицызначений" | "valuetableindex" => {
+                let Some((table_id, index)) = Self::vt_index_parts(&Value::Structure(s.clone()))
+                else {
+                    return Err(LangError::Runtime(
+                        "индекс таблицы значений не найден".into(),
+                    ));
+                };
+                let table = self.value_tables.get(table_id).ok_or_else(|| {
+                    LangError::Runtime("таблица значений не найдена".into())
+                })?;
+                let columns = table.indexes.get(index).cloned().ok_or_else(|| {
+                    LangError::Runtime("индекс таблицы значений не найден".into())
+                })?;
+                match norm(name).as_str() {
+                    "колонки" | "columns" => Ok(Value::Array(
+                        columns.into_iter().map(Value::String).collect(),
+                    )),
+                    "представление" | "presentation" => {
+                        Ok(Value::String(columns.join(", ")))
+                    }
+                    "имя" | "name" => Ok(Value::String(columns.join(", "))),
+                    _ => Err(LangError::Runtime(format!(
+                        "у ИндексаТаблицыЗначений нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "условноеоформлениекд"
+            | "элементусловногооформлениякд"
+            | "отборэлементаусловногооформлениякд"
+            | "группаэлементовотбораусловногооформлениякд"
+            | "элементотбораусловногооформлениякд"
+            | "оформлениеэлементаусловногооформлениякд"
+            | "параметроформленияэлементаусловногооформлениякд" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.dcs_appearance_nodes.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект условного оформления не найден".into())
+                    })?;
+                self.dcs_appearance_node_property(id, name)
+            }
+            "элементыусловногооформлениякд" => match norm(name).as_str() {
+                "количество" | "count" => {
+                    let id = streaming_id(&Value::Structure(s.clone()))
+                        .filter(|id| *id < self.dcs_appearance_nodes.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("коллекция условного оформления не найдена".into())
+                        })?;
+                    Ok(Value::Number(
+                        self.dcs_appearance_nodes[id].items.len() as f64,
+                    ))
+                }
+                _ => Err(LangError::Runtime(format!(
+                    "у ЭлементыУсловногоОформленияКД нет свойства {}",
+                    name
+                ))),
+            }
+            "компоновщикнастроеккомпоновкиданных" | "settingscomposer" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.dcs_settings.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime(
+                            "объект КомпоновщикНастроекКомпоновкиДанных не найден".into(),
+                        )
+                    })?;
+                match norm(name).as_str() {
+                    "настройки" | "settings" => Ok(Self::dcs_settings_marker(id)),
+                    _ => Err(LangError::Runtime(format!(
+                        "у КомпоновщикаНастроекКомпоновкиДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "элементотборакомпоновкиданных" | "datacompositionfilteritem" => {
+                let Some((settings_id, index)) =
+                    Self::dcs_filter_item_parts(&Value::Structure(s.clone()))
+                else {
+                    return Err(LangError::Runtime(
+                        "элемент отбора компоновки данных не найден".into(),
+                    ));
+                };
+                let item = self
+                    .dcs_settings
+                    .get(settings_id)
+                    .and_then(|state| state.settings.filter.get(index))
+                    .cloned()
+                    .ok_or_else(|| {
+                        LangError::Runtime("элемент отбора компоновки данных не найден".into())
+                    })?;
+                match norm(name).as_str() {
+                    "левоезначение" | "leftvalue" => {
+                        Ok(Value::String(item.field.clone()))
+                    }
+                    "правоезначение" | "rightvalue" => Ok(item.value.clone()),
+                    "видсравнения" | "comparisontype" => {
+                        Ok(Value::Ref(Ref::new(
+                            "Перечисление.ВидСравненияКомпоновкиДанных",
+                            dcs_comparison_name(item.comparison),
+                        )))
+                    }
+                    "использование" | "use" => Ok(Value::Bool(true)),
+                    "представление" | "presentation" => {
+                        Ok(Value::String(format!("{} {}", item.field, item.value.to_1c_string()).trim().to_string()))
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у ЭлементаОтбораКомпоновкиДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
             "форма" | "form" => match norm(name).as_str() {
                 "элементы" | "elements" | "элементыформы" | "formitems" => {
                     Ok(self.form_collection_marker("ЭлементыФормы"))
@@ -10500,9 +11517,20 @@ impl Interp {
                     Ok(self.conditional_appearance_marker())
                 }
                 "заголовок" | "title" => Ok(Value::String(self.form_title.clone())),
+                "имяформы" | "formname" => Ok(Value::String(self.full_form_name())),
+                "имя" | "name" => Ok(Value::String(self.form_name.clone())),
                 "уникальныйидентификатор" | "uuid" => Ok(form_uuid_value()),
                 "панель" | "panel" => Ok(named_marker("ПанельФормы", "")),
-                _ => Ok(Value::Undefined),
+                _ => {
+                    let key = norm(name);
+                    if let Some(value) = self.form_attribute_current_value(&key) {
+                        return Ok(value);
+                    }
+                    if let Some(value) = self.form_props.get(&key).cloned() {
+                        return Ok(value);
+                    }
+                    Ok(Value::Undefined)
+                }
             },
             "типданныхxml" | "xmldatatype" => match norm(name).as_str() {
                 "имятипа" | "typename" | "имя" | "name" => Ok(s
@@ -10944,7 +11972,7 @@ impl Interp {
                     }
                 }
                 match key.as_str() {
-                    "метаданные" | "metadata" => Ok(marker_object("Метаданные")),
+                    "метаданные" | "metadata" => Ok(self.form_object_metadata_marker()),
                     "ссылка" | "ref"
                         if matches!(
                             self.form_object_kind,
@@ -10970,6 +11998,8 @@ impl Interp {
                         Ok(self.conditional_appearance_marker())
                     }
                     "заголовок" | "title" => Ok(Value::String(self.form_title.clone())),
+                    "имяформы" | "formname" => Ok(Value::String(self.full_form_name())),
+                    "имя" | "name" => Ok(Value::String(self.form_name.clone())),
                     _ => {
                         if let Some(value) = self.form_attribute_current_value(&key) {
                             return Ok(value);
@@ -11386,7 +12416,7 @@ impl Interp {
             "настройкикомпоновкиданных" | "datacompositionsettings" => {
                 let id = self.dcs_settings.len();
                 self.dcs_settings
-                    .push(DcsSettingsState { settings: Settings::default() });
+                    .push(DcsSettingsState { settings: Settings::default(), appearance: None });
                 Ok(Self::dcs_settings_marker(id))
             }
             "процессоркомпоновкиданных" | "datacompositionprocessor" => {
@@ -11883,6 +12913,30 @@ impl Interp {
                 }
                 Ok(Value::Structure(s))
             }
+            "компоновщикнастроеккомпоновкиданных" | "settingscomposer" => {
+                let id = self.dcs_settings.len();
+                self.dcs_settings.push(DcsSettingsState::default());
+                Ok(Self::settings_composer_marker(id))
+            }
+            "динамическийсписок" | "dynamiclist" => {
+                let name = vals
+                    .first()
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                let mut s = BTreeMap::new();
+                s.insert(MARKER_KEY.to_string(), Value::String("ДинамическийСписок".into()));
+                s.insert(NAME_KEY.to_string(), Value::String(name));
+                Ok(Value::Structure(s))
+            }
+            "источникдоступныхнастроеккомпоновкиданных" | "settingscomposersource" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ИсточникДоступныхНастроекКомпоновкиДанных".into()),
+                );
+                s.insert(ID_KEY.to_string(), Value::Number(0.0));
+                Ok(Value::Structure(s))
+            }
             "табличныйдокумент" | "spreadsheetdocument" => Ok(Self::make_spreadsheet_marker()),
             "деревозначений" | "valuetree" => {
                 let id = self.value_trees.len();
@@ -12012,6 +13066,84 @@ impl Interp {
                 let display = canonical_type_name(type_key);
                 Ok(marker_with_args(&display, &vals))
             }
+            other if other.starts_with("документменеджер.")
+                || other.starts_with("documentmanager.") =>
+            {
+                let wanted = other.split_once('.').map(|(_, x)| x).unwrap_or("");
+                if let Some(db) = &self.db {
+                    if let Some(meta) = db
+                        .config
+                        .objects
+                        .iter()
+                        .find(|o| o.kind == ObjectKind::Document && names_eq(&o.name, wanted))
+                    {
+                        return Ok(Value::DocumentManager(meta.name.clone()));
+                    }
+                }
+                Err(LangError::Runtime(format!(
+                    "менеджер документа {} не найден",
+                    wanted
+                )))
+            }
+            other if other.starts_with("справочникменеджер.")
+                || other.starts_with("catalogmanager.") =>
+            {
+                let wanted = other.split_once('.').map(|(_, x)| x).unwrap_or("");
+                if let Some(db) = &self.db {
+                    if let Some(meta) = db
+                        .config
+                        .objects
+                        .iter()
+                        .find(|o| o.kind == ObjectKind::Catalog && names_eq(&o.name, wanted))
+                    {
+                        return Ok(Value::CatalogManager(meta.name.clone()));
+                    }
+                }
+                Err(LangError::Runtime(format!(
+                    "менеджер справочника {} не найден",
+                    wanted
+                )))
+            }
+            other
+                if other.starts_with("отчетменеджер.")
+                    || other.starts_with("reportmanager.")
+                    || other.starts_with("обработкаменеджер.")
+                    || other.starts_with("dataprocessormanager.") =>
+            {
+                let (prefix, wanted) = if let Some(rest) = other
+                    .strip_prefix("отчетменеджер.")
+                    .or_else(|| other.strip_prefix("reportmanager."))
+                {
+                    ("ОтчетМенеджер", rest)
+                } else {
+                    (
+                        "ОбработкаМенеджер",
+                        other
+                            .strip_prefix("обработкаменеджер.")
+                            .or_else(|| other.strip_prefix("dataprocessormanager."))
+                            .unwrap_or(""),
+                    )
+                };
+                let kind = if prefix == "ОтчетМенеджер" {
+                    ObjectKind::Report
+                } else {
+                    ObjectKind::DataProcessor
+                };
+                if let Some(db) = &self.db {
+                    if let Some(meta) = db
+                        .config
+                        .objects
+                        .iter()
+                        .find(|o| o.kind == kind && names_eq(&o.name, wanted))
+                    {
+                        return Ok(named_marker(prefix, &meta.name));
+                    }
+                }
+                Err(LangError::Runtime(format!(
+                    "менеджер объекта {} не найден",
+                    wanted
+                )))
+            }
             _ => {
                 // Unknown type names are kept as generic objects with a clear
                 // type marker; unsupported method calls still raise a clear
@@ -12135,7 +13267,7 @@ impl Interp {
     /// Stores a clone of `settings` as a new `НастройкиКомпоновкиДанных` object.
     fn push_dcs_settings(&mut self, settings: Settings) -> Value {
         let id = self.dcs_settings.len();
-        self.dcs_settings.push(DcsSettingsState { settings });
+        self.dcs_settings.push(DcsSettingsState { settings, appearance: None });
         Self::dcs_settings_marker(id)
     }
 
@@ -12681,6 +13813,133 @@ impl Interp {
     ) -> Result<bool, LangError> {
         let prop = norm(name);
         match kind {
+            "условноеоформлениекд"
+            | "элементусловногооформлениякд"
+            | "отборэлементаусловногооформлениякд"
+            | "группаэлементовотбораусловногооформлениякд"
+            | "элементотбораусловногооформлениякд"
+            | "оформлениеэлементаусловногооформлениякд"
+            | "параметроформленияэлементаусловногооформлениякд" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.dcs_appearance_nodes.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект условного оформления не найден".into())
+                    })?;
+                self.dcs_appearance_nodes[id]
+                    .props
+                    .insert(prop, value);
+                Ok(true)
+            }
+            "компоновщикнастроеккомпоновкиданных" | "settingscomposer" => {
+                let id = streaming_id(&Value::Structure(s.clone()))
+                    .filter(|id| *id < self.dcs_settings.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime(
+                            "объект КомпоновщикНастроекКомпоновкиДанных не найден".into(),
+                        )
+                    })?;
+                match prop.as_str() {
+                    "настройки" | "settings" => {
+                        if let Value::Structure(vs) = &value {
+                            if names_eq(
+                                marker_kind(&value).unwrap_or(""),
+                                "НастройкиКомпоновкиДанных",
+                            ) {
+                                let src = dcs_settings_state_id(vs)?;
+                                if let Some(state) = self.dcs_settings.get(src).cloned() {
+                                    self.dcs_settings[id] = state;
+                                }
+                                return Ok(true);
+                            }
+                        }
+                        Err(LangError::Runtime(
+                            "КомпоновщикНастроекКомпоновкиДанных.Настройки: ожидались НастройкиКомпоновкиДанных"
+                                .into(),
+                        ))
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у КомпоновщикаНастроекКомпоновкиДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
+            "элементотборакомпоновкиданных" | "datacompositionfilteritem" => {
+                let Some((settings_id, index)) =
+                    Self::dcs_filter_item_parts(&Value::Structure(s.clone()))
+                else {
+                    return Err(LangError::Runtime(
+                        "элемент отбора компоновки данных не найден".into(),
+                    ));
+                };
+                let item = self
+                    .dcs_settings
+                    .get_mut(settings_id)
+                    .and_then(|state| state.settings.filter.get_mut(index))
+                    .ok_or_else(|| {
+                        LangError::Runtime("элемент отбора компоновки данных не найден".into())
+                    })?;
+                match prop.as_str() {
+                    "левоезначение" | "leftvalue" => {
+                        item.field = dcs_filter_field_name(&value);
+                    }
+                    "правоезначение" | "rightvalue" => {
+                        item.value = value;
+                    }
+                    "видсравнения" | "comparisontype" => {
+                        item.comparison = dcs_comparison_from_value(&value);
+                    }
+                    "использование" | "use" => {}
+                    _ => {
+                        return Err(LangError::Runtime(format!(
+                            "у ЭлементаОтбораКомпоновкиДанных нет свойства {}",
+                            name
+                        )))
+                    }
+                }
+                self.dcs_settings[settings_id].settings.filter_tree = None;
+                Ok(true)
+            }
+            "динамическийсписок" | "dynamiclist" => {
+                let list = s
+                    .get(NAME_KEY)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                match prop.as_str() {
+                    "основнаятаблица" | "maintable" => {
+                        self.dynamic_list_props
+                            .entry(list)
+                            .or_default()
+                            .insert(prop, value);
+                        Ok(true)
+                    }
+                    "текстзапроса" | "querytext" => {
+                        self.dynamic_list_props
+                            .entry(list)
+                            .or_default()
+                            .insert(prop, value);
+                        Ok(true)
+                    }
+                    "компоновщикнастроек" | "settingscomposer" => {
+                        self.dynamic_list_props
+                            .entry(list)
+                            .or_default()
+                            .insert(prop, value);
+                        Ok(true)
+                    }
+                    "условноеоформление" | "conditionalappearance" => {
+                        self.dynamic_list_props
+                            .entry(list)
+                            .or_default()
+                            .insert(prop, value);
+                        Ok(true)
+                    }
+                    _ => Err(LangError::Runtime(format!(
+                        "у ДинамическогоСписка нет свойства {}",
+                        name
+                    ))),
+                }
+            }
             "схемакомпоновкиданных" | "datacompositionschema" => {
                 let id = self.dcs_schema_ref(&Value::Structure(s.clone()))?;
                 match prop.as_str() {
@@ -12804,7 +14063,7 @@ impl Interp {
                                     ));
                                 };
                                 let id = self.dcs_settings.len();
-                                self.dcs_settings.push(DcsSettingsState { settings });
+                                self.dcs_settings.push(DcsSettingsState { settings, appearance: None });
                                 Some(id)
                             }
                             other => {
@@ -12903,15 +14162,574 @@ impl Interp {
     }
 
     fn dcs_settings_property(
-        &self,
+        &mut self,
         s: &BTreeMap<String, Value>,
         name: &str,
     ) -> Result<Value, LangError> {
         let id = dcs_settings_state_id(s)?;
-        let state = self.dcs_settings.get(id).ok_or_else(|| {
-            LangError::Runtime("объект НастройкиКомпоновкиДанных не найден".into())
-        })?;
-        dcs_settings_get_value(&state.settings, name)
+        if self.dcs_settings.get(id).is_none() {
+            return Err(LangError::Runtime(
+                "объект НастройкиКомпоновкиДанных не найден".into(),
+            ));
+        }
+        match norm(name).as_str() {
+            "условноеоформление" | "conditionalappearance" => {
+                let node = if let Some(node) = self.dcs_settings[id].appearance {
+                    node
+                } else {
+                    let node = self.new_dcs_appearance_node("УсловноеОформлениеКД", None);
+                    self.dcs_settings[id].appearance = Some(node);
+                    node
+                };
+                return Ok(self.dcs_appearance_marker(node));
+            }
+            "фиксированныенастройки" | "fixedsettings" | "fixeds" => {
+                return Ok(Self::dcs_settings_marker(id));
+            }
+            _ => {}
+        }
+        let settings = self.dcs_settings.get(id).unwrap().settings.clone();
+        let mut value = dcs_settings_get_value(&settings, name)?;
+        if matches!(norm(name).as_str(), "отбор" | "filter") {
+            if let Value::Structure(fields) = &mut value {
+                fields.insert(
+                    "Элементы".to_string(),
+                    Self::dcs_filter_elements_marker(id),
+                );
+            }
+        }
+        Ok(value)
+    }
+
+    fn new_dcs_appearance_node(
+        &mut self,
+        kind: &str,
+        parent: Option<usize>,
+    ) -> usize {
+        let id = self.dcs_appearance_nodes.len();
+        self.dcs_appearance_nodes.push(DcsAppearanceNodeState {
+            kind: kind.to_string(),
+            parent,
+            ..Default::default()
+        });
+        id
+    }
+
+    fn dcs_appearance_marker(&self, id: usize) -> Value {
+        let kind = self
+            .dcs_appearance_nodes
+            .get(id)
+            .map(|n| n.kind.clone())
+            .unwrap_or_else(|| "УсловноеОформлениеКД".to_string());
+        streaming_marker(&kind, id)
+    }
+
+    fn ensure_dcs_appearance_link(
+        &mut self,
+        node: usize,
+        link: &str,
+        kind: &str,
+    ) -> usize {
+        if let Some(child) = self
+            .dcs_appearance_nodes
+            .get(node)
+            .and_then(|n| n.links.get(link))
+            .copied()
+        {
+            if child < self.dcs_appearance_nodes.len() {
+                return child;
+            }
+        }
+        let child = self.new_dcs_appearance_node(kind, Some(node));
+        if let Some(n) = self.dcs_appearance_nodes.get_mut(node) {
+            n.links.insert(link.to_string(), child);
+        }
+        child
+    }
+
+    fn dcs_appearance_items_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let Some(parent) = streaming_id(target).filter(|id| *id < self.dcs_appearance_nodes.len())
+        else {
+            return Err(LangError::Runtime(
+                "коллекция условного оформления не найдена".into(),
+            ));
+        };
+        let parent_kind = self.dcs_appearance_nodes[parent].kind.clone();
+        let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+        match norm(m).as_str() {
+            "количество" | "count" => Ok(Value::Number(
+                self.dcs_appearance_nodes[parent].items.len() as f64,
+            )),
+            "очистить" | "clear" => {
+                self.dcs_appearance_nodes[parent].items.clear();
+                Ok(Value::Undefined)
+            }
+            "добавить" | "add" => {
+                let child_kind = match parent_kind.as_str() {
+                    "УсловноеОформлениеКД" => "ЭлементУсловногоОформленияКД",
+                    "ОформлениеЭлементаУсловногоОформленияКД" => {
+                        "ПараметрОформленияЭлементаУсловногоОформленияКД"
+                    }
+                    _ => {
+                        let type_text = arg0.to_1c_string().to_lowercase();
+                        if type_text.contains("группа") {
+                            "ГруппаЭлементовОтбораУсловногоОформленияКД"
+                        } else {
+                            "ЭлементОтбораУсловногоОформленияКД"
+                        }
+                    }
+                };
+                let child = self.new_dcs_appearance_node(child_kind, Some(parent));
+                self.dcs_appearance_nodes[parent].items.push(child);
+                Ok(self.dcs_appearance_marker(child))
+            }
+            "удалить" | "delete" => {
+                let victim = match &arg0 {
+                    Value::Structure(s)
+                        if s.get(MARKER_KEY)
+                            .and_then(|v| v.as_str())
+                            .map(|k| {
+                                names_eq(k, "ЭлементУсловногоОформленияКД")
+                                    || names_eq(k, "ЭлементОтбораУсловногоОформленияКД")
+                                    || names_eq(k, "ГруппаЭлементовОтбораУсловногоОформленияКД")
+                                    || names_eq(
+                                        k,
+                                        "ПараметрОформленияЭлементаУсловногоОформленияКД",
+                                    )
+                            })
+                            .unwrap_or(false) =>
+                    {
+                        s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize)
+                    }
+                    other => other.as_number().map(|n| n as usize),
+                };
+                if let Some(victim) = victim {
+                    self.dcs_appearance_nodes[parent]
+                        .items
+                        .retain(|id| *id != victim);
+                }
+                Ok(Value::Undefined)
+            }
+            "получить" | "get" | "элемент" | "item" => {
+                let idx = arg0.as_number().unwrap_or(-1.0) as isize;
+                let found = if idx >= 0 {
+                    self.dcs_appearance_nodes[parent]
+                        .items
+                        .get(idx as usize)
+                        .copied()
+                } else {
+                    None
+                };
+                Ok(found
+                    .map(|id| self.dcs_appearance_marker(id))
+                    .unwrap_or(Value::Undefined))
+            }
+            "индекс" | "index" => {
+                let wanted = match &arg0 {
+                    Value::Structure(s) => {
+                        s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize)
+                    }
+                    other => other.as_number().map(|n| n as usize),
+                };
+                let pos = wanted
+                    .and_then(|w| {
+                        self.dcs_appearance_nodes[parent]
+                            .items
+                            .iter()
+                            .position(|id| *id == w)
+                    })
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0);
+                Ok(Value::Number(pos))
+            }
+            "найти" | "find" => {
+                let wanted = arg0.to_1c_string();
+                let found = self.dcs_appearance_nodes[parent]
+                    .items
+                    .iter()
+                    .copied()
+                    .find(|child| {
+                        self.dcs_appearance_nodes
+                            .get(*child)
+                            .map(|node| {
+                                node.props
+                                    .get("параметр")
+                                    .map(|v| names_eq(&v.to_1c_string(), &wanted))
+                                    .unwrap_or(false)
+                                    || node
+                                        .props
+                                        .get("представление")
+                                        .map(|v| names_eq(&v.to_1c_string(), &wanted))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    });
+                Ok(found
+                    .map(|id| self.dcs_appearance_marker(id))
+                    .unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЭлементыУсловногоОформленияКД.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn dcs_appearance_node_property(
+        &mut self,
+        node: usize,
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let n = self
+            .dcs_appearance_nodes
+            .get(node)
+            .ok_or_else(|| LangError::Runtime("объект условного оформления не найден".into()))?;
+        let key = norm(name);
+        let kind = n.kind.clone();
+        match kind.as_str() {
+            "УсловноеОформлениеКД" => match key.as_str() {
+                "элементы" | "items" => Ok(streaming_marker(
+                    "ЭлементыУсловногоОформленияКД",
+                    node,
+                )),
+                "идентификаторпользовательскойнастройки" | "customsettingid" => Ok(n
+                    .props
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()))),
+                _ => Err(LangError::Runtime(format!(
+                    "у УсловногоОформленияКомпоновкиДанных нет свойства {}",
+                    name
+                ))),
+            },
+            "ЭлементУсловногоОформленияКД" => match key.as_str() {
+                "отбор" | "filter" => {
+                    let child = self.ensure_dcs_appearance_link(
+                        node,
+                        "отбор",
+                        "ОтборЭлементаУсловногоОформленияКД",
+                    );
+                    Ok(self.dcs_appearance_marker(child))
+                }
+                "оформление" | "format" => {
+                    let child = self.ensure_dcs_appearance_link(
+                        node,
+                        "оформление",
+                        "ОформлениеЭлементаУсловногоОформленияКД",
+                    );
+                    Ok(self.dcs_appearance_marker(child))
+                }
+                "использование" | "use" => Ok(n
+                    .props
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or(Value::Bool(true))),
+                _ => Ok(n.props.get(&key).cloned().unwrap_or(Value::Undefined)),
+            },
+            "ОтборЭлементаУсловногоОформленияКД"
+            | "ГруппаЭлементовОтбораУсловногоОформленияКД" => match key.as_str() {
+                "элементы" | "items" => Ok(streaming_marker(
+                    "ЭлементыУсловногоОформленияКД",
+                    node,
+                )),
+                "родитель" | "parent" => Ok(n
+                    .parent
+                    .filter(|p| {
+                        self.dcs_appearance_nodes
+                            .get(*p)
+                            .map(|pn| pn.kind != "УсловноеОформлениеКД")
+                            .unwrap_or(false)
+                    })
+                    .map(|p| self.dcs_appearance_marker(p))
+                    .unwrap_or(Value::Undefined)),
+                "количество" | "count" => {
+                    Ok(Value::Number(n.items.len() as f64))
+                }
+                _ => Ok(n.props.get(&key).cloned().unwrap_or(Value::Undefined)),
+            },
+            "ОформлениеЭлементаУсловногоОформленияКД" => match key.as_str() {
+                "элементы" | "items" => Ok(streaming_marker(
+                    "ЭлементыУсловногоОформленияКД",
+                    node,
+                )),
+                _ => Ok(n.props.get(&key).cloned().unwrap_or(Value::Undefined)),
+            },
+            _ => match key.as_str() {
+                "использование" | "use" => Ok(n
+                    .props
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or(Value::Bool(true))),
+                "видсравнения" | "comparisontype" => Ok(n.props.get(&key).cloned().unwrap_or_else(
+                    || {
+                        Value::Ref(Ref::new(
+                            "Перечисление.ВидСравненияКомпоновкиДанных",
+                            "Равно",
+                        ))
+                    },
+                )),
+                "родитель" | "parent" => Ok(n
+                    .parent
+                    .map(|p| self.dcs_appearance_marker(p))
+                    .unwrap_or(Value::Undefined)),
+                _ => Ok(n.props.get(&key).cloned().unwrap_or(Value::Undefined)),
+            },
+        }
+    }
+
+    fn call_dcs_appearance_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_appearance_nodes.len())
+            .ok_or_else(|| LangError::Runtime("объект условного оформления не найден".into()))?;
+        let kind = self.dcs_appearance_nodes[id].kind.clone();
+        match norm(m).as_str() {
+            "скопировать" | "copy" => Ok(Value::Structure(s.clone())),
+            "тип" | "type" => Ok(Value::String(self.value_type_name(&Value::Structure(
+                s.clone(),
+            )))),
+            "установитьзначениепараметра" | "setparametervalue"
+                if kind == "ОформлениеЭлементаУсловногоОформленияКД" =>
+            {
+                let param = args.first().cloned().unwrap_or(Value::Undefined);
+                let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let param_name = param.to_1c_string();
+                let existing = self.dcs_appearance_nodes[id].items.iter().copied().find(|child| {
+                    self.dcs_appearance_nodes
+                        .get(*child)
+                        .and_then(|n| n.props.get("параметр"))
+                        .map(|v| names_eq(&v.to_1c_string(), &param_name))
+                        .unwrap_or(false)
+                });
+                let child = if let Some(child) = existing {
+                    child
+                } else {
+                    let child = self.new_dcs_appearance_node(
+                        "ПараметрОформленияЭлементаУсловногоОформленияКД",
+                        Some(id),
+                    );
+                    self.dcs_appearance_nodes[id].items.push(child);
+                    child
+                };
+                if let Some(node) = self.dcs_appearance_nodes.get_mut(child) {
+                    node.props.insert(
+                        "параметр".to_string(),
+                        Value::String(param_name),
+                    );
+                    node.props.insert("значение".to_string(), value);
+                    node.props.insert("использование".to_string(), Value::Bool(true));
+                }
+                Ok(Value::Undefined)
+            }
+            "получитьзначениепараметра" | "getparametervalue"
+                if kind == "ОформлениеЭлементаУсловногоОформленияКД" =>
+            {
+                let param_name = args.first().cloned().unwrap_or(Value::Undefined).to_1c_string();
+                let found = self.dcs_appearance_nodes[id].items.iter().copied().find(|child| {
+                    self.dcs_appearance_nodes
+                        .get(*child)
+                        .and_then(|n| n.props.get("параметр"))
+                        .map(|v| names_eq(&v.to_1c_string(), &param_name))
+                        .unwrap_or(false)
+                });
+                Ok(found
+                    .and_then(|child| {
+                        self.dcs_appearance_nodes
+                            .get(child)
+                            .and_then(|n| n.props.get("значение").cloned())
+                    })
+                    .unwrap_or(Value::Undefined))
+            }
+            "очистить" | "clear"
+                if kind == "ОформлениеЭлементаУсловногоОформленияКД" =>
+            {
+                self.dcs_appearance_nodes[id].items.clear();
+                Ok(Value::Undefined)
+            }
+            _ => Err(LangError::Runtime(format!(
+                "метод {} у объекта условного оформления не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn dcs_filter_elements_marker(settings_id: usize) -> Value {
+        streaming_marker("ЭлементыОтбораКомпоновкиДанных", settings_id)
+    }
+
+    fn dcs_filter_item_marker(settings_id: usize, index: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ЭлементОтбораКомпоновкиДанных".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(settings_id as f64));
+        s.insert(INDEX_KEY.to_string(), Value::Number(index as f64));
+        Value::Structure(s)
+    }
+
+    fn call_dcs_filter_elements_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let Some(settings_id) =
+            streaming_id(target).filter(|id| *id < self.dcs_settings.len())
+        else {
+            return Err(LangError::Runtime(
+                "коллекция элементов отбора не найдена".into(),
+            ));
+        };
+        let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+        match norm(m).as_str() {
+            "количество" | "count" => Ok(Value::Number(
+                self.dcs_settings[settings_id].settings.filter.len() as f64,
+            )),
+            "очистить" | "clear" => {
+                self.dcs_settings[settings_id].settings.filter.clear();
+                self.dcs_settings[settings_id].settings.filter_tree = None;
+                Ok(Value::Undefined)
+            }
+            "добавить" | "add" => {
+                let filter = &mut self.dcs_settings[settings_id].settings.filter;
+                filter.push(FilterItem::new("", Comparison::Eq, Value::Undefined));
+                let idx = filter.len() - 1;
+                Ok(Self::dcs_filter_item_marker(settings_id, idx))
+            }
+            "вставить" | "insert" => {
+                let idx = args
+                    .first()
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as isize)
+                    .unwrap_or(0);
+                let filter = &mut self.dcs_settings[settings_id].settings.filter;
+                if idx < 0 || idx as usize > filter.len() {
+                    return Err(LangError::Runtime(format!(
+                        "ЭлементыОтбораКомпоновкиДанных.Вставить: индекс {} вне границ (размер {})",
+                        idx,
+                        filter.len()
+                    )));
+                }
+                filter.insert(idx as usize, FilterItem::new("", Comparison::Eq, Value::Undefined));
+                Ok(Self::dcs_filter_item_marker(settings_id, idx as usize))
+            }
+            "удалить" | "delete" => {
+                let idx = match &arg0 {
+                    Value::Structure(s)
+                        if marker_kind(&arg0).map(|k| names_eq(k, "ЭлементОтбораКомпоновкиДанных"))
+                            .unwrap_or(false) =>
+                    {
+                        if s.get(ID_KEY).and_then(|v| v.as_number())
+                            != Some(settings_id as f64)
+                        {
+                            return Err(LangError::Runtime(
+                                "ЭлементОтбораКомпоновкиДанных принадлежит другому отбору"
+                                    .into(),
+                            ));
+                        }
+                        s.get(INDEX_KEY).and_then(|v| v.as_number()).map(|n| n as isize)
+                    }
+                    other => other.as_number().map(|n| n as isize),
+                };
+                let i = idx.unwrap_or(-1);
+                let filter = &mut self.dcs_settings[settings_id].settings.filter;
+                if i < 0 || i as usize >= filter.len() {
+                    return Err(LangError::Runtime(format!(
+                        "ЭлементыОтбораКомпоновкиДанных.Удалить: индекс {} вне границ (размер {})",
+                        i,
+                        filter.len()
+                    )));
+                }
+                filter.remove(i as usize);
+                Ok(Value::Undefined)
+            }
+            "получить" | "get" | "элемент" | "item" => {
+                let idx = arg0.as_number().unwrap_or(-1.0) as isize;
+                let len = self.dcs_settings[settings_id].settings.filter.len();
+                if idx >= 0 && (idx as usize) < len {
+                    Ok(Self::dcs_filter_item_marker(settings_id, idx as usize))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "найти" | "find" => {
+                let wanted = dcs_filter_field_name(&arg0);
+                let pos = self.dcs_settings[settings_id]
+                    .settings
+                    .filter
+                    .iter()
+                    .position(|item| names_eq(&item.field, &wanted));
+                Ok(pos
+                    .map(|i| Self::dcs_filter_item_marker(settings_id, i))
+                    .unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => Ok(target.clone()),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЭлементыОтбораКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_filter_item_method(
+        &mut self,
+        target: &Value,
+        m: &str,
+        args: &[Value],
+        name: &str,
+    ) -> Result<Value, LangError> {
+        let _ = args;
+        let Some((settings_id, index)) = Self::dcs_filter_item_parts(target) else {
+            return Err(LangError::Runtime(
+                "элемент отбора компоновки данных не найден".into(),
+            ));
+        };
+        let exists = self
+            .dcs_settings
+            .get(settings_id)
+            .map(|state| index < state.settings.filter.len())
+            .unwrap_or(false);
+        if !exists {
+            return Err(LangError::Runtime(
+                "элемент отбора компоновки данных не найден".into(),
+            ));
+        }
+        match norm(m).as_str() {
+            "скопировать" | "copy" => Ok(target.clone()),
+            "тип" | "type" => Ok(Value::String(
+                "ЭлементОтбораКомпоновкиДанных".into(),
+            )),
+            _ => Err(LangError::Runtime(format!(
+                "метод ЭлементОтбораКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn dcs_filter_item_parts(target: &Value) -> Option<(usize, usize)> {
+        let Value::Structure(s) = target else {
+            return None;
+        };
+        if !names_eq(marker_kind(target).unwrap_or(""), "ЭлементОтбораКомпоновкиДанных") {
+            return None;
+        }
+        let settings_id = s.get(ID_KEY).and_then(|v| v.as_number())? as usize;
+        let index = s.get(INDEX_KEY).and_then(|v| v.as_number())? as usize;
+        Some((settings_id, index))
     }
 
     fn dcs_processor_property(
@@ -13029,7 +14847,7 @@ impl Interp {
                     .map(|state| state.settings.clone())
                     .unwrap_or_default();
                 let settings_id = self.dcs_settings.len();
-                self.dcs_settings.push(DcsSettingsState { settings: base });
+                self.dcs_settings.push(DcsSettingsState { settings: base, appearance: None });
                 self.report_builders[id].settings = Some(settings_id);
                 Ok(Self::dcs_settings_marker(settings_id))
             }
@@ -15893,6 +17711,11 @@ impl Interp {
                     self.set_form_parameter(&key, value);
                     return Ok(());
                 }
+                "объектформы" | "formobject" | "форма" | "form" => {
+                    let key = index.to_1c_string();
+                    self.set_form_attribute(&key, value);
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -15966,7 +17789,18 @@ impl Interp {
         let m = norm(name);
         if !matches!(
             m.as_str(),
-            "добавить" | "add" | "вставить" | "insert" | "удалить" | "delete" | "очистить" | "clear"
+            "добавить"
+                | "add"
+                | "вставить"
+                | "insert"
+                | "удалить"
+                | "delete"
+                | "очистить"
+                | "clear"
+                | "заполнить"
+                | "fill"
+                | "установить"
+                | "set"
         ) {
             return Ok(None);
         }
@@ -16134,6 +17968,69 @@ impl Interp {
                         .find(|k| names_eq(k, member))
                         .cloned()
                         .unwrap_or_else(|| member.to_string());
+                    if let Some(Value::Array(items)) = s.get_mut(&key) {
+                        match m.as_str() {
+                            "добавить" | "add" => {
+                                items.push(args.first().cloned().unwrap_or(Value::Undefined));
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "вставить" | "insert" => {
+                                let idx = args
+                                    .first()
+                                    .and_then(|v| v.as_number())
+                                    .unwrap_or(0.0) as isize;
+                                let val = args.get(1).cloned().unwrap_or(Value::Undefined);
+                                if idx < 0 || idx as usize > items.len() {
+                                    return Err(LangError::Runtime(
+                                        "индекс вставки вне диапазона массива".into(),
+                                    ));
+                                }
+                                items.insert(idx as usize, val);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "удалить" | "delete" => {
+                                let idx = args
+                                    .first()
+                                    .and_then(|v| v.as_number())
+                                    .unwrap_or(-1.0) as isize;
+                                if idx < 0 || idx as usize >= items.len() {
+                                    return Err(LangError::Runtime(
+                                        "индекс удаления вне диапазона массива".into(),
+                                    ));
+                                }
+                                items.remove(idx as usize);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "очистить" | "clear" => {
+                                items.clear();
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "заполнить" | "fill" => {
+                                let v = args.first().cloned().unwrap_or(Value::Undefined);
+                                for item in items.iter_mut() {
+                                    *item = v.clone();
+                                }
+                                return Ok(Some(Value::Undefined));
+                            }
+                            "установить" | "set" => {
+                                let idx = args
+                                    .first()
+                                    .and_then(|v| v.as_number())
+                                    .unwrap_or(-1.0) as isize;
+                                if idx < 0 || idx as usize >= items.len() {
+                                    return Err(LangError::Runtime(format!(
+                                        "индекс {} вне границ массива (размер {})",
+                                        idx,
+                                        items.len()
+                                    )));
+                                }
+                                items[idx as usize] =
+                                    args.get(1).cloned().unwrap_or(Value::Undefined);
+                                return Ok(Some(Value::Undefined));
+                            }
+                            _ => {}
+                        }
+                    }
                     let Some(Value::Structure(nested)) = s.get_mut(&key) else {
                         return Ok(None);
                     };
@@ -17508,6 +19405,7 @@ impl Interp {
     ) -> Result<Value, LangError> {
         let tree_id = self.tree_id_of(target)?;
         match m {
+            "получитьэлементы" | "getitems" => Ok(self.tree_rows_marker(tree_id, None)),
             "найтистроки" | "findrows" => {
                 let filter = args.first().cloned().unwrap_or(Value::Undefined);
                 let rows = self.tree_find_rows(tree_id, None, &filter)?;
@@ -17665,6 +19563,43 @@ impl Interp {
                 }
                 Ok(self.tree_row_marker(tree_id, ids[idx as usize]))
             }
+            "найти" | "find" => {
+                let needle = arg(0);
+                let col_name = arg(1).to_1c_string();
+                let recursive = args.get(2).map(|v| v.truthy()).unwrap_or(false);
+                let tree = self.tree_state(tree_id)?;
+                let col = if col_name.trim().is_empty() {
+                    tree.columns.first().cloned()
+                } else {
+                    Some(self.tree_column(tree_id, &col_name)?)
+                };
+                let Some(col) = col else {
+                    return Ok(Value::Undefined);
+                };
+                let mut stack: Vec<usize> = ids.iter().rev().cloned().collect();
+                let mut found: Option<usize> = None;
+                while let Some(rid) = stack.pop() {
+                    let Some(row) = tree.rows.get(rid) else {
+                        continue;
+                    };
+                    if !row.alive {
+                        continue;
+                    }
+                    let value = row.values.get(&col).cloned().unwrap_or(Value::Undefined);
+                    if value == needle {
+                        found = Some(rid);
+                        break;
+                    }
+                    if recursive {
+                        for child in row.children.iter().rev() {
+                            stack.push(*child);
+                        }
+                    }
+                }
+                Ok(found
+                    .map(|rid| self.tree_row_marker(tree_id, rid))
+                    .unwrap_or(Value::Undefined))
+            }
             "найтистроки" | "findrows" => {
                 let filter = arg(0);
                 let rows = self.tree_find_rows(tree_id, parent, &filter)?;
@@ -17736,7 +19671,9 @@ impl Interp {
                     None => Value::Undefined,
                 })
             }
-            "строки" | "rows" => Ok(self.tree_rows_marker(tree_id, Some(row_id))),
+            "строки" | "rows" | "получитьэлементы" | "getitems" => {
+                Ok(self.tree_rows_marker(tree_id, Some(row_id)))
+            }
             "скопировать" | "copy" => {
                 let tree = self.tree_state(tree_id)?;
                 let row = tree
@@ -17958,6 +19895,28 @@ impl Interp {
         for (k, v) in &params {
             merged_params.insert(k.clone(), v.clone());
         }
+        let mut merged_params = merged_params;
+        for value in merged_params.values_mut() {
+            if let Value::ValueTable(table_id) = value {
+                if let Some(table) = self.value_tables.get(*table_id) {
+                    let rows: Vec<Value> = table
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let mut s = BTreeMap::new();
+                            for col in &table.columns {
+                                s.insert(
+                                    col.clone(),
+                                    row.get(col).cloned().unwrap_or(Value::Undefined),
+                                );
+                            }
+                            Value::Structure(s)
+                        })
+                        .collect();
+                    *value = Value::Array(rows);
+                }
+            }
+        }
         let exec_params = effective_query_params(&combined, &merged_params);
         let result = {
             let db = self.db.as_ref().ok_or_else(|| {
@@ -17985,7 +19944,11 @@ impl Interp {
                 let renamed = rename_query_parameters(&stmt, &prefix);
                 let mut entry_params = BTreeMap::new();
                 for (k, v) in &params {
-                    entry_params.insert(format!("{}{}", prefix, k), v.clone());
+                    let converted = merged_params
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| v.clone());
+                    entry_params.insert(format!("{}{}", prefix, k), converted);
                 }
                 entries.push(TempTableHistoryEntry {
                     text: renamed,
@@ -20654,9 +22617,9 @@ impl Interp {
                     let pos = a
                         .iter()
                         .position(|x| *x == value)
-                        .map(|i| i as f64)
-                        .unwrap_or(-1.0);
-                    Ok(Value::Number(pos))
+                        .map(|i| Value::Number(i as f64))
+                        .unwrap_or(Value::Undefined);
+                    Ok(pos)
                 }
                 "вграница" | "upperbound" | "граница" => Ok(Value::Number(a.len() as f64 - 1.0)),
                 "скопировать" | "copy" => Ok(target.clone()),
@@ -20720,6 +22683,70 @@ impl Interp {
                         }
                         "колонкидеревазначений" | "valuetreecolumns" => {
                             self.call_tree_columns_method(target, m.as_str(), args)
+                        }
+                        "индексытаблицызначений" | "valuetableindexes" => {
+                            self.call_vt_indexes_method(target, m.as_str(), args, name)
+                        }
+                        "индекстаблицызначений" | "valuetableindex" => {
+                            self.call_vt_index_method(target, m.as_str(), args, name)
+                        }
+                        "компоновщикнастроеккомпоновкиданных" | "settingscomposer" => {
+                            self.call_settings_composer_method(s, m.as_str(), args, name)
+                        }
+                        "элементыотборакомпоновкиданных" | "datacompositionfilteritems" => {
+                            self.call_dcs_filter_elements_method(target, m.as_str(), args, name)
+                        }
+                        "элементотборакомпоновкиданных" | "datacompositionfilteritem" => {
+                            self.call_dcs_filter_item_method(target, m.as_str(), args, name)
+                        }
+                        "выборкахранилищанастроек" => match m.as_str() {
+                            "следующий" | "next" | "найтиследующий" | "findnext" => {
+                                Ok(Value::Bool(false))
+                            }
+                            "сбросить" | "reset" => Ok(Value::Undefined),
+                            "количество" | "count" => Ok(Value::Number(0.0)),
+                            "получить" | "get" => Ok(Value::Undefined),
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ВыборкаХранилищаНастроек.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "элементыусловногооформлениякд" => {
+                            self.dcs_appearance_items_method(target, m.as_str(), args, name)
+                        }
+                        "условноеоформлениекд"
+                        | "элементусловногооформлениякд"
+                        | "отборэлементаусловногооформлениякд"
+                        | "группаэлементовотбораусловногооформлениякд"
+                        | "элементотбораусловногооформлениякд"
+                        | "оформлениеэлементаусловногооформлениякд"
+                        | "параметроформленияэлементаусловногооформлениякд" => {
+                            self.call_dcs_appearance_method(s, m.as_str(), args, name)
+                        }
+                        "отчетменеджер" | "reportmanager" | "обработкаменеджер"
+                        | "dataprocessormanager" => match m.as_str() {
+                            "получитьмакет" | "getlayout" => {
+                                let object = if own.is_empty() { None } else { Some(own.as_str()) };
+                                let layout = arg(0).to_1c_string();
+                                if let Some(object_name) = object {
+                                    if let Some(schema) = self
+                                        .dcs_schema_from_report_template(object_name, Some(&layout))
+                                    {
+                                        return Ok(schema);
+                                    }
+                                }
+                                Ok(self.make_layout_marker(object, &layout))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            "метаданные" | "metadata" => Ok(named_marker(
+                                "ОбъектМетаданных",
+                                &own,
+                            )),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод {} у менеджера {} не поддерживается",
+                                name, own
+                            ))),
                         }
                         "уникальныйидентификатор" => match m.as_str() {
                             "сравнить" | "compare" => {
@@ -21239,6 +23266,27 @@ impl Interp {
                                 .cloned()
                                 .unwrap_or(Value::Undefined)),
                             "тип" | "type" => Ok(s.get("Тип").cloned().unwrap_or(Value::Undefined)),
+                            "родитель" | "parent" => {
+                                let full = s
+                                    .get("ПолноеИмя")
+                                    .map(|v| v.to_1c_string())
+                                    .unwrap_or_else(|| own.to_string());
+                                let parts: Vec<&str> = full.split('.').collect();
+                                if parts.len() > 2
+                                    && Self::metadata_kind_for_collection(parts[0]).is_some()
+                                {
+                                    let parent_full = format!("{}.{}", parts[0], parts[1]);
+                                    self.metadata_find_full(&parent_full)
+                                } else {
+                                    Ok(Value::Undefined)
+                                }
+                            }
+                            "получитьименапредопределенных" | "getpredefinednames" => {
+                                // Modeled: configuration metadata in the clone does not
+                                // decode predefined item lists yet, so none are reported.
+                                // Callers fall back to querying by name.
+                                Ok(Value::Array(Vec::new()))
+                            }
                             _ => Err(LangError::Runtime(format!(
                                 "метод ОбъектМетаданных.{} не поддерживается",
                                 name
@@ -21594,6 +23642,29 @@ impl Interp {
                             self.conditional_element_appearance_method(s, name, args)
                         }
                         "форма" | "form" => match m.as_str() {
+                            "получитьреквизиты" | "getattributes" => {
+                                let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+                                match arg0 {
+                                    Value::Undefined | Value::Null => {
+                                        Ok(self.form_attributes_descriptors())
+                                    }
+                                    Value::String(ref s) if s.trim().is_empty() => {
+                                        Ok(self.form_attributes_descriptors())
+                                    }
+                                    other => Ok(self
+                                        .form_table_columns_descriptors(&other.to_1c_string())),
+                                }
+                            }
+                            "реквизитформывзначение" | "formattributetovalue" => {
+                                let name = arg(0).to_1c_string();
+                                Ok(self.form_marker_attribute_value(&name))
+                            }
+                            "значениевреквизитформы" | "valuetoformattribute" => {
+                                let value = arg(0);
+                                let name = arg(1).to_1c_string();
+                                self.set_form_attribute(&name, value);
+                                Ok(Value::Undefined)
+                            }
                             "показать" | "show" | "открыть" | "open" | "закрыть"
                             | "close" | "обновить" | "refresh" | "активизировать"
                             | "activate" | "оповеститьозакрытии"
@@ -21794,6 +23865,18 @@ impl Interp {
                                 .unwrap_or(false);
                             let find_only =
                                 matches!(m.as_str(), "найтиобласть" | "findarea");
+                            if matches!(m.as_str(), "область" | "area" | "найтитекст" | "findtext") {
+                                if !decoded {
+                                    if matches!(m.as_str(), "найтитекст" | "findtext") {
+                                        return Ok(Value::Undefined);
+                                    }
+                                    return Err(LangError::Runtime(format!(
+                                        "макет не декодирован: {}",
+                                        own
+                                    )));
+                                }
+                                return self.layout_method(s, m.as_str(), args, name);
+                            }
                             match m.as_str() {
                                 "получитьобласть" | "getarea" | "найтиобласть" | "findarea" => {
                                     if !decoded {
@@ -22741,6 +24824,31 @@ impl Interp {
                                 || k.starts_with("отчетобъект")
                             {
                                 return match m.as_str() {
+                                    "получитьреквизиты" | "getattributes" => {
+                                        let arg0 =
+                                            args.first().cloned().unwrap_or(Value::Undefined);
+                                        match arg0 {
+                                            Value::Undefined | Value::Null => {
+                                                Ok(self.form_attributes_descriptors())
+                                            }
+                                            Value::String(ref s) if s.trim().is_empty() => {
+                                                Ok(self.form_attributes_descriptors())
+                                            }
+                                            other => Ok(self.form_table_columns_descriptors(
+                                                &other.to_1c_string(),
+                                            )),
+                                        }
+                                    }
+                                    "реквизитформывзначение" | "formattributetovalue" => {
+                                        let name = arg(0).to_1c_string();
+                                        Ok(self.form_marker_attribute_value(&name))
+                                    }
+                                    "значениевреквизитформы" | "valuetoformattribute" => {
+                                        let value = arg(0);
+                                        let name = arg(1).to_1c_string();
+                                        self.set_form_attribute(&name, value);
+                                        Ok(Value::Undefined)
+                                    }
                                     "получитьмакет" | "getlayout" => {
                                         let object = if self.form_object_name.is_empty() {
                                             None
@@ -22924,20 +25032,32 @@ impl Interp {
                     Ok(Value::QuerySelection(sel_id))
                 }
                 "выгрузить" | "unload" => {
-                    let res = self.query_results.get(*id).ok_or_else(|| {
-                        LangError::Runtime("результат запроса не найден".into())
-                    })?;
-                    let mut rows = Vec::with_capacity(res.rows.len());
-                    for row in &res.rows {
-                        let mut s = BTreeMap::new();
-                        for (i, col) in res.columns.iter().enumerate() {
-                            if let Some(v) = row.get(i) {
-                                s.insert(col.clone(), v.clone());
-                            }
+                    // 1C `РезультатЗапроса.Выгрузить()` returns a `ТаблицаЗначений`
+                    // with the query result columns and rows (not a plain array).
+                    let (columns, source_rows) = {
+                        let res = self.query_results.get(*id).ok_or_else(|| {
+                            LangError::Runtime("результат запроса не найден".into())
+                        })?;
+                        (res.columns.clone(), res.rows.clone())
+                    };
+                    let mut rows = Vec::with_capacity(source_rows.len());
+                    for source in &source_rows {
+                        let mut row = BTreeMap::new();
+                        for (i, col) in columns.iter().enumerate() {
+                            row.insert(
+                                col.clone(),
+                                source.get(i).cloned().unwrap_or(Value::Undefined),
+                            );
                         }
-                        rows.push(Value::Structure(s));
+                        rows.push(row);
                     }
-                    Ok(Value::Array(rows))
+                    let table_id = self.value_tables.len();
+                    self.value_tables.push(ValueTableState {
+                        columns,
+                        rows,
+                        indexes: Vec::new(),
+                    });
+                    Ok(Value::ValueTable(table_id))
                 }
                 "пустой" | "isempty" => {
                     let res = self.query_results.get(*id).ok_or_else(|| {
@@ -23251,7 +25371,7 @@ impl Interp {
             },
             Value::Ref(r) => match m.as_str() {
                 "получитьобъект" | "getobject" => self.ref_get_object(r),
-                "пустой" | "isempty" => Ok(Value::Bool(r.key.is_empty())),
+                "пустой" | "пустая" | "isempty" => Ok(Value::Bool(r.key.is_empty())),
                 "этоновый" | "isnew" => Ok(Value::Bool(false)),
                 "метаданные" | "metadata" => {
                     if let Some(db) = &self.db {
@@ -23792,6 +25912,40 @@ fn dcs_order_list(value: &Value) -> Vec<OrderItem> {
         _ => {}
     }
     out
+}
+
+fn dcs_comparison_name(c: Comparison) -> &'static str {
+    match c {
+        Comparison::Eq => "Равно",
+        Comparison::Ne => "НеРавно",
+        Comparison::Lt => "Меньше",
+        Comparison::Le => "МеньшеИлиРавно",
+        Comparison::Gt => "Больше",
+        Comparison::Ge => "БольшеИлиРавно",
+        Comparison::Contains => "Содержит",
+    }
+}
+
+fn dcs_comparison_from_value(v: &Value) -> Comparison {
+    let text = match v {
+        Value::Ref(r) => r.key.clone(),
+        Value::Structure(s) => s
+            .get(NAME_KEY)
+            .map(|x| x.to_1c_string())
+            .unwrap_or_default(),
+        other => other.to_1c_string(),
+    };
+    let tail = text.rsplit('.').next().unwrap_or(&text);
+    match norm(tail).as_str() {
+        "равно" | "eq" | "equal" => Comparison::Eq,
+        "ненаравно" | "неравно" | "ne" | "notequal" => Comparison::Ne,
+        "меньше" | "lt" | "less" => Comparison::Lt,
+        "меньшеилиравно" | "le" | "lessorequal" => Comparison::Le,
+        "больше" | "gt" | "greater" => Comparison::Gt,
+        "большеилиравно" | "ge" | "greaterorequal" => Comparison::Ge,
+        "содержит" | "contains" => Comparison::Contains,
+        _ => Comparison::Eq,
+    }
 }
 
 /// Filter items from a plain `Структура` (`{Поле: Значение}` = equality) or
@@ -27931,6 +30085,7 @@ fn read_internal_value(
             tables.push(ValueTableState {
                 columns: columns.clone(),
                 rows: Vec::new(),
+                indexes: Vec::new(),
             });
             let mut parsed_rows = Vec::with_capacity(rows);
             for _ in 0..rows {
@@ -28147,7 +30302,7 @@ mod tests {
             Сообщить(Строка(М["Б"]) + " " + Строка(М[2]));
             Итог = "";
             Для Каждого К Из М Цикл
-                Итог = Итог + Строка(К) + ";";
+                Итог = Итог + Строка(К.Ключ) + "=" + Строка(К.Значение) + ";";
             КонецЦикла;
             Сообщить(Итог);
             М.Удалить("А");
@@ -28159,7 +30314,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             res.output,
-            vec!["3 1 ", "3 ДВА", "А;2;Б;", "2", "0 Нет"]
+            vec!["3 1 ", "3 ДВА", "А=1;2=ДВА;Б=3;", "2", "0 Нет"]
         );
     }
 
