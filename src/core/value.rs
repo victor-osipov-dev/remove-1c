@@ -216,6 +216,82 @@ impl fmt::Display for Value {
     }
 }
 
+impl Value {
+    /// Releases over-allocated heap capacity held by this value (strings,
+    /// arrays, structures, maps and references) without changing its contents
+    /// or equality. Returns the number of bytes released (estimate for nested
+    /// containers; zero when nothing had spare capacity).
+    pub fn shrink_to_fit(&mut self) -> u64 {
+        match self {
+            Value::String(s) | Value::Date(s) => shrink_string(s),
+            Value::Ref(r) => shrink_string(&mut r.object) + shrink_string(&mut r.key),
+            Value::CatalogManager(name) | Value::DocumentManager(name) => shrink_string(name),
+            Value::Array(items) => {
+                let mut freed = shrink_vec(items);
+                for item in items {
+                    freed += item.shrink_to_fit();
+                }
+                freed
+            }
+            Value::Structure(map) => {
+                let mut freed = 0;
+                for value in map.values_mut() {
+                    freed += value.shrink_to_fit();
+                }
+                freed
+            }
+            Value::Map(pairs) => {
+                let mut freed = shrink_vec(pairs);
+                for (key, value) in pairs {
+                    freed += key.shrink_to_fit();
+                    freed += value.shrink_to_fit();
+                }
+                freed
+            }
+            Value::Undefined
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Query(_)
+            | Value::QueryResult(_)
+            | Value::QuerySelection(_)
+            | Value::CatalogsRoot
+            | Value::DocumentsRoot
+            | Value::CatalogObject(_)
+            | Value::DocumentObject(_)
+            | Value::TabularSection(_)
+            | Value::TabularRow(_)
+            | Value::ValueTable(_)
+            | Value::ValueTableColumns(_)
+            | Value::ValueTableRow(_) => 0,
+        }
+    }
+}
+
+/// Bytes of spare capacity inside a string before shrinking it in place.
+pub(crate) fn shrink_string(s: &mut String) -> u64 {
+    let cap = s.capacity();
+    let len = s.len();
+    if cap > len {
+        s.shrink_to_fit();
+        (cap - s.capacity()).max(0) as u64
+    } else {
+        0
+    }
+}
+
+/// Estimated bytes released by shrinking a `Vec` to its length.
+pub(crate) fn shrink_vec<T>(vec: &mut Vec<T>) -> u64 {
+    let cap = vec.capacity();
+    let len = vec.len();
+    if cap > len {
+        vec.shrink_to_fit();
+        (cap.saturating_sub(vec.capacity()) * std::mem::size_of::<T>()) as u64
+    } else {
+        0
+    }
+}
+
 /// Formats a number without trailing zeros using comma as decimal separator:
 /// `100` -> "100", `10.5` -> "10,5", `100.0` -> "100".
 pub fn format_number(v: f64) -> String {
@@ -245,5 +321,69 @@ mod tests {
         assert!(Value::Number(1.0).truthy());
         assert!(!Value::String(String::new()).truthy());
         assert!(Value::Bool(true).truthy());
+    }
+
+    fn over_allocated(text: &str, extra: usize) -> String {
+        let mut s = String::with_capacity(text.len() + extra);
+        s.push_str(text);
+        s
+    }
+
+    #[test]
+    fn shrink_to_fit_releases_spare_capacity_without_changing_values() {
+        let mut items = Vec::with_capacity(4);
+        items.push(Value::String(over_allocated("alpha", 40)));
+        let mut structure = BTreeMap::new();
+        structure.insert(
+            "Поле".to_string(),
+            Value::Ref(Ref {
+                object: over_allocated("Справочник", 30),
+                key: over_allocated("0001", 30),
+            }),
+        );
+        items.push(Value::Structure(structure));
+        let mut pairs = Vec::with_capacity(4);
+        pairs.push((
+            Value::String(over_allocated("ключ", 20)),
+            Value::Date(over_allocated("01.01.2026", 20)),
+        ));
+        pairs.push((Value::String("x".to_string()), Value::Array(items)));
+        let mut value = Value::Map(pairs);
+        let expected = value.clone();
+
+        let freed = value.shrink_to_fit();
+        assert!(freed > 0, "spare string/vec capacity was not reported");
+        assert_eq!(value, expected);
+        let Value::Map(pairs) = &value else {
+            unreachable!()
+        };
+        assert_eq!(pairs.capacity(), pairs.len());
+        let Value::String(key) = &pairs[0].0 else {
+            unreachable!()
+        };
+        assert_eq!(key.capacity(), key.len());
+        let Value::Date(date) = &pairs[0].1 else {
+            unreachable!()
+        };
+        assert_eq!(date.capacity(), date.len());
+        let Value::Array(items) = &pairs[1].1 else {
+            unreachable!()
+        };
+        assert_eq!(items.capacity(), items.len());
+        let Value::String(text) = &items[0] else {
+            unreachable!()
+        };
+        assert_eq!(text.capacity(), text.len());
+        let Value::Structure(structure) = &items[1] else {
+            unreachable!()
+        };
+        let Value::Ref(reference) = structure.get("Поле").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(reference.object.capacity(), reference.object.len());
+        assert_eq!(reference.key.capacity(), reference.key.len());
+
+        assert_eq!(Value::Number(1.0).shrink_to_fit(), 0);
+        assert_eq!(Value::Undefined.shrink_to_fit(), 0);
     }
 }
