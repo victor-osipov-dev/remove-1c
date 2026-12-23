@@ -79,7 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\com_oracle.ps1 `
 | query | `src/query/{exec,parser,dcs,...}.rs` | язык запросов, виртуальные таблицы, СКД-компоновка |
 | forms | `src/forms/{runtime,object_form,managed,default_forms,mod}.rs` | runtime форм списков/элементов/отчётов/обработок, условное оформление |
 | GUI | `src/bin/gui.rs`, `src/bin/gui/*.rs` | предприятие/конфигуратор, окна форм, печать |
-| tools | `tools/com_oracle.ps1`, `scripts/` | эталон COM, проверка веток |
+| tools | `tools/com_oracle.ps1`, `scripts/`, `src/bin/forms_probe.rs` | эталон COM, проверка веток, heavy-lock, merge агентов, канонический пробник форм |
 
 ## 5. Что уже проверено и известно (кратко)
 
@@ -114,7 +114,116 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\com_oracle.ps1 `
   - 1CD запись: `RefIds` для enum/mapped-объектов, `TypeDef::Any` с ссылками,
     `_FldN_RRREF` + `TYPE`/`RTREF`; round-trip учебной базы и `1C-tur`.
 
-## 6. Свободные задачи (берите и помечайте в `TASKS.md`)
+## 6. Ускорение цикла разработки (W28-9)
+
+Канонический пробник managed-форм — `src/bin/forms_probe.rs` (read-only, без
+временных `examples/tmp_*.rs`): грузит конфигурацию через `Session`/loader с
+тёплым кэшем layout форм, перечисляет формы детерминированно
+`(kind, object, form)`, открывает каждую через `ObjectForm::open` и выполняет
+первую executable-команду (общий бюджет `--cmd-max`). Ошибки группируются в
+категории: числа → `N`, аргументы в кавычках `"..."`/`«...»` → заглушки,
+первая строка, обрезка до 160 символов; к категориям добавляются префиксы
+`open_failed:`, `module_error:`, `cmd:`.
+
+Алиасы `--config`: `UAT`, `ZUP`, `UPP` — поиск реальных `.cf`
+(`UATProf_2.2.31.1.cf`, `HRM_3_1_40_24_cf.cf`, `Enterprise_1_3_290_1_cf.cf`)
+в `C:\Users\victor\Desktop\Projects\1c\configs` (override `REMOVE1C_REAL_CONFIG_DIR`);
+`InfoBaseClone` — `C:\Users\victor\Documents\InfoBaseClone` (каталог с `1Cv8.1CD`).
+Также принимается любой путь к `.cf`/`.dt`/`1CD` или каталогу базы; `.dt`
+грузится в config-only режиме (`Session::open_dt_config`), 1CD — `Session::open_base`.
+
+```powershell
+# быстрая проверка на демо-базе
+cargo run --bin forms_probe -- --config InfoBaseClone --cmd-max 5
+
+# canary-набор (~30-50 курируемых форм по топ-категориям; отсутствующие пропускаются с пометкой)
+cargo run --release --bin forms_probe -- --config UAT --canary
+
+# выборка 400 форм, 100 команд, топ-15 категорий, JSON в stdout и полный JSON в файл
+cargo run --release --bin forms_probe -- --config UAT --offset 0 --limit 400 --cmd-max 100 --top 15 --json --out target\uat_probe_400.json
+
+# одна форма + подробный след (точное kind.object.form / object.form / form, иначе первое вхождение подстроки)
+cargo run --release --bin forms_probe -- --config UAT --only-name "Catalog.уатТС.ФормаЗаполнения" --trace
+
+# фильтры по виду объекта и имени
+cargo run --release --bin forms_probe -- --config UAT --kind Report --kind DataProcessor --filter Обмен --limit 50
+```
+
+Замеры W28-9 (release, УАТ 2.2.31.1, один тяжёлый прогон за раз, кэш layout тёплый):
+
+| Режим | Форм | load | probe | total | open clean/with_error/failed | cmd ok/err |
+|---|---|---|---|---|---|---|
+| `--canary` | 47 (0 missing) | 4.7 с | 6.1 с | **10.7 с** | 17 / 29 / 1 | 16 / 16 (32) |
+| `--offset 0 --limit 400 --cmd-max 100` | 400 | 5.1 с | 44.3 с | **49.4 с** | 171 / 213 / 16 | 64 / 36 (100) |
+| без ограничений (все виды, 1 команда на форму) | 2656 | 4.4 с | 395.9 с | **400.2 с** | 790 / 1805 / 61 | 1012 / 552 (1564) |
+
+По умолчанию перечисляются формы **всех** видов объектов (УАТ: 2656 форм);
+для среза, сравнимого с W26-17/W28-7 (Report/DataProcessor/Catalog/Document,
+УАТ: 2066 форм), добавьте `--kind Report,DataProcessor,Catalog,Document`.
+Canary-набор (47 форм: Catalog/Document/Report/DataProcessor/регистры/
+бизнес-процессы) покрывает топ-категории полного прогона: пустые
+compiled-модули (`уат*ФормаСписка/Элемента`), `поле не найдено:
+ОписаниеДопРеквизитов`, `empty query text`, `Для Каждого`, `индексация
+Соответствие`, `метод Свойство/Пустая/Добавить/Получить/Количество`,
+`КомпоновщикНастроекКомпоновкиДанных`, `ОжидаемыеТипы`, отмену открытия и
+чистые формы с командами/результатами. Canary удобен для итераций (~11 с всю
+загрузку), 400/100 — для выборки по топ-категориям, полный прогон — перед
+коммитом/для отчёта.
+
+Вывод: `tested/opened/open_clean/open_with_error/open_failed/cmd_tried/cmd_ok/cmd_err`,
+`top categories`, время `load`/`probe`/`total`; `--out` пишет полный JSON со
+всеми формами (статус `clean|with_error|failed`, ошибки, команда, сообщения,
+`elapsed_ms`, категории). Коды выхода: 0 — прогон выполнен (даже если формы
+падают), 2 — ошибка аргументов/пути конфигурации, 1 — ошибка загрузки/записи.
+`--cmd-max` по умолчанию не ограничен (одна первая команда на каждую открытую
+форму). `--offset/--limit` применяются после canary/фильтров.
+
+### Один тяжёлый прогон за раз: `scripts/heavy_lock.ps1`
+
+Тяжёлые загрузки/пробы/полные тесты запускайте через межпроцессный lock-файл
+(по умолчанию `C:\tmp\rea-tools\heavy.lock`, override `-LockPath` или
+`REMOVE1C_HEAVY_LOCK`): эксклюзивный `FileShare.None`-хэндл, ожидание до
+`-TimeoutSec` (exit 3 по таймауту), блокировка снимается ОС при падении
+процесса и файл удаляется в `finally`; печатает время ожидания/владения.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\heavy_lock.ps1 -TimeoutSec 1800 `
+  -Command "target\release\forms_probe.exe --config UAT --canary"
+# из PowerShell-сессии (ExecutionPolicy ByPass) также работает -ScriptBlock:
+.\scripts\heavy_lock.ps1 -TimeoutSec 1800 -ScriptBlock { cargo test --lib }
+```
+
+### Итерации и тесты
+
+- Во время правок гоняйте нужный срез: `cargo test --lib lang::`,
+  `cargo test --lib forms::object_form`, `cargo test --lib query::`,
+  `cargo test --bin forms_probe`, `cargo check --bins`.
+- Перед коммитом — полный набор: `cargo test --lib` (baseline 1338 passed,
+  0 failed, 9 ignored), `cargo test --bin gui` (143), `cargo test --bin remove1c-server` (10).
+- Тяжёлые guarded-тесты (`REMOVE1C_REAL_BASE_TEST=1 cargo test --lib ... -- --ignored`)
+  не запускайте параллельно с компиляцией/другими пробами; для замеров берите
+  release-сборку `forms_probe` и сравнивайте одинаковые `offset/limit/cmd-max`.
+- Кэш layout форм и `target/` переиспользуются между запусками: повторный
+  прогон на той же базе быстрее (тёплый кэш). Не удаляйте общий кэш/`target`
+  во время чужого прогона.
+
+### Merge ветки агента: `scripts/merge_agent.ps1`
+
+Координатор запускает из main-репозитория (`C:\Users\victor\Desktop\Projects\1c\1c-rust`):
+проверка чистоты `main`, `git fetch`, `git merge --no-edit <branch>`, при
+конфликте — список файлов и `git merge --abort` (main не меняется); затем
+`cargo test --lib`, `--bin gui`, `--bin remove1c-server` (при падении — стоп без
+push, печатается исходный HEAD для явного локального `git reset --hard`),
+`git push origin main`, сброс worktree агента на `main` (`reset --hard main`,
+только если worktree чист и на ветке агента). Без force.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\merge_agent.ps1 -Branch agent-a -DryRun   # показать план
+powershell -ExecutionPolicy Bypass -File scripts\merge_agent.ps1 -Branch agent-a            # merge + тесты + push + reset
+powershell -ExecutionPolicy Bypass -File scripts\merge_agent.ps1 -Branch agent-b -NoPush    # локальный merge без push
+```
+
+## 7. Свободные задачи (берите и помечайте в `TASKS.md`)
 
 Подробности и актуальные пометки — в `TASKS.md` (раздел «Свободные задачи»).
 Ниже безопасные для параллельной работы направления; перед стартом проверьте,
@@ -157,7 +266,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\com_oracle.ps1 `
   (`gui.rs`), создание недостающих таблиц регистров при сохранении
   (`storage/cd1.rs`/`core/persist.rs`).
 
-## 7. Правила безопасной параллельной работы
+## 8. Правила безопасной параллельной работы
 
 1. Задача = один исполнитель; перед работой пометьте `[claimed by <ветка/агент>]`
    в `TASKS.md`.

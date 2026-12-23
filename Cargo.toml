@@ -54,6 +54,10 @@ path = "src/bin/bp_audit.rs"
 name = "mem_info"
 path = "src/bin/mem_info.rs"
 
+[[bin]]
+name = "forms_probe"
+path = "src/bin/forms_probe.rs"
+
 [dependencies]
 eframe = "0.38.1"
 flate2 = "1"
