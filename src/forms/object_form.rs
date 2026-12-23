@@ -28,7 +28,7 @@ use super::runtime::FormError;
 use super::{ElementKind, FormAttribute, FormCommand, FormElement, FormModel};
 use crate::core::{Db, DbError, Value};
 use crate::lang::{FormEvent, RunResult};
-use crate::meta::{FormKind, FormMeta, FormType, MetadataObject, MetadataRef, ObjectKind};
+use crate::meta::{Configuration, FormKind, FormMeta, FormType, MetadataObject, ObjectKind};
 use crate::report::{ReportTable, StyledReportTable};
 use std::collections::BTreeMap;
 
@@ -517,20 +517,16 @@ fn add_module_command_handlers(model: &mut FormModel) {
     model.commands.extend(additions);
 }
 
-/// Resolves a layout `#<guid>` metadata reference when the configuration
-/// exposes the type GUID by its metadata reference table. Loader type-GUID
-/// aliases are not present in `metadata_refs` in the current CF loader, so
-/// real configuration-specific references typically stay unresolved.
-fn resolve_form_type_guid(guid: &str, metadata_refs: &[MetadataRef]) -> Option<String> {
-    metadata_refs
-        .iter()
-        .find(|r| r.guid.eq_ignore_ascii_case(guid))
-        .map(|r| r.name.clone())
+/// Resolves a layout `#<guid>` metadata reference through the configuration's
+/// metadata type-GUID map (exposed from the loader) with a fallback to
+/// descriptor GUIDs in `Configuration::metadata_refs`.
+fn resolve_form_type_guid(guid: &str, config: &Configuration) -> Option<String> {
+    config.resolve_form_type_guid(guid).map(str::to_string)
 }
 
 fn hints_from_form(
     form: Option<&FormMeta>,
-    metadata_refs: &[MetadataRef],
+    config: &Configuration,
 ) -> BTreeMap<String, AttrHint> {
     let mut hints = BTreeMap::new();
     let Some(layout) = form.and_then(|f| f.layout.as_ref()) else {
@@ -538,7 +534,7 @@ fn hints_from_form(
     };
     for attr in &layout.attributes {
         let hint_text = attr.ty_hint.clone().unwrap_or_default().to_lowercase();
-        let ty = attr.form_type_with_resolver(|guid| resolve_form_type_guid(guid, metadata_refs));
+        let ty = attr.form_type_with_resolver(|guid| resolve_form_type_guid(guid, config));
         let columns: Vec<String> = attr.columns.iter().map(|c| c.name.clone()).collect();
         let spreadsheet = ty == FormType::SpreadsheetDocument
             || hint_text.contains("табличныйдокумент")
@@ -598,9 +594,13 @@ fn build_default_model(obj: &MetadataObject) -> FormModel {
     model
 }
 
-fn build_configured_model(obj: &MetadataObject, form: &FormMeta) -> FormModel {
+fn build_configured_model(
+    obj: &MetadataObject,
+    form: &FormMeta,
+    config: &Configuration,
+) -> FormModel {
     let mut model = empty_model(obj, form.kind);
-    model.apply_layout(form);
+    model.apply_layout_with_resolver(form, |guid| resolve_form_type_guid(guid, config));
     // Expose object attributes that the layout did not declare.
     for a in &obj.attributes {
         if !model.attributes.iter().any(|x| names_eq(&x.name, &a.name)) {
@@ -644,7 +644,7 @@ fn build_configured_model(obj: &MetadataObject, form: &FormMeta) -> FormModel {
 fn build_model_for(
     obj: &MetadataObject,
     form_name: Option<&str>,
-    metadata_refs: &[MetadataRef],
+    config: &Configuration,
 ) -> Result<
     (
         FormModel,
@@ -668,8 +668,8 @@ fn build_model_for(
     };
     match chosen_form {
         Some(form) => {
-            let model = build_configured_model(obj, form);
-            let hints = hints_from_form(Some(form), metadata_refs);
+            let model = build_configured_model(obj, form, config);
+            let hints = hints_from_form(Some(form), config);
             let parameters = form
                 .layout
                 .as_ref()
@@ -717,7 +717,7 @@ impl ObjectForm {
             .cloned()
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
         let (model, chosen, default_form, hints, declared_parameters) =
-            build_model_for(&obj, form_name, &db.config.metadata_refs)?;
+            build_model_for(&obj, form_name, &db.config)?;
         let mut form = ObjectForm {
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
@@ -2611,7 +2611,7 @@ mod tests {
     use crate::meta::form_layout::{
         FormLayout, FormLayoutAttribute, FormLayoutElement, FormLayoutElementKind,
     };
-    use crate::meta::{Attribute, AttributeRole, Configuration, FormMeta, TypeDef};
+    use crate::meta::{Attribute, AttributeRole, Configuration, FormMeta, MetadataRef, TypeDef};
 
     fn meta_attr(name: &str, ty: TypeDef) -> Attribute {
         Attribute {
@@ -3024,7 +3024,7 @@ mod tests {
                 if form.layout.is_some() {
                     with_layout += 1;
                 }
-                let model = build_configured_model(obj, form);
+                let model = build_configured_model(obj, form, &config);
                 if !model.elements.is_empty() || !model.groups.is_empty() {
                     with_elements += 1;
                 }
@@ -4448,5 +4448,102 @@ mod tests {
         // metadata is decoded above.
         assert_eq!(form.parameter("Организация"), Some(&Value::Undefined));
         assert_eq!(form.parameter("СтрокаПараметр"), Some(&Value::Undefined));
+    }
+
+    #[test]
+    fn metadata_type_guid_map_resolves_form_attributes_and_parameters() {
+        let catalog_guid = "aabbcccc-1111-1111-1111-111111111111";
+        let enum_guid = "aabbcccc-2222-2222-2222-222222222222";
+        let unknown_guid = "aabbcccc-3333-3333-3333-333333333333";
+        let layout = FormLayout {
+            title: Some("Типы метаданных".into()),
+            attributes: vec![
+                layout_attr("Ссылка", &format!("#{}", catalog_guid), false),
+                layout_attr("Перечисление", &format!("#{}", enum_guid), false),
+                layout_attr("Неизвестная", &format!("#{}", unknown_guid), false),
+            ],
+            parameters: vec![
+                crate::meta::form_layout::FormLayoutParameter {
+                    name: "Организация".into(),
+                    title: Some("Организация".into()),
+                    ty_hint: Some(format!("#{}", catalog_guid.to_ascii_uppercase())),
+                },
+                crate::meta::form_layout::FormLayoutParameter {
+                    name: "Режим".into(),
+                    title: None,
+                    ty_hint: Some(format!("#{}", enum_guid)),
+                },
+            ],
+            ..Default::default()
+        };
+        let obj = MetadataObject {
+            name: "ОбработкаТипов".into(),
+            synonym: "Обработка типов".into(),
+            kind: ObjectKind::DataProcessor,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: vec![FormMeta {
+                name: "Форма".into(),
+                kind: FormKind::Item,
+                module: String::new(),
+                layout: Some(layout),
+            }],
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let mut cfg = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![obj],
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: Vec::new(),
+            object_extras: Default::default(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut type_guids = std::collections::HashMap::new();
+        type_guids.insert(catalog_guid.into(), "Номенклатура".to_string());
+        type_guids.insert(enum_guid.into(), "ВидыТуров".to_string());
+        cfg.set_form_type_guids(type_guids);
+        let mut db = db_with(cfg);
+        let form = ObjectForm::open(&mut db, "ОбработкаТипов", Some("Форма")).unwrap();
+        assert!(form.open_error.is_none(), "{:?}", form.open_error);
+        let model_ty = |name: &str| {
+            form.model
+                .attributes
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|a| a.ty.clone())
+        };
+        assert_eq!(
+            model_ty("Ссылка"),
+            Some(TypeDef::Ref {
+                object: "Номенклатура".into()
+            })
+        );
+        assert_eq!(
+            model_ty("Перечисление"),
+            Some(TypeDef::Ref {
+                object: "ВидыТуров".into()
+            })
+        );
+        assert_eq!(model_ty("Неизвестная"), None);
+        assert_eq!(
+            form.get("Ссылка"),
+            Some(&Value::Ref(crate::core::Ref::new("Номенклатура", "")))
+        );
+        assert_eq!(
+            form.get("Перечисление"),
+            Some(&Value::Ref(crate::core::Ref::new("ВидыТуров", "")))
+        );
+        assert_eq!(form.get("Неизвестная"), Some(&Value::Undefined));
+        assert_eq!(form.parameter("Организация"), Some(&Value::Undefined));
+        assert_eq!(form.parameter("Режим"), Some(&Value::Undefined));
     }
 }
