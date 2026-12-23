@@ -559,6 +559,14 @@ pub const RLS_TEMPLATES_EXTRAS_KEY: &str = "$rls_templates";
 /// (`ObjectExtras::common_forms`), decoded from CONFIG metadata class 4.
 pub const COMMON_FORMS_EXTRAS_KEY: &str = "$common_forms";
 
+/// Reserved `object_extras` entry holding the configuration's metadata
+/// reference-type GUID map (`ObjectExtras::form_type_guids`): lower-case type
+/// GUID -> metadata object name, used to resolve `#<guid>` form layout type
+/// hints into typed references (catalog/document/enumeration/... types).
+/// Object names in configurations are metadata identifiers, so this key cannot
+/// collide with an object.
+pub const FORM_TYPE_GUIDS_EXTRAS_KEY: &str = "$form_type_guids";
+
 /// Object-specific metadata decoded from CONFIG beyond the core
 /// [`MetadataObject`] snapshot: commands, templates, functional options,
 /// catalog owners/hierarchy/input fields, based-on links, document movements,
@@ -618,6 +626,13 @@ pub struct ObjectExtras {
     /// [`COMMON_FORMS_EXTRAS_KEY`] and exposed via
     /// [`Configuration::common_forms`]; per-object extras leave it empty.
     pub common_forms: Vec<CommonFormDef>,
+    /// Metadata reference-type GUID (lower-case) -> metadata object name map
+    /// decoded while loading a configuration from CONFIG metadata headers and
+    /// `.si` mappings. Only populated on the configuration-level entry
+    /// [`FORM_TYPE_GUIDS_EXTRAS_KEY`] and exposed via
+    /// [`Configuration::form_type_guids`] / [`Configuration::resolve_form_type_guid`];
+    /// per-object extras leave it empty.
+    pub form_type_guids: HashMap<String, String>,
 }
 
 /// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
@@ -879,6 +894,65 @@ impl Configuration {
             .or_default();
         extras.common_forms = forms;
     }
+    /// Metadata reference-type GUID (case-insensitive) -> metadata object name
+    /// map decoded while loading the configuration (empty for demo/modeled
+    /// configurations).
+    pub fn form_type_guids(&self) -> Option<&HashMap<String, String>> {
+        self.object_extras
+            .get(FORM_TYPE_GUIDS_EXTRAS_KEY)
+            .map(|extras| &extras.form_type_guids)
+            .filter(|map| !map.is_empty())
+    }
+    /// Replaces the configuration's metadata reference-type GUID map.
+    /// Keys are normalized to lower-case without a `#` prefix; blank keys and
+    /// blank target names are dropped.
+    pub fn set_form_type_guids(&mut self, guids: HashMap<String, String>) {
+        let normalized: HashMap<String, String> = guids
+            .into_iter()
+            .filter_map(|(guid, name)| {
+                let key = guid.trim().trim_start_matches('#').to_ascii_lowercase();
+                (!key.is_empty() && !name.trim().is_empty()).then_some((key, name))
+            })
+            .collect();
+        if normalized.is_empty() {
+            if let Some(extras) = self.object_extras.get_mut(FORM_TYPE_GUIDS_EXTRAS_KEY) {
+                extras.form_type_guids.clear();
+                if extras == &ObjectExtras::default() {
+                    self.object_extras.remove(FORM_TYPE_GUIDS_EXTRAS_KEY);
+                }
+            }
+            return;
+        }
+        let extras = self
+            .object_extras
+            .entry(FORM_TYPE_GUIDS_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.form_type_guids = normalized;
+    }
+    /// Resolves a `#<guid>` metadata reference type GUID to the metadata object
+    /// name: first through the configuration's type-GUID map, then as a
+    /// descriptor GUID in [`Self::metadata_refs`]. Accepts an optional `#`
+    /// prefix and upper/lower-case input; returns the stored object name.
+    pub fn resolve_form_type_guid(&self, guid: &str) -> Option<&str> {
+        let guid = guid.trim().trim_start_matches('#');
+        if guid.is_empty() {
+            return None;
+        }
+        let lower = guid.to_ascii_lowercase();
+        if let Some(name) = self
+            .object_extras
+            .get(FORM_TYPE_GUIDS_EXTRAS_KEY)
+            .and_then(|extras| extras.form_type_guids.get(&lower))
+        {
+            if !name.trim().is_empty() {
+                return Some(name.as_str());
+            }
+        }
+        self.metadata_refs
+            .iter()
+            .find(|r| r.guid.eq_ignore_ascii_case(guid))
+            .map(|r| r.name.as_str())
+    }
     /// Role RLS access-restriction templates decoded from role rights
     /// resources, preserving the declaring role (empty when none were
     /// decoded). The evaluation-ready list with same-name conflict handling
@@ -1128,6 +1202,7 @@ impl Configuration {
             extras.dcs_templates.shrink_to_fit();
             extras.rls_templates.shrink_to_fit();
             extras.common_forms.shrink_to_fit();
+            extras.form_type_guids.shrink_to_fit();
             extras.manager_module.shrink_to_fit();
             extras.record_set_module.shrink_to_fit();
             for form in &mut extras.common_forms {
@@ -1215,6 +1290,56 @@ mod tests {
         assert!(!forms[1].layout.as_ref().unwrap().module.is_empty());
         assert_eq!(config.deduplicate_module_storage(), 0);
         config.compact_storage();
+    }
+
+    #[test]
+    fn configuration_form_type_guids_map_and_metadata_ref_fallback() {
+        let mut config = Configuration {
+            name: "Тест".to_string(),
+            synonym: "Тест".to_string(),
+            version: "1.0".to_string(),
+            objects: Vec::new(),
+            object_tables: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
+            metadata_refs: vec![MetadataRef {
+                guid: "CCDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD".to_string(),
+                kind_code: 19,
+                name: "ОтчетОписание".to_string(),
+                synonym: "Отчет описание".to_string(),
+            }],
+            object_extras: HashMap::new(),
+            common_modules: Vec::new(),
+            templates: Vec::new(),
+        };
+        let mut guids = HashMap::new();
+        guids.insert(
+            "#AABBCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC".to_string(),
+            "Организации".to_string(),
+        );
+        config.set_form_type_guids(guids);
+        assert_eq!(
+            config.form_type_guids().and_then(|m| m.get("aabbcccc-cccc-cccc-cccc-cccccccccccc")),
+            Some(&"Организации".to_string())
+        );
+        assert_eq!(
+            config.resolve_form_type_guid("AABBCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC"),
+            Some("Организации")
+        );
+        assert_eq!(
+            config.resolve_form_type_guid("#aabbcccc-cccc-cccc-cccc-cccccccccccc"),
+            Some("Организации")
+        );
+        assert_eq!(config.form_type_guids().map(HashMap::len), Some(1));
+        // Descriptor GUIDs in metadata_refs remain a fallback.
+        assert_eq!(
+            config.resolve_form_type_guid("ccdddddd-dddd-dddd-dddd-dddddddddddd"),
+            Some("ОтчетОписание")
+        );
+        assert!(config.resolve_form_type_guid("missing-guid").is_none());
+        config.set_form_type_guids(HashMap::new());
+        assert!(config.form_type_guids().is_none());
+        assert!(!config.object_extras.contains_key(FORM_TYPE_GUIDS_EXTRAS_KEY));
     }
 
     #[test]

@@ -72,7 +72,8 @@ use crate::meta::{
     Attribute, AttributeRole, CommonFormDef, CommonModule, Configuration,
     ConfigurationRlsTemplate, DcsTemplateDef, FormKind, FormMeta, MetaCommand, MetaTemplate,
     MetadataObject, MetadataRef, ObjectExtras, ObjectKind, COMMON_FORMS_EXTRAS_KEY,
-    RLS_TEMPLATES_EXTRAS_KEY, PrintTemplateDef, RoleRights, Subsystem, TabularSection, TypeDef,
+    FORM_TYPE_GUIDS_EXTRAS_KEY, RLS_TEMPLATES_EXTRAS_KEY, PrintTemplateDef, RoleRights, Subsystem,
+    TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
 use crate::storage::deflate::inflate_raw;
@@ -4988,6 +4989,14 @@ fn build_configuration_with_resources(
             .entry(COMMON_FORMS_EXTRAS_KEY.to_string())
             .or_default();
         extras.common_forms = common_forms;
+    }
+    // Expose the metadata reference-type GUID map built for attribute type
+    // parsing so form layouts can resolve `#<guid>` hints to the same objects.
+    if !type_map.is_empty() {
+        let extras = object_extras
+            .entry(FORM_TYPE_GUIDS_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.form_type_guids = type_map;
     }
     let mut top_subsystems: Vec<String> = subsystem_defs
         .iter()
@@ -11125,6 +11134,20 @@ mod tests {
         assert_eq!(config.synonym, "Тест конфигурация");
         assert_eq!(config.version, "80327");
         assert_eq!(config.objects.len(), 1);
+        // The loader exposes metadata reference-type GUIDs on the Configuration.
+        assert_eq!(
+            config.resolve_form_type_guid(type_guid),
+            Some("ТестСправочник")
+        );
+        assert_eq!(
+            config.resolve_form_type_guid(&format!("#{}", type_guid.to_ascii_uppercase())),
+            Some("ТестСправочник")
+        );
+        assert!(config
+            .form_type_guids()
+            .map(|m| m.get(type_guid).map(String::as_str))
+            .unwrap_or(None)
+            == Some("ТестСправочник"));
         let object = config.object("ТестСправочник").expect("catalog object");
         assert_eq!(object.kind, ObjectKind::Catalog);
         assert_eq!(object.synonym, "Тест справочник");
@@ -11250,6 +11273,14 @@ mod tests {
             catalog.attribute("Задача").unwrap().ty,
             TypeDef::Ref { object: "ЗадачаТест".into() }
         );
+        // The same metadata type-GUID map is exposed for form layout hints.
+        assert_eq!(config.resolve_form_type_guid(enum_type), Some("Статусы"));
+        assert_eq!(config.resolve_form_type_guid(task_type), Some("ЗадачаТест"));
+        assert_eq!(config.resolve_form_type_guid(catalog_type), Some("Товары"));
+        assert_eq!(
+            config.resolve_form_type_guid(&format!("#{}", enum_type.to_ascii_uppercase())),
+            Some("Статусы")
+        );
     }
 
     #[test]
@@ -11339,7 +11370,7 @@ mod tests {
         let object_extras_count = config
             .object_extras
             .keys()
-            .filter(|key| key.as_str() != crate::meta::RLS_TEMPLATES_EXTRAS_KEY)
+            .filter(|key| !key.starts_with('$'))
             .count();
         assert_eq!(object_extras_count, 1756);
         let rights_objs = config.object_extras.values().filter(|e| !e.rights.is_empty()).count();

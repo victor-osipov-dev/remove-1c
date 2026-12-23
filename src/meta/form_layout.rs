@@ -4745,8 +4745,42 @@ mod tests {
             let mut ordinary_commands = 0usize;
             let mut ordinary_events = 0usize;
             let mut forms_with_layout = 0usize;
+            let mut guid_hints = 0usize;
+            let mut resolved_guid_hints = 0usize;
             let mut inspect_layout = |layout: &FormLayout| {
                 forms_with_layout += 1;
+                for attr in &layout.attributes {
+                    if let Some(hint) = &attr.ty_hint {
+                        if hint.split('|').any(|p| p.trim().starts_with('#')) {
+                            guid_hints += 1;
+                            if attr
+                                .form_type_with_resolver(|g| {
+                                    config.resolve_form_type_guid(g).map(str::to_string)
+                                })
+                                .unresolved_guid()
+                                .is_none()
+                            {
+                                resolved_guid_hints += 1;
+                            }
+                        }
+                    }
+                }
+                for param in &layout.parameters {
+                    if let Some(hint) = &param.ty_hint {
+                        if hint.split('|').any(|p| p.trim().starts_with('#')) {
+                            guid_hints += 1;
+                            if param
+                                .form_type_with_resolver(|g| {
+                                    config.resolve_form_type_guid(g).map(str::to_string)
+                                })
+                                .unresolved_guid()
+                                .is_none()
+                            {
+                                resolved_guid_hints += 1;
+                            }
+                        }
+                    }
+                }
                 if !layout.elements.iter().any(|element| element.tag == 0) {
                     return;
                 }
@@ -4779,6 +4813,19 @@ mod tests {
                 }
             }
             assert!(forms_with_layout > 0);
+            assert!(guid_hints > 0, "expected #guid hints in {}", filename);
+            assert!(
+                config.form_type_guids().is_some_and(|m| !m.is_empty()),
+                "metadata type-GUID map must be exposed for {}",
+                filename
+            );
+            assert!(
+                resolved_guid_hints * 2 > guid_hints,
+                "metadata type GUIDs must resolve most #guid hints in {} ({}/{})",
+                filename,
+                resolved_guid_hints,
+                guid_hints
+            );
             if expect_ordinary {
                 assert!(ordinary_layouts > 0, "expected ordinary layouts in {}", filename);
                 assert!(ordinary_attributes > 0);
@@ -4789,14 +4836,17 @@ mod tests {
                 assert_eq!(ordinary_layouts, 0, "no ordinary layouts in {}", filename);
             }
             eprintln!(
-                "{}: layouts={} ordinary_layouts={} elements={} attributes={} commands={} events={}",
+                "{}: layouts={} ordinary_layouts={} elements={} attributes={} commands={} events={} type_map={} guid_hints={} resolved_guid_hints={}",
                 filename,
                 forms_with_layout,
                 ordinary_layouts,
                 ordinary_elements,
                 ordinary_attributes,
                 ordinary_commands,
-                ordinary_events
+                ordinary_events,
+                config.form_type_guids().map(|m| m.len()).unwrap_or(0),
+                guid_hints,
+                resolved_guid_hints
             );
         }
     }
@@ -5139,6 +5189,39 @@ mod tests {
             param.form_type_with_resolver(|_| Some("Организации".into())),
             FormType::Ref {
                 object: "Организации".into()
+            }
+        );
+        // Configuration-specific metadata reference type GUIDs resolve to a
+        // typed reference through the metadata type-GUID resolver.
+        let metadata_guid = "aabbcccc-cccc-cccc-cccc-cccccccccccc";
+        let metadata_hint = format!("#{metadata_guid}");
+        let resolved_meta = FormType::from_hint_with_resolver(&metadata_hint, |guid| {
+            (guid == metadata_guid).then(|| "Номенклатура".to_string())
+        });
+        assert_eq!(
+            resolved_meta,
+            FormType::Ref {
+                object: "Номенклатура".into()
+            }
+        );
+        assert_eq!(
+            resolved_meta.to_type_def(),
+            Some(TypeDef::Ref {
+                object: "Номенклатура".into()
+            })
+        );
+        assert!(resolved_meta.unresolved_guid().is_none());
+        let metadata_param = FormLayoutParameter {
+            name: "Перечисление".into(),
+            ty_hint: Some(metadata_hint),
+            ..Default::default()
+        };
+        assert_eq!(
+            metadata_param.form_type_with_resolver(|guid| {
+                (guid == metadata_guid).then(|| "ВидыТуров".to_string())
+            }),
+            FormType::Ref {
+                object: "ВидыТуров".into()
             }
         );
 

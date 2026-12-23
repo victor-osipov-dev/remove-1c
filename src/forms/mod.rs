@@ -585,12 +585,8 @@ fn build_layout_nodes(layout: &crate::meta::form_layout::FormLayout) -> Vec<Buil
     out
 }
 
-fn type_def_from_hint(hint: Option<&str>) -> Option<TypeDef> {
-    let hint = hint?.trim();
-    if hint.is_empty() {
-        return None;
-    }
-    match crate::meta::FormType::from_hint(hint) {
+fn type_def_from_form_type(ty: crate::meta::FormType) -> Option<TypeDef> {
+    match ty {
         crate::meta::FormType::String { length } => Some(TypeDef::String { length }),
         crate::meta::FormType::Number { length, precision } => Some(TypeDef::Number {
             length,
@@ -605,6 +601,24 @@ fn type_def_from_hint(hint: Option<&str>) -> Option<TypeDef> {
         // `FormLayoutAttribute::form_type`).
         _ => Some(TypeDef::Any),
     }
+}
+
+fn type_def_from_hint_with_resolver(
+    hint: Option<&str>,
+    resolve: &mut impl FnMut(&str) -> Option<String>,
+) -> Option<TypeDef> {
+    let hint = hint?.trim();
+    if hint.is_empty() {
+        return None;
+    }
+    type_def_from_form_type(crate::meta::FormType::from_hint_with_resolver(
+        hint, resolve,
+    ))
+}
+
+#[cfg(test)]
+fn type_def_from_hint(hint: Option<&str>) -> Option<TypeDef> {
+    type_def_from_hint_with_resolver(hint, &mut |_| None)
 }
 
 /// Strips a table prefix (`Список.`) from a layout data path, keeping nested
@@ -1297,6 +1311,17 @@ impl FormModel {
     /// and resolves event handlers. A configured form without a parsed layout
     /// still gets its module attached.
     pub fn apply_layout(&mut self, form: &crate::meta::FormMeta) {
+        self.apply_layout_with_resolver(form, |_| None);
+    }
+
+    /// Like [`Self::apply_layout`], resolving `#<guid>` metadata type hints
+    /// through `resolve(guid_lowercase)` -> metadata object name so form
+    /// attribute schema types become typed references.
+    pub fn apply_layout_with_resolver<F: FnMut(&str) -> Option<String>>(
+        &mut self,
+        form: &crate::meta::FormMeta,
+        mut resolve: F,
+    ) {
         let layout = form.layout.as_ref().map(|layout| {
             let mut layout = layout.clone();
             layout.compute_auto_geometry(800.0, 600.0);
@@ -1454,7 +1479,10 @@ impl FormModel {
                 for attribute in &layout.attributes {
                     let mapped = FormAttribute {
                         name: attribute.name.clone(),
-                        ty: type_def_from_hint(attribute.ty_hint.as_deref()),
+                        ty: type_def_from_hint_with_resolver(
+                            attribute.ty_hint.as_deref(),
+                            &mut resolve,
+                        ),
                         main: attribute.main,
                     };
                     if let Some(existing) = self
@@ -2553,6 +2581,58 @@ mod tests {
                 "#bea591d6-913b-4aee-b85c-ce26d4a90e31|String(200)"
             )),
             Some(TypeDef::Any)
+        );
+        // Configuration metadata type GUIDs resolve to typed references.
+        let metadata_guid = "aabbcccc-cccc-cccc-cccc-cccccccccccc";
+        assert_eq!(
+            type_def_from_hint_with_resolver(
+                Some(&format!("#{}", metadata_guid.to_ascii_uppercase())),
+                &mut |guid| (guid == metadata_guid).then(|| "Номенклатура".to_string()),
+            ),
+            Some(TypeDef::Ref {
+                object: "Номенклатура".into()
+            })
+        );
+        // Unresolved metadata GUIDs still stay explicit `None`.
+        assert_eq!(
+            type_def_from_hint_with_resolver(
+                Some(&format!("#{}", metadata_guid)),
+                &mut |_| None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_layout_with_resolver_sets_typed_form_attributes() {
+        let metadata_guid = "aabbcccc-cccc-cccc-cccc-cccccccccccc";
+        let form = crate::meta::FormMeta {
+            name: "Форма".into(),
+            kind: crate::meta::FormKind::Item,
+            module: String::new(),
+            layout: Some(crate::meta::form_layout::FormLayout {
+                attributes: vec![crate::meta::form_layout::FormLayoutAttribute {
+                    name: "Организация".into(),
+                    ty_hint: Some(format!("#{}", metadata_guid)),
+                    main: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").unwrap();
+        model.apply_layout_with_resolver(&form, |guid| {
+            (guid == metadata_guid).then(|| "Организации".to_string())
+        });
+        assert_eq!(
+            model
+                .attributes
+                .iter()
+                .find(|a| a.name == "Организация")
+                .and_then(|a| a.ty.clone()),
+            Some(TypeDef::Ref {
+                object: "Организации".into()
+            })
         );
     }
 }
