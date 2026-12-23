@@ -5868,3 +5868,49 @@ fn accounting_balance_respects_chart_account_kind() {
         ]]
     );
 }
+
+#[test]
+fn catalog_tabular_section_source_and_nested_tabular_field_aggregate() {
+    let mut config = demo_configuration();
+    let obj = config
+        .objects
+        .iter_mut()
+        .find(|o| o.name == "Номенклатура")
+        .unwrap();
+    obj.tabular_sections
+        .push(crate::meta::TabularSection {
+            name: "Параметры".into(),
+            synonym: String::new(),
+            attributes: vec![Attribute {
+                name: "ИмяПараметра".into(),
+                synonym: String::new(),
+                ty: TypeDef::String { length: 50 },
+                required: false,
+                role: AttributeRole::Attribute,
+            }],
+        });
+    let mut db = Db::new(config);
+    let item_ref = db
+        .create_catalog_item("Номенклатура", "", "Товар с параметрами")
+        .unwrap();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", &item_ref.key) {
+        let mut row = TabularRow::new();
+        row.insert("ИмяПараметра".into(), Value::String("П1".into()));
+        item.tabular_rows_mut("Параметры").push(row);
+    }
+    let direct = execute(
+        &db,
+        "ВЫБРАТЬ ИмяПараметра ИЗ Справочник.Номенклатура.Параметры",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(direct.rows, vec![vec![Value::String("П1".into())]]);
+    let aggregate = execute(
+        &db,
+        "ВЫБРАТЬ КОЛИЧЕСТВО(Н.Параметры.ИмяПараметра) КАК Всего \
+         ИЗ Справочник.Номенклатура КАК Н",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(aggregate.rows, vec![vec![Value::Number(1.0)]]);
+}
