@@ -101,10 +101,10 @@ pub struct FormLayout {
 
 const DYNAMIC_LIST_TYPE_GUID: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
 
-struct FormFileInfo {
+struct FormFileInfo<'a> {
     name: String,
     title: String,
-    layout: Option<V8Value>,
+    layout: Option<&'a V8Value>,
 }
 
 fn token(value: &V8Value) -> Option<&str> {
@@ -224,15 +224,14 @@ fn load_config_v8_files(file: &Cd1File) -> Result<Vec<(String, V8Value)>, String
 
 fn collect_form_refs(
     value: &V8Value,
-    form_guids: &HashMap<String, FormFileInfo>,
+    form_guids: &HashMap<String, FormFileInfo<'_>>,
     out: &mut Vec<String>,
-    seen: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
 ) {
     match value {
         V8Value::Atom(s) | V8Value::Str(s) => {
             let key = s.to_ascii_lowercase();
-            if form_guids.contains_key(&key) && !seen.contains(&key) {
-                seen.push(key.clone());
+            if form_guids.contains_key(&key) && seen.insert(key.clone()) {
                 out.push(key);
             }
         }
@@ -445,7 +444,7 @@ fn parse_form_layout_internal(
     let items_list = top[1]
         .as_list()
         .ok_or_else(|| format!("form {} layout [1] is not a list", name))?;
-    let mut elements = Vec::new();
+    let mut elements = Vec::with_capacity(items_list.len());
     for item in items_list {
         collect_layout_elements(item, None, &mut elements);
     }
@@ -453,6 +452,8 @@ fn parse_form_layout_internal(
     if let Some(attrs) = top.get(3) {
         collect_form_attributes(attrs, owner_type_guid, owner_type_label, &mut attributes);
     }
+    elements.shrink_to_fit();
+    attributes.shrink_to_fit();
     // No command/event/module data is present in this infobase's CONFIG files;
     // these stay empty until a configuration with such streams is observed.
     Ok(FormLayout {
@@ -494,7 +495,7 @@ pub fn load_form_layouts(
         files_by_name.insert(name.to_ascii_lowercase(), value);
     }
 
-    let mut forms_by_guid: HashMap<String, FormFileInfo> = HashMap::new();
+    let mut forms_by_guid: HashMap<String, FormFileInfo<'_>> = HashMap::new();
     for (filename, value) in &files {
         if let Some((guid, name, synonym)) = form_metadata_desc(value) {
             let layout = files_by_name
@@ -502,7 +503,7 @@ pub fn load_form_layouts(
                 .or_else(|| {
                     files_by_name.get(&format!("{}.0", guid.to_ascii_lowercase()))
                 })
-                .map(|v| (*v).clone());
+                .copied();
             forms_by_guid.insert(
                 guid.to_ascii_lowercase(),
                 FormFileInfo {
@@ -519,7 +520,7 @@ pub fn load_form_layouts(
     for (_, value) in &files {
         if let Some((kind, object_name, type_guid)) = object_metadata_file(value) {
             let mut form_refs = Vec::new();
-            let mut seen = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             collect_form_refs(value, &forms_by_guid, &mut form_refs, &mut seen);
             object_infos.push((kind, object_name, type_guid, form_refs));
         }
@@ -533,9 +534,9 @@ pub fn load_form_layouts(
             .iter()
             .find(|(kind, name, _, _)| *kind == Some(object.kind.clone()) && name == &object.name)
             .or_else(|| object_infos.iter().find(|(_, name, _, _)| name == &object.name));
-        let (object_type_guid, form_refs) = match info {
-            Some((_, _, type_guid, refs)) => (type_guid.clone(), refs.clone()),
-            None => (None, Vec::new()),
+        let (object_type_guid, form_refs): (Option<&str>, &[String]) = match info {
+            Some((_, _, type_guid, refs)) => (type_guid.as_deref(), refs.as_slice()),
+            None => (None, &[]),
         };
         let type_label = match object.kind {
             ObjectKind::Catalog => Some("CatalogObject"),
@@ -543,8 +544,8 @@ pub fn load_form_layouts(
             _ => None,
         };
         for form_meta in &object.forms {
-            let mut selected: Option<&FormFileInfo> = None;
-            for guid in &form_refs {
+            let mut selected: Option<&FormFileInfo<'_>> = None;
+            for guid in form_refs {
                 if let Some(info) = forms_by_guid.get(guid) {
                     if info.name == form_meta.name {
                         selected = Some(info);
@@ -553,12 +554,19 @@ pub fn load_form_layouts(
                 }
             }
             if selected.is_none() {
-                let matches: Vec<&FormFileInfo> = forms_by_guid
-                    .values()
-                    .filter(|info| info.name == form_meta.name)
-                    .collect();
-                if matches.len() == 1 {
-                    selected = Some(matches[0]);
+                let mut unique: Option<&FormFileInfo<'_>> = None;
+                let mut ambiguous = false;
+                for info in forms_by_guid.values() {
+                    if info.name == form_meta.name {
+                        if unique.is_some() {
+                            ambiguous = true;
+                            break;
+                        }
+                        unique = Some(info);
+                    }
+                }
+                if !ambiguous {
+                    selected = unique;
                 }
             }
             // A form without a matching CONFIG metadata stream or without a
@@ -567,7 +575,7 @@ pub fn load_form_layouts(
             let Some(info) = selected else {
                 continue;
             };
-            let Some(layout) = info.layout.as_ref() else {
+            let Some(layout) = info.layout else {
                 continue;
             };
             let parsed = parse_form_layout_internal(
@@ -576,7 +584,7 @@ pub fn load_form_layouts(
                 form_meta.kind,
                 Some(info.title.clone()),
                 layout,
-                object_type_guid.as_deref(),
+                object_type_guid,
                 type_label,
             )?;
             out.push(parsed);

@@ -212,6 +212,18 @@ impl SourceFingerprint {
         }
     }
 
+    /// Fingerprint for in-memory bytes identified by a stable label (e.g. a
+    /// CONFIG entry name inside a `.dt`/`.cf` store, which has no filesystem
+    /// path). The label is not canonicalized and mtime is `0`.
+    pub fn from_label_bytes(label: &str, bytes: &[u8]) -> Self {
+        SourceFingerprint {
+            path: label.to_string(),
+            size: bytes.len() as u64,
+            mtime_nanos: 0,
+            content_hash: fnv1a_64(bytes),
+        }
+    }
+
     /// Attach/replace the content hash.
     pub fn with_content_hash(mut self, content_hash: u64) -> Self {
         self.content_hash = content_hash;
@@ -1253,6 +1265,10 @@ mod tests {
         let b2 = SourceFingerprint::from_bytes(Path::new("mem/x"), b"abd");
         assert_ne!(b1, b2);
         assert_eq!(b1.clone().with_content_hash(7).content_hash, 7);
+        let label = SourceFingerprint::from_label_bytes("guid.0", b"abc");
+        assert_eq!(label.path, "guid.0");
+        assert_eq!(label.content_hash, b1.content_hash);
+        assert_eq!(SourceFingerprint::decode(&label.encode()), Some(label));
         assert_eq!(SourceFingerprint::decode(&b1.encode()), Some(b1));
         assert!(SourceFingerprint::from_path(&dir.path().join("missing")).is_none());
         assert!(SourceFingerprint::from_path_hashed(&dir.path().join("missing")).is_none());
