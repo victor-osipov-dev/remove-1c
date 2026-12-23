@@ -5,7 +5,7 @@
 //! share. A future persistence adapter mirrors it into `1Cv8.1CD` tables through
 //! [`crate::storage::Cd1File`].
 
-use super::value::{Ref, Value};
+use super::value::{shrink_string, shrink_vec, Ref, Value};
 use super::eventlog::{EventLevel, EventLog};
 use super::raw_store::{RawTable, RawTableStore};
 use crate::meta::rights::{Right, RightsManager, RlsTemplate};
@@ -570,6 +570,278 @@ pub struct Db {
     /// document-module rollback) is cheap; mutation via [`Db::raw_tables_mut`]
     /// is copy-on-write.
     pub raw_tables: Arc<RawTableStore>,
+}
+
+// ---- Typed row compaction and footprint estimate -------------------------
+
+fn compact_value_map(map: &mut BTreeMap<String, Value>) -> u64 {
+    let mut freed = 0u64;
+    for value in map.values_mut() {
+        freed += value.shrink_to_fit();
+    }
+    freed
+}
+
+fn compact_tabular(tabular: &mut BTreeMap<String, Vec<TabularRow>>) -> u64 {
+    let mut freed = 0u64;
+    for rows in tabular.values_mut() {
+        freed += shrink_vec(rows);
+        for row in rows.iter_mut() {
+            freed += compact_value_map(row);
+        }
+    }
+    freed
+}
+
+fn compact_option_string(text: &mut Option<String>) -> u64 {
+    text.as_mut().map(shrink_string).unwrap_or(0)
+}
+
+fn compact_catalog_items(items: &mut Vec<CatalogItem>) -> u64 {
+    let mut freed = shrink_vec(items);
+    for item in items {
+        freed += shrink_string(&mut item.code);
+        freed += shrink_string(&mut item.description);
+        freed += compact_value_map(&mut item.attrs);
+        freed += compact_tabular(&mut item.tabular);
+    }
+    freed
+}
+
+fn compact_documents(documents: &mut Vec<DocumentObject>) -> u64 {
+    let mut freed = shrink_vec(documents);
+    for doc in documents {
+        freed += shrink_string(&mut doc.number);
+        freed += shrink_string(&mut doc.date);
+        freed += compact_value_map(&mut doc.attrs);
+        freed += compact_tabular(&mut doc.tabular);
+    }
+    freed
+}
+
+fn compact_object_items(items: &mut Vec<ObjectItem>) -> u64 {
+    let mut freed = shrink_vec(items);
+    for item in items {
+        freed += shrink_string(&mut item.code);
+        freed += shrink_string(&mut item.description);
+        freed += compact_value_map(&mut item.attrs);
+        freed += compact_tabular(&mut item.tabular);
+    }
+    freed
+}
+
+fn compact_movements(list: &mut Vec<Movement>) -> u64 {
+    let mut freed = shrink_vec(list);
+    for movement in list {
+        freed += shrink_string(&mut movement.registrar.object);
+        freed += shrink_string(&mut movement.registrar.key);
+        freed += compact_value_map(&mut movement.dims);
+    }
+    freed
+}
+
+fn compact_information_records(list: &mut Vec<InformationRecord>) -> u64 {
+    let mut freed = shrink_vec(list);
+    for record in list {
+        freed += compact_option_string(&mut record.period);
+        freed += compact_value_map(&mut record.dims);
+        freed += compact_value_map(&mut record.resources);
+    }
+    freed
+}
+
+fn compact_accounting_entries(list: &mut Vec<AccountingEntry>) -> u64 {
+    let mut freed = shrink_vec(list);
+    for entry in list {
+        if let Some(recorder) = entry.recorder.as_mut() {
+            freed += shrink_string(&mut recorder.object);
+            freed += shrink_string(&mut recorder.key);
+        }
+        freed += compact_option_string(&mut entry.period);
+        freed += entry.debit_account.shrink_to_fit();
+        freed += entry.credit_account.shrink_to_fit();
+        for subconto in [
+            &mut entry.debit_subconto,
+            &mut entry.credit_subconto,
+        ] {
+            freed += shrink_vec(subconto);
+            for value in subconto.iter_mut() {
+                freed += value.shrink_to_fit();
+            }
+        }
+        freed += compact_value_map(&mut entry.dims);
+        freed += compact_value_map(&mut entry.resources);
+    }
+    freed
+}
+
+fn compact_calculation_records(list: &mut Vec<CalculationRecord>) -> u64 {
+    let mut freed = shrink_vec(list);
+    for record in list {
+        if let Some(recorder) = record.recorder.as_mut() {
+            freed += shrink_string(&mut recorder.object);
+            freed += shrink_string(&mut recorder.key);
+        }
+        freed += compact_option_string(&mut record.period);
+        freed += record.calc_kind.shrink_to_fit();
+        for period in [
+            &mut record.action_period,
+            &mut record.action_period_from,
+            &mut record.action_period_till,
+            &mut record.base_period_from,
+            &mut record.base_period_till,
+        ] {
+            freed += compact_option_string(period);
+        }
+        freed += compact_value_map(&mut record.dims);
+        freed += compact_value_map(&mut record.resources);
+    }
+    freed
+}
+
+fn compact_sequences(list: &mut Vec<SequenceBoundary>) -> u64 {
+    let mut freed = shrink_vec(list);
+    for boundary in list {
+        freed += compact_option_string(&mut boundary.period);
+        if let Some(recorder) = boundary.recorder.as_mut() {
+            freed += shrink_string(&mut recorder.object);
+            freed += shrink_string(&mut recorder.key);
+        }
+        freed += compact_value_map(&mut boundary.dims);
+        freed += compact_value_map(&mut boundary.resources);
+    }
+    freed
+}
+
+fn compact_posting_rules(rules: &mut Vec<PostingRule>) -> u64 {
+    let mut freed = shrink_vec(rules);
+    for rule in rules {
+        freed += shrink_string(&mut rule.document);
+        freed += shrink_string(&mut rule.tabular_section);
+        freed += shrink_string(&mut rule.register);
+        for pairs in [&mut rule.dim_map, &mut rule.resource_map] {
+            freed += shrink_vec(pairs);
+            for (name, doc_name) in pairs.iter_mut() {
+                freed += shrink_string(name);
+                freed += shrink_string(doc_name);
+            }
+        }
+    }
+    freed
+}
+
+/// Fixed-capacity slots in a std `BTreeMap` node (B = 6 -> 11 keys/values).
+const BTREE_NODE_SLOTS: u64 = 11;
+
+/// Approximate node count of a `BTreeMap` with `entries` items: a single
+/// leaf for up to 11 entries, then leaves split and internal nodes appear.
+fn btree_node_count(entries: usize) -> u64 {
+    if entries == 0 {
+        return 0;
+    }
+    let mut nodes = 0u64;
+    let mut level = entries.div_ceil(BTREE_NODE_SLOTS as usize) as u64;
+    loop {
+        nodes += level;
+        if level <= 1 {
+            break;
+        }
+        level = level.div_ceil(BTREE_NODE_SLOTS);
+    }
+    nodes
+}
+
+/// Approximate heap bytes of a `BTreeMap` node tree (each node reserves
+/// fixed slots for keys and values even when it stores only a few entries).
+fn btree_map_bytes<K, V>(map: &BTreeMap<K, V>) -> u64 {
+    let entry_bytes = (std::mem::size_of::<K>() + std::mem::size_of::<V>()) as u64;
+    btree_node_count(map.len()) * (entry_bytes * BTREE_NODE_SLOTS + 24)
+}
+
+fn value_heap_bytes(value: &Value) -> u64 {
+    match value {
+        Value::String(s) | Value::Date(s) => s.capacity() as u64,
+        Value::Ref(reference) => (reference.object.capacity() + reference.key.capacity()) as u64,
+        Value::CatalogManager(name) | Value::DocumentManager(name) => name.capacity() as u64,
+        Value::Array(items) => {
+            let mut total = (items.capacity() * std::mem::size_of::<Value>()) as u64;
+            for item in items {
+                total += value_heap_bytes(item);
+            }
+            total
+        }
+        Value::Structure(map) => value_map_bytes(map),
+        Value::Map(pairs) => {
+            let mut total =
+                (pairs.capacity() * std::mem::size_of::<(Value, Value)>()) as u64;
+            for (key, value) in pairs {
+                total += value_heap_bytes(key) + value_heap_bytes(value);
+            }
+            total
+        }
+        Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Query(_)
+        | Value::QueryResult(_)
+        | Value::QuerySelection(_)
+        | Value::CatalogsRoot
+        | Value::DocumentsRoot
+        | Value::CatalogObject(_)
+        | Value::DocumentObject(_)
+        | Value::TabularSection(_)
+        | Value::TabularRow(_)
+        | Value::ValueTable(_)
+        | Value::ValueTableColumns(_)
+        | Value::ValueTableRow(_) => 0,
+    }
+}
+
+fn value_map_bytes(map: &BTreeMap<String, Value>) -> u64 {
+    let mut total = btree_map_bytes(map);
+    for (key, value) in map {
+        total += key.capacity() as u64 + value_heap_bytes(value);
+    }
+    total
+}
+
+fn f64_map_bytes(map: &BTreeMap<String, f64>) -> u64 {
+    let mut total = btree_map_bytes(map);
+    for key in map.keys() {
+        total += key.capacity() as u64;
+    }
+    total
+}
+
+fn tabular_bytes(tabular: &BTreeMap<String, Vec<TabularRow>>) -> u64 {
+    let mut total = btree_map_bytes(tabular);
+    for (section, rows) in tabular {
+        total += section.capacity() as u64;
+        total += (rows.capacity() * std::mem::size_of::<TabularRow>()) as u64;
+        for row in rows {
+            total += value_map_bytes(row);
+        }
+    }
+    total
+}
+
+fn string_map_collection_bytes<T, F>(
+    map: &BTreeMap<String, Vec<T>>,
+    mut item_bytes: F,
+) -> u64
+where
+    F: FnMut(&T) -> u64,
+{
+    let mut total = btree_map_bytes(map);
+    for (name, items) in map {
+        total += name.capacity() as u64;
+        total += (items.capacity() * std::mem::size_of::<T>()) as u64;
+        for item in items {
+            total += item_bytes(item);
+        }
+    }
+    total
 }
 
 /// Row fields of a typed catalog item for RLS evaluation (lowercase names,
@@ -1454,7 +1726,8 @@ impl Db {
                 Right::Insert
             },
         )?;
-        let snapshot = if self.module_attached(doc_type) {
+        let has_module = self.module_attached(doc_type);
+        let snapshot = if has_module {
             Some(self.clone())
         } else {
             None
@@ -1485,20 +1758,22 @@ impl Db {
             }
         }
         doc.written = true;
-        let docs = self.documents.get_mut(doc_type).unwrap();
         let number = doc.number.clone();
-        // ПередЗаписью may renumber an existing document: drop the old row so
-        // the object is not duplicated under both numbers.
-        if !previous_number.is_empty() && previous_number != number {
-            docs.retain(|d| d.number != previous_number);
-        }
-        match docs.iter_mut().find(|d| d.number == number) {
-            Some(existing) => *existing = doc.clone(),
-            None => docs.push(doc.clone()),
-        }
-        if let Err(e) = self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::OnWrite) {
-            self.restore_snapshot(&snapshot);
-            return Err(e);
+        if has_module {
+            // The stored copy is taken before `ПриЗаписи` so module-side
+            // changes after the write are not persisted; the handler still
+            // receives the written document.
+            self.store_document_row(doc_type, &previous_number, &number, doc.clone());
+            if let Err(e) =
+                self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::OnWrite)
+            {
+                self.restore_snapshot(&snapshot);
+                return Err(e);
+            }
+        } else {
+            // No object module can observe the document afterwards: move it
+            // into the table instead of deep-cloning attrs/tabular sections.
+            self.store_document_row(doc_type, &previous_number, &number, doc);
         }
         self.log(
             EventLevel::Information,
@@ -1508,6 +1783,27 @@ impl Db {
             "",
         );
         Ok(number)
+    }
+
+    /// Insert or replace a stored document row, dropping an older row when a
+    /// module renumbered the document during `ПередЗаписью`.
+    fn store_document_row(
+        &mut self,
+        doc_type: &str,
+        previous_number: &str,
+        number: &str,
+        doc: DocumentObject,
+    ) {
+        let docs = self.documents.get_mut(doc_type).unwrap();
+        // ПередЗаписью may renumber an existing document: drop the old row so
+        // the object is not duplicated under both numbers.
+        if !previous_number.is_empty() && previous_number != number {
+            docs.retain(|d| d.number != previous_number);
+        }
+        match docs.iter_mut().find(|d| d.number == number) {
+            Some(existing) => *existing = doc,
+            None => docs.push(doc),
+        }
     }
 
     /// Store a document restored from a dump without running object modules.
@@ -1619,11 +1915,22 @@ impl Db {
             if rule.document != doc_type {
                 continue;
             }
-            let Some(register_meta) = self.config.object(&rule.register).cloned() else {
+            let Some(register_meta) = self.config.object(&rule.register) else {
                 continue;
             };
+            let register_is_accounting =
+                matches!(register_meta.kind, ObjectKind::AccountingRegister);
+            // Posting only filters mapped attributes by metadata presence;
+            // clone the small attribute-name list instead of the whole
+            // metadata object (forms/modules/synonyms) for every rule.
+            let register_attrs: Vec<String> = register_meta
+                .attributes
+                .iter()
+                .map(|attribute| attribute.name.clone())
+                .collect();
+            let has_register_attr = |name: &str| register_attrs.iter().any(|attr| attr == name);
             let rows = doc.tabular_rows(&rule.tabular_section);
-            if register_meta.kind == ObjectKind::AccountingRegister {
+            if register_is_accounting {
                 for row in rows {
                     let mut dims = BTreeMap::new();
                     for (reg_attr, doc_attr) in &rule.dim_map {
@@ -1638,8 +1945,8 @@ impl Db {
                             .unwrap_or(Value::Number(0.0));
                         resources.insert(reg_attr.clone(), v);
                     }
-                    dims.retain(|k, _| register_meta.attribute(k).is_some());
-                    resources.retain(|k, _| register_meta.attribute(k).is_some());
+                    dims.retain(|k, _| has_register_attr(k));
+                    resources.retain(|k, _| has_register_attr(k));
                     let mut entry = AccountingEntry {
                         recorder: Some(registrar.clone()),
                         line_no: 0,
@@ -1678,8 +1985,8 @@ impl Db {
                     resources.insert(reg_attr.clone(), v);
                 }
                 // Only register attributes defined in metadata are kept.
-                dims.retain(|k, _| register_meta.attribute(k).is_some());
-                resources.retain(|k, _| register_meta.attribute(k).is_some());
+                dims.retain(|k, _| has_register_attr(k));
+                resources.retain(|k, _| has_register_attr(k));
                 target.push(Movement {
                     registrar: registrar.clone(),
                     dims,
@@ -1755,14 +2062,16 @@ impl Db {
         register: &str,
         mut record: InformationRecord,
     ) -> Result<(), DbError> {
-        let meta = match self.config.object(register) {
-            Some(m) => m.clone(),
+        let periodic = match self.config.object(register) {
+            Some(m) => {
+                if m.kind != ObjectKind::InformationRegister {
+                    return Err(DbError::NotARegister(register.into()));
+                }
+                m.periodic
+            }
             None => return Err(DbError::ObjectNotFound(register.into())),
         };
-        if meta.kind != ObjectKind::InformationRegister {
-            return Err(DbError::NotARegister(register.into()));
-        }
-        if !meta.periodic {
+        if !periodic {
             record.period = None;
         }
         let exists = self
@@ -1827,12 +2136,10 @@ impl Db {
         register: &str,
         mut entry: AccountingEntry,
     ) -> Result<(), DbError> {
-        let meta = match self.config.object(register) {
-            Some(m) => m.clone(),
+        match self.config.object(register) {
+            Some(m) if m.kind == ObjectKind::AccountingRegister => {}
+            Some(_) => return Err(DbError::NotARegister(register.into())),
             None => return Err(DbError::ObjectNotFound(register.into())),
-        };
-        if meta.kind != ObjectKind::AccountingRegister {
-            return Err(DbError::NotARegister(register.into()));
         }
         let existing = if entry.recorder.is_some() && entry.line_no > 0 {
             self.accounting_registers
@@ -2062,6 +2369,10 @@ impl Db {
     /// Attach a raw table store (replaces any previous one).
     pub fn set_raw_tables(&mut self, tables: RawTableStore) {
         self.raw_tables = Arc::new(tables);
+        // Loaders attach raw tables as their last step after building the
+        // typed rows (`.dt` import, `1Cv8.1CD` reads); trim spare capacity left
+        // by row-by-row appends so it does not stay resident.
+        let _ = self.compact_typed_storage();
     }
 
     /// One raw table by full name (`Reference53`, `Document56_VT57`) or by the
@@ -2084,6 +2395,232 @@ impl Db {
     }
 
     // ---- Memory accounting ------------------------------------------------
+
+    /// Reclaims spare capacity in the typed row collections (over-allocated
+    /// `Vec`s, strings and nested `Value` containers) without changing any
+    /// stored value. Only collections owned exclusively by this `Db` are
+    /// compacted: copy-on-write collections shared with a forked session are
+    /// skipped so compaction never forces a full clone. Returns the estimated
+    /// number of bytes released.
+    pub fn compact_typed_storage(&mut self) -> u64 {
+        let mut freed = 0u64;
+        if self.catalogs.is_unique() {
+            for items in self.catalogs.make_mut().values_mut() {
+                freed += compact_catalog_items(items);
+            }
+        }
+        if self.documents.is_unique() {
+            for docs in self.documents.make_mut().values_mut() {
+                freed += compact_documents(docs);
+            }
+        }
+        if self.registers.is_unique() {
+            for list in self.registers.make_mut().values_mut() {
+                freed += compact_movements(list);
+            }
+        }
+        if self.information_registers.is_unique() {
+            for list in self.information_registers.make_mut().values_mut() {
+                freed += compact_information_records(list);
+            }
+        }
+        if self.accounting_registers.is_unique() {
+            for list in self.accounting_registers.make_mut().values_mut() {
+                freed += compact_accounting_entries(list);
+            }
+        }
+        for map in [
+            &mut self.chart_of_accounts,
+            &mut self.chart_of_characteristic_types,
+            &mut self.chart_of_calculation_types,
+            &mut self.exchange_plans,
+            &mut self.filter_criteria,
+        ] {
+            if map.is_unique() {
+                for items in map.make_mut().values_mut() {
+                    freed += compact_object_items(items);
+                }
+            }
+        }
+        if self.calculation_registers.is_unique() {
+            for list in self.calculation_registers.make_mut().values_mut() {
+                freed += compact_calculation_records(list);
+            }
+        }
+        if self.sequences.is_unique() {
+            for list in self.sequences.make_mut().values_mut() {
+                freed += compact_sequences(list);
+            }
+        }
+        if self.constants.is_unique() {
+            for value in self.constants.make_mut().values_mut() {
+                freed += value.shrink_to_fit();
+            }
+        }
+        if self.enumerations.is_unique() {
+            for values in self.enumerations.make_mut().values_mut() {
+                freed += shrink_vec(values);
+                for value in values.iter_mut() {
+                    freed += value.shrink_to_fit();
+                }
+            }
+        }
+        if self.posting_rules.is_unique() {
+            freed += compact_posting_rules(self.posting_rules.make_mut());
+        }
+        if self.object_rows.is_unique() {
+            for rows in self.object_rows.make_mut().values_mut() {
+                freed += shrink_vec(rows);
+                for row in rows.iter_mut() {
+                    freed += compact_value_map(row);
+                }
+            }
+        }
+        freed
+    }
+
+    /// Footprint estimate of the typed runtime rows (catalogs, documents,
+    /// registers, charts, generic object rows, constants/enumerations and
+    /// posting rules) in bytes. Unlike [`Db::estimated_memory_bytes`], which
+    /// stays a cheap estimate suitable for per-request accounting, this walks
+    /// the rows and counts `Vec` capacities, fixed-capacity `BTreeMap` node
+    /// slots, string buffers and nested `Value` containers. Deterministic,
+    /// approximate and allocation-free; it does not include metadata
+    /// (`config`/`rights`), the raw table store or the event log.
+    pub fn typed_memory_bytes(&self) -> u64 {
+        let item_fields = |code: &String,
+                           description: &String,
+                           attrs: &BTreeMap<String, Value>,
+                           tabular: &BTreeMap<String, Vec<TabularRow>>| {
+            code.capacity() as u64
+                + description.capacity() as u64
+                + value_map_bytes(attrs)
+                + tabular_bytes(tabular)
+        };
+        let mut total = 0u64;
+        total += string_map_collection_bytes(&self.catalogs, |item: &CatalogItem| {
+            item_fields(&item.code, &item.description, &item.attrs, &item.tabular)
+        });
+        total += string_map_collection_bytes(&self.documents, |doc: &DocumentObject| {
+            doc.number.capacity() as u64
+                + doc.date.capacity() as u64
+                + value_map_bytes(&doc.attrs)
+                + tabular_bytes(&doc.tabular)
+        });
+        for maps in [
+            &self.chart_of_accounts,
+            &self.chart_of_characteristic_types,
+            &self.chart_of_calculation_types,
+            &self.exchange_plans,
+            &self.filter_criteria,
+        ] {
+            total += string_map_collection_bytes(maps, |item: &ObjectItem| {
+                item_fields(&item.code, &item.description, &item.attrs, &item.tabular)
+            });
+        }
+        total += string_map_collection_bytes(&self.registers, |movement: &Movement| {
+            movement.registrar.object.capacity() as u64
+                + movement.registrar.key.capacity() as u64
+                + value_map_bytes(&movement.dims)
+                + f64_map_bytes(&movement.resources)
+        });
+        total +=
+            string_map_collection_bytes(&self.information_registers, |record: &InformationRecord| {
+                record
+                    .period
+                    .as_ref()
+                    .map(|p| p.capacity() as u64)
+                    .unwrap_or(0)
+                    + value_map_bytes(&record.dims)
+                    + value_map_bytes(&record.resources)
+            });
+        total +=
+            string_map_collection_bytes(&self.accounting_registers, |entry: &AccountingEntry| {
+                let mut bytes = entry
+                    .recorder
+                    .as_ref()
+                    .map(|r| (r.object.capacity() + r.key.capacity()) as u64)
+                    .unwrap_or(0)
+                    + entry
+                        .period
+                        .as_ref()
+                        .map(|p| p.capacity() as u64)
+                        .unwrap_or(0)
+                    + value_heap_bytes(&entry.debit_account)
+                    + value_heap_bytes(&entry.credit_account)
+                    + value_map_bytes(&entry.dims)
+                    + value_map_bytes(&entry.resources);
+                for subconto in [&entry.debit_subconto, &entry.credit_subconto] {
+                    bytes += (subconto.capacity() * std::mem::size_of::<Value>()) as u64;
+                    for value in subconto {
+                        bytes += value_heap_bytes(value);
+                    }
+                }
+                bytes
+            });
+        total +=
+            string_map_collection_bytes(&self.calculation_registers, |record: &CalculationRecord| {
+                let mut bytes = record
+                    .recorder
+                    .as_ref()
+                    .map(|r| (r.object.capacity() + r.key.capacity()) as u64)
+                    .unwrap_or(0)
+                    + value_heap_bytes(&record.calc_kind)
+                    + value_map_bytes(&record.dims)
+                    + value_map_bytes(&record.resources);
+                for period in [
+                    &record.period,
+                    &record.action_period,
+                    &record.action_period_from,
+                    &record.action_period_till,
+                    &record.base_period_from,
+                    &record.base_period_till,
+                ] {
+                    if let Some(text) = period {
+                        bytes += text.capacity() as u64;
+                    }
+                }
+                bytes
+            });
+        total += string_map_collection_bytes(&self.sequences, |boundary: &SequenceBoundary| {
+            boundary
+                .period
+                .as_ref()
+                .map(|p| p.capacity() as u64)
+                .unwrap_or(0)
+                + boundary
+                    .recorder
+                    .as_ref()
+                    .map(|r| (r.object.capacity() + r.key.capacity()) as u64)
+                    .unwrap_or(0)
+                + value_map_bytes(&boundary.dims)
+                + value_map_bytes(&boundary.resources)
+        });
+        total += btree_map_bytes(&self.constants);
+        for (name, value) in &self.constants {
+            total += name.capacity() as u64 + value_heap_bytes(value);
+        }
+        total += string_map_collection_bytes(&self.enumerations, |value: &Value| {
+            value_heap_bytes(value)
+        });
+        total += (self.posting_rules.capacity() * std::mem::size_of::<PostingRule>()) as u64;
+        for rule in &self.posting_rules {
+            total += rule.document.capacity() as u64
+                + rule.tabular_section.capacity() as u64
+                + rule.register.capacity() as u64;
+            for pairs in [&rule.dim_map, &rule.resource_map] {
+                total += (pairs.capacity() * std::mem::size_of::<(String, String)>()) as u64;
+                for (name, doc_name) in pairs {
+                    total += name.capacity() as u64 + doc_name.capacity() as u64;
+                }
+            }
+        }
+        total += string_map_collection_bytes(
+            &self.object_rows,
+            |row: &BTreeMap<String, Value>| value_map_bytes(row),
+        );
+        total
+    }
 
     /// Rough in-memory footprint of this database in bytes (deep estimate of
     /// all owned and shared collections), used for session/shared-base memory
@@ -3437,5 +3974,209 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(fork.catalog_items("Номенклатура").len(), base_items + 1);
         assert_eq!(base.catalog_items("Номенклатура").len(), base_items);
+    }
+
+    fn over_allocated_text(text: &str, extra: usize) -> String {
+        let mut s = String::with_capacity(text.len() + extra);
+        s.push_str(text);
+        s
+    }
+
+    #[test]
+    fn compact_typed_storage_reclaims_slack_and_preserves_state() {
+        let mut db = demo_db();
+        db.create_catalog_item("Номенклатура", "001", "Item").unwrap();
+        add_demo_information_register(&mut db);
+        let mut record = InformationRecord {
+            period: Some("15.01.2026 00:00:00".into()),
+            dims: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        };
+        record.dims.insert(
+            "Валюта".into(),
+            Value::String(over_allocated_text("USD", 80)),
+        );
+        record
+            .resources
+            .insert("Курс".into(), Value::Number(10.5));
+        db.write_information_record("КурсыВалют", record).unwrap();
+
+        // Create spare capacity in the row vectors, strings and nested values
+        // (loaders and snapshot readers leave such slack after push/append).
+        db.catalogs
+            .make_mut()
+            .get_mut("Номенклатура")
+            .unwrap()
+            .reserve(32);
+        db.information_registers
+            .make_mut()
+            .get_mut("КурсыВалют")
+            .unwrap()
+            .reserve(16);
+        {
+            let item = db.catalog_item_mut("Номенклатура", "001").unwrap();
+            item.description.reserve(64);
+            item.attrs.insert(
+                "Комментарий".into(),
+                Value::String(over_allocated_text("текст", 120)),
+            );
+            item.attrs.insert(
+                "Список".into(),
+                Value::Array({
+                    let mut items = Vec::with_capacity(16);
+                    items.push(Value::String(over_allocated_text("x", 40)));
+                    items
+                }),
+            );
+            item.tabular_rows_mut("Товары").reserve(16);
+        }
+        {
+            let record = &mut db
+                .information_registers
+                .make_mut()
+                .get_mut("КурсыВалют")
+                .unwrap()[0];
+            let period = record.period.as_mut().unwrap();
+            period.reserve(64);
+        }
+
+        let before_snapshot = crate::core::snapshot::snapshot_data(&db).unwrap();
+        let before_bytes = db.typed_memory_bytes();
+        let freed = db.compact_typed_storage();
+        let after_bytes = db.typed_memory_bytes();
+        assert!(freed > 0, "compaction should release spare capacity");
+        assert!(after_bytes < before_bytes);
+        assert_eq!(
+            crate::core::snapshot::snapshot_data(&db).unwrap(),
+            before_snapshot,
+            "compaction must not change persisted row content"
+        );
+        assert_eq!(
+            db.catalog_item("Номенклатура", "001")
+                .unwrap()
+                .description,
+            "Item"
+        );
+        let item = db.catalog_item("Номенклатура", "001").unwrap();
+        assert_eq!(
+            item.attrs.get("Комментарий"),
+            Some(&Value::String("текст".to_string()))
+        );
+        let description = &item.description;
+        assert_eq!(description.capacity(), description.len());
+        let period = db.information_records("КурсыВалют")[0]
+            .period
+            .as_ref()
+            .unwrap();
+        assert_eq!(period.capacity(), period.len());
+        assert_eq!(db.catalogs.get("Номенклатура").unwrap().capacity(), 1);
+        assert_eq!(
+            db.information_registers
+                .get("КурсыВалют")
+                .unwrap()
+                .capacity(),
+            1
+        );
+        // Compaction is idempotent once the slack is gone.
+        assert_eq!(db.compact_typed_storage(), 0);
+    }
+
+    #[test]
+    fn compact_typed_storage_skips_shared_collections() {
+        let mut base = demo_db();
+        base.create_catalog_item("Номенклатура", "001", "Base").unwrap();
+        base.catalogs
+            .make_mut()
+            .get_mut("Номенклатура")
+            .unwrap()
+            .reserve(32);
+        let mut fork = base.clone();
+        assert!(base.catalogs.ptr_eq(&fork.catalogs));
+        assert_eq!(fork.compact_typed_storage(), 0);
+        assert!(
+            base.catalogs.ptr_eq(&fork.catalogs),
+            "compacting a fork must not trigger a copy-on-write clone"
+        );
+        assert!(base.catalogs.strong_count() >= 2);
+    }
+
+    #[test]
+    fn typed_memory_bytes_tracks_rows_maps_and_nested_values() {
+        let mut db = Db::new(demo_configuration());
+        let empty = db.typed_memory_bytes();
+        db.create_catalog_item("Номенклатура", "001", "Item").unwrap();
+        let one_item = db.typed_memory_bytes();
+        assert!(one_item > empty);
+        let mut nested = Vec::with_capacity(256);
+        nested.push(Value::String(over_allocated_text("payload", 200)));
+        {
+            let item = db.catalog_item_mut("Номенклатура", "001").unwrap();
+            item.attrs.insert("Цена".into(), Value::Number(10.0));
+            item.attrs.insert("Массив".into(), Value::Array(nested));
+        }
+        let with_attrs = db.typed_memory_bytes();
+        assert!(with_attrs > one_item);
+        db.catalog_item_mut("Номенклатура", "001")
+            .unwrap()
+            .attrs
+            .remove("Массив");
+        let after_remove = db.typed_memory_bytes();
+        assert!(after_remove < with_attrs);
+
+        add_demo_information_register(&mut db);
+        let before_records = db.typed_memory_bytes();
+        let mut record = InformationRecord {
+            period: None,
+            dims: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        };
+        record
+            .dims
+            .insert("Валюта".into(), Value::String("USD".into()));
+        record.resources.insert("Курс".into(), Value::Number(1.0));
+        db.write_information_record("КурсыВалют", record).unwrap();
+        assert!(db.typed_memory_bytes() > before_records);
+    }
+
+    #[test]
+    fn saved_document_rows_are_isolated_from_later_edits() {
+        let mut db = demo_db();
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.number = "0001".into();
+        doc.date = "15.12.2026 13:19:13".into();
+        doc.attrs.insert(
+            "Комментарий".into(),
+            Value::String("initial".into()),
+        );
+        db.save_document("Заказы", doc).unwrap();
+        assert_eq!(db.documents("Заказы").len(), 1);
+
+        // Editing a clone of the stored document does not affect the stored row.
+        let mut copy = db.document("Заказы", "0001").unwrap().clone();
+        copy.attrs
+            .insert("Комментарий".into(), Value::String("changed".into()));
+        copy.tabular_rows_mut("Товары").push(TabularRow::new());
+        let stored = db.document("Заказы", "0001").unwrap();
+        assert_eq!(
+            stored.attrs.get("Комментарий"),
+            Some(&Value::String("initial".into()))
+        );
+        assert!(stored.tabular.is_empty());
+
+        // Re-saving replaces the existing row without duplicating it.
+        let mut updated = stored.clone();
+        updated.attrs.insert(
+            "Комментарий".into(),
+            Value::String("updated".into()),
+        );
+        db.save_document("Заказы", updated).unwrap();
+        assert_eq!(db.documents("Заказы").len(), 1);
+        assert_eq!(
+            db.document("Заказы", "0001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("updated".into()))
+        );
     }
 }
