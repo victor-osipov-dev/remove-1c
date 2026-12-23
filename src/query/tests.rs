@@ -1,7 +1,7 @@
 use super::{execute, QueryError};
 use crate::core::raw_store::{RawRef, RawTable, RawTableStore, RawValue};
 use crate::core::{
-    AccountingEntry, Db, DbError, InformationRecord, PostingRule, Ref, TabularRow, Value,
+    AccountingEntry, Db, DbError, InformationRecord, PostingRule, Ref, RowMap, TabularRow, Value,
 };
 use crate::lang::run_module_with_db;
 use crate::meta::demo::{demo_configuration, demo_information_register};
@@ -2210,9 +2210,9 @@ pub(super) fn add_rate(
     rate: f64,
     multiplicity: f64,
 ) {
-    let mut dims = BTreeMap::new();
+    let mut dims = RowMap::new();
     dims.insert("Валюта".into(), Value::String(currency.into()));
-    let mut resources = BTreeMap::new();
+    let mut resources = RowMap::new();
     resources.insert("Курс".into(), Value::Number(rate));
     resources.insert("Кратность".into(), Value::Number(multiplicity));
     db.write_information_record(
@@ -2325,8 +2325,8 @@ fn information_register_direct_read_and_replacement() {
         "НетРегистра",
         InformationRecord {
             period: None,
-            dims: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            dims: RowMap::new(),
+            resources: RowMap::new(),
         },
     );
     assert!(matches!(missing, Err(DbError::ObjectNotFound(_))));
@@ -2334,8 +2334,8 @@ fn information_register_direct_read_and_replacement() {
         "Номенклатура",
         InformationRecord {
             period: None,
-            dims: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            dims: RowMap::new(),
+            resources: RowMap::new(),
         },
     );
     assert!(matches!(not_register, Err(DbError::NotARegister(_))));
@@ -5526,8 +5526,8 @@ fn accumulation_register_expense_movements_affect_virtual_tables() {
         .unwrap()
         .push(Movement {
             registrar: Ref::new("Заказы", &number),
-            dims: BTreeMap::from([("Номенклатура".into(), nom1.clone())]),
-            resources: BTreeMap::from([("Количество".into(), 5.0)]),
+            dims: RowMap::from([("Номенклатура".into(), nom1.clone())]),
+            resources: RowMap::from([("Количество".into(), 5.0)]),
             record_kind: 1.0,
         });
 

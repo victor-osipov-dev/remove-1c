@@ -1801,7 +1801,7 @@ fn enterprise_shell_sections_resolve_metadata_objects() {
 
 #[test]
 fn enterprise_users_read_user_lists_and_fallback() {
-    use remove_1c::core::{CatalogItem, Db, InformationRecord};
+    use remove_1c::core::{CatalogItem, Db, InformationRecord, RowMap};
     use std::collections::BTreeMap;
     let mut cfg = test_enterprise_config();
     cfg.objects.clear();
@@ -1823,8 +1823,8 @@ fn enterprise_users_read_user_lists_and_fallback() {
             },
             CatalogItem {
                 description: "  ".into(),
-                attrs: BTreeMap::from([(
-                    "Наименование".to_string(),
+                attrs: RowMap::from([(
+                    "Наименование".into(),
                     Value::String("Сидоров".into()),
                 )]),
                 ..Default::default()
@@ -1846,11 +1846,11 @@ fn enterprise_users_read_user_lists_and_fallback() {
         "ПользователиИнформационнойБазы".into(),
         vec![InformationRecord {
             period: None,
-            dims: BTreeMap::from([(
-                "Наименование".to_string(),
+            dims: RowMap::from([(
+                "Наименование".into(),
                 Value::String("Козлова".into()),
             )]),
-            resources: BTreeMap::new(),
+            resources: RowMap::new(),
         }],
     );
     assert_eq!(
@@ -4166,7 +4166,7 @@ fn rights_gui_model() -> ConfigModel {
 
 #[test]
 fn enterprise_users_use_only_enabled_modeled_users_when_configured() {
-    use remove_1c::core::{CatalogItem, Db, InformationRecord};
+    use remove_1c::core::{CatalogItem, Db, InformationRecord, RowMap};
     use remove_1c::meta::rights::{Right, Role, User};
     use std::collections::BTreeMap;
     let mut cfg = test_enterprise_config();
@@ -4185,11 +4185,11 @@ fn enterprise_users_use_only_enabled_modeled_users_when_configured() {
         "ПользователиИнформационнойБазы".into(),
         vec![InformationRecord {
             period: None,
-            dims: BTreeMap::from([(
-                "Наименование".to_string(),
+            dims: RowMap::from([(
+                "Наименование".into(),
                 Value::String("ИзРегистра".into()),
             )]),
-            resources: BTreeMap::new(),
+            resources: RowMap::new(),
         }],
     );
     db.set_session_context("Сессия", "20260101120000");
@@ -7030,7 +7030,7 @@ fn conditional_appearance_formats_item_fields_and_table_cells() {
             .insert("Наименование".into(), Value::String("Товар А".into()));
         item.fields.insert("Флаг".into(), Value::Bool(false));
         item.tables.clear();
-        let mut row = BTreeMap::new();
+        let mut row = remove_1c::core::RowMap::new();
         row.insert("Номенклатура".to_string(), Value::String("Товар".into()));
         item.tables.insert("Товары".into(), vec![row]);
         item.model.add_appearance(

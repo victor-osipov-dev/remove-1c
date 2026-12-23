@@ -9,7 +9,7 @@ use super::{
     parse_module, run_module, run_module_with_db, run_module_with_db_mut, DocumentEvent, FormEvent,
     FormEventInput, Interp,
 };
-use crate::core::{CatalogItem, Db, DocumentObject, TabularRow, Value};
+use crate::core::{CatalogItem, Db, RowMap, TabularRow, Value};
 use crate::meta::demo::demo_configuration;
 use crate::meta::{Configuration, MetadataObject, ObjectKind};
 use std::collections::BTreeMap;
@@ -560,9 +560,9 @@ fn form_event_smoke_with_bp_style_module() {
         catalog: Some(CatalogItem {
             code: "000000001".into(),
             description: "Старое".into(),
-            attrs: BTreeMap::new(),
+            attrs: RowMap::new(),
             marked: false,
-            tabular: BTreeMap::new(),
+            tabular: RowMap::new(),
         }),
         variables: BTreeMap::new(),
     };

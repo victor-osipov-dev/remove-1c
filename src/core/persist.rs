@@ -10,6 +10,7 @@ use super::db::{
     CalculationRecord, CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement,
     ObjectItem, SequenceBoundary, TabularRow,
 };
+use super::rowmap::RowMap;
 use super::value::{Ref, Value};
 use crate::meta::config_edit::ConfigBundle;
 use crate::meta::loader::{
@@ -859,7 +860,7 @@ fn load_mapped_items(
                 .and_then(|col| read_field(file, table, row, col).ok())
                 .map(|v| item_bool(&v))
                 .unwrap_or(false);
-            let mut attrs = BTreeMap::new();
+            let mut attrs = RowMap::new();
             for (attr_name, column, ty) in &columns {
                 if let Some(value) = read_mapped_value(
                     file,
@@ -871,7 +872,7 @@ fn load_mapped_items(
                     any_refs,
                     table_objects,
                 )? {
-                    attrs.insert(attr_name.clone(), value);
+                    attrs.insert_str(attr_name, value);
                 }
             }
             if !id.is_empty() {
@@ -882,7 +883,7 @@ fn load_mapped_items(
                 description,
                 marked,
                 attrs,
-                tabular: BTreeMap::new(),
+                tabular: RowMap::new(),
             });
             Ok(())
         })?;
@@ -950,7 +951,7 @@ fn load_mapped_items(
                             any_refs,
                             table_objects,
                         )? {
-                            tab_row.insert(attr_name.clone(), value);
+                            tab_row.insert_str(attr_name, value);
                         }
                     }
                     by_owner.entry(parent).or_default().push((line_no, tab_row));
@@ -1336,8 +1337,8 @@ fn load_sequences(
                     Cd1Value::Binary(bytes) if !is_zero_ref(&bytes) => ref_by_id.get(&bytes).cloned(),
                     _ => None,
                 });
-            let mut dims = BTreeMap::new();
-            let mut resources = BTreeMap::new();
+            let mut dims = RowMap::new();
+            let mut resources = RowMap::new();
             for (attr_name, column, ty, is_dim) in &columns {
                 let Some(value) = read_mapped_value(
                     file,
@@ -1352,9 +1353,9 @@ fn load_sequences(
                     continue;
                 };
                 if *is_dim {
-                    dims.insert(attr_name.clone(), value);
+                    dims.insert_str(attr_name, value);
                 } else {
-                    resources.insert(attr_name.clone(), value);
+                    resources.insert_str(attr_name, value);
                 }
             }
             boundaries.push(SequenceBoundary {
@@ -1704,7 +1705,7 @@ fn load_with_mapping(
                 }
             }
             any_refs.insert(id.clone(), Value::Ref(Ref::new(&cat.object_name, &key)));
-            let mut attrs = BTreeMap::new();
+            let mut attrs = RowMap::new();
             for col in &cat.columns {
                 let value = read_typed_value(
                     file,
@@ -1716,7 +1717,7 @@ fn load_with_mapping(
                     &any_refs,
                     &table_objects,
                 )?;
-                attrs.insert(col.attribute_name.clone(), value);
+                attrs.insert_str(&col.attribute_name, value);
             }
             db.create_catalog_item(&cat.object_name, &key, &description)?;
             if let Some(item) = db.catalog_item_mut(&cat.object_name, &key) {
@@ -1785,7 +1786,7 @@ fn load_with_mapping(
                 id.clone(),
                 Value::Ref(Ref::new(&doc_map.object_name, &number)),
             );
-            let mut attrs = BTreeMap::new();
+            let mut attrs = RowMap::new();
             for col in &doc_map.columns {
                 let value = read_typed_value(
                     file,
@@ -1797,7 +1798,7 @@ fn load_with_mapping(
                     &any_refs,
                     &table_objects,
                 )?;
-                attrs.insert(col.attribute_name.clone(), value);
+                attrs.insert_str(&col.attribute_name, value);
             }
             let doc = DocumentObject {
                 number: number.clone(),
@@ -1806,7 +1807,7 @@ fn load_with_mapping(
                 marked,
                 written: true,
                 attrs,
-                tabular: BTreeMap::new(),
+                tabular: RowMap::new(),
             };
             db.push_loaded_document(&doc_map.object_name, doc)?;
             ref_by_id.insert(id.clone(), Ref::new(&doc_map.object_name, &number));
@@ -1854,7 +1855,7 @@ fn load_with_mapping(
                     &read_field(file, table, row, &ts.line_no_column)?,
                     &ts.line_no_column,
                 )? as i64;
-                let mut tab_row = BTreeMap::new();
+                let mut tab_row = RowMap::new();
                 for col in &ts.columns {
                     let value = read_typed_value(
                         file,
@@ -1866,7 +1867,7 @@ fn load_with_mapping(
                         &any_refs,
                         &table_objects,
                     )?;
-                    tab_row.insert(col.attribute_name.clone(), value);
+                    tab_row.insert_str(&col.attribute_name, value);
                 }
                 lines_by_document
                     .entry(doc_number.clone())
@@ -1956,7 +1957,7 @@ fn load_with_mapping(
                         )?,
                         None => attr.ty.default_value(),
                     };
-                    tab_row.insert(attr.name.clone(), value);
+                    tab_row.insert_str(&attr.name, value);
                 }
                 lines_by_owner
                     .entry(code.clone())
@@ -4785,7 +4786,7 @@ fn max_datetime(current: Option<DateTime>, candidate: Option<DateTime>) -> Optio
 
 fn dimension_key(
     columns: &[RegisterColumnMapping],
-    dims: &BTreeMap<String, Value>,
+    dims: &RowMap<Value>,
 ) -> String {
     columns
         .iter()
@@ -5302,8 +5303,8 @@ fn load_registers(
                         },
                         None => Ref::new("", ""),
                     };
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for column in &map.columns {
                         let value = read_typed_value(
                             file,
@@ -5316,9 +5317,9 @@ fn load_registers(
                             table_objects,
                         )?;
                         if column.is_dimension {
-                            dims.insert(column.attribute_name.clone(), value);
+                            dims.insert_str(&column.attribute_name, value);
                         } else if let Some(n) = value.as_number() {
-                            resources.insert(column.attribute_name.clone(), n);
+                            resources.insert_str(&column.attribute_name, n);
                         }
                     }
                     let record_kind = match &map.record_kind_column {
@@ -5351,8 +5352,8 @@ fn load_registers(
                         }
                         None => None,
                     };
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for column in &map.columns {
                         let value = read_typed_value(
                             file,
@@ -5365,9 +5366,9 @@ fn load_registers(
                             table_objects,
                         )?;
                         if column.is_dimension {
-                            dims.insert(column.attribute_name.clone(), value);
+                            dims.insert_str(&column.attribute_name, value);
                         } else {
-                            resources.insert(column.attribute_name.clone(), value);
+                            resources.insert_str(&column.attribute_name, value);
                         }
                     }
                     records.push(InformationRecord {
@@ -5466,8 +5467,8 @@ fn load_registers(
                         row,
                         calc.base_period_till.as_deref(),
                     )?;
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for column in &map.columns {
                         let Some(value) = read_mapped_value(
                             file,
@@ -5482,9 +5483,9 @@ fn load_registers(
                             continue;
                         };
                         if column.is_dimension {
-                            dims.insert(column.attribute_name.clone(), value);
+                            dims.insert_str(&column.attribute_name, value);
                         } else {
-                            resources.insert(column.attribute_name.clone(), value);
+                            resources.insert_str(&column.attribute_name, value);
                         }
                     }
                     records.push(CalculationRecord {
@@ -6573,8 +6574,8 @@ mod tests {
             .unwrap()
             .push(Movement {
                 registrar: Ref::new("Заказы", &number),
-                dims: BTreeMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
-                resources: BTreeMap::from([("Количество".into(), 1.0)]),
+                dims: RowMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
+                resources: RowMap::from([("Количество".into(), 1.0)]),
                 record_kind: 1.0,
             });
         let mapping = register_mapping();
@@ -6638,8 +6639,8 @@ mod tests {
             .or_default()
             .push(Movement {
                 registrar: Ref::new("Заказы", &second),
-                dims: BTreeMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
-                resources: BTreeMap::from([("Количество".into(), 3.0)]),
+                dims: RowMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
+                resources: RowMap::from([("Количество".into(), 3.0)]),
                 record_kind: 0.0,
             });
         let mapping = register_mapping();
@@ -6688,8 +6689,8 @@ mod tests {
             "КурсыВалют",
             InformationRecord {
                 period: Some("01.02.2026 12:30:00".into()),
-                dims: BTreeMap::from([("Валюта".into(), Value::String("USD".into()))]),
-                resources: BTreeMap::from([("Курс".into(), Value::Number(90.5))]),
+                dims: RowMap::from([("Валюта".into(), Value::String("USD".into()))]),
+                resources: RowMap::from([("Курс".into(), Value::Number(90.5))]),
             },
         )
         .unwrap();
@@ -6792,8 +6793,8 @@ mod tests {
                     posted: true,
                     written: true,
                     marked: false,
-                    attrs: BTreeMap::new(),
-                    tabular: BTreeMap::new(),
+                    attrs: RowMap::new(),
+                    tabular: RowMap::new(),
                 },
             )
             .unwrap();
@@ -6829,8 +6830,8 @@ mod tests {
             .or_default()
             .push(Movement {
                 registrar: Ref::new("Заказы", "000000001"),
-                dims: BTreeMap::from([("Номенклатура".into(), Value::Undefined)]),
-                resources: BTreeMap::from([("Количество".into(), 1.0)]),
+                dims: RowMap::from([("Номенклатура".into(), Value::Undefined)]),
+                resources: RowMap::from([("Количество".into(), 1.0)]),
                 record_kind: 0.0,
             });
         save_to_cd1(&db, &file, &target).unwrap();
@@ -7017,8 +7018,8 @@ mod tests {
             "КурсыВалют",
             InformationRecord {
                 period: Some("01.02.2026 12:30:00".into()),
-                dims: BTreeMap::from([("Валюта".into(), Value::String("USD".into()))]),
-                resources: BTreeMap::from([("Курс".into(), Value::Number(90.5))]),
+                dims: RowMap::from([("Валюта".into(), Value::String("USD".into()))]),
+                resources: RowMap::from([("Курс".into(), Value::Number(90.5))]),
             },
         )
         .unwrap();
@@ -8727,11 +8728,11 @@ mod tests {
                 code: "02".into(),
                 description: "Second".into(),
                 marked: true,
-                attrs: BTreeMap::from([
+                attrs: RowMap::from([
                     ("Flag".into(), Value::Bool(false)),
                     ("Rate".into(), Value::Number(1.25)),
                 ]),
-                tabular: BTreeMap::new(),
+                tabular: RowMap::new(),
             };
             db.chart_of_accounts
                 .get_mut("ChartA")
@@ -8742,7 +8743,7 @@ mod tests {
             let item = &mut db.chart_of_characteristic_types.get_mut("CharA").unwrap()[0];
             let rows = item.tabular_rows_mut("Lines");
             rows[0].insert("Note".into(), Value::String("beta".into()));
-            rows.push(BTreeMap::from([(
+            rows.push(RowMap::from([(
                 "Note".into(),
                 Value::String("gamma".into()),
             )]));
@@ -8752,15 +8753,15 @@ mod tests {
                 code: "N2".into(),
                 description: "Node 2".into(),
                 marked: true,
-                attrs: BTreeMap::from([
+                attrs: RowMap::from([
                     ("Flag".into(), Value::Bool(false)),
                     ("Link".into(), Value::String("other".into())),
                 ]),
-                tabular: BTreeMap::new(),
+                tabular: RowMap::new(),
             };
             node.tabular.insert(
                 "Nodes".into(),
-                vec![BTreeMap::from([(
+                vec![RowMap::from([(
                     "Note".into(),
                     Value::String("child".into()),
                 )])],
@@ -8775,8 +8776,8 @@ mod tests {
             list.push(SequenceBoundary {
                 period: Some("05.06.2026 11:15:00".into()),
                 recorder: None,
-                dims: BTreeMap::from([("Org".into(), Value::String("OrgB".into()))]),
-                resources: BTreeMap::from([("Val".into(), Value::Number(1.5))]),
+                dims: RowMap::from([("Org".into(), Value::String("OrgB".into()))]),
+                resources: RowMap::from([("Val".into(), Value::Number(1.5))]),
             });
         }
 
@@ -8950,8 +8951,8 @@ mod tests {
                     action_period_till: Some("31.01.2026 0:00:00".into()),
                     base_period_from: Some("01.12.2025 0:00:00".into()),
                     base_period_till: Some("31.12.2025 0:00:00".into()),
-                    dims: BTreeMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
-                    resources: BTreeMap::from([("Amount".into(), Value::Number(123.45))]),
+                    dims: RowMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
+                    resources: RowMap::from([("Amount".into(), Value::Number(123.45))]),
                 },
                 CalculationRecord {
                     recorder: None,
@@ -8965,8 +8966,8 @@ mod tests {
                     action_period_till: None,
                     base_period_from: None,
                     base_period_till: None,
-                    dims: BTreeMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O2")))]),
-                    resources: BTreeMap::from([("Amount".into(), Value::Number(7.0))]),
+                    dims: RowMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O2")))]),
+                    resources: RowMap::from([("Amount".into(), Value::Number(7.0))]),
                 },
             ],
         );

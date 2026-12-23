@@ -5,7 +5,7 @@
 
 use crate::app::{jesc, num, parse_num};
 use crate::apply_config::{self, ApplyError, ApplyReport};
-use crate::core::{Db, DocumentObject, PostingRule, TabularRow, Value};
+use crate::core::{Db, DocumentObject, PostingRule, RowMap, TabularRow, Value};
 use crate::designer::{diff_model_against_db, ConfigDiff, ConfigModel, DiffEntry};
 use crate::forms::{ItemForm, ListForm};
 use crate::meta::demo::demo_configuration;
@@ -924,7 +924,7 @@ impl Session {
             ("00000002", "15.12.2026 13:28:38", false),
         ];
         for (number, date, posted) in docs {
-            let mut tabular = BTreeMap::new();
+            let mut tabular = RowMap::new();
             tabular.insert("Товары".to_string(), vec![mkrow()]);
             let doc = DocumentObject {
                 number: number.to_string(),
@@ -932,7 +932,7 @@ impl Session {
                 posted,
                 written: true,
                 marked: false,
-                attrs: BTreeMap::new(),
+                attrs: RowMap::new(),
                 tabular,
             };
             let _ = self.db.save_document(DOC_OBJECT, doc);
@@ -1426,15 +1426,23 @@ fn attrs_json(attrs: &BTreeMap<String, Value>) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
+fn row_attrs_json(attrs: &RowMap<Value>) -> String {
+    let parts: Vec<String> = attrs
+        .iter()
+        .map(|(k, v)| format!("{}:{}", jesc(k.as_str()), value_json(v)))
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
 fn rows_json(rows: &[TabularRow]) -> String {
-    let parts: Vec<String> = rows.iter().map(attrs_json).collect();
+    let parts: Vec<String> = rows.iter().map(row_attrs_json).collect();
     format!("[{}]", parts.join(","))
 }
 
-fn tabular_json(tabular: &BTreeMap<String, Vec<TabularRow>>) -> String {
+fn tabular_json(tabular: &RowMap<Vec<TabularRow>>) -> String {
     let parts: Vec<String> = tabular
         .iter()
-        .map(|(section, rows)| format!("{}:{}", jesc(section), rows_json(rows)))
+        .map(|(section, rows)| format!("{}:{}", jesc(section.as_str()), rows_json(rows)))
         .collect();
     format!("{{{}}}", parts.join(","))
 }
@@ -1512,7 +1520,7 @@ fn catalog_item_json(item: &crate::core::CatalogItem) -> String {
         jesc(&item.code),
         jesc(&item.description),
         item.marked,
-        attrs_json(&item.attrs),
+        row_attrs_json(&item.attrs),
         tabular_json(&item.tabular)
     )
 }
@@ -1526,7 +1534,7 @@ fn document_json(doc: &DocumentObject) -> String {
         doc.posted,
         doc.written,
         doc.marked,
-        attrs_json(&doc.attrs),
+        row_attrs_json(&doc.attrs),
         tabular_json(&doc.tabular)
     )
 }
@@ -1827,7 +1835,7 @@ impl Session {
             item.posted,
             !item.is_new,
             item.dirty,
-            attrs_json(&item.fields),
+            row_attrs_json(&item.fields),
             tabular_json(&item.tables)
         ))
     }
@@ -1951,7 +1959,7 @@ impl Session {
             .create_catalog_item(catalog, code.trim(), description)
             .map_err(|e| e.to_string())?;
         if let Some(item) = self.db.catalog_item_mut(catalog, &reference.key) {
-            item.attrs = attrs.clone();
+            item.attrs = RowMap::from(attrs.clone());
         }
         Ok(reference.key)
     }
@@ -2095,13 +2103,13 @@ impl Session {
                                 let resources: BTreeMap<String, Value> = m
                                     .resources
                                     .iter()
-                                    .map(|(k, v)| (k.clone(), Value::Number(*v)))
+                                    .map(|(k, v)| (k.to_string(), Value::Number(*v)))
                                     .collect();
                                 format!(
                                     "{{\"registrar\":{{\"object\":{},\"key\":{}}},\"dims\":{},\"resources\":{},\"recordKind\":{},\"expense\":{}}}",
                                     jesc(&m.registrar.object),
                                     jesc(&m.registrar.key),
-                                    attrs_json(&m.dims),
+                                    row_attrs_json(&m.dims),
                                     attrs_json(&resources),
                                     json_number(m.record_kind),
                                     m.is_expense()
@@ -2163,8 +2171,8 @@ impl Session {
                         format!(
                             "{{\"period\":{},\"dims\":{},\"resources\":{}}}",
                             r.period.as_deref().map(jesc).unwrap_or_else(|| "null".to_string()),
-                            attrs_json(&r.dims),
-                            attrs_json(&r.resources)
+                            row_attrs_json(&r.dims),
+                            row_attrs_json(&r.resources)
                         )
                     })
                     .collect();
@@ -2207,8 +2215,8 @@ impl Session {
                             value_json(&e.credit_account),
                             subconto(&e.debit_subconto),
                             subconto(&e.credit_subconto),
-                            attrs_json(&e.dims),
-                            attrs_json(&e.resources)
+                            row_attrs_json(&e.dims),
+                            row_attrs_json(&e.resources)
                         )
                     })
                     .collect();
@@ -2244,8 +2252,8 @@ impl Session {
                             value_json(&r.calc_kind),
                             r.active,
                             r.storno,
-                            attrs_json(&r.dims),
-                            attrs_json(&r.resources)
+                            row_attrs_json(&r.dims),
+                            row_attrs_json(&r.resources)
                         )
                     })
                     .collect();

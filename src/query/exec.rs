@@ -343,12 +343,12 @@ fn info_record_fields(
     }
     for (k, v) in &rec.dims {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     for (k, v) in &rec.resources {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     out
@@ -378,7 +378,7 @@ fn select_info_slice<'a>(
     let mut groups: Vec<(BTreeMap<String, Value>, &'a InformationRecord, i64)> = Vec::new();
     for rec in records {
         let key = info_period_key(rec);
-        let dims: BTreeMap<String, Value> = rec.dims.clone();
+        let dims: BTreeMap<String, Value> = rec.dims.to_btree_map();
         let ok = match bound {
             Some(b) => match kind {
                 InfoSliceKind::Last => key <= b,
@@ -513,7 +513,7 @@ fn catalog_fields(obj: &MetadataObject, item: &crate::core::CatalogItem) -> Vec<
     }
     for (k, v) in &item.attrs {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     let reference = Value::Ref(Ref::new(&obj.name, &item.code));
@@ -541,7 +541,7 @@ fn document_fields(obj: &MetadataObject, doc: &crate::core::DocumentObject) -> V
     }
     for (k, v) in &doc.attrs {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     let reference = Value::Ref(Ref::new(&obj.name, &doc.number));
@@ -590,12 +590,12 @@ fn register_fields(
     }
     for (k, v) in &m.dims {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     for (k, n) in &m.resources {
         if !out.iter().any(|(name, _)| name.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), Value::Number(*n)));
+            out.push((k.to_string(), Value::Number(*n)));
         }
     }
     out
@@ -674,12 +674,12 @@ fn accounting_entry_fields(obj: &MetadataObject, e: &AccountingEntry) -> Vec<(St
     }
     for (k, v) in &e.dims {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     for (k, v) in &e.resources {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     out
@@ -719,7 +719,7 @@ fn tabular_fields(ts: &TabularSection, row: &crate::core::TabularRow) -> Vec<(St
     }
     for (k, v) in row {
         if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
-            out.push((k.clone(), v.clone()));
+            out.push((k.to_string(), v.clone()));
         }
     }
     out
@@ -5132,7 +5132,7 @@ fn raw_ref_hex_key(raw: &RawValue) -> Option<String> {
     }
 }
 
-fn attr_value(map: &BTreeMap<String, Value>, name: &str) -> Option<Value> {
+fn attr_value(map: &crate::core::RowMap<Value>, name: &str) -> Option<Value> {
     map.get(name).cloned().or_else(|| {
         map.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))

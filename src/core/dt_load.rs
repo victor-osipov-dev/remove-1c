@@ -22,6 +22,7 @@ use super::db::{
 use super::raw_store::{
     field_row_width as raw_field_row_width, RawTableCollector, RawTableStore, RawValue,
 };
+use super::rowmap::RowMap;
 use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField, SchemaIndex,
@@ -1736,7 +1737,7 @@ pub fn build_dt_db(
                         .and_then(|p| at(row, p))
                         .map(|v| dt_number(v) != 0.0)
                         .unwrap_or(false);
-                    let mut attrs = BTreeMap::new();
+                    let mut attrs = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = decode_field_named(
                             &plan.fields,
@@ -1746,14 +1747,14 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        attrs.insert(attr_name.clone(), value);
+                        attrs.insert_str(attr_name, value);
                     }
                     let item = CatalogItem {
                         code,
                         description,
                         attrs,
                         marked,
-                        tabular: BTreeMap::new(),
+                        tabular: RowMap::new(),
                     };
                     let _ = db.push_loaded_catalog_item(&plan.object, item);
                 }
@@ -1800,7 +1801,7 @@ pub fn build_dt_db(
                     if number.is_empty() {
                         continue;
                     }
-                    let mut attrs = BTreeMap::new();
+                    let mut attrs = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = decode_field_named(
                             &plan.fields,
@@ -1810,7 +1811,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        attrs.insert(attr_name.clone(), value);
+                        attrs.insert_str(attr_name, value);
                     }
                     let document = DocumentObject {
                         number,
@@ -1825,7 +1826,7 @@ pub fn build_dt_db(
                             .unwrap_or(false),
                         written: true,
                         attrs,
-                        tabular: BTreeMap::new(),
+                        tabular: RowMap::new(),
                     };
                     let _ = db.push_loaded_document(&plan.object, document);
                 }
@@ -1835,8 +1836,8 @@ pub fn build_dt_db(
                 for row in rows {
                     let mut record = InformationRecord {
                         period: None,
-                        dims: BTreeMap::new(),
-                        resources: BTreeMap::new(),
+                        dims: RowMap::new(),
+                        resources: RowMap::new(),
                     };
                     let period_pos = plan
                         .period_field
@@ -1867,9 +1868,9 @@ pub fn build_dt_db(
                             .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
                             .unwrap_or(false);
                         if numeric {
-                            record.resources.insert(attr_name.clone(), value);
+                            record.resources.insert_str(attr_name, value);
                         } else {
-                            record.dims.insert(attr_name.clone(), value);
+                            record.dims.insert_str(attr_name, value);
                         }
                     }
                     // Dump rows are the stored records themselves: append them
@@ -1899,8 +1900,8 @@ pub fn build_dt_db(
                         Value::Ref(reference) => reference,
                         _ => Ref::new(&plan.object, ""),
                     };
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = decode_field_named(
                             &plan.fields,
@@ -1915,9 +1916,9 @@ pub fn build_dt_db(
                             .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
                             .unwrap_or(false);
                         if numeric {
-                            resources.insert(attr_name.clone(), value_number(&value));
+                            resources.insert_str(attr_name, value_number(&value));
                         } else {
-                            dims.insert(attr_name.clone(), value);
+                            dims.insert_str(attr_name, value);
                         }
                     }
                     let record_kind = plan
@@ -2098,8 +2099,8 @@ pub fn build_dt_db(
                             subconto_fallback,
                         );
                     }
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let is_resource = attribute_is_resource(meta, attr_name);
                         let single = || {
@@ -2161,9 +2162,9 @@ pub fn build_dt_db(
                         }
                         let value = value.or_else(single).unwrap_or(Value::Null);
                         if is_resource {
-                            resources.insert(attr_name.clone(), value);
+                            resources.insert_str(attr_name, value);
                         } else {
-                            dims.insert(attr_name.clone(), value);
+                            dims.insert_str(attr_name, value);
                         }
                     }
                     let entry = AccountingEntry {
@@ -2265,7 +2266,7 @@ pub fn build_dt_db(
             | ObjectKind::BusinessProcess
             | ObjectKind::Task => {
                 for row in rows {
-                    let mut record = BTreeMap::new();
+                    let mut record = RowMap::new();
                     let id = plan.field_position(&plan.id_field, row.len())
                         .and_then(|p| at(row, p))
                         .and_then(binary_key)
@@ -2281,7 +2282,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        record.insert(attr_name.clone(), value);
+                        record.insert_str(attr_name, value);
                     }
                     db.object_rows
                         .entry(plan.object.clone())
@@ -2339,7 +2340,7 @@ pub fn build_dt_db(
                         .and_then(|p| at(row, p))
                         .map(|v| dt_number(v) != 0.0)
                         .unwrap_or(false);
-                    let mut attrs = BTreeMap::new();
+                    let mut attrs = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = decode_field_named(
                             &plan.fields,
@@ -2349,14 +2350,14 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        attrs.insert(attr_name.clone(), value);
+                        attrs.insert_str(attr_name, value);
                     }
                     let item = ObjectItem {
                         code,
                         description,
                         marked,
                         attrs,
-                        tabular: BTreeMap::new(),
+                        tabular: RowMap::new(),
                     };
                     if let Some(store) = db.mapped_items_map_mut(&plan.kind) {
                         store
@@ -2484,8 +2485,8 @@ pub fn build_dt_db(
                         plan,
                         &["bpdatetill", "базовыйпериодконец"],
                     );
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = decode_field_named(
                             &plan.fields,
@@ -2496,9 +2497,9 @@ pub fn build_dt_db(
                             &ctx,
                         );
                         if attribute_is_resource(meta, attr_name) {
-                            resources.insert(attr_name.clone(), value);
+                            resources.insert_str(attr_name, value);
                         } else {
-                            dims.insert(attr_name.clone(), value);
+                            dims.insert_str(attr_name, value);
                         }
                     }
                     db.calculation_registers
@@ -2555,8 +2556,8 @@ pub fn build_dt_db(
                                 }
                             },
                         );
-                    let mut dims = BTreeMap::new();
-                    let mut resources = BTreeMap::new();
+                    let mut dims = RowMap::new();
+                    let mut resources = RowMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = decode_field_named(
                             &plan.fields,
@@ -2567,9 +2568,9 @@ pub fn build_dt_db(
                             &ctx,
                         );
                         if attribute_is_resource(meta, attr_name) {
-                            resources.insert(attr_name.clone(), value);
+                            resources.insert_str(attr_name, value);
                         } else {
-                            dims.insert(attr_name.clone(), value);
+                            dims.insert_str(attr_name, value);
                         }
                     }
                     db.sequences
@@ -2657,7 +2658,7 @@ pub fn build_dt_db(
             let mut tabular_row = TabularRow::new();
             if let Some(p) = line_pos {
                 if let Some(v) = at(data, p) {
-                    tabular_row.insert(ts.line_no_field.clone(), Value::Number(dt_number(v)));
+                    tabular_row.insert_str(&ts.line_no_field, Value::Number(dt_number(v)));
                 }
             }
             for (attr_name, field) in &ts.attributes {
@@ -2669,7 +2670,7 @@ pub fn build_dt_db(
                     field,
                     &ctx,
                 );
-                tabular_row.insert(attr_name.clone(), value);
+                tabular_row.insert_str(attr_name, value);
             }
             match plan.kind {
                 ObjectKind::Document => {

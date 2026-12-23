@@ -6,6 +6,7 @@
 //! [`crate::storage::Cd1File`].
 
 use super::value::{shrink_string, shrink_vec, Ref, Value};
+use super::rowmap::{AttrKey, RowMap};
 use super::eventlog::{EventLevel, EventLog};
 use super::raw_store::{RawTable, RawTableStore};
 use crate::meta::rights::{Right, RightsManager, RlsTemplate};
@@ -78,10 +79,10 @@ impl std::error::Error for DbError {}
 pub struct CatalogItem {
     pub code: String,
     pub description: String,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: RowMap<Value>,
     pub marked: bool,
     /// Tabular section rows keyed by tabular section name.
-    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+    pub tabular: RowMap<Vec<TabularRow>>,
 }
 
 impl CatalogItem {
@@ -93,7 +94,7 @@ impl CatalogItem {
     }
 }
 
-pub type TabularRow = BTreeMap<String, Value>;
+pub type TabularRow = RowMap<Value>;
 
 #[derive(Debug, Clone, Default)]
 pub struct DocumentObject {
@@ -102,9 +103,9 @@ pub struct DocumentObject {
     pub posted: bool,
     pub written: bool,
     pub marked: bool,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: RowMap<Value>,
     /// Tabular section rows keyed by tabular section name.
-    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+    pub tabular: RowMap<Vec<TabularRow>>,
 }
 
 impl DocumentObject {
@@ -121,9 +122,9 @@ pub struct Movement {
     /// Registrar reference ("Заказы.00000001").
     pub registrar: Ref,
     /// Register dimensions (non-numeric attributes by metadata).
-    pub dims: BTreeMap<String, Value>,
+    pub dims: RowMap<Value>,
     /// Register resources (numeric attributes by metadata).
-    pub resources: BTreeMap<String, f64>,
+    pub resources: RowMap<f64>,
     /// Physical `_RecordKind` of the accumulation-register record:
     /// `0` = приход (receipt, adds to balances/turnover),
     /// `1` = расход (expense, subtracts from balances/turnover).
@@ -153,8 +154,8 @@ impl Movement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InformationRecord {
     pub period: Option<String>,
-    pub dims: BTreeMap<String, Value>,
-    pub resources: BTreeMap<String, Value>,
+    pub dims: RowMap<Value>,
+    pub resources: RowMap<Value>,
 }
 
 /// Record of an accounting register (`РегистрБухгалтерии`).
@@ -183,9 +184,9 @@ pub struct AccountingEntry {
     /// Credit subconto values (`СубконтоКт`), in subconto order.
     pub credit_subconto: Vec<Value>,
     /// Register dimensions keyed by metadata attribute name.
-    pub dims: BTreeMap<String, Value>,
+    pub dims: RowMap<Value>,
     /// Register resources keyed by metadata attribute name.
-    pub resources: BTreeMap<String, Value>,
+    pub resources: RowMap<Value>,
 }
 
 impl Default for AccountingEntry {
@@ -198,8 +199,8 @@ impl Default for AccountingEntry {
             credit_account: Value::Null,
             debit_subconto: Vec::new(),
             credit_subconto: Vec::new(),
-            dims: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            dims: RowMap::new(),
+            resources: RowMap::new(),
         }
     }
 }
@@ -216,8 +217,8 @@ pub struct ObjectItem {
     pub code: String,
     pub description: String,
     pub marked: bool,
-    pub attrs: BTreeMap<String, Value>,
-    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+    pub attrs: RowMap<Value>,
+    pub tabular: RowMap<Vec<TabularRow>>,
 }
 
 impl ObjectItem {
@@ -250,8 +251,8 @@ pub struct CalculationRecord {
     pub action_period_till: Option<String>,
     pub base_period_from: Option<String>,
     pub base_period_till: Option<String>,
-    pub dims: BTreeMap<String, Value>,
-    pub resources: BTreeMap<String, Value>,
+    pub dims: RowMap<Value>,
+    pub resources: RowMap<Value>,
 }
 
 impl Default for CalculationRecord {
@@ -268,8 +269,8 @@ impl Default for CalculationRecord {
             action_period_till: None,
             base_period_from: None,
             base_period_till: None,
-            dims: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            dims: RowMap::new(),
+            resources: RowMap::new(),
         }
     }
 }
@@ -281,8 +282,8 @@ impl Default for CalculationRecord {
 pub struct SequenceBoundary {
     pub period: Option<String>,
     pub recorder: Option<Ref>,
-    pub dims: BTreeMap<String, Value>,
-    pub resources: BTreeMap<String, Value>,
+    pub dims: RowMap<Value>,
+    pub resources: RowMap<Value>,
 }
 
 /// Data-driven posting rule: a document tabular section writes register
@@ -558,7 +559,7 @@ pub struct Db {
     pub(crate) next_document_number: BTreeMap<String, u64>,
     /// Generic rows of modeled but not yet specially handled objects
     /// (document journals, business processes, tasks), keyed by object name.
-    pub object_rows: Shared<BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    pub object_rows: Shared<BTreeMap<String, Vec<RowMap<Value>>>>,
     /// Managed form extensions loaded from `.fext` files; applied whenever a
     /// form model is built for a matching object/form.
     pub form_extensions: Shared<Vec<crate::forms::managed::FormExtension>>,
@@ -574,16 +575,22 @@ pub struct Db {
 
 // ---- Typed row compaction and footprint estimate -------------------------
 
-fn compact_value_map(map: &mut BTreeMap<String, Value>) -> u64 {
-    let mut freed = 0u64;
+fn compact_row_map<V>(map: &mut RowMap<V>) -> u64 {
+    let before = map.capacity();
+    map.shrink_to_fit();
+    before.saturating_sub(map.capacity()) as u64 * std::mem::size_of::<(AttrKey, V)>() as u64
+}
+
+fn compact_value_map(map: &mut RowMap<Value>) -> u64 {
+    let mut freed = compact_row_map(map);
     for value in map.values_mut() {
         freed += value.shrink_to_fit();
     }
     freed
 }
 
-fn compact_tabular(tabular: &mut BTreeMap<String, Vec<TabularRow>>) -> u64 {
-    let mut freed = 0u64;
+fn compact_tabular(tabular: &mut RowMap<Vec<TabularRow>>) -> u64 {
+    let mut freed = compact_row_map(tabular);
     for rows in tabular.values_mut() {
         freed += shrink_vec(rows);
         for row in rows.iter_mut() {
@@ -636,6 +643,7 @@ fn compact_movements(list: &mut Vec<Movement>) -> u64 {
         freed += shrink_string(&mut movement.registrar.object);
         freed += shrink_string(&mut movement.registrar.key);
         freed += compact_value_map(&mut movement.dims);
+        freed += compact_row_map(&mut movement.resources);
     }
     freed
 }
@@ -770,7 +778,7 @@ fn value_heap_bytes(value: &Value) -> u64 {
             }
             total
         }
-        Value::Structure(map) => value_map_bytes(map),
+        Value::Structure(map) => btree_value_map_bytes(map),
         Value::Map(pairs) => {
             let mut total =
                 (pairs.capacity() * std::mem::size_of::<(Value, Value)>()) as u64;
@@ -798,7 +806,26 @@ fn value_heap_bytes(value: &Value) -> u64 {
     }
 }
 
-fn value_map_bytes(map: &BTreeMap<String, Value>) -> u64 {
+/// Heap bytes of a compact row map: the sorted entry buffer (keys are
+/// interned process-wide as `AttrKey` and counted once by the interner, not
+/// per row) plus nested value buffers.
+fn row_map_bytes<V, F>(map: &RowMap<V>, mut value_bytes: F) -> u64
+where
+    F: FnMut(&V) -> u64,
+{
+    let mut total =
+        (map.capacity() * std::mem::size_of::<(AttrKey, V)>()) as u64;
+    for value in map.values() {
+        total += value_bytes(value);
+    }
+    total
+}
+
+fn value_map_bytes(map: &RowMap<Value>) -> u64 {
+    row_map_bytes(map, value_heap_bytes)
+}
+
+fn btree_value_map_bytes(map: &BTreeMap<String, Value>) -> u64 {
     let mut total = btree_map_bytes(map);
     for (key, value) in map {
         total += key.capacity() as u64 + value_heap_bytes(value);
@@ -806,18 +833,14 @@ fn value_map_bytes(map: &BTreeMap<String, Value>) -> u64 {
     total
 }
 
-fn f64_map_bytes(map: &BTreeMap<String, f64>) -> u64 {
-    let mut total = btree_map_bytes(map);
-    for key in map.keys() {
-        total += key.capacity() as u64;
-    }
-    total
+fn f64_map_bytes(map: &RowMap<f64>) -> u64 {
+    row_map_bytes(map, |_| 0)
 }
 
-fn tabular_bytes(tabular: &BTreeMap<String, Vec<TabularRow>>) -> u64 {
-    let mut total = btree_map_bytes(tabular);
-    for (section, rows) in tabular {
-        total += section.capacity() as u64;
+fn tabular_bytes(tabular: &RowMap<Vec<TabularRow>>) -> u64 {
+    let mut total =
+        (tabular.capacity() * std::mem::size_of::<(AttrKey, Vec<TabularRow>)>()) as u64;
+    for rows in tabular.values() {
         total += (rows.capacity() * std::mem::size_of::<TabularRow>()) as u64;
         for row in rows {
             total += value_map_bytes(row);
@@ -1603,9 +1626,9 @@ impl Db {
         items.push(CatalogItem {
             code: code.clone(),
             description: description.to_string(),
-            attrs: BTreeMap::new(),
+            attrs: RowMap::new(),
             marked: false,
-            tabular: BTreeMap::new(),
+            tabular: RowMap::new(),
         });
         let reference = Ref::new(catalog, &code);
         self.log(
@@ -1932,12 +1955,12 @@ impl Db {
             let rows = doc.tabular_rows(&rule.tabular_section);
             if register_is_accounting {
                 for row in rows {
-                    let mut dims = BTreeMap::new();
+                    let mut dims = RowMap::new();
                     for (reg_attr, doc_attr) in &rule.dim_map {
                         let v = row.get(doc_attr).cloned().unwrap_or(Value::Undefined);
                         dims.insert(reg_attr.clone(), v);
                     }
-                    let mut resources = BTreeMap::new();
+                    let mut resources = RowMap::new();
                     for (reg_attr, doc_attr) in &rule.resource_map {
                         let v = row
                             .get(doc_attr)
@@ -1974,12 +1997,12 @@ impl Db {
             }
             let target = self.registers.entry(rule.register.clone()).or_default();
             for row in rows {
-                let mut dims = BTreeMap::new();
+                let mut dims = RowMap::new();
                 for (reg_attr, doc_attr) in &rule.dim_map {
                     let v = row.get(doc_attr).cloned().unwrap_or(Value::Undefined);
                     dims.insert(reg_attr.clone(), v);
                 }
-                let mut resources = BTreeMap::new();
+                let mut resources = RowMap::new();
                 for (reg_attr, doc_attr) in &rule.resource_map {
                     let v = row.get(doc_attr).and_then(|v| v.as_number()).unwrap_or(0.0);
                     resources.insert(reg_attr.clone(), v);
@@ -2490,8 +2513,8 @@ impl Db {
     pub fn typed_memory_bytes(&self) -> u64 {
         let item_fields = |code: &String,
                            description: &String,
-                           attrs: &BTreeMap<String, Value>,
-                           tabular: &BTreeMap<String, Vec<TabularRow>>| {
+                           attrs: &RowMap<Value>,
+                           tabular: &RowMap<Vec<TabularRow>>| {
             code.capacity() as u64
                 + description.capacity() as u64
                 + value_map_bytes(attrs)
@@ -2617,7 +2640,7 @@ impl Db {
         }
         total += string_map_collection_bytes(
             &self.object_rows,
-            |row: &BTreeMap<String, Value>| value_map_bytes(row),
+            |row: &RowMap<Value>| value_map_bytes(row),
         );
         total
     }
@@ -2792,14 +2815,15 @@ fn estimate_event_log(log: &EventLog) -> u64 {
     total
 }
 
-fn estimate_object_rows(map: &BTreeMap<String, Vec<BTreeMap<String, Value>>>) -> u64 {
+fn estimate_object_rows(map: &BTreeMap<String, Vec<RowMap<Value>>>) -> u64 {
     let mut total = estimate_btree(map);
     for (k, rows) in map {
         total += k.len() as u64;
+        total += (rows.capacity() * std::mem::size_of::<RowMap<Value>>()) as u64;
         for row in rows {
-            total += estimate_btree(row);
-            for (field, value) in row {
-                total += field.len() as u64 + std::mem::size_of_val(value) as u64;
+            total += (row.capacity() * std::mem::size_of::<(AttrKey, Value)>()) as u64;
+            for value in row.values() {
+                total += std::mem::size_of_val(value) as u64;
             }
         }
     }
@@ -3138,9 +3162,9 @@ mod tests {
     }
 
     fn info_record(period: &str) -> InformationRecord {
-        let mut dims = BTreeMap::new();
+        let mut dims = RowMap::new();
         dims.insert("Валюта".into(), Value::String("USD".into()));
-        let mut resources = BTreeMap::new();
+        let mut resources = RowMap::new();
         resources.insert("Курс".into(), Value::Number(75.0));
         InformationRecord {
             period: Some(period.into()),
@@ -3989,8 +4013,8 @@ mod tests {
         add_demo_information_register(&mut db);
         let mut record = InformationRecord {
             period: Some("15.01.2026 00:00:00".into()),
-            dims: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            dims: RowMap::new(),
+            resources: RowMap::new(),
         };
         record.dims.insert(
             "Валюта".into(),
@@ -4127,8 +4151,8 @@ mod tests {
         let before_records = db.typed_memory_bytes();
         let mut record = InformationRecord {
             period: None,
-            dims: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            dims: RowMap::new(),
+            resources: RowMap::new(),
         };
         record
             .dims

@@ -1,4 +1,4 @@
-//! Logical form runtime bound to `core::Db` (no pixels, no egui).
+﻿//! Logical form runtime bound to `core::Db` (no pixels, no egui).
 //!
 //! `ItemForm` edits a single catalog item or document (with tabular sections)
 //! and `ListForm` displays/filters a catalog or document list. Dirty-close
@@ -12,7 +12,7 @@
 //! `Отказ` or a module error rolls back both the database and the form.
 
 use super::{default_forms, FormModel};
-use crate::core::{CatalogItem, Db, DbError, DocumentObject, Ref, TabularRow, Value};
+use crate::core::{CatalogItem, Db, DbError, DocumentObject, Ref, RowMap, TabularRow, Value};
 use crate::lang::{FormEvent, FormEventInput, FormEventOutcome, Interp};
 use crate::meta::rights::Right;
 use crate::meta::ObjectKind;
@@ -79,8 +79,8 @@ struct FormSnapshot {
     date: String,
     posted: bool,
     marked: bool,
-    fields: BTreeMap<String, Value>,
-    tables: BTreeMap<String, Vec<TabularRow>>,
+    fields: RowMap<Value>,
+    tables: RowMap<Vec<TabularRow>>,
 }
 
 impl FormSnapshot {
@@ -105,8 +105,8 @@ pub struct ItemForm {
     pub number: String,
     pub date: String,
     pub posted: bool,
-    pub fields: BTreeMap<String, Value>,
-    pub tables: BTreeMap<String, Vec<TabularRow>>,
+    pub fields: RowMap<Value>,
+    pub tables: RowMap<Vec<TabularRow>>,
     pub dirty: bool,
     pub closed: bool,
     pub close_prompt: bool,
@@ -165,8 +165,8 @@ fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
 
 /// Default values for the object's own metadata attributes (excluding special
 /// form attributes like Номер/Дата/Код).
-fn default_fields(db: &Db, object: &str) -> BTreeMap<String, Value> {
-    let mut fields = BTreeMap::new();
+fn default_fields(db: &Db, object: &str) -> RowMap<Value> {
+    let mut fields = RowMap::new();
     if let Some(obj) = db.config.object(object) {
         for a in &obj.attributes {
             fields.insert(a.name.clone(), a.ty.default_value());
@@ -176,13 +176,13 @@ fn default_fields(db: &Db, object: &str) -> BTreeMap<String, Value> {
 }
 
 type TableSchema = (
-    BTreeMap<String, Vec<TabularRow>>,
+    RowMap<Vec<TabularRow>>,
     BTreeMap<String, Vec<String>>,
     BTreeMap<String, BTreeMap<String, Value>>,
 );
 
 fn build_table_schema(db: &Db, object: &str) -> TableSchema {
-    let mut tables = BTreeMap::new();
+    let mut tables = RowMap::new();
     let mut columns = BTreeMap::new();
     let mut defaults = BTreeMap::new();
     if let Some(obj) = db.config.object(object) {
@@ -232,8 +232,8 @@ impl ItemForm {
                 date: String::new(),
                 posted: false,
                 marked: false,
-                fields: BTreeMap::new(),
-                tables: BTreeMap::new(),
+                fields: RowMap::new(),
+                tables: RowMap::new(),
             },
         };
         form.snapshot = FormSnapshot::capture(&form);
@@ -253,11 +253,11 @@ impl ItemForm {
         let object = model.object.clone();
         let (mut tables, table_columns, column_defaults) = build_table_schema(db, &object);
         for (section, rows) in doc.tabular {
-            tables.insert(section, rows);
+            tables.insert(section.to_string(), rows);
         }
         let mut fields = default_fields(db, doc_type);
         for (k, v) in doc.attrs {
-            fields.insert(k, v);
+            fields.insert(k.to_string(), v);
         }
         let mut form = ItemForm {
             model,
@@ -280,8 +280,8 @@ impl ItemForm {
                 date: String::new(),
                 posted: false,
                 marked: false,
-                fields: BTreeMap::new(),
-                tables: BTreeMap::new(),
+                fields: RowMap::new(),
+                tables: RowMap::new(),
             },
         };
         form.snapshot = FormSnapshot::capture(&form);
@@ -318,8 +318,8 @@ impl ItemForm {
                 date: String::new(),
                 posted: false,
                 marked: false,
-                fields: BTreeMap::new(),
-                tables: BTreeMap::new(),
+                fields: RowMap::new(),
+                tables: RowMap::new(),
             },
         };
         form.snapshot = FormSnapshot::capture(&form);
@@ -344,7 +344,7 @@ impl ItemForm {
         let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
         let mut fields = default_fields(db, catalog);
         for (k, v) in item.attrs {
-            fields.insert(k, v);
+            fields.insert(k.to_string(), v);
         }
         fields.insert(
             "Наименование".to_string(),
@@ -371,8 +371,8 @@ impl ItemForm {
                 date: String::new(),
                 posted: false,
                 marked: false,
-                fields: BTreeMap::new(),
-                tables: BTreeMap::new(),
+                fields: RowMap::new(),
+                tables: RowMap::new(),
             },
         };
         form.snapshot = FormSnapshot::capture(&form);
@@ -770,7 +770,7 @@ impl ItemForm {
             .fields
             .keys()
             .find(|k| k.to_lowercase() == lower)
-            .cloned()
+            .map(|k| k.to_string())
             .or_else(|| {
                 self.model
                     .attributes
@@ -1944,8 +1944,8 @@ impl ListForm {
                     posted: false,
                     written: false,
                     marked: false,
-                    attrs: BTreeMap::new(),
-                    tabular: BTreeMap::new(),
+                    attrs: RowMap::new(),
+                    tabular: RowMap::new(),
                 }),
                 None,
             ),
@@ -1954,9 +1954,9 @@ impl ListForm {
                 Some(CatalogItem {
                     code: String::new(),
                     description: String::new(),
-                    attrs: BTreeMap::new(),
+                    attrs: RowMap::new(),
                     marked: false,
-                    tabular: BTreeMap::new(),
+                    tabular: RowMap::new(),
                 }),
             ),
             _ => (None, None),
@@ -2029,7 +2029,7 @@ impl ListForm {
                 let items = db.catalog_items(&self.object);
                 self.rows.reserve(items.len());
                 for item in items {
-                    let mut values = item.attrs.clone();
+                    let mut values: BTreeMap<String, Value> = item.attrs.to_btree_map();
                     values.insert("Код".into(), Value::String(item.code.clone()));
                     values.insert(
                         "Наименование".into(),
@@ -2055,7 +2055,7 @@ impl ListForm {
                         .get("Комментарий")
                         .map(|v| v.to_1c_string())
                         .unwrap_or_default();
-                    let mut values = doc.attrs.clone();
+                    let mut values: BTreeMap<String, Value> = doc.attrs.to_btree_map();
                     values.insert("Номер".into(), Value::String(doc.number.clone()));
                     values.insert("Дата".into(), Value::Date(doc.date.clone()));
                     values.insert("Проведен".into(), Value::Bool(doc.posted));
@@ -2826,10 +2826,10 @@ impl RegisterListForm {
                         Value::Ref(movement.registrar.clone()),
                     );
                     for (name, value) in &movement.dims {
-                        values.insert(name.clone(), value.clone());
+                        values.insert(name.to_string(), value.clone());
                     }
                     for (name, value) in &movement.resources {
-                        values.insert(name.clone(), Value::Number(*value));
+                        values.insert(name.to_string(), Value::Number(*value));
                     }
                     self.list.rows.push(ListRow {
                         key: format!("{}#{}", movement.registrar, idx),
@@ -2856,10 +2856,10 @@ impl RegisterListForm {
                         values.insert("Период".into(), Value::Date(period.clone()));
                     }
                     for (name, value) in &record.dims {
-                        values.insert(name.clone(), value.clone());
+                        values.insert(name.to_string(), value.clone());
                     }
                     for (name, value) in &record.resources {
-                        values.insert(name.clone(), value.clone());
+                        values.insert(name.to_string(), value.clone());
                     }
                     self.list.rows.push(ListRow {
                         key: format!("{}#{}", self.list.object, idx),
@@ -5185,8 +5185,8 @@ mod tests {
     ) -> crate::core::InformationRecord {
         crate::core::InformationRecord {
             period: period.map(str::to_string),
-            dims: BTreeMap::from([("Валюта".to_string(), Value::String(currency.into()))]),
-            resources: BTreeMap::from([("Курс".to_string(), Value::Number(rate))]),
+            dims: RowMap::from([("Валюта".into(), Value::String(currency.into()))]),
+            resources: RowMap::from([("Курс".into(), Value::Number(rate))]),
         }
     }
 
