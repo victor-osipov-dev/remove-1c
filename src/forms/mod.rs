@@ -587,37 +587,24 @@ fn build_layout_nodes(layout: &crate::meta::form_layout::FormLayout) -> Vec<Buil
 
 fn type_def_from_hint(hint: Option<&str>) -> Option<TypeDef> {
     let hint = hint?.trim();
-    let lower = hint.to_lowercase();
-    if lower == "boolean" || lower == "bool" {
-        return Some(TypeDef::Boolean);
-    }
-    if lower == "date" {
-        return Some(TypeDef::Date);
-    }
-    if lower == "string" {
-        return Some(TypeDef::String { length: 0 });
-    }
-    if let Some(rest) = lower.strip_prefix("string(") {
-        let len = rest.trim_end_matches(')').parse::<u32>().unwrap_or(0);
-        return Some(TypeDef::String { length: len });
-    }
-    if lower == "number" {
-        return Some(TypeDef::Number {
-            length: 0,
-            precision: 0,
-        });
-    }
-    if let Some(rest) = lower.strip_prefix("number(") {
-        let len = rest.trim_end_matches(')').parse::<u32>().unwrap_or(0);
-        return Some(TypeDef::Number {
-            length: len,
-            precision: 0,
-        });
-    }
-    if lower == "dynamiclist" || hint.starts_with('#') {
+    if hint.is_empty() {
         return None;
     }
-    Some(TypeDef::Any)
+    match crate::meta::FormType::from_hint(hint) {
+        crate::meta::FormType::String { length } => Some(TypeDef::String { length }),
+        crate::meta::FormType::Number { length, precision } => Some(TypeDef::Number {
+            length,
+            precision,
+        }),
+        crate::meta::FormType::Date => Some(TypeDef::Date),
+        crate::meta::FormType::Boolean => Some(TypeDef::Boolean),
+        crate::meta::FormType::Ref { object } => Some(TypeDef::Ref { object }),
+        crate::meta::FormType::DynamicList | crate::meta::FormType::UnknownRef { .. } => None,
+        // Composite/platform-object types have no schema `TypeDef`; keep an
+        // explicit `Any` placeholder (the layout hint remains available on
+        // `FormLayoutAttribute::form_type`).
+        _ => Some(TypeDef::Any),
+    }
 }
 
 /// Strips a table prefix (`Список.`) from a layout data path, keeping nested
@@ -975,10 +962,12 @@ fn layout_appearance_item(
 }
 
 fn layout_attr_is_dynamic(attr: &crate::meta::form_layout::FormLayoutAttribute) -> bool {
-    attr.ty_hint
-        .as_deref()
-        .map(|hint| hint.eq_ignore_ascii_case("DynamicList"))
-        .unwrap_or(false)
+    attr.form_type() == crate::meta::FormType::DynamicList
+        || attr
+            .ty_hint
+            .as_deref()
+            .map(|hint| hint.eq_ignore_ascii_case("DynamicList"))
+            .unwrap_or(false)
 }
 
 /// Columns declared by a tabular/dynamic-list layout attribute matching the
@@ -2527,5 +2516,43 @@ mod tests {
         );
         values.insert("Проведен".into(), Value::Bool(true));
         assert!(model.element_visible("Проведен", &values));
+    }
+
+    #[test]
+    fn type_def_from_hint_decodes_form_layout_types() {
+        assert_eq!(type_def_from_hint(None), None);
+        assert_eq!(
+            type_def_from_hint(Some("String(20)")),
+            Some(TypeDef::String { length: 20 })
+        );
+        assert_eq!(
+            type_def_from_hint(Some("Number(10,2)")),
+            Some(TypeDef::Number {
+                length: 10,
+                precision: 2
+            })
+        );
+        assert_eq!(type_def_from_hint(Some("Date")), Some(TypeDef::Date));
+        assert_eq!(
+            type_def_from_hint(Some("Boolean")),
+            Some(TypeDef::Boolean)
+        );
+        assert_eq!(type_def_from_hint(Some("DynamicList")), None);
+        // Unresolved metadata GUIDs stay explicit `None` (no fake object).
+        assert_eq!(
+            type_def_from_hint(Some("#bea591d6-913b-4aee-b85c-ce26d4a90e31")),
+            None
+        );
+        // Platform objects and type unions use the explicit `Any` placeholder.
+        assert_eq!(
+            type_def_from_hint(Some("#acf6192e-81ca-46ef-93a6-5a6968b78663")),
+            Some(TypeDef::Any)
+        );
+        assert_eq!(
+            type_def_from_hint(Some(
+                "#bea591d6-913b-4aee-b85c-ce26d4a90e31|String(200)"
+            )),
+            Some(TypeDef::Any)
+        );
     }
 }

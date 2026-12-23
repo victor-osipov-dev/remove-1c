@@ -19,6 +19,7 @@
 //!   record.
 
 use super::loader::{parse_v8_json, V8Value};
+use super::FormType;
 
 const DYNAMIC_LIST_TYPE_GUID: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
 pub(crate) const FORM_COMMAND_NAMESPACE: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
@@ -131,6 +132,38 @@ pub struct FormLayoutParameter {
     pub name: String,
     pub title: Option<String>,
     pub ty_hint: Option<String>,
+}
+
+impl FormLayoutAttribute {
+    /// Semantic type decoded from `ty_hint` (metadata references unresolved).
+    pub fn form_type(&self) -> FormType {
+        self.form_type_with_resolver(|_| None)
+    }
+
+    /// Semantic type decoded from `ty_hint`, resolving `#<guid>` metadata
+    /// references through `resolve(guid_lowercase)` -> metadata object name.
+    pub fn form_type_with_resolver<F: FnMut(&str) -> Option<String>>(
+        &self,
+        resolve: F,
+    ) -> FormType {
+        FormType::from_hint_with_resolver(self.ty_hint.as_deref().unwrap_or_default(), resolve)
+    }
+}
+
+impl FormLayoutParameter {
+    /// Semantic type decoded from `ty_hint` (metadata references unresolved).
+    pub fn form_type(&self) -> FormType {
+        self.form_type_with_resolver(|_| None)
+    }
+
+    /// Semantic type decoded from `ty_hint`, resolving `#<guid>` metadata
+    /// references through `resolve(guid_lowercase)` -> metadata object name.
+    pub fn form_type_with_resolver<F: FnMut(&str) -> Option<String>>(
+        &self,
+        resolve: F,
+    ) -> FormType {
+        FormType::from_hint_with_resolver(self.ty_hint.as_deref().unwrap_or_default(), resolve)
+    }
 }
 
 /// One named control element found in the layout.
@@ -1948,15 +1981,10 @@ fn parse_synonym(value: &V8Value) -> Option<String> {
     synonym_text(value).map(str::to_string)
 }
 
-/// Human-readable type hint from a layout type pattern.
-fn describe_type_pattern(value: &V8Value) -> Option<String> {
-    let list = value.as_list()?;
-    let spec = if list.first().and_then(|v| token(v)) == Some("Pattern") {
-        list.get(1)?
-    } else {
-        value
-    };
-    let spec_list = spec.as_list()?;
+/// Decodes one type specification from a layout type pattern list
+/// (`{"S",20}`, `{"#",<guid>}`, `{"B"}`, ...).
+fn describe_type_spec(value: &V8Value) -> Option<String> {
+    let spec_list = value.as_list()?;
     let code = spec_list.first().and_then(token)?;
     match code {
         "#" => {
@@ -1979,16 +2007,44 @@ fn describe_type_pattern(value: &V8Value) -> Option<String> {
         }
         "N" => {
             let len = spec_list.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
-            if len > 0 {
+            let precision = spec_list.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+            if len > 0 && precision > 0 {
+                Some(format!("Number({},{})", len, precision))
+            } else if len > 0 {
                 Some(format!("Number({})", len))
             } else {
                 Some("Number".to_string())
             }
         }
-        "B" => Some("Boolean".to_string()),
+        "B" | "L" => Some("Boolean".to_string()),
         "D" | "T" => Some("Date".to_string()),
         "U" => Some("UUID".to_string()),
         other => Some(other.to_string()),
+    }
+}
+
+/// Human-readable type hint from a layout type pattern. Composite patterns
+/// (`{"Pattern", t1, t2, ...}`) are preserved as `t1|t2|...` so callers can
+/// distinguish a union from a single type instead of silently keeping only
+/// the first alternative.
+fn describe_type_pattern(value: &V8Value) -> Option<String> {
+    let list = value.as_list()?;
+    if list.first().and_then(|v| token(v)) == Some("Pattern") {
+        let mut hints: Vec<String> = Vec::new();
+        for spec in list.iter().skip(1) {
+            if let Some(hint) = describe_type_spec(spec) {
+                if !hints.contains(&hint) {
+                    hints.push(hint);
+                }
+            }
+        }
+        if hints.is_empty() {
+            None
+        } else {
+            Some(hints.join("|"))
+        }
+    } else {
+        describe_type_spec(value)
     }
 }
 
@@ -4934,5 +4990,213 @@ mod tests {
         ));
         assert!(!ends_with_ignore_ascii_case("Форма", "КоманднаяПанель"));
         assert!(ends_with_ignore_ascii_case("abc", ""));
+    }
+
+    #[test]
+    fn standard_form_type_guids_and_composites_decode() {
+        use crate::meta::{FormType, TypeDef};
+        let cases = [
+            (
+                "#acf6192e-81ca-46ef-93a6-5a6968b78663",
+                FormType::ValueTable,
+            ),
+            (
+                "#4772b3b4-f4a3-49c0-a1a5-8cb5961511a3",
+                FormType::ValueList,
+            ),
+            (
+                "#e603c0f2-92fb-4d47-8f38-a44a381cf235",
+                FormType::ValueTree,
+            ),
+            (
+                "#e603103e-a318-4edc-a014-b1c6cf94d49f",
+                FormType::SpreadsheetDocument,
+            ),
+            ("#fc01b5df-97fe-449b-83d4-218a090e681e", FormType::Uuid),
+            ("#9cd510c7-abfc-11d4-9434-004095e12fc7", FormType::Color),
+            ("#9cd510c8-abfc-11d4-9434-004095e12fc7", FormType::Font),
+            (
+                "#140b5ff4-37b1-4df5-b5ec-a0bfd2b94f8f",
+                FormType::FormattedString,
+            ),
+            (
+                "#f5c65050-3bbb-11d5-b988-0050bae0a95d",
+                FormType::TypeDescription,
+            ),
+            (
+                "#151f8778-e2d0-496a-9f02-d9ffd93b57ec",
+                FormType::FormattedDocument,
+            ),
+            (
+                "#ebf766b1-f32c-11d3-9851-008048da1252",
+                FormType::TextDocument,
+            ),
+            (
+                "#2fdc88ec-7c9b-43cd-8ba5-873f043bdd88",
+                FormType::StandardPeriod,
+            ),
+            (
+                "#cab0d12b-3c88-4993-8edc-8c3827cadc7d",
+                FormType::SettingsComposer,
+            ),
+            (
+                "#e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+                FormType::CatalogRef,
+            ),
+            (
+                "#38bfd075-3e63-4aaa-a93e-94521380d579",
+                FormType::DocumentRef,
+            ),
+            (
+                "#280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
+                FormType::ObjectRef,
+            ),
+        ];
+        for (guid, expected) in cases {
+            assert_eq!(
+                crate::meta::standard_form_type_guid(guid),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                FormType::from_hint(guid),
+                expected,
+                "hint {} must decode",
+                guid
+            );
+            assert_eq!(
+                FormType::from_hint(&guid.to_ascii_uppercase()),
+                expected,
+                "GUID case is insignificant"
+            );
+        }
+        assert_eq!(
+            FormType::from_hint("String(20)"),
+            FormType::String { length: 20 }
+        );
+        assert_eq!(FormType::from_hint("String"), FormType::String { length: 0 });
+        assert_eq!(
+            FormType::from_hint("Number(10,2)"),
+            FormType::Number {
+                length: 10,
+                precision: 2
+            }
+        );
+        assert_eq!(FormType::from_hint("Date"), FormType::Date);
+        assert_eq!(FormType::from_hint("Boolean"), FormType::Boolean);
+        assert_eq!(FormType::from_hint("UUID"), FormType::Uuid);
+        assert_eq!(FormType::from_hint("DynamicList"), FormType::DynamicList);
+        assert_eq!(FormType::from_hint("Structure"), FormType::Structure);
+        assert_eq!(FormType::from_hint("Array"), FormType::Array);
+        assert_eq!(FormType::from_hint("Map"), FormType::Map);
+
+        let composite_hint = "#bea591d6-913b-4aee-b85c-ce26d4a90e31|String(200)";
+        let unresolved = FormType::from_hint(composite_hint);
+        assert_eq!(
+            unresolved,
+            FormType::Composite(vec![
+                FormType::UnknownRef {
+                    guid: "bea591d6-913b-4aee-b85c-ce26d4a90e31".into()
+                },
+                FormType::String { length: 200 },
+            ])
+        );
+        assert!(unresolved.is_composite());
+        assert_eq!(
+            unresolved.unresolved_guid(),
+            Some("bea591d6-913b-4aee-b85c-ce26d4a90e31")
+        );
+        let resolved = FormType::from_hint_with_resolver(composite_hint, |guid| {
+            (guid == "bea591d6-913b-4aee-b85c-ce26d4a90e31").then(|| "Организации".to_string())
+        });
+        assert_eq!(
+            resolved,
+            FormType::Composite(vec![
+                FormType::Ref {
+                    object: "Организации".into()
+                },
+                FormType::String { length: 200 },
+            ])
+        );
+
+        // Layout attribute/parameter methods share the same decoder.
+        let attr = FormLayoutAttribute {
+            ty_hint: Some(composite_hint.into()),
+            ..Default::default()
+        };
+        assert_eq!(attr.form_type(), unresolved);
+        let param = FormLayoutParameter {
+            name: "Организация".into(),
+            ty_hint: Some("#bea591d6-913b-4aee-b85c-ce26d4a90e31".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            param.form_type(),
+            FormType::UnknownRef {
+                guid: "bea591d6-913b-4aee-b85c-ce26d4a90e31".into()
+            }
+        );
+        assert_eq!(
+            param.form_type_with_resolver(|_| Some("Организации".into())),
+            FormType::Ref {
+                object: "Организации".into()
+            }
+        );
+
+        // TypeDef is the lossy schema view; complex/composite types stay None
+        // and callers can choose the explicit `TypeDef::Any` fallback.
+        assert_eq!(
+            FormType::String { length: 20 }.to_type_def(),
+            Some(TypeDef::String { length: 20 })
+        );
+        assert_eq!(
+            FormType::Number {
+                length: 10,
+                precision: 2
+            }
+            .to_type_def(),
+            Some(TypeDef::Number {
+                length: 10,
+                precision: 2
+            })
+        );
+        assert_eq!(FormType::ValueTable.to_type_def(), None);
+        assert_eq!(unresolved.to_type_def(), None);
+        assert_eq!(FormType::Color.bsl_name(), "Цвет");
+        assert_eq!(
+            FormType::SettingsComposer.bsl_name(),
+            "КомпоновщикНастроекКомпоновкиДанных"
+        );
+    }
+
+    #[test]
+    fn composite_layout_pattern_keeps_every_alternative() {
+        let pattern = V8Value::List(vec![
+            V8Value::Str("Pattern".into()),
+            V8Value::List(vec![
+                V8Value::Str("#".into()),
+                V8Value::Atom("bea591d6-913b-4aee-b85c-ce26d4a90e31".into()),
+            ]),
+            V8Value::List(vec![
+                V8Value::Str("S".into()),
+                V8Value::Num(200.0),
+                V8Value::Num(1.0),
+            ]),
+        ]);
+        assert_eq!(
+            describe_type_pattern(&pattern).as_deref(),
+            Some("#bea591d6-913b-4aee-b85c-ce26d4a90e31|String(200)")
+        );
+        let number = V8Value::List(vec![
+            V8Value::Str("Pattern".into()),
+            V8Value::List(vec![
+                V8Value::Str("N".into()),
+                V8Value::Num(10.0),
+                V8Value::Num(2.0),
+            ]),
+        ]);
+        assert_eq!(
+            describe_type_pattern(&number).as_deref(),
+            Some("Number(10,2)")
+        );
     }
 }
