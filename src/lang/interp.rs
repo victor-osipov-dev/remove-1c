@@ -31560,18 +31560,48 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                         return Ok(lang_value_to_compiled(&v));
                     }
                 }
+                // Manual constructors for common types.
+                let manual = match norm(name).as_str() {
+                    "структура" | "structure" => {
+                        let mut m = BTreeMap::new();
+                        if let Some(Value::String(keys)) = lang_args.get(0) {
+                            for k in keys.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                m.insert(k.to_string(), Value::Undefined);
+                            }
+                        }
+                        Some(Value::Structure(m))
+                    }
+                    "массив" | "array" => Some(Value::Array(Vec::new())),
+                    "соответствие" | "map" => Some(Value::Map(Vec::new())),
+                    _ => None,
+                };
+                if let Some(v) = manual { return Ok(lang_value_to_compiled(&v)); }
                 // Fallback: global common modules, then any common module export (BSL or compiled).
-                let (global_modules, all_modules) = self
+                let candidates: Vec<String> = self
                     .interp
                     .db
                     .as_ref()
                     .map(|db| {
-                        let global: Vec<String> = db.config.common_modules.iter().filter(|m| m.global).map(|m| m.name.clone()).collect();
-                        let all: Vec<String> = db.config.common_modules.iter().map(|m| m.name.clone()).collect();
-                        (global, all)
+                        let mut out = Vec::new();
+                        // global modules first
+                        for m in db.config.common_modules.iter().filter(|m| m.global) {
+                            out.push(m.name.clone());
+                        }
+                        // then modules that actually have this proc (cheap name check)
+                        for m in &db.config.common_modules {
+                            let has_bsl = m.module.to_lowercase().contains(&format!("функция {}", name.to_lowercase()))
+                                || m.module.to_lowercase().contains(&format!("процедура {}", name.to_lowercase()));
+                            let has_compiled = db.config.compiled_module(&m.name).and_then(|cm| cm.procedure(name)).is_some();
+                            if has_bsl || has_compiled {
+                                if !out.iter().any(|x| x.eq_ignore_ascii_case(&m.name)) {
+                                    out.push(m.name.clone());
+                                }
+                            }
+                        }
+                        out
                     })
                     .unwrap_or_default();
-                for module_name in global_modules.iter().chain(all_modules.iter()) {
+                for module_name in candidates.iter() {
                     let res = self.interp.call_common_module_exported(module_name, name, &lang_args, &[]);
                     match res {
                         Ok(v) => return Ok(lang_value_to_compiled(&v)),
@@ -31654,7 +31684,23 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                 };
                 self.interp.call_function(alias, &lang_args).map_err(|e| e.to_string())
             })
-            .map_err(|e| if e.is_empty() { format!("constructor `{}` is not supported by host", name) } else { e })?;
+            .or_else(|_| {
+                // Manual minimal constructors.
+                match norm(name).as_str() {
+                    "структура" | "structure" => {
+                        let mut m = BTreeMap::new();
+                        if let Some(Value::String(keys)) = lang_args.get(0) {
+                            for k in keys.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                m.insert(k.to_string(), Value::Undefined);
+                            }
+                        }
+                        Ok(Value::Structure(m))
+                    }
+                    "массив" | "array" => Ok(Value::Array(Vec::new())),
+                    "соответствие" | "map" => Ok(Value::Map(Vec::new())),
+                    _ => Err(format!("constructor `{}` is not supported by host", name)),
+                }
+            })?;
         Ok(lang_value_to_compiled(&v))
     }
 
