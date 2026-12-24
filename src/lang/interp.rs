@@ -31660,10 +31660,8 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
     }
 
     fn set_property(&mut self, target: &crate::meta::loader::CompiledValue, name: &str, value: crate::meta::loader::CompiledValue) -> Result<(), String> {
-        // Best-effort: only structure-like targets can be updated through temp var.
         let mut lang_target = compiled_to_lang_value(target.clone());
         let lang_value = compiled_to_lang_value(value);
-        // Try direct structure update
         if let Value::Structure(ref mut s) = lang_target {
             let key = norm(name);
             let orig = s.keys().find(|k| norm(k) == key).cloned().unwrap_or_else(|| name.to_string());
