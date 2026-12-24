@@ -6579,12 +6579,28 @@ impl Interp {
         {
             Some(module) => module.clone(),
             None => {
-                let msg = if self.db.is_none() {
-                    format!("общий модуль не найден: {} (нет контекста базы данных)", name)
+                // Compiled-only common module may be absent from the BSL module list.
+                if self.db.as_ref().and_then(|db| db.config.compiled_module(name)).is_some() {
+                    CommonModule {
+                        name: name.to_string(),
+                        synonym: String::new(),
+                        module: String::new(),
+                        server: true,
+                        server_call: false,
+                        external_connection: false,
+                        privileged: false,
+                        global: false,
+                        client: false,
+                        return_values_reuse: 0,
+                    }
                 } else {
-                    format!("общий модуль не найден: {}", name)
-                };
-                return Err(LangError::Runtime(msg));
+                    let msg = if self.db.is_none() {
+                        format!("общий модуль не найден: {} (нет контекста базы данных)", name)
+                    } else {
+                        format!("общий модуль не найден: {}", name)
+                    };
+                    return Err(LangError::Runtime(msg));
+                }
             }
         };
         let program = match parse_common_module_merged(&module.module) {
@@ -6826,23 +6842,51 @@ impl Interp {
         outs: &[Option<OutArg>],
     ) -> Result<Value, LangError> {
         let (key, program) = self.common_module_program(module_name)?;
-        let f = program
-            .funcs
-            .get(&norm(method))
-            .cloned()
-            .ok_or_else(|| {
-                LangError::Runtime(format!(
-                    "функция/процедура {} не найдена в общем модуле {}",
+        if let Some(f) = program.funcs.get(&norm(method)).cloned() {
+            if !f.exported {
+                return Err(LangError::Runtime(format!(
+                    "процедура/функция {} не экспортирована из общего модуля {}",
                     method, module_name
-                ))
-            })?;
-        if !f.exported {
+                )));
+            }
+            return self.invoke_common_routine(module_name, key, program, &f, args, outs);
+        }
+        // Fallback: compiled (image-only) common module. The VM executes a
+        // supported subset and returns an explicit error for unsupported opcodes.
+        if let Some(result) = self.try_call_compiled_common_module(module_name, method, args)? {
+            return Ok(result);
+        }
+        Err(LangError::Runtime(format!(
+            "функция/процедура {} не найдена в общем модуле {}",
+            method, module_name
+        )))
+    }
+
+
+    fn try_call_compiled_common_module(
+        &mut self,
+        module_name: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, LangError> {
+        let Some(db) = &self.db else { return Ok(None); };
+        let Some(module) = db.config.compiled_module(module_name) else { return Ok(None); };
+        let Some(proc) = module.procedure(method) else { return Ok(None); };
+        if !proc.is_exported() {
             return Err(LangError::Runtime(format!(
                 "процедура/функция {} не экспортирована из общего модуля {}",
                 method, module_name
             )));
         }
-        self.invoke_common_routine(module_name, key, program, &f, args, outs)
+        let compiled_args: Vec<crate::meta::loader::CompiledValue> = args
+            .iter()
+            .map(lang_value_to_compiled)
+            .collect();
+        let mut vm = crate::meta::loader::CompiledVm::new(module);
+        let result = vm
+            .call(&proc.name, &compiled_args)
+            .map_err(|e| LangError::Runtime(format!("compiled-модуль {}.{}: {}", module_name, method, e)))?;
+        Ok(Some(compiled_to_lang_value(result)))
     }
 
     fn build_routine_frame(
@@ -31436,5 +31480,29 @@ mod tests {
             err,
             LangError::Runtime(ref m) if m.contains("нет контекста базы данных")
         ));
+    }
+}
+fn lang_value_to_compiled(v: &Value) -> crate::meta::loader::CompiledValue {
+    match v {
+        Value::Undefined => crate::meta::loader::CompiledValue::Undefined,
+        Value::Null => crate::meta::loader::CompiledValue::Null,
+        Value::Bool(b) => crate::meta::loader::CompiledValue::Bool(*b),
+        Value::Number(n) => crate::meta::loader::CompiledValue::Number(*n),
+        Value::String(s) => crate::meta::loader::CompiledValue::String(s.clone()),
+        Value::Date(s) => crate::meta::loader::CompiledValue::String(s.clone()),
+        // Complex/platform values are not representable in the minimal VM;
+        // pass Undefined rather than fabricating a value.
+        _ => crate::meta::loader::CompiledValue::Undefined,
+    }
+}
+
+fn compiled_to_lang_value(v: crate::meta::loader::CompiledValue) -> Value {
+    match v {
+        crate::meta::loader::CompiledValue::Undefined | crate::meta::loader::CompiledValue::Empty => Value::Undefined,
+        crate::meta::loader::CompiledValue::Null => Value::Null,
+        crate::meta::loader::CompiledValue::Bool(b) => Value::Bool(b),
+        crate::meta::loader::CompiledValue::Number(n) => Value::Number(n),
+        crate::meta::loader::CompiledValue::String(s) => Value::String(s),
+        crate::meta::loader::CompiledValue::Date(d) => Value::String(d.to_string()),
     }
 }
