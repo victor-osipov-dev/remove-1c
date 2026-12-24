@@ -16904,6 +16904,79 @@ impl Interp {
         }
     }
 
+    fn register_get_last(&self, register: &str, args: &[Value]) -> Result<Value, LangError> {
+        let db = self.db.as_ref().ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?;
+        let period_arg = args.get(0).cloned().unwrap_or(Value::Undefined);
+        let filter_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let period_limit = match &period_arg {
+            Value::Date(s) if !s.is_empty() => Some(s.clone()),
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
+        let filter_map: BTreeMap<String, Value> = match &filter_arg {
+            Value::Structure(m) => m.iter().filter(|(k,_)| !k.starts_with('\u{1}')).map(|(k,v)| (k.clone(), v.clone())).collect(),
+            _ => BTreeMap::new(),
+        };
+        let list = db.information_registers.iter().find(|(k, _)| names_eq(k, register)).map(|(_, v)| v);
+        let mut best: Option<&crate::core::InformationRecord> = None;
+        let mut best_key: Option<i64> = None;
+        if let Some(list) = list {
+            for r in list {
+                if let Some(limit) = &period_limit {
+                    if let Some(p) = &r.period {
+                        if let (Some(pk), Some(lk)) = (Self::calc_period_key_static(p), Self::calc_period_key_static(limit)) {
+                            if pk > lk { continue; }
+                        } else if p > limit { continue; }
+                    }
+                }
+                let mut ok = true;
+                for (fk, fv) in &filter_map {
+                    let found = r.dims.iter().find(|(k,_)| names_eq(k, fk)).map(|(_,v)| v.clone());
+                    let Some(dv) = found else { ok = false; break; };
+                    if dv != *fv && dv.to_1c_string() != fv.to_1c_string() { ok = false; break; }
+                }
+                if !ok { continue; }
+                let pk = r.period.as_deref().and_then(Self::calc_period_key_static).unwrap_or(i64::MIN);
+                let take = match best_key { None => true, Some(bk) => pk >= bk };
+                if take { best_key = Some(pk); best = Some(r); }
+            }
+        }
+        let mut out: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(r) = best {
+            if let Some(period) = &r.period { out.insert("Период".into(), Value::Date(period.clone())); }
+            for (k,v) in &r.dims { out.insert(k.to_string(), v.clone()); }
+            for (k,v) in &r.resources { out.insert(k.to_string(), v.clone()); }
+        } else if let Some(obj) = db.config.objects.iter().find(|o| names_eq(&o.name, register)) {
+            for a in &obj.attributes { out.insert(a.name.clone(), a.ty.default_value()); }
+        }
+        Ok(Value::Structure(out))
+    }
+
+    fn calc_period_key_static(s: &str) -> Option<i64> {
+        let t = s.trim();
+        if t.is_empty() { return None; }
+        let parts: Vec<&str> = t.split(['.', ' ', ':', 'T', '-']).filter(|x| !x.is_empty()).collect();
+        if parts.len() >= 3 && parts[0].len() <= 2 && parts[2].len() == 4 {
+            let d = parts[0].parse::<i64>().ok()?;
+            let m = parts[1].parse::<i64>().ok()?;
+            let y = parts[2].parse::<i64>().ok()?;
+            let hh = parts.get(3).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let mm = parts.get(4).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let ss = parts.get(5).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            return Some(y*10000000000 + m*100000000 + d*1000000 + hh*10000 + mm*100 + ss);
+        }
+        if parts.len() >= 3 && parts[0].len() == 4 {
+            let y = parts[0].parse::<i64>().ok()?;
+            let m = parts[1].parse::<i64>().ok()?;
+            let d = parts[2].parse::<i64>().ok()?;
+            let hh = parts.get(3).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let mm = parts.get(4).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let ss = parts.get(5).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            return Some(y*10000000000 + m*100000000 + d*1000000 + hh*10000 + mm*100 + ss);
+        }
+        None
+    }
+
     /// Rows of an accounting register as structures with the standard fields
     /// (`Период`, `Регистратор`, `НомерСтроки`, `СчетДт`, `СчетКт`,
     /// `СубконтоДт`, `СубконтоКт`) plus metadata dimensions and resources.
@@ -24249,6 +24322,7 @@ impl Interp {
                                 Ok(self.new_record_manager_marker(&own, ObjectKind::InformationRegister))
                             }
                             "выбрать" | "select" => self.register_choose(&own, false),
+                            "получитьпоследнее" | "getlast" | "срезпоследних" => self.register_get_last(&own, args),
                             "получить" | "get" => self.register_get(&own, false),
                             _ => self.call_manager_with_builtins(
                                 ObjectKind::InformationRegister,
