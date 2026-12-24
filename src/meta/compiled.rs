@@ -2035,6 +2035,41 @@ impl<'a> CompiledVm<'a> {
                     };
                     stack.push(StackItem::Value(CompiledValue::Bool(b)));
                 }
+                72 => {
+                    // Дата(строка)
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let s = match &v { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    stack.push(StackItem::Value(CompiledValue::String(s)));
+                }
+                73 => {
+                    // Дата(год, месяц, день)
+                    let d = self.pop_value(&mut stack, &frame, ip)?;
+                    let m = self.pop_value(&mut stack, &frame, ip)?;
+                    let y = self.pop_value(&mut stack, &frame, ip)?;
+                    let (yy,mm,dd) = (expect_number(&y,ip,"Дата")? as i64, expect_number(&m,ip,"Дата")? as i64, expect_number(&d,ip,"Дата")? as i64);
+                    stack.push(StackItem::Value(CompiledValue::String(format!("{:04}{:02}{:02}000000", yy, mm, dd))));
+                }
+                74 => {
+                    // Дата(год, месяц, день, час, мин, сек)
+                    let sec = self.pop_value(&mut stack, &frame, ip)?;
+                    let min = self.pop_value(&mut stack, &frame, ip)?;
+                    let hour = self.pop_value(&mut stack, &frame, ip)?;
+                    let d = self.pop_value(&mut stack, &frame, ip)?;
+                    let m = self.pop_value(&mut stack, &frame, ip)?;
+                    let y = self.pop_value(&mut stack, &frame, ip)?;
+                    let (yy,mm,dd,hh,mi,ss) = (expect_number(&y,ip,"Дата")? as i64, expect_number(&m,ip,"Дата")? as i64, expect_number(&d,ip,"Дата")? as i64, expect_number(&hour,ip,"Дата")? as i64, expect_number(&min,ip,"Дата")? as i64, expect_number(&sec,ip,"Дата")? as i64);
+                    stack.push(StackItem::Value(CompiledValue::String(format!("{:04}{:02}{:02}{:02}{:02}{:02}", yy, mm, dd, hh, mi, ss))));
+                }
+                75 => {
+                    // ДобавитьМесяц(Дата, ЧислоМесяцев) - minimal passthrough
+                    let _n = self.pop_value(&mut stack, &frame, ip)?;
+                    let dt = self.pop_value(&mut stack, &frame, ip)?;
+                    stack.push(StackItem::Value(dt));
+                }
+                99 => {
+                    // ТекущаяДата()
+                    stack.push(StackItem::Value(CompiledValue::String("00010101000000".to_string())));
+                }
                 82 | 83 | 84 | 85 | 86 | 87 => {
                     // Год/Месяц/День/Час/Минута/Секунда - minimal: only for Date(i64) not modeled; return 0 for unknown
                     let _v = self.pop_value(&mut stack, &frame, ip)?;
