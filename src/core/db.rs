@@ -154,6 +154,7 @@ impl Movement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InformationRecord {
     pub period: Option<String>,
+    pub recorder: Option<Ref>,
     pub dims: RowMap<Value>,
     pub resources: RowMap<Value>,
 }
@@ -1912,8 +1913,9 @@ impl Db {
         for records in self.calculation_registers.values_mut() {
             records.retain(|r| r.recorder.as_ref() != Some(&registrar));
         }
-        // Information registers may also have registrar-like records in future;
-        // current model has no recorder field, so nothing to clear here.
+        for records in self.information_registers.values_mut() {
+            records.retain(|r| r.recorder.as_ref() != Some(&registrar));
+        }
         match self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::Posting) {
             Ok(Some(outcome)) => {
                 if outcome.cancel {
@@ -2049,6 +2051,9 @@ impl Db {
             entries.retain(|entry| entry.recorder.as_ref() != Some(&registrar));
         }
         for records in self.calculation_registers.values_mut() {
+            records.retain(|r| r.recorder.as_ref() != Some(&registrar));
+        }
+        for records in self.information_registers.values_mut() {
             records.retain(|r| r.recorder.as_ref() != Some(&registrar));
         }
         match self.document_mut(doc_type, number) {
@@ -2282,8 +2287,7 @@ impl Db {
             list.retain(|e| e.recorder.as_ref() != Some(registrar));
         }
         if let Some(list) = self.information_registers.get_mut(register) {
-            // no recorder field in InformationRecord; leave as is
-            let _ = (list, registrar);
+            list.retain(|e| e.recorder.as_ref() != Some(registrar));
         }
     }
 
@@ -3243,6 +3247,7 @@ mod tests {
         resources.insert("Курс".into(), Value::Number(75.0));
         InformationRecord {
             period: Some(period.into()),
+            recorder: None,
             dims,
             resources,
         }
@@ -4088,6 +4093,7 @@ mod tests {
         add_demo_information_register(&mut db);
         let mut record = InformationRecord {
             period: Some("15.01.2026 00:00:00".into()),
+            recorder: None,
             dims: RowMap::new(),
             resources: RowMap::new(),
         };
@@ -4226,6 +4232,7 @@ mod tests {
         let before_records = db.typed_memory_bytes();
         let mut record = InformationRecord {
             period: None,
+            recorder: None,
             dims: RowMap::new(),
             resources: RowMap::new(),
         };

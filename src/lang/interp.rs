@@ -17194,6 +17194,7 @@ impl Interp {
             }
         }
         let record = crate::core::InformationRecord {
+                    recorder: None,
             period,
             dims,
             resources,
@@ -17699,11 +17700,12 @@ impl Interp {
         fields: &BTreeMap<String, Value>,
     ) -> Result<(), LangError> {
         let mut period: Option<String> = None;
+        let mut recorder: Option<crate::core::Ref> = None;
         let mut dims = RowMap::new();
         let mut resources = RowMap::new();
         for (k, v) in fields {
             let kn = norm(k);
-            if kn == "регистратор" || kn == "recorder" || kn == "номерстроки" || kn == "lineno" || kn == "активность" || kn == "active" { continue; }
+            if kn == "регистратор" || kn == "recorder" || kn == "номерстроки" || kn == "lineno" || kn == "активность" || kn == "active" { if kn=="регистратор" || kn=="recorder" { if let Value::Ref(r)=v { if !r.key.is_empty() { recorder = Some(r.clone()); } } } continue; }
             if kn == "период" || kn == "period" {
                 if !matches!(v, Value::Undefined | Value::Null) {
                     let text = normalize_date_assignment(v.clone(), "Период")?;
@@ -17724,7 +17726,7 @@ impl Interp {
                 dims.insert(k.clone(), v.clone());
             }
         }
-        let rec = crate::core::InformationRecord { period, dims, resources };
+        let rec = crate::core::InformationRecord { period, recorder, dims, resources };
         let db = self.require_db_mut()?;
         db.write_information_record(register, rec).map_err(|e| LangError::Runtime(e.to_string()))?;
         Ok(())

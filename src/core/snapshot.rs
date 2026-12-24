@@ -1321,6 +1321,7 @@ fn parse_record(parsed: &mut Parsed, tag: &str, f: &mut Fields) -> Result<(), St
                 .or_default()
                 .push(InformationRecord {
                     period,
+                    recorder: None,
                     dims,
                     resources,
                 });
@@ -2059,6 +2060,7 @@ mod tests {
             vec![
                 InformationRecord {
                     period: Some("20260101120000".into()),
+                    recorder: None,
                     dims: RowMap::from([(
                         "Валюта".into(),
                         Value::String("USD\n$".into()),
@@ -2070,6 +2072,7 @@ mod tests {
                 },
                 InformationRecord {
                     period: None,
+                    recorder: None,
                     dims: RowMap::from([("Валюта".into(), Value::String("EUR".into()))]),
                     resources: RowMap::from([("Курс".into(), Value::Number(99.25))]),
                 },

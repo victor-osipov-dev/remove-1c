@@ -5193,6 +5193,7 @@ mod tests {
     ) -> crate::core::InformationRecord {
         crate::core::InformationRecord {
             period: period.map(str::to_string),
+            recorder: None,
             dims: RowMap::from([("Валюта".into(), Value::String(currency.into()))]),
             resources: RowMap::from([("Курс".into(), Value::Number(rate))]),
         }

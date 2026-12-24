@@ -5372,6 +5372,7 @@ fn load_registers(
                         }
                     }
                     records.push(InformationRecord {
+                    recorder: None,
                         period,
                         dims,
                         resources,
@@ -6689,6 +6690,7 @@ mod tests {
             "КурсыВалют",
             InformationRecord {
                 period: Some("01.02.2026 12:30:00".into()),
+                recorder: None,
                 dims: RowMap::from([("Валюта".into(), Value::String("USD".into()))]),
                 resources: RowMap::from([("Курс".into(), Value::Number(90.5))]),
             },
@@ -7018,6 +7020,7 @@ mod tests {
             "КурсыВалют",
             InformationRecord {
                 period: Some("01.02.2026 12:30:00".into()),
+                recorder: None,
                 dims: RowMap::from([("Валюта".into(), Value::String("USD".into()))]),
                 resources: RowMap::from([("Курс".into(), Value::Number(90.5))]),
             },

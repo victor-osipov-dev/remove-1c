@@ -1845,6 +1845,7 @@ fn enterprise_users_read_user_lists_and_fallback() {
     db.information_registers.insert(
         "ПользователиИнформационнойБазы".into(),
         vec![InformationRecord {
+            recorder: None,
             period: None,
             dims: RowMap::from([(
                 "Наименование".into(),
@@ -4184,6 +4185,7 @@ fn enterprise_users_use_only_enabled_modeled_users_when_configured() {
     db.information_registers.insert(
         "ПользователиИнформационнойБазы".into(),
         vec![InformationRecord {
+            recorder: None,
             period: None,
             dims: RowMap::from([(
                 "Наименование".into(),

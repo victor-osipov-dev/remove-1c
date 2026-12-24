@@ -1836,6 +1836,7 @@ pub fn build_dt_db(
                 for row in rows {
                     let mut record = InformationRecord {
                         period: None,
+                        recorder: None,
                         dims: RowMap::new(),
                         resources: RowMap::new(),
                     };

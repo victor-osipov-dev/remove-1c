@@ -2218,6 +2218,7 @@ pub(super) fn add_rate(
     db.write_information_record(
         "КурсыВалют",
         InformationRecord {
+            recorder: None,
             period: period.map(|s| s.to_string()),
             dims,
             resources,
@@ -2324,6 +2325,7 @@ fn information_register_direct_read_and_replacement() {
     let missing = db.write_information_record(
         "НетРегистра",
         InformationRecord {
+            recorder: None,
             period: None,
             dims: RowMap::new(),
             resources: RowMap::new(),
@@ -2333,6 +2335,7 @@ fn information_register_direct_read_and_replacement() {
     let not_register = db.write_information_record(
         "Номенклатура",
         InformationRecord {
+            recorder: None,
             period: None,
             dims: RowMap::new(),
             resources: RowMap::new(),

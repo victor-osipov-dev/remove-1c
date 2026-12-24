@@ -2000,6 +2000,7 @@ mod tests {
             .write_information_record(
                 "ЦеныНоменклатуры",
                 InformationRecord {
+                    recorder: None,
                     period: Some("20260101120000".into()),
                     dims,
                     resources,
