@@ -1501,7 +1501,7 @@ impl<'a> CompiledVm<'a> {
             globals: vec![CompiledValue::Undefined; module.vars.len()],
             steps: 0,
             step_limit: 1_000_000,
-            max_depth: 16,
+            max_depth: 8,
             host: None,
         }
     }
