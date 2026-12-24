@@ -6880,6 +6880,19 @@ impl Interp {
                 Ok(self.make_layout_marker(Some(object_name), &layout))
             }
             "пустаяссылка" | "emptyref" => Ok(self.empty_manager_ref(object_name)),
+            "создатьнаборзаписей" | "createrecordset" if kind == ObjectKind::CalculationRegister => {
+                let mut filter = BTreeMap::new();
+                let mut reg_item = BTreeMap::new();
+                reg_item.insert("Значение".to_string(), Value::Undefined);
+                reg_item.insert("Использование".to_string(), Value::Bool(false));
+                filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
+                let state = RecordSetState { register: object_name.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                let id = self.record_sets.len(); self.record_sets.push(state);
+                Ok(self.record_set_marker(id))
+            }
+            "создатьменеджерзаписи" | "createrecordmanager" if kind == ObjectKind::CalculationRegister => {
+                Ok(self.new_record_manager_marker(object_name, ObjectKind::CalculationRegister))
+            }
             _ => self.call_manager_module_exported(kind, object_name, method, args),
         }
     }
@@ -11429,8 +11442,16 @@ impl Interp {
                         own_name.to_string()
                     })),
                     _ => {
+                        let is_calc = kind == Some(ObjectKind::CalculationRegister);
                         if let Some(v) = self.resolve_predefined_ref(own_name, kind, name) {
                             return Ok(v);
+                        }
+                        // Recalculations: РегистрыРасчета.X.Перерасчеты
+                        if is_calc && matches!(norm(name).as_str(), "перерасчеты" | "recalculations") {
+                            let mut m = BTreeMap::new();
+                            m.insert(MARKER_KEY.to_string(), Value::String("ПерерасчетыРегистраРасчета".into()));
+                            m.insert(NAME_KEY.to_string(), Value::String(own_name.to_string()));
+                            return Ok(Value::Structure(m));
                         }
                         Ok(Value::Undefined)
                     }
@@ -11613,6 +11634,15 @@ impl Interp {
                 }
                 Ok(Value::Undefined)
             }
+            "перерасчетырегистрарасчета" => {
+                let reg = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("");
+                let mut m = BTreeMap::new();
+                m.insert(MARKER_KEY.to_string(), Value::String("МенеджерПерерасчета".into()));
+                m.insert(NAME_KEY.to_string(), Value::String(reg.to_string()));
+                m.insert("\u{1}1c_recalc".to_string(), Value::String(name.to_string()));
+                Ok(Value::Structure(m))
+            }
+            "менеджерперерасчета" => Ok(Value::Undefined),
             "xmlэлемент" => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             "чтениеxml" | "xmlreader" => {
                 let id = s
@@ -24733,6 +24763,22 @@ impl Interp {
                                         }
                                     }
                                     Ok(Value::Undefined)
+                                }
+                                _ => Ok(Value::Undefined),
+                            }
+                        }
+                        "менеджерперерасчета" => {
+                            match m.as_str() {
+                                "создатьнаборзаписей" | "createrecordset" => {
+                                    let reg = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("");
+                                    let mut filter = BTreeMap::new();
+                                    let mut reg_item = BTreeMap::new();
+                                    reg_item.insert("Значение".to_string(), Value::Undefined);
+                                    reg_item.insert("Использование".to_string(), Value::Bool(false));
+                                    filter.insert("ОбъектПерерасчета".to_string(), Value::Structure(reg_item));
+                                    let state = RecordSetState { register: reg.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                    let id = self.record_sets.len(); self.record_sets.push(state);
+                                    Ok(self.record_set_marker(id))
                                 }
                                 _ => Ok(Value::Undefined),
                             }
