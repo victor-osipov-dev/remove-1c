@@ -2304,7 +2304,20 @@ impl<'a> CompiledVm<'a> {
         match pop_item(stack, at)? {
             StackItem::Value(v) => Ok(v),
             StackItem::Local(slot) => Ok(frame.locals[slot].clone()),
-            StackItem::Global(slot) => Ok(self.globals[slot].clone()),
+            StackItem::Global(slot) => {
+                let v = self.globals[slot].clone();
+                if matches!(v, CompiledValue::Undefined) {
+                    if let Some(name) = self.module.vars.get(slot).map(|v| v.name.clone()) {
+                        if let Some(host) = self.host.as_deref_mut() {
+                            if let Some(gv) = host.get_global(&name) {
+                                self.globals[slot] = gv.clone();
+                                return Ok(gv);
+                            }
+                        }
+                    }
+                }
+                Ok(v)
+            }
             StackItem::Property(target, name) => {
                 let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host {
                     at,
@@ -2334,7 +2347,20 @@ impl<'a> CompiledVm<'a> {
         match item {
             StackItem::Value(v) => Ok(v),
             StackItem::Local(slot) => Ok(frame.locals[slot].clone()),
-            StackItem::Global(slot) => Ok(self.globals[slot].clone()),
+            StackItem::Global(slot) => {
+                let v = self.globals[slot].clone();
+                if matches!(v, CompiledValue::Undefined) {
+                    if let Some(name) = self.module.vars.get(slot).map(|v| v.name.clone()) {
+                        if let Some(host) = self.host.as_deref_mut() {
+                            if let Some(gv) = host.get_global(&name) {
+                                self.globals[slot] = gv.clone();
+                                return Ok(gv);
+                            }
+                        }
+                    }
+                }
+                Ok(v)
+            }
             StackItem::Property(target, name) => {
                 let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host {
                     at,
