@@ -4260,6 +4260,20 @@ fn raw_key_text_simple(v: &crate::core::raw_store::RawValue) -> Option<String> {
     }
 }
 
+
+fn build_calculation_recalc_source(
+    _db: &Db,
+    register_name: &str,
+    alias: Option<&str>,
+) -> Result<SourceData, QueryError> {
+    let ns_names = namespaces_for(register_name, alias);
+    let base_names: Vec<String> = vec!["ОбъектПерерасчета".into(), "Сотрудник".into(), "ВидРасчета".into(), "Регистратор".into()];
+    let mut schema = SourceSchema::default();
+    for n in &base_names { schema.add_bare_name(n); }
+    for ns in &ns_names { schema.add_ns_names(ns, &base_names); }
+    let source = SourceData { schema, columns: base_names.clone(), rows: Vec::new() };
+    Ok(source)
+}
 fn build_calculation_schedule_data_source(
     db: &Db,
     register_name: &str,
@@ -5172,6 +5186,9 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                 }
                 if tail0.eq_ignore_ascii_case("БазаНачисления") || tail0.eq_ignore_ascii_case("BaseCalculation") {
                     return build_calculation_base_source(db, object_name, src.alias.as_deref(), env);
+                }
+                if tail0.eq_ignore_ascii_case("Перерасчет") || tail0.eq_ignore_ascii_case("Recalculation") {
+                    return build_calculation_recalc_source(db, object_name, src.alias.as_deref());
                 }
                 if is_unsupported_calc_virtual(tail0) {
                     return Err(QueryError::Unsupported(format!(
