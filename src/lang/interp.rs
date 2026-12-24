@@ -4616,6 +4616,20 @@ impl Interp {
             interp
                 .frames[0]
                 .insert(norm("ThisObject"), Value::DocumentObject(id));
+            // Posting context: provide Движения (register record sets collection).
+            let mut dv = BTreeMap::new();
+            dv.insert("\u{1}1c_kind".to_string(), Value::String("ДвиженияДокумента".into()));
+            dv.insert("\u{1}1c_name".to_string(), Value::String(doc_type.to_string()));
+            interp.frames[0].insert(norm("Движения"), Value::Structure(dv));
+            // Expose document attributes and tabular sections as variables (1C module context).
+            for attr in &meta.attributes {
+                let v = interp.get_document_property(id, &attr.name).unwrap_or(Value::Undefined);
+                interp.frames[0].entry(norm(&attr.name)).or_insert(v);
+            }
+            for ts in &meta.tabular_sections {
+                let v = interp.get_document_property(id, &ts.name).unwrap_or(Value::Undefined);
+                interp.frames[0].entry(norm(&ts.name)).or_insert(v);
+            }
             for f in &module.functions {
                 interp.funcs.insert(norm(&f.name), f.clone());
             }
