@@ -5159,12 +5159,26 @@ impl Interp {
                             .and_then(|v| v.as_str())
                             .map(|k| norm(k))
                             .unwrap_or_default();
+                        if collection_kind == "наборзаписей" || collection_kind == "recordset" {
+                            if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
+                                if let Some(st) = self.record_sets.get(id) {
+                                    st.rows.iter().copied().map(|rid| self.record_row_marker(rid)).collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                match s.get(ITEMS_KEY).cloned() {
+                                    Some(Value::Array(a)) => a,
+                                    _ => Vec::new(),
+                                }
+                            }
+                        } else {
                         let iter_items = matches!(
                             collection_kind.as_str(),
-                            "метаданныеколлекция"
-                                | "метаданныеподсистемы"
-                                | "метаданныеопределяемыетипы"
-                                | "метаданныеобщиемодули"
+                            "коллекцияотборов"
+                                | "коллекцияпорядка"
+                                | "коллекциявыбранныхполей"
+                                | "коллекцияпараметров"
                                 | "списокзначений"
                                 | "строкидеревазначений"
                                 | "колонкидеревазначений"
@@ -5179,6 +5193,11 @@ impl Interp {
                                 | "элементыусловногооформления"
                                 | "conditionalappearanceitems"
                                 | "элементыусловногооформлениякд"
+                                | "метаданныеколлекция"
+                                | "metadatacollection"
+                                | "метаданныеподсистемы"
+                                | "метаданныеопределяемыетипы"
+                                | "метаданныеобщиемодули"
                         );
                         if matches!(
                             collection_kind.as_str(),
@@ -5199,18 +5218,19 @@ impl Interp {
                                 .unwrap_or("")
                                 .to_string();
                             self.form_collection_items(&collection_kind, &own)
-                        } else if collection_kind == "фиксированнаяструктура" {
+                        } else if collection_kind == "структура" {
                             // 1C: iterating a structure yields `КлючИЗначение`
                             // pairs (`Ключ`, `Значение`), not bare values.
                             Self::key_value_pairs_from_structure(&s)
                         } else if iter_items {
-                            if collection_kind == "строкадеревазначений" {
+                            if collection_kind == "колонкидеревазначений" {
                                 Vec::new()
                             } else {
                                 self.marker_collection_items(&s)
                             }
                         } else {
                             Self::key_value_pairs_from_structure(&s)
+                        }
                         }
                     }
                     // 1C: `Для Каждого КлючИЗначение Из Соответствие` yields
@@ -26521,6 +26541,12 @@ impl Interp {
                 }
                 "найтиследующий" | "findnext" => {
                     let needle = arg(0);
+                    let struct_needle: Option<Vec<(String, Value)>> = match &needle {
+                        Value::Structure(m) if m.get(MARKER_KEY).is_none() => {
+                            Some(m.iter().map(|(k,v)| (k.clone(), v.clone())).collect())
+                        }
+                        _ => None,
+                    };
                     let cols: Option<Vec<String>> = match args.get(1) {
                         Some(Value::Undefined) | None => None,
                         Some(Value::String(text)) => Some(
@@ -26543,24 +26569,45 @@ impl Interp {
                     let res = self.query_results.get(result_id).ok_or_else(|| {
                         LangError::Runtime("результат запроса не найден".into())
                     })?;
-                    let col_indices: Vec<usize> = match &cols {
-                        Some(names) => names
-                            .iter()
-                            .filter_map(|n| res.column_index(n))
-                            .collect(),
-                        None => (0..res.columns.len()).collect(),
-                    };
                     let mut found: Option<usize> = None;
-                    for row_idx in ((start_pos + 1).max(0) as usize)..res.rows.len() {
-                        let row = &res.rows[row_idx];
-                        let matches = col_indices.iter().any(|ci| {
-                            row.get(*ci)
-                                .map(|v| *v == needle || v.to_1c_string() == needle.to_1c_string())
-                                .unwrap_or(false)
-                        });
-                        if matches {
-                            found = Some(row_idx);
-                            break;
+                    if let Some(fields) = struct_needle {
+                        let mut col_checks: Vec<(usize, Value)> = Vec::new();
+                        let mut ok = true;
+                        for (k, v) in fields {
+                            if let Some(ci) = res.column_index(&k) {
+                                col_checks.push((ci, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            for row_idx in ((start_pos + 1).max(0) as usize)..res.rows.len() {
+                                let row = &res.rows[row_idx];
+                                let matches = col_checks.iter().all(|(ci, want)| {
+                                    row.get(*ci)
+                                        .map(|v| *v == *want || v.to_1c_string() == want.to_1c_string())
+                                        .unwrap_or(false)
+                                });
+                                if matches { found = Some(row_idx); break; }
+                            }
+                        }
+                    } else {
+                        let col_indices: Vec<usize> = match &cols {
+                            Some(names) => names
+                                .iter()
+                                .filter_map(|n| res.column_index(n))
+                                .collect(),
+                            None => (0..res.columns.len()).collect(),
+                        };
+                        for row_idx in ((start_pos + 1).max(0) as usize)..res.rows.len() {
+                            let row = &res.rows[row_idx];
+                            let matches = col_indices.iter().any(|ci| {
+                                row.get(*ci)
+                                    .map(|v| *v == needle || v.to_1c_string() == needle.to_1c_string())
+                                    .unwrap_or(false)
+                            });
+                            if matches { found = Some(row_idx); break; }
                         }
                     }
                     if let Some(found) = found {

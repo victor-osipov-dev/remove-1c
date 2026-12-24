@@ -4021,9 +4021,12 @@ fn calculation_register_virtual_tables() {
             ],
         ]
     );
-    // Calculation-register virtual tables without modeled semantics and
-    // unknown ones are explicit errors.
-    for vt in ["ДанныеГрафика", "БазовыеДанные", "Несуществующая"] {
+    // ДанныеГрафика is now modeled (returns schedule data rows); other
+    // unsupported/unknown calculation virtual tables remain explicit errors.
+    let q = "ВЫБРАТЬ * ИЗ РегистрРасчета.Расчет.ДанныеГрафика".to_string();
+    let dg = execute(&db, &q, &params(&[])).unwrap();
+    assert!(dg.columns.iter().any(|c| c == "НомерСтроки"));
+    for vt in ["БазовыеДанные", "ФактическийПериодДействия", "Несуществующая"] {
         let q = format!("ВЫБРАТЬ * ИЗ РегистрРасчета.Расчет.{}", vt);
         assert!(matches!(
             execute(&db, &q, &params(&[])),

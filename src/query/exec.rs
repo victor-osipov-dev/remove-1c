@@ -4172,6 +4172,222 @@ struct CalcGroup {
     turnover: Vec<f64>,
 }
 
+
+fn calc_date_key(s: &str) -> Option<i64> {
+    // expects dd.MM.yyyy... or yyyyMMdd...
+    let t = s.trim();
+    if t.is_empty() { return None; }
+    // try dd.MM.yyyy
+    let parts: Vec<&str> = t.split(['.', ' ', ':', 'T']).filter(|x| !x.is_empty()).collect();
+    if parts.len() >= 3 && parts[0].len() <= 2 && parts[2].len() == 4 {
+        let d = parts[0].parse::<i64>().ok()?;
+        let m = parts[1].parse::<i64>().ok()?;
+        let y = parts[2].parse::<i64>().ok()?;
+        return Some(y*10000 + m*100 + d);
+    }
+    // try yyyy-MM-dd
+    if parts.len() >= 3 && parts[0].len() == 4 {
+        let y = parts[0].parse::<i64>().ok()?;
+        let m = parts[1].parse::<i64>().ok()?;
+        let d = parts[2].parse::<i64>().ok()?;
+        return Some(y*10000 + m*100 + d);
+    }
+    None
+}
+
+fn calc_date_in_range(date: &str, from: Option<&str>, till: Option<&str>) -> bool {
+    let Some(d) = calc_date_key(date) else { return false; };
+    if let Some(f) = from.and_then(calc_date_key) { if d < f { return false; } }
+    if let Some(t) = till.and_then(calc_date_key) { if d > t { return false; } }
+    true
+}
+
+fn value_eq_loose(a: &Value, b: &Value) -> bool {
+    if a == b || a.to_1c_string() == b.to_1c_string() { return true; }
+    match (a, b) {
+        (Value::Ref(ra), Value::Ref(rb)) if ra.object.eq_ignore_ascii_case(&rb.object) => {
+            ra.key.eq_ignore_ascii_case(&rb.key)
+        }
+        _ => false,
+    }
+}
+
+fn ref_matches_calc_kind(db: &Db, record_kind: &Value, wanted: &Value) -> bool {
+    if value_eq_loose(record_kind, wanted) { return true; }
+    let (Value::Ref(rk), Value::Ref(rw)) = (record_kind, wanted) else { return false; };
+    if !rk.object.eq_ignore_ascii_case(&rw.object) { return false; }
+    let resolve = |key: &str| -> Option<String> {
+        if key.len() >= 16 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Some(mapping) = db.config.object_tables.iter().find(|m| m.object.eq_ignore_ascii_case(&rk.object)) {
+                if let Some(table) = db.raw_table(&mapping.table) {
+                    let id_field = mapping.id_field.as_deref().unwrap_or("ID");
+                    let code_field = mapping.code_field.as_deref();
+                    let desc_field = mapping.description_field.as_deref();
+                    for row in &table.rows {
+                        let mut row_hex = None;
+                        let mut row_code = None;
+                        let mut row_desc = None;
+                        for (i,fname) in table.fields.iter().enumerate() {
+                            let Some(val) = row.get(i) else { continue; };
+                            if fname.eq_ignore_ascii_case(id_field) {
+                                row_hex = match val { crate::core::raw_store::RawValue::Ref(r) => Some(r.id.iter().map(|b| format!("{:02x}",b)).collect::<String>()), _ => None };
+                            }
+                            if code_field.map(|cf| fname.eq_ignore_ascii_case(cf)).unwrap_or(false) { row_code = raw_key_text_simple(val); }
+                            if desc_field.map(|df| fname.eq_ignore_ascii_case(df)).unwrap_or(false) { row_desc = raw_key_text_simple(val); }
+                        }
+                        if row_hex.as_deref().map(|h| h.eq_ignore_ascii_case(key)).unwrap_or(false) {
+                            return row_desc.or(row_code);
+                        }
+                    }
+                }
+            }
+        }
+        Some(key.to_string())
+    };
+    let nk = resolve(&rk.key);
+    let nw = resolve(&rw.key);
+    match (nk, nw) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b) || a.replace(' ',"").eq_ignore_ascii_case(&b.replace(' ',"")),
+        _ => false,
+    }
+}
+
+fn raw_key_text_simple(v: &crate::core::raw_store::RawValue) -> Option<String> {
+    match v {
+        crate::core::raw_store::RawValue::String(s) => Some(s.to_string()),
+        crate::core::raw_store::RawValue::Number(n) => Some(if n.fract()==0.0 { format!("{}", *n as i64) } else { n.to_string() }),
+        _ => None,
+    }
+}
+
+fn build_calculation_schedule_data_source(
+    db: &Db,
+    register_name: &str,
+    alias: Option<&str>,
+    env: &EvalEnv,
+) -> Result<SourceData, QueryError> {
+    let ns_names = namespaces_for(register_name, alias);
+    let base_names: Vec<String> = vec![
+        "Регистратор".into(),
+        "ВидРасчета".into(),
+        "Сотрудник".into(),
+        "НомерСтроки".into(),
+        "ЗначениеПериодДействия".into(),
+        "ЗначениеФактическийПериодДействия".into(),
+    ];
+    let mut schema = SourceSchema::default();
+    for n in &base_names { schema.add_bare_name(n); }
+    for ns in &ns_names { schema.add_ns_names(ns, &base_names); }
+    let mut source = SourceData { schema, columns: base_names.clone(), rows: Vec::new() };
+
+    let records = db.calculation_records(register_name);
+    // gather schedule info registers (ГрафикиРаботы) generically
+    let schedule_regs: Vec<crate::core::InformationRecord> = db
+        .information_registers
+        .iter()
+        .flat_map(|(_, v)| v.iter().cloned())
+        .collect();
+    let p_registrar = env.params.get("Регистратор").cloned();
+    let p_kind = env.params.get("ВидРасчета").cloned();
+    let p_employees: Option<Vec<Value>> = env.params.get("СписокСотрудников").and_then(|v| match v { Value::Array(a)=>Some(a.clone()), _=>None });
+
+    for rec in records {
+        if let Some(ref want) = p_registrar {
+            match &rec.recorder { Some(r) => if !value_eq_loose(&Value::Ref(r.clone()), want) { continue; }, None => continue }
+        }
+        if let Some(ref want) = p_kind {
+            if !ref_matches_calc_kind(db, &rec.calc_kind, want) { continue; }
+        }
+        let employee = rec.dims.get("Сотрудник").cloned().or_else(|| rec.dims.iter().find(|(k,_)| k.eq_ignore_ascii_case("Сотрудник")).map(|(_,v)| v.clone())).unwrap_or(Value::Null);
+        if let Some(ref list) = p_employees {
+            if !list.iter().any(|v| value_eq_loose(v, &employee)) { continue; }
+        }
+        let schedule_ref = rec.dims.get("ГрафикРаботы").cloned().or_else(|| rec.dims.iter().find(|(k,_)| k.eq_ignore_ascii_case("ГрафикРаботы")).map(|(_,v)| v.clone())).unwrap_or(Value::Null);
+        let from = rec.action_period_from.as_deref().or(rec.action_period.as_deref());
+        let till = rec.action_period_till.as_deref().or(rec.action_period.as_deref());
+        let mut norm_sum = 0.0f64;
+        let mut fact_sum = 0.0f64;
+        for sr in &schedule_regs {
+            let sched = sr.dims.get("ГрафикРаботы").or_else(|| sr.dims.iter().find(|(k,_)| k.eq_ignore_ascii_case("ГрафикРаботы")).map(|(_,v)| v));
+            if let Some(sv) = sched {
+                if !value_eq_loose(sv, &schedule_ref) { continue; }
+            } else {
+                continue;
+            }
+            let date = sr.dims.get("Дата").or_else(|| sr.dims.iter().find(|(k,_)| k.eq_ignore_ascii_case("Дата")).map(|(_,v)| v));
+            let date_str = match date { Some(Value::Date(s)) => s.as_str(), Some(Value::String(s)) => s.as_str(), _ => "" };
+            if !calc_date_in_range(date_str, from, till) { continue; }
+            let val = sr.resources.get("Значение").or_else(|| sr.resources.iter().find(|(k,_)| k.eq_ignore_ascii_case("Значение")).map(|(_,v)| v));
+            let n = match val { Some(Value::Number(n)) => *n, Some(v) => v.as_number().unwrap_or(0.0), None => 0.0 };
+            norm_sum += n;
+            fact_sum += n;
+        }
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        push_field(&mut fields, "Регистратор", rec.recorder.as_ref().map(|r| Value::Ref(r.clone())).unwrap_or(Value::Null));
+        push_field(&mut fields, "ВидРасчета", rec.calc_kind.clone());
+        push_field(&mut fields, "Сотрудник", employee);
+        push_field(&mut fields, "НомерСтроки", Value::Number(rec.line_no as f64));
+        push_field(&mut fields, "ЗначениеПериодДействия", Value::Number(norm_sum));
+        push_field(&mut fields, "ЗначениеФактическийПериодДействия", Value::Number(fact_sum));
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    Ok(source)
+}
+
+fn build_calculation_base_source(
+    db: &Db,
+    register_name: &str,
+    alias: Option<&str>,
+    env: &EvalEnv,
+) -> Result<SourceData, QueryError> {
+    let ns_names = namespaces_for(register_name, alias);
+    let base_names: Vec<String> = vec![
+        "Регистратор".into(),
+        "ВидРасчета".into(),
+        "Сотрудник".into(),
+        "НомерСтроки".into(),
+        "РезультатБаза".into(),
+    ];
+    let mut schema = SourceSchema::default();
+    for n in &base_names { schema.add_bare_name(n); }
+    for ns in &ns_names { schema.add_ns_names(ns, &base_names); }
+    let mut source = SourceData { schema, columns: base_names.clone(), rows: Vec::new() };
+
+    let records = db.calculation_records(register_name);
+    let p_registrar = env.params.get("Регистратор").cloned();
+    let p_kind = env.params.get("ВидРасчета").cloned();
+    let p_employees: Option<Vec<Value>> = env.params.get("СписокСотрудников").and_then(|v| match v { Value::Array(a)=>Some(a.clone()), _=>None });
+    for rec in records {
+        if let Some(ref want) = p_registrar {
+            match &rec.recorder { Some(r) => if !value_eq_loose(&Value::Ref(r.clone()), want) { continue; }, None => continue }
+        }
+        if let Some(ref want) = p_kind {
+            if !ref_matches_calc_kind(db, &rec.calc_kind, want) { continue; }
+        }
+        let employee = rec.dims.get("Сотрудник").cloned().or_else(|| rec.dims.iter().find(|(k,_)| k.eq_ignore_ascii_case("Сотрудник")).map(|(_,v)| v.clone())).unwrap_or(Value::Null);
+        if let Some(ref list) = p_employees {
+            if !list.iter().any(|v| value_eq_loose(v, &employee)) { continue; }
+        }
+        // Pragmatic base: sum Result of other records in same registrar for same employee with different calc kind.
+        let mut base_sum = 0.0f64;
+        for other in records {
+            if other.recorder != rec.recorder { continue; }
+            let other_emp = other.dims.get("Сотрудник").or_else(|| other.dims.iter().find(|(k,_)| k.eq_ignore_ascii_case("Сотрудник")).map(|(_,v)| v));
+            if let Some(oe) = other_emp { if !value_eq_loose(oe, &employee) { continue; } }
+            if ref_matches_calc_kind(db, &other.calc_kind, &rec.calc_kind) { continue; }
+            let res = other.resources.get("Результат").or_else(|| other.resources.iter().find(|(k,_)| k.eq_ignore_ascii_case("Результат")).map(|(_,v)| v));
+            if let Some(v) = res { base_sum += v.as_number().unwrap_or(0.0); }
+        }
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        push_field(&mut fields, "Регистратор", rec.recorder.as_ref().map(|r| Value::Ref(r.clone())).unwrap_or(Value::Null));
+        push_field(&mut fields, "ВидРасчета", rec.calc_kind.clone());
+        push_field(&mut fields, "Сотрудник", employee);
+        push_field(&mut fields, "НомерСтроки", Value::Number(rec.line_no as f64));
+        push_field(&mut fields, "РезультатБаза", Value::Number(base_sum));
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    Ok(source)
+}
 fn build_calculation_virtual_source(
     db: &Db,
     register_name: &str,
@@ -4932,7 +5148,7 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                 )));
             }
             ObjectKind::CalculationRegister => {
-                let supported = "Остатки, Обороты, ОстаткиИОбороты";
+                let supported = "Остатки, Обороты, ОстаткиИОбороты, ДанныеГрафика, БазаНачисления";
                 if let Some(vkind) = calc_virtual_kind(tail0) {
                     let Some(mapping) = target_mapping else {
                         return Err(QueryError::Unsupported(format!(
@@ -4950,6 +5166,12 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                         vkind,
                         actual_prefix,
                     );
+                }
+                if tail0.eq_ignore_ascii_case("ДанныеГрафика") || tail0.eq_ignore_ascii_case("ScheduleData") {
+                    return build_calculation_schedule_data_source(db, object_name, src.alias.as_deref(), env);
+                }
+                if tail0.eq_ignore_ascii_case("БазаНачисления") || tail0.eq_ignore_ascii_case("BaseCalculation") {
+                    return build_calculation_base_source(db, object_name, src.alias.as_deref(), env);
                 }
                 if is_unsupported_calc_virtual(tail0) {
                     return Err(QueryError::Unsupported(format!(
