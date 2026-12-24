@@ -31536,6 +31536,21 @@ impl InterpCompiledHost<'_> {
 impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
     fn get_global(&mut self, name: &str) -> Option<crate::meta::loader::CompiledValue> {
         let v = self.interp.eval(&crate::lang::ast::Expr::Var(name.to_string())).ok()?;
+        // Keep Undefined only for explicitly-known globals; otherwise let VM treat as missing.
+        if matches!(v, Value::Undefined) {
+            let n = norm(name);
+            let known = matches!(n.as_str(),
+                "метаданные"|"metadata"|"константы"|"constants"|"справочники"|"catalogs"|
+                "документы"|"documents"|"перечисления"|"enums"|"регистрысведений"|"informationregisters"|
+                "регистрынакопления"|"accumulationregisters"|"регистрыбухгалтерии"|"accountingregisters"|
+                "планысчетов"|"chartsofaccounts"|"планывидовхарактеристик"|"chartsofcharacteristictypes"|
+                "планыобмена"|"exchangeplans"|"бизнеспроцессы"|"businessprocesses"|"задачи"|"tasks"|
+                "обработки"|"dataprocessors"|"отчеты"|"reports"|"пользователиинформационнойбазы"|
+                "infobaseusers"|"параметрысеанса"|"sessionparameters"|"хранилищеобщихнастроек"|
+                "commonsettingsstorage"|"хранилищесистемныхнастроек"|"systemsettingsstorage"
+            );
+            if !known { return None; }
+        }
         Some(lang_value_to_compiled(&v))
     }
 
