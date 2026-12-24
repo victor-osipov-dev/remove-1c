@@ -1807,6 +1807,40 @@ impl<'a> CompiledVm<'a> {
                         }
                     }
 
+                    // Value-receiver method call pattern (receiver pushed as value, not Property).
+                    if matches!(stack.last(), Some(StackItem::Value(_))) {
+                        let receiver = self.pop_value(&mut stack, &frame, ip)?;
+                        let method_res = {
+                            let host = self.host.as_deref_mut();
+                            match host {
+                                Some(host) => Some(host.call_method(&receiver, &name, &call_args)),
+                                None => None,
+                            }
+                        };
+                        if let Some(res) = method_res {
+                            match res {
+                                Ok(result) => {
+                                    frame.last_return = result;
+                                    ip += 1;
+                                    continue;
+                                }
+                                Err(message) => {
+                                    // Generic host default means "I don't know this method";
+                                    // restore receiver and fall through to function resolution.
+                                    if message.ends_with("is not supported by host") {
+                                        stack.push(StackItem::Value(receiver));
+                                    } else {
+                                        // Real method-call attempt failed.
+                                        stack.push(StackItem::Value(receiver));
+                                        return Err(CompiledEvalError::Host { at: ip, message });
+                                    }
+                                }
+                            }
+                        } else {
+                            stack.push(StackItem::Value(receiver));
+                        }
+                    }
+
                     // Local module routine by name?
                     if let Some(proc_idx) = self.module.procedure_index(&name) {
                         let target = &self.module.procs[proc_idx];
