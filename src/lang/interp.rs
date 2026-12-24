@@ -6936,6 +6936,37 @@ impl Interp {
             .map(|m| m.name.clone())
     }
 
+    fn call_global_common_module(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, LangError> {
+        let Some(db) = &self.db else { return Ok(None); };
+        let names: Vec<String> = db
+            .config
+            .common_modules
+            .iter()
+            .filter(|m| m.global)
+            .map(|m| m.name.clone())
+            .collect();
+        for module_name in names {
+            // Try parsed source module
+            if let Ok((key, program)) = self.common_module_program(&module_name) {
+                if let Some(f) = program.funcs.get(&norm(name)).cloned() {
+                    if f.exported {
+                        let v = self.invoke_common_routine(&module_name, key, program, &f, args, &[])?;
+                        return Ok(Some(v));
+                    }
+                }
+            }
+            // Try compiled module
+            if let Some(v) = self.try_call_compiled_common_module(&module_name, name, args)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
     /// Calls an exported routine of a common module: `Модуль.Функция(...)`.
     fn call_common_module_exported(
         &mut self,
@@ -8685,7 +8716,12 @@ impl Interp {
                     ^ arg(1).as_number().unwrap_or(0.0) as i64) as f64,
             )),
             "булево" | "boolean" => Ok(Value::Bool(to_boolean(&arg(0)))),
-            _ => Err(LangError::Runtime(format!("неизвестная функция: {}", name))),
+            _ => {
+                if let Some(v) = self.call_global_common_module(name, args)? {
+                    return Ok(v);
+                }
+                Err(LangError::Runtime(format!("неизвестная функция: {}", name)))
+            }
         }
     }
 
