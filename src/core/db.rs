@@ -1900,6 +1900,20 @@ impl Db {
         } else {
             None
         };
+        let registrar = Ref::new(doc_type, number);
+        // Clear previous recorder movements/entries before module execution so
+        // ОбработкаПроведения can write fresh register records (1C-tur style).
+        for movements in self.registers.values_mut() {
+            movements.retain(|m| m.registrar != registrar);
+        }
+        for entries in self.accounting_registers.values_mut() {
+            entries.retain(|entry| entry.recorder.as_ref() != Some(&registrar));
+        }
+        for records in self.calculation_registers.values_mut() {
+            records.retain(|r| r.recorder.as_ref() != Some(&registrar));
+        }
+        // Information registers may also have registrar-like records in future;
+        // current model has no recorder field, so nothing to clear here.
         match self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::Posting) {
             Ok(Some(outcome)) => {
                 if outcome.cancel {
@@ -1925,14 +1939,6 @@ impl Db {
                 self.restore_snapshot(&snapshot);
                 return Err(e);
             }
-        }
-        let registrar = Ref::new(doc_type, number);
-        // Clear previous movements of this registrar (re-posting is idempotent).
-        for movements in self.registers.values_mut() {
-            movements.retain(|m| m.registrar != registrar);
-        }
-        for entries in self.accounting_registers.values_mut() {
-            entries.retain(|entry| entry.recorder.as_ref() != Some(&registrar));
         }
         for rule in self.posting_rules.clone() {
             if rule.document != doc_type {
@@ -2041,6 +2047,9 @@ impl Db {
         }
         for entries in self.accounting_registers.values_mut() {
             entries.retain(|entry| entry.recorder.as_ref() != Some(&registrar));
+        }
+        for records in self.calculation_registers.values_mut() {
+            records.retain(|r| r.recorder.as_ref() != Some(&registrar));
         }
         match self.document_mut(doc_type, number) {
             Some(d) => {
@@ -2210,6 +2219,72 @@ impl Db {
             "Регистр бухгалтерии",
         );
         Ok(())
+    }
+
+    /// Write a calculation register record.
+    pub fn write_calculation_record(
+        &mut self,
+        register: &str,
+        mut rec: CalculationRecord,
+    ) -> Result<(), DbError> {
+        match self.config.object(register) {
+            Some(m) if m.kind == ObjectKind::CalculationRegister => {}
+            Some(_) => return Err(DbError::NotARegister(register.into())),
+            None => return Err(DbError::ObjectNotFound(register.into())),
+        }
+        let existing = if rec.recorder.is_some() && rec.line_no > 0 {
+            self.calculation_registers
+                .get(register)
+                .and_then(|list| {
+                    list.iter().position(|e| {
+                        e.recorder == rec.recorder && e.line_no == rec.line_no
+                    })
+                })
+        } else {
+            None
+        };
+        self.check_right(
+            register,
+            if existing.is_some() { Right::Update } else { Right::Insert },
+        )?;
+        let data = rec.period.clone().unwrap_or_default();
+        let list = self
+            .calculation_registers
+            .entry(register.to_string())
+            .or_default();
+        match existing {
+            Some(index) => list[index] = rec,
+            None => {
+                if rec.line_no == 0 {
+                    rec.line_no = list.iter().map(|e| e.line_no).max().unwrap_or(0).saturating_add(1);
+                }
+                list.push(rec);
+            }
+        }
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            register,
+            &data,
+            "Регистр расчета",
+        );
+        Ok(())
+    }
+
+    pub fn clear_register_records_for_recorder(&mut self, register: &str, registrar: &Ref) {
+        if let Some(list) = self.registers.get_mut(register) {
+            list.retain(|m| &m.registrar != registrar);
+        }
+        if let Some(list) = self.accounting_registers.get_mut(register) {
+            list.retain(|e| e.recorder.as_ref() != Some(registrar));
+        }
+        if let Some(list) = self.calculation_registers.get_mut(register) {
+            list.retain(|e| e.recorder.as_ref() != Some(registrar));
+        }
+        if let Some(list) = self.information_registers.get_mut(register) {
+            // no recorder field in InformationRecord; leave as is
+            let _ = (list, registrar);
+        }
     }
 
     // ---- Mapped typed objects (charts, exchange plans, filters) ---------

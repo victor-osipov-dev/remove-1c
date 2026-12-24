@@ -15,7 +15,7 @@
 use super::ast::*;
 use super::debug::{Debugger, DebugTrace, TraceEntry};
 use crate::core::locks::{LockError, LockKey, LockManager, LockMode};
-use crate::core::{CatalogItem, Db, DocumentObject, Ref, RowMap, Value};
+use crate::core::{CatalogItem, Db, DocumentObject, Movement, Ref, RowMap, Value};
 use crate::meta::mxl::{self, MxlParams};
 use crate::meta::{CommonModule, MetadataObject, ObjectKind, TypeDef};
 use crate::query::dcs::{
@@ -376,6 +376,10 @@ fn is_known_root_name(key: &str) -> bool {
             | "informationregisters"
             | "регистрынакопления"
             | "accumulationregisters"
+            | "виддвижениянакопления"
+            | "accumulationmovementkind"
+            | "виддвижениябухгалтерии"
+            | "accountingmovementkind"
             | "метаданные"
             | "metadata"
             | "параметрысеанса"
@@ -1220,6 +1224,26 @@ struct ReportBuilderState {
     result: Option<CompositionResult>,
     /// Settings the cached result was composed with (for appearance).
     result_settings: Option<Settings>,
+}
+
+/// Modeled register record-set state.
+#[derive(Debug, Clone)]
+struct RecordSetState {
+    register: String,
+    kind: ObjectKind,
+    kind_text: String,
+    rows: Vec<usize>,
+    write_enabled: bool,
+    replace: bool,
+    registrar: Value,
+    written: bool,
+    filter: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordRowState {
+    set_id: usize,
+    fields: BTreeMap<String, Value>,
 }
 
 /// Modeled `МенеджерВременныхТаблиц`: replayable history of the statements
@@ -2258,6 +2282,9 @@ pub struct Interp {
     dcs_selections: Vec<DcsSelectionState>,
     /// Modeled `ПостроительОтчета` objects.
     report_builders: Vec<ReportBuilderState>,
+    /// Modeled register record sets / rows (document posting context).
+    record_sets: Vec<RecordSetState>,
+    record_rows: Vec<RecordRowState>,
 }
 
 /// Empty placeholder configuration used to clone a [`Db`] cheaply: cloning the
@@ -2426,6 +2453,8 @@ impl Interp {
             dcs_processors: Vec::new(),
             dcs_selections: Vec::new(),
             report_builders: Vec::new(),
+            record_sets: Vec::new(),
+            record_rows: Vec::new(),
         }
     }
 
@@ -4620,7 +4649,16 @@ impl Interp {
             let mut dv = BTreeMap::new();
             dv.insert("\u{1}1c_kind".to_string(), Value::String("ДвиженияДокумента".into()));
             dv.insert("\u{1}1c_name".to_string(), Value::String(doc_type.to_string()));
+            dv.insert("\u{1}1c_doc_type".to_string(), Value::String(doc_type.to_string()));
+            dv.insert("\u{1}1c_doc_number".to_string(), Value::String(doc.number.clone()));
+            dv.insert("\u{1}1c_doc_date".to_string(), Value::String(doc.date.clone()));
             interp.frames[0].insert(norm("Движения"), Value::Structure(dv));
+            // Expose standard document fields.
+            interp.frames[0].entry(norm("Дата")).or_insert(Value::Date(doc.date.clone()));
+            interp.frames[0].entry(norm("Номер")).or_insert(Value::String(doc.number.clone()));
+            interp.frames[0].entry(norm("Проведен")).or_insert(Value::Bool(doc.posted));
+            interp.frames[0].entry(norm("ПометкаУдаления")).or_insert(Value::Bool(doc.marked));
+            interp.frames[0].entry(norm("Ссылка")).or_insert(Value::Ref(Ref::new(doc_type, &doc.number)));
             // Expose document attributes and tabular sections as variables (1C module context).
             for attr in &meta.attributes {
                 let v = interp.get_document_property(id, &attr.name).unwrap_or(Value::Undefined);
@@ -4670,6 +4708,16 @@ impl Interp {
                             .map(|v| v.truthy())
                             .unwrap_or(false);
                     }
+                }
+            }
+            if !cancel {
+                // Auto-write enabled record sets that were not written explicitly.
+                let set_ids: Vec<usize> = (0..interp.record_sets.len()).filter(|i| {
+                    let st = &interp.record_sets[*i];
+                    st.write_enabled && !st.written
+                }).collect();
+                for sid in set_ids {
+                    interp.write_record_set_state(sid, &[])?;
                 }
             }
             let document = interp.document_state_to_object(id)?;
@@ -5473,6 +5521,12 @@ impl Interp {
                     }
                     "регистрынакопления" | "accumulationregisters" => {
                         Ok(marker_object("РегистрыНакопления"))
+                    }
+                    "виддвижениянакопления" | "accumulationmovementkind" => {
+                        Ok(named_marker("Перечисление", "ВидДвиженияНакопления"))
+                    }
+                    "виддвижениябухгалтерии" | "accountingmovementkind" => {
+                        Ok(named_marker("Перечисление", "ВидДвиженияБухгалтерии"))
                     }
                     "регистрыбухгалтерии" | "accountingregisters" => {
                         Ok(marker_object("РегистрыБухгалтерии"))
@@ -11352,7 +11406,12 @@ impl Interp {
                     } else {
                         own_name.to_string()
                     })),
-                    _ => Ok(Value::Undefined),
+                    _ => {
+                        if let Some(v) = self.resolve_predefined_ref(own_name, kind, name) {
+                            return Ok(v);
+                        }
+                        Ok(Value::Undefined)
+                    }
                 }
             }
             "типxdto" | "типхдто" => match norm(name).as_str() {
@@ -11413,6 +11472,87 @@ impl Interp {
                     .unwrap_or(Value::Undefined)),
                 _ => Ok(Value::Undefined),
             },
+            "движениядокумента" | "documentmovements" => {
+                let doc_type = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let doc_number = s.get("\u{1}1c_doc_number").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let doc_date = s.get("\u{1}1c_doc_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                self.get_or_create_doc_record_set(&doc_type, &doc_number, &doc_date, name)
+            }
+            "наборзаписей" | "recordset" => {
+                let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                if let Some(id) = id {
+                    if let Some(st) = self.record_sets.get(id) {
+                        return Ok(match norm(name).as_str() {
+                            "записывать" | "write" => Value::Bool(st.write_enabled),
+                            "замещать" | "replace" => Value::Bool(st.replace),
+                            "отбор" | "filter" => Value::Structure(st.filter.clone()),
+                            "записи" | "records" => self.record_set_rows_value(id),
+                            "количество" | "count" => Value::Number(st.rows.len() as f64),
+                            "метаданные" | "metadata" => {
+                                let reg = st.register.clone();
+                                let kind = st.kind.clone();
+                                if let Some(meta) = self.db.as_ref().and_then(|db| db.config.objects.iter().find(|o| o.kind == kind && names_eq(&o.name, &reg))).cloned() {
+                                    self.meta_marker_from_meta(&meta)
+                                } else { Value::Undefined }
+                            }
+                            _ => Value::Undefined,
+                        });
+                    }
+                }
+                // legacy structure-based set
+                match norm(name).as_str() {
+                    "записи" | "records" => Ok(s.get(ITEMS_KEY).cloned().unwrap_or_else(|| Value::Array(Vec::new()))),
+                    "отбор" | "filter" => Ok(s.get("Отбор").cloned().unwrap_or_else(|| Value::Structure(BTreeMap::new()))),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+                }
+            }
+            "строказаписи" | "recordrow" => {
+                let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                if let Some(id) = id {
+                    if let Some(row) = self.record_rows.get(id) {
+                        let key = norm(name);
+                        // expose СубконтоДт/СубконтоКт as markers for index assignment/read
+                        if key == "субконтодт" || key == "debitsubconto" || key == "extdimensionsdt" || key == "субконтокт" || key == "creditsubconto" || key == "extdimensionsct" {
+                            let side = if key == "субконтодт" || key == "debitsubconto" || key == "extdimensionsdt" { "dt" } else { "ct" };
+                            let mut m = BTreeMap::new();
+                            m.insert(MARKER_KEY.to_string(), Value::String("Субконто".into()));
+                            m.insert(ID_KEY.to_string(), Value::Number(id as f64));
+                            m.insert(NAME_KEY.to_string(), Value::String(side.to_string()));
+                            return Ok(Value::Structure(m));
+                        }
+                        if let Some((_, v)) = row.fields.iter().find(|(k, _)| names_eq(k, name)) {
+                            return Ok(v.clone());
+                        }
+                        return Ok(Value::Undefined);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "субконто" => {
+                let row_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                let side = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("dt");
+                let field_name = if side == "dt" { "СубконтоДт" } else { "СубконтоКт" };
+                if let Some(row_id) = row_id {
+                    if let Some(row) = self.record_rows.get(row_id) {
+                        if let Some((_, v)) = row.fields.iter().find(|(k, _)| names_eq(k, field_name)) {
+                            match v {
+                                Value::Structure(m) => {
+                                    if let Some((_, vv)) = m.iter().find(|(k, _)| names_eq(k, name)) { return Ok(vv.clone()); }
+                                }
+                                Value::Array(a) => {
+                                    if let Ok(n) = name.replace(',', ".").parse::<f64>() {
+                                        let i = n as isize;
+                                        if i >= 0 && (i as usize) < a.len() { return Ok(a[i as usize].clone()); }
+                                    }
+                                    return Ok(Value::Array(a.clone()));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             "xmlэлемент" => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
             "чтениеxml" | "xmlreader" => {
                 let id = s
@@ -17027,6 +17167,548 @@ impl Interp {
         Ok(Value::Undefined)
     }
 
+    fn record_set_marker(&self, id: usize) -> Value {
+        let Some(st) = self.record_sets.get(id) else {
+            return Value::Undefined;
+        };
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("НаборЗаписей".into()));
+        s.insert(NAME_KEY.to_string(), Value::String(st.register.clone()));
+        s.insert(NAME_KEY.to_string() + "_kind", Value::String(st.kind_text.clone()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn record_row_marker(&self, row_id: usize) -> Value {
+        let Some(st) = self.record_rows.get(row_id) else {
+            return Value::Undefined;
+        };
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("СтрокаЗаписи".into()));
+        s.insert(ID_KEY.to_string(), Value::Number(row_id as f64));
+        s.insert(INDEX_KEY.to_string(), Value::Number(st.set_id as f64));
+        Value::Structure(s)
+    }
+
+    fn record_set_id(v: &Value) -> Option<usize> {
+        let Value::Structure(s) = v else { return None; };
+        if !matches!(s.get(MARKER_KEY).and_then(|x| x.as_str()), Some(k) if names_eq(k, "НаборЗаписей")) {
+            return None;
+        }
+        s.get(ID_KEY).and_then(|x| x.as_number()).map(|n| n as usize)
+    }
+
+    fn record_row_id(v: &Value) -> Option<usize> {
+        let Value::Structure(s) = v else { return None; };
+        if !matches!(s.get(MARKER_KEY).and_then(|x| x.as_str()), Some(k) if names_eq(k, "СтрокаЗаписи")) {
+            return None;
+        }
+        s.get(ID_KEY).and_then(|x| x.as_number()).map(|n| n as usize)
+    }
+
+    fn raw_hex_id(v: &crate::core::raw_store::RawValue) -> Option<String> {
+        match v {
+            crate::core::raw_store::RawValue::Ref(r) if !r.id.is_empty() => Some(r.id.iter().map(|b| format!("{:02x}", b)).collect()),
+            crate::core::raw_store::RawValue::Bytes(b) if b.len() == 16 => Some(b.iter().map(|x| format!("{:02x}", x)).collect()),
+            crate::core::raw_store::RawValue::Guid(g) if g.len() == 16 => Some(g.iter().map(|x| format!("{:02x}", x)).collect()),
+            _ => None,
+        }
+    }
+
+    fn raw_text(v: &crate::core::raw_store::RawValue) -> Option<String> {
+        match v {
+            crate::core::raw_store::RawValue::String(s) => Some(s.to_string()),
+            crate::core::raw_store::RawValue::Number(n) => {
+                if n.fract() == 0.0 && n.is_finite() { Some(format!("{}", *n as i64)) } else { Some(n.to_string()) }
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_predefined_ref(&self, object_name: &str, kind: Option<ObjectKind>, prop: &str) -> Option<Value> {
+        let db = self.db.as_ref()?;
+        let kind = kind?;
+        let items: Vec<crate::core::db::ObjectItem> = match kind {
+            ObjectKind::ChartOfAccounts => db.chart_of_account_items(object_name).to_vec(),
+            ObjectKind::ChartOfCharacteristicTypes => db.chart_of_characteristic_type_items(object_name).to_vec(),
+            ObjectKind::ChartOfCalculationTypes => db.chart_of_calculation_type_items(object_name).to_vec(),
+            ObjectKind::ExchangePlan => db.exchange_plan_items(object_name).to_vec(),
+            ObjectKind::FilterCriterion => db.filter_criterion_items(object_name).to_vec(),
+            _ => return None,
+        };
+        let prop_norm = norm(prop).replace(' ', "").replace('_', "");
+        let item = items.iter().find(|it| {
+            names_eq(&it.description, prop) || names_eq(&it.code, prop)
+                || norm(&it.description).replace(' ', "").replace('_', "") == prop_norm
+                || norm(&it.code).replace(' ', "").replace('_', "") == prop_norm
+        })?;
+        // Try to find raw table row to get hex ID key (preferred for query/accounting compatibility).
+        if let Some(mapping) = db.config.object_tables.iter().find(|m| m.kind == kind && names_eq(&m.object, object_name)) {
+            if let Some(table) = db.raw_table(&mapping.table) {
+                let id_field = mapping.id_field.as_deref().unwrap_or("ID");
+                let code_field = mapping.code_field.as_deref();
+                let desc_field = mapping.description_field.as_deref();
+                for row in &table.rows {
+                    let mut code_match = false;
+                    let mut desc_match = false;
+                    for (i, fname) in table.fields.iter().enumerate() {
+                        let Some(val) = row.get(i) else { continue; };
+                        if code_field.map(|cf| fname.eq_ignore_ascii_case(cf)).unwrap_or(false) {
+                            if let Some(t) = Self::raw_text(val) { code_match = t.eq_ignore_ascii_case(&item.code) || t.eq_ignore_ascii_case(prop); }
+                        }
+                        if desc_field.map(|df| fname.eq_ignore_ascii_case(df)).unwrap_or(false) {
+                            if let Some(t) = Self::raw_text(val) { desc_match = t.eq_ignore_ascii_case(&item.description) || t.eq_ignore_ascii_case(prop); }
+                        }
+                    }
+                    if code_match || desc_match {
+                        for (i, fname) in table.fields.iter().enumerate() {
+                            if fname.eq_ignore_ascii_case(id_field) {
+                                if let Some(hex) = row.get(i).and_then(Self::raw_hex_id) {
+                                    return Some(Value::Ref(Ref::new(object_name, &hex)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // fallback to code
+        Some(Value::Ref(Ref::new(object_name, &item.code)))
+    }
+
+    fn get_or_create_doc_record_set(
+        &mut self,
+        doc_type: &str,
+        doc_number: &str,
+        _doc_date: &str,
+        register_name: &str,
+    ) -> Result<Value, LangError> {
+        if let Some((idx, _)) = self.record_sets.iter().enumerate().find(|(_, rs)| {
+            names_eq(&rs.register, register_name)
+                && match &rs.registrar {
+                    Value::Ref(r) => names_eq(&r.object, doc_type) && r.key == doc_number,
+                    _ => false,
+                }
+        }) {
+            return Ok(self.record_set_marker(idx));
+        }
+        self.require_db()?;
+        let obj = self.db.as_ref().and_then(|db|
+            db.config
+                .objects
+                .iter()
+                .find(|o| names_eq(&o.name, register_name))
+                .cloned());
+        let Some(obj) = obj else {
+            return Err(LangError::Runtime(format!(
+                "регистр не найден: {}",
+                register_name
+            )));
+        };
+        let kind_text = match obj.kind {
+            ObjectKind::AccumulationRegister => "accumulation",
+            ObjectKind::AccountingRegister => "accounting",
+            ObjectKind::CalculationRegister => "calculation",
+            ObjectKind::InformationRegister => "information",
+            _ => {
+                return Err(LangError::Runtime(format!(
+                    "объект {} не является регистром",
+                    register_name
+                )))
+            }
+        }
+        .to_string();
+        let mut filter = BTreeMap::new();
+        let mut registrar_struct = BTreeMap::new();
+        registrar_struct.insert(
+            "Значение".to_string(),
+            Value::Ref(Ref::new(doc_type, doc_number)),
+        );
+        filter.insert("Регистратор".to_string(), Value::Structure(registrar_struct));
+        let state = RecordSetState {
+            register: obj.name.clone(),
+            kind: obj.kind.clone(),
+            kind_text,
+            rows: Vec::new(),
+            write_enabled: false,
+            replace: true,
+            registrar: Value::Ref(Ref::new(doc_type, doc_number)),
+            written: false,
+            filter,
+        };
+        let id = self.record_sets.len();
+        self.record_sets.push(state);
+        Ok(self.record_set_marker(id))
+    }
+
+    fn record_set_add_row(&mut self, set_id: usize) -> Result<Value, LangError> {
+        let (register, kind, registrar) = {
+            let st = self
+                .record_sets
+                .get(set_id)
+                .ok_or_else(|| LangError::Runtime("набор записей не найден".into()))?;
+            (st.register.clone(), st.kind.clone(), st.registrar.clone())
+        };
+        let mut fields = BTreeMap::new();
+        // defaults from metadata
+        if let Some(db) = &self.db {
+            if let Some(obj) = db.config.objects.iter().find(|o| names_eq(&o.name, &register)) {
+                for a in &obj.attributes {
+                    fields.entry(a.name.clone()).or_insert_with(|| a.ty.default_value());
+                }
+            }
+        }
+        // standard fields
+        match kind {
+            ObjectKind::AccumulationRegister => {
+                fields.entry("Период".into()).or_insert(Value::Undefined);
+                fields.entry("ВидДвижения".into()).or_insert(Value::Undefined);
+                fields.entry("Регистратор".into()).or_insert(registrar);
+                fields.entry("НомерСтроки".into()).or_insert(Value::Number(0.0));
+                fields.entry("Активность".into()).or_insert(Value::Bool(true));
+            }
+            ObjectKind::AccountingRegister => {
+                fields.entry("Период".into()).or_insert(Value::Undefined);
+                fields.entry("Регистратор".into()).or_insert(registrar);
+                fields.entry("НомерСтроки".into()).or_insert(Value::Number(0.0));
+                fields.entry("Активность".into()).or_insert(Value::Bool(true));
+                fields.entry("СчетДт".into()).or_insert(Value::Undefined);
+                fields.entry("СчетКт".into()).or_insert(Value::Undefined);
+                fields.entry("СубконтоДт".into()).or_insert(Value::Structure(BTreeMap::new()));
+                fields.entry("СубконтоКт".into()).or_insert(Value::Structure(BTreeMap::new()));
+            }
+            ObjectKind::CalculationRegister => {
+                fields.entry("Период".into()).or_insert(Value::Undefined);
+                fields.entry("Регистратор".into()).or_insert(registrar);
+                fields.entry("НомерСтроки".into()).or_insert(Value::Number(0.0));
+                fields.entry("Активность".into()).or_insert(Value::Bool(true));
+                fields.entry("ВидРасчета".into()).or_insert(Value::Undefined);
+                fields.entry("Сторно".into()).or_insert(Value::Bool(false));
+                fields.entry("ПериодДействия".into()).or_insert(Value::Undefined);
+                fields.entry("ПериодДействияНачало".into()).or_insert(Value::Undefined);
+                fields.entry("ПериодДействияКонец".into()).or_insert(Value::Undefined);
+                fields.entry("ПериодРегистрации".into()).or_insert(Value::Undefined);
+                fields.entry("БазовыйПериодНачало".into()).or_insert(Value::Undefined);
+                fields.entry("БазовыйПериодКонец".into()).or_insert(Value::Undefined);
+            }
+            ObjectKind::InformationRegister => {
+                fields.entry("Период".into()).or_insert(Value::Undefined);
+                fields.entry("Регистратор".into()).or_insert(registrar);
+                fields.entry("НомерСтроки".into()).or_insert(Value::Number(0.0));
+                fields.entry("Активность".into()).or_insert(Value::Bool(true));
+            }
+            _ => {}
+        }
+        let row_id = self.record_rows.len();
+        self.record_rows.push(RecordRowState { set_id, fields });
+        let line_no = self.record_sets[set_id].rows.len() as f64 + 1.0;
+        self.record_rows[row_id].fields.insert("НомерСтроки".into(), Value::Number(line_no));
+        self.record_sets[set_id].rows.push(row_id);
+        Ok(self.record_row_marker(row_id))
+    }
+
+    fn record_set_clear(&mut self, set_id: usize) {
+        if let Some(st) = self.record_sets.get_mut(set_id) {
+            let rows = std::mem::take(&mut st.rows);
+            for rid in rows {
+                if let Some(r) = self.record_rows.get_mut(rid) {
+                    r.fields.clear();
+                }
+            }
+            st.written = false;
+        }
+    }
+
+    fn record_set_rows_value(&self, set_id: usize) -> Value {
+        let Some(st) = self.record_sets.get(set_id) else { return Value::Array(Vec::new()); };
+        Value::Array(st.rows.iter().copied().map(|rid| self.record_row_marker(rid)).collect())
+    }
+
+    fn write_record_set_state(&mut self, set_id: usize, args: &[Value]) -> Result<Value, LangError> {
+        let (register, kind, registrar, replace, rows) = {
+            let st = self.record_sets.get(set_id).ok_or_else(|| LangError::Runtime("набор записей не найден".into()))?;
+            (st.register.clone(), st.kind.clone(), st.registrar.clone(), st.replace, st.rows.clone())
+        };
+        // args: (Replace?, WriteMode?) - in 1C: Набор.Записать(Истина) or Записать(, Истина)
+        let mut do_replace = replace;
+        if let Some(v) = args.get(0) {
+            if matches!(v, Value::Bool(_)) { do_replace = v.truthy(); }
+        }
+        if let Some(v) = args.get(1) {
+            if matches!(v, Value::Bool(_)) { do_replace = v.truthy(); }
+        }
+
+        let registrar_ref = match &registrar {
+            Value::Ref(r) => Some(r.clone()),
+            _ => None,
+        };
+
+        if do_replace {
+            if let Some(rr) = registrar_ref.as_ref() {
+                let db = self.require_db_mut()?;
+                db.clear_register_records_for_recorder(&register, rr);
+            }
+        }
+
+        let reg_attrs: Vec<(String, crate::meta::AttributeRole, crate::meta::TypeDef)> = self
+            .db
+            .as_ref()
+            .and_then(|db| db.config.objects.iter().find(|o| names_eq(&o.name, &register)))
+            .map(|o| o.attributes.iter().map(|a| (a.name.clone(), a.role, a.ty.clone())).collect())
+            .unwrap_or_default();
+
+        for row_id in rows {
+            let Some(row) = self.record_rows.get(row_id).cloned() else { continue; };
+            let mut fields = row.fields.clone();
+            // fill registrar/period defaults
+            if !fields.contains_key("Регистратор") {
+                fields.insert("Регистратор".into(), registrar.clone());
+            }
+            match kind {
+                ObjectKind::AccumulationRegister => {
+                    self.write_accumulation_row(&register, &reg_attrs, &fields, registrar_ref.as_ref())?;
+                }
+                ObjectKind::AccountingRegister => {
+                    self.write_accounting_row(&register, &reg_attrs, &fields, registrar_ref.as_ref())?;
+                }
+                ObjectKind::InformationRegister => {
+                    self.write_information_row(&register, &reg_attrs, &fields)?;
+                }
+                ObjectKind::CalculationRegister => {
+                    self.write_calculation_row(&register, &reg_attrs, &fields, registrar_ref.as_ref())?;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(st) = self.record_sets.get_mut(set_id) {
+            st.written = true;
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn is_number_type(ty: &crate::meta::TypeDef) -> bool {
+        matches!(ty, crate::meta::TypeDef::Number { .. })
+    }
+
+    fn write_accumulation_row(
+        &mut self,
+        register: &str,
+        reg_attrs: &[(String, crate::meta::AttributeRole, crate::meta::TypeDef)],
+        fields: &BTreeMap<String, Value>,
+        registrar: Option<&crate::core::Ref>,
+    ) -> Result<(), LangError> {
+        let mut dims = RowMap::new();
+        let mut resources = RowMap::new();
+        let mut record_kind = 0.0f64;
+        let mut registrar_val = registrar.cloned();
+        for (k, v) in fields {
+            let kn = norm(k);
+            if kn == "виддвижения" || kn == "recordkind" || kn == "kind" {
+                record_kind = match v {
+                    Value::Number(n) => *n,
+                    Value::String(s) => if s.to_lowercase().contains("расход") || s.to_lowercase().contains("expense") { 1.0 } else { 0.0 },
+                    Value::Ref(r) => if r.key.to_lowercase().contains("расход") || r.key.to_lowercase().contains("expense") { 1.0 } else { 0.0 },
+                    _ => 0.0,
+                };
+                continue;
+            }
+            if kn == "регистратор" || kn == "recorder" {
+                if let Value::Ref(r) = v { registrar_val = Some(r.clone()); }
+                continue;
+            }
+            if kn == "период" || kn == "period" || kn == "номерстроки" || kn == "lineno" || kn == "активность" || kn == "active" {
+                continue;
+            }
+            if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
+                match role {
+                    crate::meta::AttributeRole::Resource => {
+                        resources.insert(canon, v.as_number().unwrap_or(0.0));
+                    }
+                    crate::meta::AttributeRole::Dimension => {
+                        dims.insert(canon, v.clone());
+                    }
+                    crate::meta::AttributeRole::Attribute => {
+                        if Self::is_number_type(&ty) { resources.insert(canon, v.as_number().unwrap_or(0.0)); }
+                        else { dims.insert(canon, v.clone()); }
+                    }
+                }
+            } else {
+                // unknown field: try to infer
+                if let Some(n) = v.as_number() {
+                    // could be resource; but safer as dim unless clearly numeric resource; keep as dim
+                    let _ = n;
+                }
+                dims.insert(k.clone(), v.clone());
+            }
+        }
+        let registrar_val = registrar_val.ok_or_else(|| LangError::Runtime("запись регистра накопления: не указан Регистратор".into()))?;
+        let movement = Movement {
+            registrar: registrar_val,
+            dims,
+            resources,
+            record_kind,
+        };
+        let db = self.require_db_mut()?;
+        match db.config.object(register) {
+            Some(m) if m.kind == ObjectKind::AccumulationRegister => {}
+            Some(_) => return Err(LangError::Runtime(format!("{} не является регистром накопления", register))),
+            None => return Err(LangError::Runtime(format!("регистр не найден: {}", register))),
+        }
+        db.registers.entry(register.to_string()).or_default().push(movement);
+        Ok(())
+    }
+
+    fn write_information_row(
+        &mut self,
+        register: &str,
+        reg_attrs: &[(String, crate::meta::AttributeRole, crate::meta::TypeDef)],
+        fields: &BTreeMap<String, Value>,
+    ) -> Result<(), LangError> {
+        let mut period: Option<String> = None;
+        let mut dims = RowMap::new();
+        let mut resources = RowMap::new();
+        for (k, v) in fields {
+            let kn = norm(k);
+            if kn == "регистратор" || kn == "recorder" || kn == "номерстроки" || kn == "lineno" || kn == "активность" || kn == "active" { continue; }
+            if kn == "период" || kn == "period" {
+                if !matches!(v, Value::Undefined | Value::Null) {
+                    let text = normalize_date_assignment(v.clone(), "Период")?;
+                    if !text.is_empty() { period = Some(text); }
+                }
+                continue;
+            }
+            if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
+                match role {
+                    crate::meta::AttributeRole::Resource => { resources.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Dimension => { dims.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Attribute => {
+                        if Self::is_number_type(&ty) { resources.insert(canon, v.clone()); }
+                        else { dims.insert(canon, v.clone()); }
+                    }
+                }
+            } else {
+                dims.insert(k.clone(), v.clone());
+            }
+        }
+        let rec = crate::core::InformationRecord { period, dims, resources };
+        let db = self.require_db_mut()?;
+        db.write_information_record(register, rec).map_err(|e| LangError::Runtime(e.to_string()))?;
+        Ok(())
+    }
+
+    fn write_accounting_row(
+        &mut self,
+        register: &str,
+        reg_attrs: &[(String, crate::meta::AttributeRole, crate::meta::TypeDef)],
+        fields: &BTreeMap<String, Value>,
+        registrar: Option<&crate::core::Ref>,
+    ) -> Result<(), LangError> {
+        let mut entry = crate::core::AccountingEntry::default();
+        if let Some(r) = registrar { entry.recorder = Some(r.clone()); }
+        for (k, v) in fields {
+            let kn = norm(k);
+            match kn.as_str() {
+                "период" | "period" => {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        let text = normalize_date_assignment(v.clone(), "Период")?;
+                        if !text.is_empty() { entry.period = Some(text); }
+                    }
+                    continue;
+                }
+                "регистратор" | "recorder" => { if let Value::Ref(r)=v { if !r.key.is_empty(){ entry.recorder = Some(r.clone()); } } continue; }
+                "номерстроки" | "lineno" | "linenumber" => { if let Some(n)=v.as_number(){ if n>0.0 { entry.line_no = n as u32; } } continue; }
+                "активность" | "active" => { continue; }
+                "счетдт" | "debitaccount" | "accountdt" => { if !matches!(v, Value::Undefined) { entry.debit_account = v.clone(); } continue; }
+                "счеткт" | "creditaccount" | "accountct" => { if !matches!(v, Value::Undefined) { entry.credit_account = v.clone(); } continue; }
+                "субконтодт" | "debitsubconto" | "extdimensionsdt" => { entry.debit_subconto = subconto_values(v); continue; }
+                "субконтокт" | "creditsubconto" | "extdimensionsct" => { entry.credit_subconto = subconto_values(v); continue; }
+                _ => {}
+            }
+            // "Сумма", "Количество", "КоличествоДт/Кт" etc
+            if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
+                match role {
+                    crate::meta::AttributeRole::Resource => { entry.resources.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Dimension => { entry.dims.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Attribute => {
+                        if Self::is_number_type(&ty) { entry.resources.insert(canon, v.clone()); }
+                        else { entry.dims.insert(canon, v.clone()); }
+                    }
+                }
+                continue;
+            }
+            // Allow direct Сумма/Количество even if not in attrs by that role
+            entry.resources.insert(k.clone(), v.clone());
+        }
+        let db = self.require_db_mut()?;
+        db.write_accounting_entry(register, entry).map_err(|e| LangError::Runtime(e.to_string()))?;
+        Ok(())
+    }
+
+    fn write_calculation_row(
+        &mut self,
+        register: &str,
+        reg_attrs: &[(String, crate::meta::AttributeRole, crate::meta::TypeDef)],
+        fields: &BTreeMap<String, Value>,
+        registrar: Option<&crate::core::Ref>,
+    ) -> Result<(), LangError> {
+        let mut rec = crate::core::db::CalculationRecord::default();
+        if let Some(r) = registrar { rec.recorder = Some(r.clone()); }
+        for (k, v) in fields {
+            let kn = norm(k);
+            match kn.as_str() {
+                "регистратор" | "recorder" => { if let Value::Ref(r)=v { if !r.key.is_empty(){ rec.recorder = Some(r.clone()); } } continue; }
+                "номерстроки" | "lineno" | "linenumber" => { if let Some(n)=v.as_number(){ if n>0.0 { rec.line_no = n as u32; } } continue; }
+                "период" | "period" | "периодрегистрации" | "registrationperiod" => {
+                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "Период")?; if !text.is_empty() { rec.period = Some(text); } }
+                    continue;
+                }
+                "видрасчета" | "calckind" | "calculationkind" => { rec.calc_kind = v.clone(); continue; }
+                "активность" | "active" => { rec.active = v.truthy(); continue; }
+                "сторно" | "reversingentry" | "storno" => { rec.storno = v.truthy(); continue; }
+                "периоддействия" | "actionperiod" => {
+                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействия")?; if !text.is_empty() { rec.action_period = Some(text); } }
+                    continue;
+                }
+                "периоддействияначало" | "begofactionperiod" | "actionperiodfrom" => {
+                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействияНачало")?; if !text.is_empty() { rec.action_period_from = Some(text.clone()); if rec.action_period.is_none() { rec.action_period = Some(text); } } }
+                    continue;
+                }
+                "периоддействияконец" | "endofactionperiod" | "actionperiodtill" => {
+                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействияКонец")?; if !text.is_empty() { rec.action_period_till = Some(text); } }
+                    continue;
+                }
+                "базовыйпериодначало" | "begofbaseperiod" | "baseperiodfrom" => {
+                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "БазовыйПериодНачало")?; if !text.is_empty() { rec.base_period_from = Some(text); } }
+                    continue;
+                }
+                "базовыйпериодконец" | "endofbaseperiod" | "baseperiodtill" => {
+                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "БазовыйПериодКонец")?; if !text.is_empty() { rec.base_period_till = Some(text); } }
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
+                match role {
+                    crate::meta::AttributeRole::Resource => { rec.resources.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Dimension => { rec.dims.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Attribute => {
+                        // in 1C-tur calculation register attrs are Attribute; classify by type
+                        if Self::is_number_type(&ty) { rec.resources.insert(canon, v.clone()); }
+                        else { rec.dims.insert(canon, v.clone()); }
+                    }
+                }
+            } else {
+                // unknown: if numeric keep as resource, else dim
+                if matches!(v, Value::Number(_)) { rec.resources.insert(k.clone(), v.clone()); }
+                else { rec.dims.insert(k.clone(), v.clone()); }
+            }
+        }
+        let db = self.require_db_mut()?;
+        db.write_calculation_record(register, rec).map_err(|e| LangError::Runtime(e.to_string()))?;
+        Ok(())
+    }
+
     fn write_record_set_marker(&mut self, s: &BTreeMap<String, Value>) -> Result<Value, LangError> {
         let register = s
             .get(NAME_KEY)
@@ -18155,6 +18837,71 @@ impl Interp {
                         self.assign_object_property(name, value);
                         Ok(())
                     }
+                    "наборзаписей" | "recordset" => {
+                        let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                        let Some(id) = id else {
+                            return Err(LangError::Runtime("набор записей не найден".into()));
+                        };
+                        let prop = norm(name);
+                        match prop.as_str() {
+                            "записывать" | "write" => {
+                                if let Some(st) = self.record_sets.get_mut(id) { st.write_enabled = value.truthy(); }
+                                Ok(())
+                            }
+                            "замещать" | "replace" => {
+                                if let Some(st) = self.record_sets.get_mut(id) { st.replace = value.truthy(); }
+                                Ok(())
+                            }
+                            "отбор" | "filter" => {
+                                if let Some(st) = self.record_sets.get_mut(id) {
+                                    if let Value::Structure(m) = value { st.filter = m; }
+                                }
+                                Ok(())
+                            }
+                            _ => Err(LangError::Runtime(format!("у набора записей нет свойства {}", name))),
+                        }
+                    }
+                    "строказаписи" | "recordrow" => {
+                        let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                        let Some(id) = id else {
+                            return Err(LangError::Runtime("строка записи регистра не найдена".into()));
+                        };
+                        let prop = norm(name);
+                        if let Some(row) = self.record_rows.get_mut(id) {
+                            if prop == "виддвижения" || prop == "recordkind" || prop == "kind" {
+                                row.fields.insert("ВидДвижения".into(), value);
+                                return Ok(());
+                            }
+                            if prop == "период" || prop == "period" {
+                                let text = normalize_date_assignment(value, "Период")?;
+                                row.fields.insert("Период".into(), if text.is_empty() { Value::Undefined } else { Value::Date(text) });
+                                return Ok(());
+                            }
+                            // normalize subconto whole-assignment
+                            if prop == "субконтодт" || prop == "debitsubconto" || prop == "субконтокт" || prop == "creditsubconto" {
+                                let canon = if prop.starts_with("субконтодт") || prop == "debitsubconto" { "СубконтоДт" } else { "СубконтоКт" };
+                                row.fields.insert(canon.into(), value);
+                                return Ok(());
+                            }
+                            // replace existing key case-insensitively
+                            let existing = row.fields.keys().find(|k| names_eq(k, name)).cloned();
+                            row.fields.insert(existing.unwrap_or_else(|| name.to_string()), value);
+                        }
+                        Ok(())
+                    }
+                    "субконто" => {
+                        // assigning whole subconto value is not expected via property; ignore
+                        Ok(())
+                    }
+                    "менеджерзаписи" => {
+                        // allow setting fields on record manager markers (used as plain structures)
+                        // fall through to variable-based nested assignment is not possible here;
+                        // mutate by rebuilding is not possible since we only have &Value.
+                        // But actual usage goes through assign() nested path / var mutation; this is a safety net.
+                        Err(LangError::Runtime(
+                            "присваивание полю менеджера записи возможно только через переменную".into(),
+                        ))
+                    }
                     _ => Err(LangError::Runtime(
                         "присваивание полю структуры возможно только через переменную".into(),
                     )),
@@ -18206,6 +18953,56 @@ impl Interp {
                 "объектформы" | "formobject" | "форма" | "form" => {
                     let key = index.to_1c_string();
                     self.set_form_attribute(&key, value);
+                    return Ok(());
+                }
+                "субконто" => {
+                    let row_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                    let side = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("dt");
+                    let Some(row_id) = row_id else {
+                        return Err(LangError::Runtime("субконто: строка записи не найдена".into()));
+                    };
+                    let field_name = if side == "dt" { "СубконтоДт" } else { "СубконтоКт" };
+                    let key = index.to_1c_string();
+                    if let Some(row) = self.record_rows.get_mut(row_id) {
+                        let entry = row.fields.entry(field_name.to_string()).or_insert_with(|| Value::Structure(BTreeMap::new()));
+                        match entry {
+                            Value::Structure(m) => { m.insert(key, value); }
+                            Value::Array(arr) => {
+                                // if indexed numerically, set; else convert to structure-like? keep simple
+                                if let Ok(n) = key.replace(',', ".").parse::<f64>() {
+                                    let i = n as isize;
+                                    if i >= 0 {
+                                        let i = i as usize;
+                                        if i >= arr.len() { arr.resize(i+1, Value::Undefined); }
+                                        arr[i] = value;
+                                    } else {
+                                        return Err(LangError::Runtime("индекс субконто вне диапазона".into()));
+                                    }
+                                } else {
+                                    let mut m = BTreeMap::new();
+                                    m.insert(key, value);
+                                    *entry = Value::Structure(m);
+                                }
+                            }
+                            _ => {
+                                let mut m = BTreeMap::new();
+                                m.insert(key, value);
+                                *entry = Value::Structure(m);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                "строказаписи" | "recordrow" => {
+                    let row_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                    let Some(row_id) = row_id else {
+                        return Err(LangError::Runtime("строка записи регистра не найдена".into()));
+                    };
+                    let key = index.to_1c_string();
+                    if let Some(row) = self.record_rows.get_mut(row_id) {
+                        let existing = row.fields.keys().find(|k| names_eq(k, &key)).cloned();
+                        row.fields.insert(existing.unwrap_or(key), value);
+                    }
                     return Ok(());
                 }
                 _ => {}
@@ -18421,10 +19218,56 @@ impl Interp {
                         }
                     }
                 }
+                // ДвиженияДокумента.<Регистр>.<Метод>(...)
+                if names_eq(&kind, "ДвиженияДокумента") {
+                    let doc_type = current_s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let doc_number = current_s.get("\u{1}1c_doc_number").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let doc_date = current_s.get("\u{1}1c_doc_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let set_val = self.get_or_create_doc_record_set(&doc_type, &doc_number, &doc_date, member)?;
+                    let set_id = Self::record_set_id(&set_val).ok_or_else(|| LangError::Runtime("набор записей не найден".into()))?;
+                    match m.as_str() {
+                        "добавить" | "add" => {
+                            return Ok(Some(self.record_set_add_row(set_id)?));
+                        }
+                        "очистить" | "clear" => {
+                            self.record_set_clear(set_id);
+                            return Ok(Some(Value::Undefined));
+                        }
+                        "записать" | "write" => {
+                            self.write_record_set_state(set_id, args)?;
+                            return Ok(Some(Value::Undefined));
+                        }
+                        "выгрузить" | "unload" => {
+                            let v = self.call_method(&self.record_set_marker(set_id), "Выгрузить", args)?;
+                            return Ok(Some(v));
+                        }
+                        _ => {
+                            // allow property-like method fallback? no
+                        }
+                    }
+                }
                 let Some(Value::Structure(s)) = self.var_mut(var) else {
                     return Ok(None);
                 };
                 if names_eq(&kind, "НаборЗаписей") && (mem == "записи" || mem == "records") {
+                    // stateful set
+                    if let Some(idv) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
+                        match m.as_str() {
+                            "добавить" | "add" => { return Ok(Some(self.record_set_add_row(idv)?)); }
+                            "очистить" | "clear" => { self.record_set_clear(idv); return Ok(Some(Value::Undefined)); }
+                            "удалить" | "delete" => {
+                                let idx = args.first().and_then(|v| v.as_number()).unwrap_or(-1.0) as isize;
+                                if let Some(st) = self.record_sets.get_mut(idv) {
+                                    if idx >= 0 && (idx as usize) < st.rows.len() {
+                                        let rid = st.rows.remove(idx as usize);
+                                        if let Some(r) = self.record_rows.get_mut(rid) { r.fields.clear(); }
+                                    }
+                                }
+                                return Ok(Some(Value::Undefined));
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
                     match m.as_str() {
                         "добавить" | "add" => {
                             let val = args.first().cloned().unwrap_or(Value::Undefined);
@@ -23686,13 +24529,46 @@ impl Interp {
                             }
                             _ => Ok(Value::Undefined),
                         },
-                        "наборзаписей" => match m.as_str() {
-                            "записать" | "write" => self.write_record_set_marker(s),
-                            "прочитать" | "read" | "очистить" | "clear" => Ok(Value::Undefined),
-                            _ => Err(LangError::Runtime(format!(
-                                "метод набора записей {} не поддерживается: {}",
-                                own, name
-                            ))),
+                        "наборзаписей" => {
+                            let set_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                            match m.as_str() {
+                                "добавить" | "add" => {
+                                    if let Some(id) = set_id { return self.record_set_add_row(id); }
+                                    Ok(Value::Undefined)
+                                }
+                                "очистить" | "clear" => {
+                                    if let Some(id) = set_id { self.record_set_clear(id); return Ok(Value::Undefined); }
+                                    Ok(Value::Undefined)
+                                }
+                                "записать" | "write" => {
+                                    if let Some(id) = set_id { return self.write_record_set_state(id, args); }
+                                    self.write_record_set_marker(s)
+                                }
+                                "прочитать" | "read" => Ok(Value::Undefined),
+                                "количество" | "count" => {
+                                    if let Some(id) = set_id { return Ok(Value::Number(self.record_sets.get(id).map(|x| x.rows.len()).unwrap_or(0) as f64)); }
+                                    Ok(Value::Number(0.0))
+                                }
+                                "выгрузить" | "unload" => {
+                                    if let Some(id) = set_id {
+                                        let mut arr = Vec::new();
+                                        if let Some(st) = self.record_sets.get(id).cloned() {
+                                            for rid in st.rows {
+                                                if let Some(row) = self.record_rows.get(rid) {
+                                                    arr.push(Value::Structure(row.fields.clone()));
+                                                }
+                                            }
+                                        }
+                                        return Ok(Value::Array(arr));
+                                    }
+                                    Ok(Value::Array(Vec::new()))
+                                }
+                                "метаданные" | "metadata" => self.marker_property_of(s, "Метаданные"),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод набора записей {} не поддерживается: {}",
+                                    own, name
+                                ))),
+                            }
                         },
                         "менеджерзаписи" => match m.as_str() {
                             "записать" | "write" => self.write_register_manager_marker(s),
@@ -26883,6 +27759,11 @@ fn assign_nested_structure_field(
             kind.as_str(),
             "элементсписказначений"
                 | "строкадеревазначений"
+                | "движениядокумента"
+                | "documentmovements"
+                | "строказаписи"
+                | "recordrow"
+                | "субконто"
                 | "уникальныйидентификатор"
                 | "деревозначений"
                 | "строкидеревазначений"
@@ -26945,7 +27826,7 @@ fn assign_nested_structure_field(
                 | "результатdomxpath"
                 | "domxpathresult"
                 | "разыменовательпространствименdom"
-        ) {
+        ) || (matches!(kind.as_str(), "наборзаписей" | "recordset") && s.contains_key(ID_KEY)) {
             return Ok(false);
         }
         if matches!(kind.as_str(), "форма" | "form" | "объектформы" | "formobject")
