@@ -31558,7 +31558,27 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                 "параметрысеанса"|"sessionparameters" => "ПараметрыСеанса",
                 "хранилищеобщихнастроек"|"commonsettingsstorage" => "ХранилищеОбщихНастроек",
                 "хранилищесистемныхнастроек"|"systemsettingsstorage" => "ХранилищеСистемныхНастроек",
-                _ => return None,
+                _ => {
+                    // Try resolve as config object manager marker (Enum/Catalog/etc. name).
+                    if let Some(db) = &self.interp.db {
+                        if let Some(obj) = db.config.objects.iter().find(|o| crate::meta::eq_ignore_case(&o.name, name)) {
+                            let kind = match obj.kind {
+                                crate::meta::ObjectKind::Enumeration => "ПеречислениеМенеджер",
+                                crate::meta::ObjectKind::Catalog => "СправочникМенеджер",
+                                crate::meta::ObjectKind::Document => "ДокументМенеджер",
+                                crate::meta::ObjectKind::Constant => "КонстантаМенеджерЗначения",
+                                crate::meta::ObjectKind::InformationRegister => "РегистрСведенийМенеджер",
+                                crate::meta::ObjectKind::AccumulationRegister => "РегистрНакопленияМенеджер",
+                                _ => "ОбъектМенеджер",
+                            };
+                            let mut s = BTreeMap::new();
+                            s.insert("\u{1}1c_kind".to_string(), Value::String(kind.to_string()));
+                            s.insert("\u{1}1c_name".to_string(), Value::String(obj.name.clone()));
+                            return Some(lang_value_to_compiled(&Value::Structure(s)));
+                        }
+                    }
+                    return None;
+                }
             };
             let mut s = BTreeMap::new();
             s.insert("\u{1}1c_kind".to_string(), Value::String(marker_kind.to_string()));
