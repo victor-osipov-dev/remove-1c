@@ -31544,6 +31544,14 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
         match self.interp.call_function(name, &lang_args) {
             Ok(v) => return Ok(lang_value_to_compiled(&v)),
             Err(first_err) => {
+                // Prevent recursive fallback storms.
+                thread_local! { static DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(0); }
+                let depth = DEPTH.with(|d| { let v = d.get(); d.set(v + 1); v });
+                if depth > 2 {
+                    DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                    return Err(first_err.to_string());
+                }
+                let result = (|| {
                 // Constructor alias fallback (Новый <Тип> style names used as functions).
                 let alias = match norm(name).as_str() {
                     "структура" | "structure" => Some("Структура"),
@@ -31610,6 +31618,9 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                     }
                 }
                 Err(first_err.to_string())
+                })();
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                result
             }
         }
     }
