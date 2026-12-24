@@ -31517,6 +31517,22 @@ struct InterpCompiledHost<'a> {
     interp: &'a mut Interp,
 }
 
+impl InterpCompiledHost<'_> {
+    fn with_temp_target<T>(&mut self, target: crate::meta::loader::CompiledValue, f: impl FnOnce(&mut Interp) -> Result<T, String>) -> Result<T, String> {
+        let key = "__compiled_host_target__".to_string();
+        let val = compiled_to_lang_value(target);
+        let prev = self.interp.frames.last_mut().and_then(|fr| fr.vars.insert(key.clone(), val));
+        let res = f(self.interp);
+        if let Some(fr) = self.interp.frames.last_mut() {
+            match prev {
+                Some(v) => { fr.vars.insert(key, v); }
+                None => { fr.vars.remove(&key); }
+            }
+        }
+        res
+    }
+}
+
 impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
     fn get_global(&mut self, name: &str) -> Option<crate::meta::loader::CompiledValue> {
         let v = self.interp.eval(&crate::lang::ast::Expr::Var(name.to_string())).ok()?;
@@ -31529,9 +31545,72 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
         Ok(lang_value_to_compiled(&v))
     }
 
+    fn call_method(&mut self, target: &crate::meta::loader::CompiledValue, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
+        let lang_target = compiled_to_lang_value(target.clone());
+        let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
+        let v = self.interp.call_method(&lang_target, name, &lang_args).map_err(|e| e.to_string())?;
+        Ok(lang_value_to_compiled(&v))
+    }
+
+    fn get_property(&mut self, target: &crate::meta::loader::CompiledValue, name: &str) -> Result<crate::meta::loader::CompiledValue, String> {
+        let target = target.clone();
+        let name = name.to_string();
+        let v = self.with_temp_target(target, |interp| {
+            interp.eval(&crate::lang::ast::Expr::Field {
+                target: Box::new(crate::lang::ast::Expr::Var("__compiled_host_target__".to_string())),
+                name,
+            }).map_err(|e| e.to_string())
+        })?;
+        Ok(lang_value_to_compiled(&v))
+    }
+
+    fn set_property(&mut self, target: &crate::meta::loader::CompiledValue, name: &str, value: crate::meta::loader::CompiledValue) -> Result<(), String> {
+        // Best-effort: only structure-like targets can be updated through temp var.
+        let mut lang_target = compiled_to_lang_value(target.clone());
+        let lang_value = compiled_to_lang_value(value);
+        // Try direct structure update
+        if let Value::Structure(ref mut s) = lang_target {
+            let key = norm(name);
+            let orig = s.keys().find(|k| norm(k) == key).cloned().unwrap_or_else(|| name.to_string());
+            s.insert(orig, lang_value);
+            return Ok(());
+        }
+        let _ = (lang_target, lang_value);
+        Err(format!("property write `{}` is not supported by host for this target", name))
+    }
+
+    fn get_index(&mut self, target: &crate::meta::loader::CompiledValue, index: &crate::meta::loader::CompiledValue) -> Result<crate::meta::loader::CompiledValue, String> {
+        let lang_target = compiled_to_lang_value(target.clone());
+        let lang_index = compiled_to_lang_value(index.clone());
+        let v = self.with_temp_target(target.clone(), |interp| {
+            // Use eval of Index by temp vars
+            let key_i = "__compiled_host_index__".to_string();
+            let prev = interp.frames.last_mut().and_then(|fr| fr.vars.insert(key_i.clone(), lang_index.clone()));
+            let r = interp.eval(&crate::lang::ast::Expr::Index {
+                target: Box::new(crate::lang::ast::Expr::Var("__compiled_host_target__".to_string())),
+                index: Box::new(crate::lang::ast::Expr::Var(key_i.clone())),
+            }).map_err(|e| e.to_string());
+            if let Some(fr) = interp.frames.last_mut() {
+                match prev { Some(v) => { fr.vars.insert(key_i, v); } None => { fr.vars.remove(&key_i); } }
+            }
+            r
+        })?;
+        let _ = lang_target;
+        Ok(lang_value_to_compiled(&v))
+    }
+
     fn construct(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
         let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
         let v = self.interp.call_function(name, &lang_args).map_err(|e| e.to_string())?;
         Ok(lang_value_to_compiled(&v))
+    }
+
+    fn iterate(&mut self, value: &crate::meta::loader::CompiledValue) -> Result<Vec<crate::meta::loader::CompiledValue>, String> {
+        let v = compiled_to_lang_value(value.clone());
+        let items = match v {
+            Value::Array(items) => items,
+            _ => return Err("iteration is not supported by host for this value".to_string()),
+        };
+        Ok(items.iter().map(lang_value_to_compiled).collect())
     }
 }
