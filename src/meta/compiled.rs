@@ -2021,6 +2021,191 @@ impl<'a> CompiledVm<'a> {
                     let v = self.pop_value(&mut stack, &frame, ip)?;
                     stack.push(StackItem::Value(CompiledValue::String(v.display_1c())));
                 }
+                69 => {
+                    // Булево
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let b = match &v {
+                        CompiledValue::Bool(b) => *b,
+                        CompiledValue::Number(n) => *n != 0.0,
+                        CompiledValue::String(s) => {
+                            let t = s.trim().to_lowercase();
+                            matches!(t.as_str(), "true" | "истина" | "да" | "1")
+                        }
+                        _ => false,
+                    };
+                    stack.push(StackItem::Value(CompiledValue::Bool(b)));
+                }
+                82 | 83 | 84 | 85 | 86 | 87 => {
+                    // Год/Месяц/День/Час/Минута/Секунда - minimal: only for Date(i64) not modeled; return 0 for unknown
+                    let _v = self.pop_value(&mut stack, &frame, ip)?;
+                    stack.push(StackItem::Value(CompiledValue::Number(0.0)));
+                }
+                57 | 58 => {
+                    // Лев / Прав
+                    let n = self.pop_value(&mut stack, &frame, ip)?;
+                    let s = self.pop_value(&mut stack, &frame, ip)?;
+                    let count = expect_number(&n, ip, "Лев/Прав")?.max(0.0) as usize;
+                    let text = match &s { CompiledValue::String(st) => st.clone(), other => other.display_1c() };
+                    let chars: Vec<char> = text.chars().collect();
+                    let out: String = if op == 57 {
+                        chars.into_iter().take(count).collect()
+                    } else {
+                        let skip = chars.len().saturating_sub(count);
+                        chars.into_iter().skip(skip).collect()
+                    };
+                    stack.push(StackItem::Value(CompiledValue::String(out)));
+                }
+                59 => {
+                    // Сред(Строка, Начало, Длина)
+                    let len_v = self.pop_value(&mut stack, &frame, ip)?;
+                    let start_v = self.pop_value(&mut stack, &frame, ip)?;
+                    let s = self.pop_value(&mut stack, &frame, ip)?;
+                    let start = (expect_number(&start_v, ip, "Сред")? as isize - 1).max(0) as usize;
+                    let len = expect_number(&len_v, ip, "Сред")?.max(0.0) as usize;
+                    let text = match &s { CompiledValue::String(st) => st.clone(), other => other.display_1c() };
+                    let out: String = text.chars().skip(start).take(len).collect();
+                    stack.push(StackItem::Value(CompiledValue::String(out)));
+                }
+                60 => {
+                    // Найти(Строка, ПодстрокаПоиска)
+                    let needle = self.pop_value(&mut stack, &frame, ip)?;
+                    let hay = self.pop_value(&mut stack, &frame, ip)?;
+                    let hay_s = match &hay { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let needle_s = match &needle { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let pos = if needle_s.is_empty() { 0usize } else {
+                        hay_s.find(&needle_s).map(|b| hay_s[..b].chars().count() + 1).unwrap_or(0)
+                    };
+                    stack.push(StackItem::Value(CompiledValue::Number(pos as f64)));
+                }
+                64 => {
+                    // КодСимвола(Строка, НомерСимвола?)
+                    let maybe_n = if !stack.is_empty() { Some(self.pop_value(&mut stack, &frame, ip)?) } else { None };
+                    let (s, n) = if let Some(v) = maybe_n {
+                        // could be (string, n) or just (string) depending; try to detect
+                        if matches!(v, CompiledValue::Number(_)) {
+                            let s = self.pop_value(&mut stack, &frame, ip)?;
+                            (s, expect_number(&v, ip, "КодСимвола")? as usize)
+                        } else {
+                            (v, 1usize)
+                        }
+                    } else {
+                        (CompiledValue::String(String::new()), 1usize)
+                    };
+                    let text = match &s { CompiledValue::String(st) => st.clone(), other => other.display_1c() };
+                    let code = text.chars().nth(n.saturating_sub(1)).map(|c| c as u32 as f64).unwrap_or(0.0);
+                    stack.push(StackItem::Value(CompiledValue::Number(code)));
+                }
+                93 | 94 => {
+                    // НачалоДня/КонецДня - passthrough for now
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    stack.push(StackItem::Value(v));
+                }
+                100 => {
+                    // СтрЗаменить(Строка, ПодстрокаПоиска, ПодстрокаЗамены)
+                    let repl = self.pop_value(&mut stack, &frame, ip)?;
+                    let needle = self.pop_value(&mut stack, &frame, ip)?;
+                    let hay = self.pop_value(&mut stack, &frame, ip)?;
+                    let hay_s = match &hay { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let needle_s = match &needle { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let repl_s = match &repl { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let out = if needle_s.is_empty() { hay_s } else { hay_s.replace(&needle_s, &repl_s) };
+                    stack.push(StackItem::Value(CompiledValue::String(out)));
+                }
+                101 => {
+                    // СтрЧислоСтрок
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let s = match &v { CompiledValue::String(st) => st.as_str(), _ => "" };
+                    let n = if s.is_empty() { 1 } else { s.lines().count().max(1) };
+                    stack.push(StackItem::Value(CompiledValue::Number(n as f64)));
+                }
+                102 => {
+                    // СтрПолучитьСтроку(Строка, НомерСтроки)
+                    let n = self.pop_value(&mut stack, &frame, ip)?;
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let s = match &v { CompiledValue::String(st) => st.clone(), other => other.display_1c() };
+                    let idx = (expect_number(&n, ip, "СтрПолучитьСтроку")? as isize - 1).max(0) as usize;
+                    let line = s.lines().nth(idx).unwrap_or("").to_string();
+                    stack.push(StackItem::Value(CompiledValue::String(line)));
+                }
+                105 => {
+                    // СтрЧислоВхождений(Строка, ПодстрокаПоиска)
+                    let needle = self.pop_value(&mut stack, &frame, ip)?;
+                    let hay = self.pop_value(&mut stack, &frame, ip)?;
+                    let hay_s = match &hay { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let needle_s = match &needle { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let count = if needle_s.is_empty() { 0 } else { hay_s.matches(&needle_s).count() };
+                    stack.push(StackItem::Value(CompiledValue::Number(count as f64)));
+                }
+                103 | 104 => {
+                    // Мин / Макс
+                    let b = self.pop_value(&mut stack, &frame, ip)?;
+                    let a = self.pop_value(&mut stack, &frame, ip)?;
+                    let na = expect_number(&a, ip, "Мин/Макс")?;
+                    let nb = expect_number(&b, ip, "Мин/Макс")?;
+                    let r = if op == 103 { na.min(nb) } else { na.max(nb) };
+                    stack.push(StackItem::Value(CompiledValue::Number(r)));
+                }
+                107 => {
+                    // ТипЗнч
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let name = match &v {
+                        CompiledValue::Undefined => "Неопределено",
+                        CompiledValue::Null => "Null",
+                        CompiledValue::Bool(_) => "Булево",
+                        CompiledValue::Number(_) => "Число",
+                        CompiledValue::String(_) => "Строка",
+                        CompiledValue::Date(_) => "Дата",
+                        CompiledValue::Empty => "Неопределено",
+                        CompiledValue::Array(_) => "Массив",
+                        CompiledValue::HostRef(_) => "Объект",
+                    }.to_string();
+                    stack.push(StackItem::Value(CompiledValue::String(name)));
+                }
+                108 => {
+                    // Тип(name)
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let name = match v { CompiledValue::String(s) => s, other => other.display_1c() };
+                    stack.push(StackItem::Value(CompiledValue::String(name)));
+                }
+                112 | 113 | 114 | 115 | 116 | 117 | 118 | 120 | 121 | 122 => {
+                    // unary math
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let n = expect_number(&v, ip, "math")?;
+                    let r = match op {
+                        112 => n.acos(),
+                        113 => n.asin(),
+                        114 => n.atan(),
+                        115 => n.cos(),
+                        116 => n.exp(),
+                        117 => n.ln(),
+                        118 => n.log10(),
+                        120 => n.sin(),
+                        121 => n.sqrt(),
+                        122 => n.tan(),
+                        _ => n,
+                    };
+                    stack.push(StackItem::Value(CompiledValue::Number(r)));
+                }
+                119 => {
+                    // Pow(base, exp)
+                    let exp = self.pop_value(&mut stack, &frame, ip)?;
+                    let base = self.pop_value(&mut stack, &frame, ip)?;
+                    let r = expect_number(&base, ip, "Pow")?.powf(expect_number(&exp, ip, "Pow")?);
+                    stack.push(StackItem::Value(CompiledValue::Number(r)));
+                }
+                127 => {
+                    // ТРег (title case)
+                    let v = self.pop_value(&mut stack, &frame, ip)?;
+                    let s = match &v { CompiledValue::String(s) => s.clone(), other => other.display_1c() };
+                    let mut out = String::new();
+                    let mut upper = true;
+                    for ch in s.chars() {
+                        if upper { for u in ch.to_uppercase() { out.push(u); } upper = false; }
+                        else { for l in ch.to_lowercase() { out.push(l); } }
+                        if ch.is_whitespace() || ch == '-' { upper = true; }
+                    }
+                    stack.push(StackItem::Value(CompiledValue::String(out)));
+                }
                 _ => {
                     return Err(CompiledEvalError::UnsupportedOpcode {
                         opcode: op,
