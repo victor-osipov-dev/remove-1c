@@ -1786,14 +1786,21 @@ impl<'a> CompiledVm<'a> {
                     // Method call pattern: receiver is a Property(target, propName) left on stack.
                     if let Some(StackItem::Property(_, prop_name)) = stack.last().cloned() {
                         if prop_name.eq_ignore_ascii_case(&name) {
+                            // obj.Method() where LdProp loaded the method name.
                             if let Some(StackItem::Property(target, _)) = stack.pop() {
                                 let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host { at: ip, message: format!("method call `{}` requires host", name) })?;
                                 let result = host.call_method(&target, &name, &call_args).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
                                 frame.last_return = result;
-                                if op == 21 {
-                                    // function result already stored in last_return; caller will LdRet if needed
-                                }
-                                // for CallProc (20) result is ignored by bytecode convention
+                                ip += 1;
+                                continue;
+                            }
+                        } else {
+                            // obj.prop.Method(): resolve prop to value, then call method on it.
+                            if let Some(StackItem::Property(target, prop)) = stack.pop() {
+                                let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host { at: ip, message: format!("method call `{}` requires host", name) })?;
+                                let receiver = host.get_property(&target, &prop).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
+                                let result = host.call_method(&receiver, &name, &call_args).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
+                                frame.last_return = result;
                                 ip += 1;
                                 continue;
                             }
