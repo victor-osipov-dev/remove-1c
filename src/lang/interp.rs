@@ -31504,5 +31504,7 @@ fn compiled_to_lang_value(v: crate::meta::loader::CompiledValue) -> Value {
         crate::meta::loader::CompiledValue::Number(n) => Value::Number(n),
         crate::meta::loader::CompiledValue::String(s) => Value::String(s),
         crate::meta::loader::CompiledValue::Date(d) => Value::String(d.to_string()),
+        crate::meta::loader::CompiledValue::HostRef(id) => Value::String(format!("<host:{}>", id)),
+        crate::meta::loader::CompiledValue::Array(_) => Value::Undefined,
     }
 }
