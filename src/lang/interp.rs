@@ -31541,8 +31541,47 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
 
     fn call_function(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
         let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
-        let v = self.interp.call_function(name, &lang_args).map_err(|e| e.to_string())?;
-        Ok(lang_value_to_compiled(&v))
+        match self.interp.call_function(name, &lang_args) {
+            Ok(v) => return Ok(lang_value_to_compiled(&v)),
+            Err(first_err) => {
+                // Constructor alias fallback (Новый <Тип> style names used as functions).
+                let alias = match norm(name).as_str() {
+                    "структура" | "structure" => Some("Структура"),
+                    "массив" | "array" => Some("Массив"),
+                    "соответствие" | "map" => Some("Соответствие"),
+                    "таблицазначений" | "valuetable" => Some("ТаблицаЗначений"),
+                    "списокзначений" | "valuelist" => Some("СписокЗначений"),
+                    "запрос" | "query" => Some("Запрос"),
+                    "уникальныйидентификатор" | "uuid" => Some("УникальныйИдентификатор"),
+                    _ => None,
+                };
+                if let Some(alias) = alias {
+                    if let Ok(v) = self.interp.call_function(alias, &lang_args) {
+                        return Ok(lang_value_to_compiled(&v));
+                    }
+                }
+                // Fallback: global common modules, then any common module export (BSL or compiled).
+                let (global_modules, all_modules) = self
+                    .interp
+                    .db
+                    .as_ref()
+                    .map(|db| {
+                        let global: Vec<String> = db.config.common_modules.iter().filter(|m| m.global).map(|m| m.name.clone()).collect();
+                        let all: Vec<String> = db.config.common_modules.iter().map(|m| m.name.clone()).collect();
+                        (global, all)
+                    })
+                    .unwrap_or_default();
+                for module_name in global_modules.iter().chain(all_modules.iter()) {
+                    let res = self.interp.call_common_module_exported(module_name, name, &lang_args, &[]);
+                    match res {
+                        Ok(v) => return Ok(lang_value_to_compiled(&v)),
+                        Err(LangError::Runtime(msg)) if msg.contains("не найдена") || msg.contains("не экспортирована") => continue,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Err(first_err.to_string())
+            }
+        }
     }
 
     fn call_method(&mut self, target: &crate::meta::loader::CompiledValue, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
@@ -31601,7 +31640,21 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
 
     fn construct(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
         let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
-        let v = self.interp.call_function(name, &lang_args).map_err(|e| e.to_string())?;
+        // Try direct name, then common 1C constructor aliases.
+        let v = self.interp.call_function(name, &lang_args)
+            .or_else(|_| {
+                let alias = match norm(name).as_str() {
+                    "структура" | "structure" => "Структура",
+                    "массив" | "array" => "Массив",
+                    "соответствие" | "map" => "Соответствие",
+                    "таблицазначений" | "valuetable" => "ТаблицаЗначений",
+                    "списокзначений" | "valuelist" => "СписокЗначений",
+                    "запрос" | "query" => "Запрос",
+                    _ => return Err(String::new()),
+                };
+                self.interp.call_function(alias, &lang_args).map_err(|e| e.to_string())
+            })
+            .map_err(|e| if e.is_empty() { format!("constructor `{}` is not supported by host", name) } else { e })?;
         Ok(lang_value_to_compiled(&v))
     }
 
