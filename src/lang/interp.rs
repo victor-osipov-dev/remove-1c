@@ -4659,6 +4659,8 @@ impl Interp {
             interp.frames[0].entry(norm("Проведен")).or_insert(Value::Bool(doc.posted));
             interp.frames[0].entry(norm("ПометкаУдаления")).or_insert(Value::Bool(doc.marked));
             interp.frames[0].entry(norm("Ссылка")).or_insert(Value::Ref(Ref::new(doc_type, &doc.number)));
+            interp.frames[0].entry(norm("ДополнительныеСвойства")).or_insert(Value::Structure(BTreeMap::new()));
+            interp.frames[0].entry(norm("ОбменДанными")).or_insert(Value::Structure(BTreeMap::new()));
             // Expose document attributes and tabular sections as variables (1C module context).
             for attr in &meta.attributes {
                 let v = interp.get_document_property(id, &attr.name).unwrap_or(Value::Undefined);
@@ -11505,7 +11507,12 @@ impl Interp {
                         return Ok(match norm(name).as_str() {
                             "записывать" | "write" => Value::Bool(st.write_enabled),
                             "замещать" | "replace" => Value::Bool(st.replace),
-                            "отбор" | "filter" => Value::Structure(st.filter.clone()),
+                            "отбор" | "filter" => {
+                                let mut m = BTreeMap::new();
+                                m.insert(MARKER_KEY.to_string(), Value::String("ОтборНабораЗаписей".into()));
+                                m.insert(ID_KEY.to_string(), Value::Number(id as f64));
+                                Value::Structure(m)
+                            }
                             "записи" | "records" => self.record_set_rows_value(id),
                             "количество" | "count" => Value::Number(st.rows.len() as f64),
                             "метаданные" | "metadata" => {
@@ -11569,6 +11576,39 @@ impl Interp {
                                 _ => {}
                             }
                         }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "отборнаборазаписей" | "recordsetfilter" => {
+                let mut m = BTreeMap::new();
+                m.insert(MARKER_KEY.to_string(), Value::String("ЭлементОтбораНабора".into()));
+                if let Some(v) = s.get(ID_KEY).cloned() { m.insert(ID_KEY.to_string(), v); }
+                m.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+                if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
+                    if let Some(st) = self.record_sets.get(id) {
+                        let field = name;
+                        let val = st.filter.get(field).or_else(|| st.filter.iter().find(|(k,_)| names_eq(k, field)).map(|(_,v)| v));
+                        if let Some(Value::Structure(fm)) = val {
+                            if let Some(v) = fm.get("Значение") { m.insert("Значение".to_string(), v.clone()); }
+                            if let Some(v) = fm.get("Использование") { m.insert("Использование".to_string(), v.clone()); }
+                        } else if let Some(v) = val { m.insert("Значение".to_string(), v.clone()); }
+                    }
+                }
+                return Ok(Value::Structure(m));
+            }
+            "элементотборанабора" | "filteritem" => {
+                let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                let field = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("");
+                let prop = norm(name);
+                if let Some(id) = id {
+                    if let Some(st) = self.record_sets.get(id) {
+                        if let Some(Value::Structure(fm)) = st.filter.get(field).or_else(|| st.filter.iter().find(|(k,_)| names_eq(k, field)).map(|(_,v)| v)) {
+                            if prop == "значение" || prop == "value" { return Ok(fm.get("Значение").cloned().unwrap_or(Value::Undefined)); }
+                            if prop == "использование" || prop == "use" { return Ok(fm.get("Использование").cloned().unwrap_or(Value::Bool(true))); }
+                        }
+                        if prop == "значение" || prop == "value" { return Ok(Value::Undefined); }
+                        if prop == "использование" || prop == "use" { return Ok(Value::Bool(false)); }
                     }
                 }
                 Ok(Value::Undefined)
@@ -17710,7 +17750,7 @@ impl Interp {
                     continue;
                 }
                 "регистратор" | "recorder" => { if let Value::Ref(r)=v { if !r.key.is_empty(){ entry.recorder = Some(r.clone()); } } continue; }
-                "номерстроки" | "lineno" | "linenumber" => { if let Some(n)=v.as_number(){ if n>0.0 { entry.line_no = n as u32; } } continue; }
+                "номерстроки" | "lineno" | "linenumber" => { if entry.recorder.is_some() { if let Some(n)=v.as_number(){ if n>0.0 { entry.line_no = n as u32; } } } continue; }
                 "активность" | "active" => { continue; }
                 "счетдт" | "debitaccount" | "accountdt" => { if !matches!(v, Value::Undefined) { entry.debit_account = v.clone(); } continue; }
                 "счеткт" | "creditaccount" | "accountct" => { if !matches!(v, Value::Undefined) { entry.credit_account = v.clone(); } continue; }
@@ -18986,6 +19026,34 @@ impl Interp {
                         // assigning whole subconto value is not expected via property; ignore
                         Ok(())
                     }
+                    "отборнаборазаписей" | "recordsetfilter" => {
+                        let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                        let Some(id) = id else { return Ok(()); };
+                        if let Some(st) = self.record_sets.get_mut(id) {
+                            let mut fm = BTreeMap::new();
+                            fm.insert("Значение".to_string(), value);
+                            fm.insert("Использование".to_string(), Value::Bool(true));
+                            let existing = st.filter.keys().find(|k| names_eq(k, name)).cloned();
+                            st.filter.insert(existing.unwrap_or_else(|| name.to_string()), Value::Structure(fm));
+                        }
+                        Ok(())
+                    }
+                    "элементотборанабора" | "filteritem" => {
+                        let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                        let field = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let Some(id) = id else { return Ok(()); };
+                        if let Some(st) = self.record_sets.get_mut(id) {
+                            let key = st.filter.keys().find(|k| names_eq(k, &field)).cloned().unwrap_or(field.clone());
+                            let entry = st.filter.entry(key).or_insert_with(|| Value::Structure(BTreeMap::new()));
+                            if let Value::Structure(fm) = entry {
+                                let prop = norm(name);
+                                if prop == "значение" || prop == "value" { fm.insert("Значение".to_string(), value); }
+                                else if prop == "использование" || prop == "use" { fm.insert("Использование".to_string(), value); }
+                                else { fm.insert(name.to_string(), value); }
+                            }
+                        }
+                        Ok(())
+                    }
                     "менеджерзаписи" => {
                         // allow setting fields on record manager markers (used as plain structures)
                         // fall through to variable-based nested assignment is not possible here;
@@ -19346,7 +19414,19 @@ impl Interp {
                     // stateful set
                     if let Some(idv) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
                         match m.as_str() {
-                            "добавить" | "add" => { return Ok(Some(self.record_set_add_row(idv)?)); }
+                            "добавить" | "add" => {
+                                let row = self.record_set_add_row(idv)?;
+                                if let Some(init) = args.first() {
+                                    if let Value::Structure(init_s) = init {
+                                        if let Some(rid) = Self::record_row_id(&row) {
+                                            if let Some(rs) = self.record_rows.get_mut(rid) {
+                                                for (k,v) in init_s.iter() { if !k.starts_with('\u{1}') { rs.fields.insert(k.clone(), v.clone()); } }
+                                            }
+                                        }
+                                    }
+                                }
+                                return Ok(Some(row));
+                            }
                             "очистить" | "clear" => { self.record_set_clear(idv); return Ok(Some(Value::Undefined)); }
                             "удалить" | "delete" => {
                                 let idx = args.first().and_then(|v| v.as_number()).unwrap_or(-1.0) as isize;
@@ -24311,12 +24391,14 @@ impl Interp {
                         },
                         "менеджеррегистрасведений" => match m.as_str() {
                             "создатьнаборзаписей" | "createrecordset" => {
-                                let mut set = BTreeMap::new();
-                                set.insert(MARKER_KEY.to_string(), Value::String("НаборЗаписей".into()));
-                                set.insert(NAME_KEY.to_string(), Value::String(own.clone()));
-                                set.insert(ITEMS_KEY.to_string(), Value::Array(Vec::new()));
-                                set.insert("Отбор".to_string(), Value::Structure(BTreeMap::new()));
-                                Ok(Value::Structure(set))
+                                let mut filter = BTreeMap::new();
+                                let mut reg_item = BTreeMap::new();
+                                reg_item.insert("Значение".to_string(), Value::Undefined);
+                                reg_item.insert("Использование".to_string(), Value::Bool(false));
+                                filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::InformationRegister, kind_text: "information".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                let id = self.record_sets.len(); self.record_sets.push(state);
+                                Ok(self.record_set_marker(id))
                             }
                             "создатьменеджерзаписи" | "createrecordmanager" => {
                                 Ok(self.new_record_manager_marker(&own, ObjectKind::InformationRegister))
@@ -24333,16 +24415,14 @@ impl Interp {
                         },
                         "менеджеррегистранакопления" => match m.as_str() {
                             "создатьнаборзаписей" | "createrecordset" => {
-                                let mut set = BTreeMap::new();
-                                set.insert(MARKER_KEY.to_string(), Value::String("НаборЗаписей".into()));
-                                set.insert(NAME_KEY.to_string(), Value::String(own.clone()));
-                                set.insert(
-                                    NAME_KEY.to_string() + "_kind",
-                                    Value::String("accumulation".into()),
-                                );
-                                set.insert(ITEMS_KEY.to_string(), Value::Array(Vec::new()));
-                                set.insert("Отбор".to_string(), Value::Structure(BTreeMap::new()));
-                                Ok(Value::Structure(set))
+                                let mut filter = BTreeMap::new();
+                                let mut reg_item = BTreeMap::new();
+                                reg_item.insert("Значение".to_string(), Value::Undefined);
+                                reg_item.insert("Использование".to_string(), Value::Bool(false));
+                                filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccumulationRegister, kind_text: "accumulation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                let id = self.record_sets.len(); self.record_sets.push(state);
+                                Ok(self.record_set_marker(id))
                             }
                             "создатьменеджерзаписи" | "createrecordmanager" => {
                                 Ok(self.new_record_manager_marker(&own, ObjectKind::AccumulationRegister))
@@ -24358,16 +24438,14 @@ impl Interp {
                         },
                         "менеджеррегистрабухгалтерии" => match m.as_str() {
                             "создатьнаборзаписей" | "createrecordset" => {
-                                let mut set = BTreeMap::new();
-                                set.insert(MARKER_KEY.to_string(), Value::String("НаборЗаписей".into()));
-                                set.insert(NAME_KEY.to_string(), Value::String(own.clone()));
-                                set.insert(
-                                    NAME_KEY.to_string() + "_kind",
-                                    Value::String("accounting".into()),
-                                );
-                                set.insert(ITEMS_KEY.to_string(), Value::Array(Vec::new()));
-                                set.insert("Отбор".to_string(), Value::Structure(BTreeMap::new()));
-                                Ok(Value::Structure(set))
+                                let mut filter = BTreeMap::new();
+                                let mut reg_item = BTreeMap::new();
+                                reg_item.insert("Значение".to_string(), Value::Undefined);
+                                reg_item.insert("Использование".to_string(), Value::Bool(false));
+                                filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccountingRegister, kind_text: "accounting".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                let id = self.record_sets.len(); self.record_sets.push(state);
+                                Ok(self.record_set_marker(id))
                             }
                             "создатьменеджерзаписи" | "createrecordmanager" => {
                                 Ok(self.new_record_manager_marker(&own, ObjectKind::AccountingRegister))
@@ -24623,11 +24701,57 @@ impl Interp {
                             }
                             _ => Ok(Value::Undefined),
                         },
+                        "отборнаборазаписей" | "recordsetfilter" => {
+                            let set_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                            match m.as_str() {
+                                "найти" | "find" => {
+                                    let fname = args.get(0).map(|v| v.to_1c_string()).unwrap_or_default();
+                                    let mut m2 = BTreeMap::new();
+                                    m2.insert(MARKER_KEY.to_string(), Value::String("ЭлементОтбораНабора".into()));
+                                    if let Some(id) = set_id { m2.insert(ID_KEY.to_string(), Value::Number(id as f64)); }
+                                    m2.insert(NAME_KEY.to_string(), Value::String(fname));
+                                    Ok(Value::Structure(m2))
+                                }
+                                _ => Ok(Value::Undefined),
+                            }
+                        }
+                        "элементотборанабора" | "filteritem" => {
+                            let set_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
+                            let field = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            match m.as_str() {
+                                "установить" | "set" => {
+                                    let val = args.get(0).cloned().unwrap_or(Value::Undefined);
+                                    if let Some(id) = set_id {
+                                        if let Some(st) = self.record_sets.get_mut(id) {
+                                            let mut fm = BTreeMap::new();
+                                            fm.insert("Значение".to_string(), val);
+                                            fm.insert("Использование".to_string(), Value::Bool(true));
+                                            let existing = st.filter.keys().find(|k| names_eq(k, &field)).cloned();
+                                            st.filter.insert(existing.unwrap_or(field), Value::Structure(fm));
+                                        }
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                _ => Ok(Value::Undefined),
+                            }
+                        }
                         "наборзаписей" => {
                             let set_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
                             match m.as_str() {
                                 "добавить" | "add" => {
-                                    if let Some(id) = set_id { return self.record_set_add_row(id); }
+                                    if let Some(id) = set_id {
+                                        let row = self.record_set_add_row(id)?;
+                                        if let Some(init) = args.first() {
+                                            if let Value::Structure(init_s) = init {
+                                                if let Some(rid) = Self::record_row_id(&row) {
+                                                    if let Some(rs) = self.record_rows.get_mut(rid) {
+                                                        for (k,v) in init_s.iter() { if !k.starts_with('\u{1}') { rs.fields.insert(k.clone(), v.clone()); } }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        return Ok(row);
+                                    }
                                     Ok(Value::Undefined)
                                 }
                                 "очистить" | "clear" => {

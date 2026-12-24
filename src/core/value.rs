@@ -138,7 +138,17 @@ impl Value {
             Value::Date(s) => s.clone(),
             Value::Ref(r) => r.key.clone(),
             Value::Array(_) => String::new(),
-            Value::Structure(_) => String::new(),
+            Value::Structure(st) => {
+                if let Some(Value::String(kind)) = st.get("\u{1}1c_kind") {
+                    let k = kind.to_lowercase();
+                    if k == "элементотборанабора" || k == "элементотбора" {
+                        if let Some(v) = st.get("Значение") {
+                            return v.to_1c_string();
+                        }
+                    }
+                }
+                String::new()
+            }
             Value::Map(_) => String::new(),
             Value::Query(_) => "Запрос".to_string(),
             Value::QueryResult(_) => "РезультатЗапроса".to_string(),
