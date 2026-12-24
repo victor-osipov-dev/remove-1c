@@ -31536,20 +31536,34 @@ impl InterpCompiledHost<'_> {
 impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
     fn get_global(&mut self, name: &str) -> Option<crate::meta::loader::CompiledValue> {
         let v = self.interp.eval(&crate::lang::ast::Expr::Var(name.to_string())).ok()?;
-        // Keep Undefined only for explicitly-known globals; otherwise let VM treat as missing.
         if matches!(v, Value::Undefined) {
             let n = norm(name);
-            let known = matches!(n.as_str(),
-                "метаданные"|"metadata"|"константы"|"constants"|"справочники"|"catalogs"|
-                "документы"|"documents"|"перечисления"|"enums"|"регистрысведений"|"informationregisters"|
-                "регистрынакопления"|"accumulationregisters"|"регистрыбухгалтерии"|"accountingregisters"|
-                "планысчетов"|"chartsofaccounts"|"планывидовхарактеристик"|"chartsofcharacteristictypes"|
-                "планыобмена"|"exchangeplans"|"бизнеспроцессы"|"businessprocesses"|"задачи"|"tasks"|
-                "обработки"|"dataprocessors"|"отчеты"|"reports"|"пользователиинформационнойбазы"|
-                "infobaseusers"|"параметрысеанса"|"sessionparameters"|"хранилищеобщихнастроек"|
-                "commonsettingsstorage"|"хранилищесистемныхнастроек"|"systemsettingsstorage"
-            );
-            if !known { return None; }
+            let marker_kind = match n.as_str() {
+                "метаданные"|"metadata" => "Метаданные",
+                "константы"|"constants" => "Константы",
+                "справочники"|"catalogs" => "Справочники",
+                "документы"|"documents" => "Документы",
+                "перечисления"|"enums" => "Перечисления",
+                "регистрысведений"|"informationregisters" => "РегистрыСведений",
+                "регистрынакопления"|"accumulationregisters" => "РегистрыНакопления",
+                "регистрыбухгалтерии"|"accountingregisters" => "РегистрыБухгалтерии",
+                "планысчетов"|"chartsofaccounts" => "ПланыСчетов",
+                "планывидовхарактеристик"|"chartsofcharacteristictypes" => "ПланыВидовХарактеристик",
+                "планыобмена"|"exchangeplans" => "ПланыОбмена",
+                "бизнеспроцессы"|"businessprocesses" => "БизнесПроцессы",
+                "задачи"|"tasks" => "Задачи",
+                "обработки"|"dataprocessors" => "Обработки",
+                "отчеты"|"reports" => "Отчеты",
+                "пользователиинформационнойбазы"|"infobaseusers" => "ПользователиИнформационнойБазы",
+                "параметрысеанса"|"sessionparameters" => "ПараметрыСеанса",
+                "хранилищеобщихнастроек"|"commonsettingsstorage" => "ХранилищеОбщихНастроек",
+                "хранилищесистемныхнастроек"|"systemsettingsstorage" => "ХранилищеСистемныхНастроек",
+                _ => return None,
+            };
+            let mut s = BTreeMap::new();
+            s.insert("\u{1}1c_kind".to_string(), Value::String(marker_kind.to_string()));
+            s.insert("\u{1}1c_name".to_string(), Value::String(marker_kind.to_string()));
+            return Some(lang_value_to_compiled(&Value::Structure(s)));
         }
         Some(lang_value_to_compiled(&v))
     }
