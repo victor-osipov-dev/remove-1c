@@ -87,8 +87,8 @@ use crate::storage::{Cd1BlobRef, Cd1File, Cd1Row, Cd1Table, Cd1Value, DateTime};
 #[path = "compiled.rs"]
 mod compiled;
 pub use compiled::{
-    opcode_name, CompiledCommand, CompiledConst, CompiledEvalError, CompiledInfo, CompiledModule,
-    CompiledModuleCounts, CompiledProc, CompiledValue, CompiledVar, CompiledVm,
+    opcode_name, CompiledCommand, CompiledConst, CompiledEvalError, CompiledHost, CompiledInfo,
+    CompiledModule, CompiledModuleCounts, CompiledProc, CompiledValue, CompiledVar, CompiledVm,
 };
 
 /// Stream table rows through the paged 1CD reader; the callback gets the row

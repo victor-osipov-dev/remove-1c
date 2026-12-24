@@ -6869,22 +6869,26 @@ impl Interp {
         method: &str,
         args: &[Value],
     ) -> Result<Option<Value>, LangError> {
-        let Some(db) = &self.db else { return Ok(None); };
-        let Some(module) = db.config.compiled_module(module_name) else { return Ok(None); };
-        let Some(proc) = module.procedure(method) else { return Ok(None); };
-        if !proc.is_exported() {
-            return Err(LangError::Runtime(format!(
-                "процедура/функция {} не экспортирована из общего модуля {}",
-                method, module_name
-            )));
-        }
+        let (module, proc_name) = {
+            let Some(db) = &self.db else { return Ok(None); };
+            let Some(module) = db.config.compiled_module(module_name) else { return Ok(None); };
+            let Some(proc) = module.procedure(method) else { return Ok(None); };
+            if !proc.is_exported() {
+                return Err(LangError::Runtime(format!(
+                    "процедура/функция {} не экспортирована из общего модуля {}",
+                    method, module_name
+                )));
+            }
+            (module.clone(), proc.name.clone())
+        };
         let compiled_args: Vec<crate::meta::loader::CompiledValue> = args
             .iter()
             .map(lang_value_to_compiled)
             .collect();
-        let mut vm = crate::meta::loader::CompiledVm::new(module);
+        let mut host = InterpCompiledHost { interp: self };
+        let mut vm = crate::meta::loader::CompiledVm::with_host(&module, &mut host);
         let result = vm
-            .call(&proc.name, &compiled_args)
+            .call(&proc_name, &compiled_args)
             .map_err(|e| LangError::Runtime(format!("compiled-модуль {}.{}: {}", module_name, method, e)))?;
         Ok(Some(compiled_to_lang_value(result)))
     }
@@ -31506,5 +31510,28 @@ fn compiled_to_lang_value(v: crate::meta::loader::CompiledValue) -> Value {
         crate::meta::loader::CompiledValue::Date(d) => Value::String(d.to_string()),
         crate::meta::loader::CompiledValue::HostRef(id) => Value::String(format!("<host:{}>", id)),
         crate::meta::loader::CompiledValue::Array(_) => Value::Undefined,
+    }
+}
+
+struct InterpCompiledHost<'a> {
+    interp: &'a mut Interp,
+}
+
+impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
+    fn get_global(&mut self, name: &str) -> Option<crate::meta::loader::CompiledValue> {
+        let v = self.interp.eval(&crate::lang::ast::Expr::Var(name.to_string())).ok()?;
+        Some(lang_value_to_compiled(&v))
+    }
+
+    fn call_function(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
+        let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
+        let v = self.interp.call_function(name, &lang_args).map_err(|e| e.to_string())?;
+        Ok(lang_value_to_compiled(&v))
+    }
+
+    fn construct(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
+        let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
+        let v = self.interp.call_function(name, &lang_args).map_err(|e| e.to_string())?;
+        Ok(lang_value_to_compiled(&v))
     }
 }
