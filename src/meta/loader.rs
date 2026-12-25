@@ -655,9 +655,9 @@ fn parse_schema_table(value: &V8Value) -> Result<SchemaTable, String> {
 
 fn parse_schema_field(value: &V8Value) -> Result<SchemaField, String> {
     let list = expect_list(value, "schema field")?;
-    if list.len() < 5 {
+    if list.len() < 4 {
         return Err(format!(
-            "schema field: expected at least 5 elements, got {}",
+            "schema field: expected at least 4 elements, got {}",
             list.len()
         ));
     }
@@ -669,7 +669,7 @@ fn parse_schema_field(value: &V8Value) -> Result<SchemaField, String> {
         types.push(parse_schema_type(ty)?);
     }
     let default_value = expect_str(&list[3], "field default")?.to_string();
-    let extra = expect_i64(&list[4], "field extra")?;
+    let extra = list.get(4).and_then(|v| expect_i64(v, "field extra").ok()).unwrap_or(0);
     Ok(SchemaField {
         name,
         nullable,
@@ -681,9 +681,9 @@ fn parse_schema_field(value: &V8Value) -> Result<SchemaField, String> {
 
 fn parse_schema_type(value: &V8Value) -> Result<SchemaType, String> {
     let list = expect_list(value, "schema type")?;
-    if list.len() < 5 {
+    if list.len() < 4 {
         return Err(format!(
-            "schema type: expected at least 5 elements, got {}",
+            "schema type: expected at least 4 elements, got {}",
             list.len()
         ));
     }
@@ -691,7 +691,7 @@ fn parse_schema_type(value: &V8Value) -> Result<SchemaType, String> {
     let size_raw = expect_u32(&list[1], "type size")?;
     let precision = expect_u32(&list[2], "type precision")?;
     let ref_table = expect_str(&list[3], "type ref table")?.to_string();
-    let ref_kind = expect_i64(&list[4], "type ref kind")?;
+    let ref_kind = list.get(4).and_then(|v| expect_i64(v, "type ref kind").ok()).unwrap_or(0);
     Ok(SchemaType {
         code,
         size_raw,
