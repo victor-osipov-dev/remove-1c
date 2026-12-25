@@ -5819,6 +5819,9 @@ impl Interp {
                             marker.insert(NAME_KEY.to_string(), Value::String(module_name));
                             return Ok(Value::Structure(marker));
                         }
+                        if let Some(v) = self.resolve_global_common_var(name)? {
+                            return Ok(v);
+                        }
                         Err(LangError::Runtime(format!(
                             "переменная не определена: {}",
                             name
@@ -6934,6 +6937,31 @@ impl Interp {
             .iter()
             .find(|m| names_eq(&m.name, name))
             .map(|m| m.name.clone())
+    }
+
+    fn resolve_global_common_var(&mut self, name: &str) -> Result<Option<Value>, LangError> {
+        let (names, fallback_texts): (Vec<String>, Vec<(String, String)>) = {
+            let Some(db) = &self.db else { return Ok(None); };
+            let names: Vec<String> = db.config.common_modules.iter().filter(|m| m.global).map(|m| m.name.clone()).collect();
+            let texts = db.config.common_modules.iter().filter(|m| m.global).map(|m| (m.name.clone(), m.module.to_lowercase())).collect();
+            (names, texts)
+        };
+        let needle = norm(name);
+        for module_name in &names {
+            if let Ok((_key, program)) = self.common_module_program(module_name) {
+                let has = program.vars.iter().any(|v| norm(v) == needle);
+                if has {
+                    let v = self.common_module_vars.get(&norm(module_name)).and_then(|m| m.get(&needle)).cloned().unwrap_or(Value::Undefined);
+                    return Ok(Some(v));
+                }
+            } else if let Some((_, low)) = fallback_texts.iter().find(|(n, _)| names_eq(n, module_name)) {
+                let pat = format!("перем {}", needle);
+                if low.contains(&pat) || low.contains(&format!("var {}", needle)) {
+                    return Ok(Some(Value::Undefined));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn call_global_common_module(
