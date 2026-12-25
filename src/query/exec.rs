@@ -1267,13 +1267,35 @@ fn virtual_namespaces(
     names
 }
 
-fn period_key_from_expr(expr: &Expr, env: &EvalEnv) -> Result<i64, QueryError> {
-    let empty = RowData::default();
-    let value = eval_expr(expr, &empty, env)?;
+fn period_key_from_value(value: &Value) -> Result<i64, QueryError> {
     match value {
-        Value::Date(s) | Value::String(s) => parse_date_key(&s).ok_or_else(|| {
+        Value::Undefined | Value::Null => Ok(0),
+        Value::Date(s) | Value::String(s) => parse_date_key(s).ok_or_else(|| {
             QueryError::Unsupported(format!("invalid period date: {}", s))
         }),
+        Value::Structure(m) => {
+            let kind = m.get("\u{1}1c_kind").and_then(|v| if let Value::String(s)=v { Some(s.as_str()) } else { None }).unwrap_or("");
+            if kind.eq_ignore_ascii_case("МоментВремени") || kind.eq_ignore_ascii_case("PointInTime") {
+                if let Some(v) = m.get("Дата").or_else(|| m.get("Date")) {
+                    return period_key_from_value(v);
+                }
+            }
+            if kind.eq_ignore_ascii_case("Граница") || kind.eq_ignore_ascii_case("Boundary") {
+                // Граница(МоментВремени/Дата, ВидГраницы)
+                if let Some(Value::Array(args)) = m.get("\u{1}1c_args") {
+                    if let Some(v) = args.first() {
+                        return period_key_from_value(v);
+                    }
+                }
+            }
+            // Fallback: any structure with a Дата/Date field
+            if let Some(v) = m.get("Дата").or_else(|| m.get("Date")) {
+                if !matches!(v, Value::Undefined | Value::Null) {
+                    return period_key_from_value(v);
+                }
+            }
+            Err(QueryError::Unsupported(format!("period must be a date or string, got {}", value)))
+        }
         Value::Number(_) => Err(QueryError::Unsupported(
             "numeric period is not supported; use a date or string".into(),
         )),
@@ -1284,13 +1306,26 @@ fn period_key_from_expr(expr: &Expr, env: &EvalEnv) -> Result<i64, QueryError> {
     }
 }
 
+fn period_key_from_expr(expr: &Expr, env: &EvalEnv) -> Result<i64, QueryError> {
+    let empty = RowData::default();
+    let value = eval_expr(expr, &empty, env)?;
+    period_key_from_value(&value)
+}
+
 fn optional_period_arg(
     args: &[Option<Expr>],
     index: usize,
     env: &EvalEnv,
 ) -> Result<Option<i64>, QueryError> {
     match args.get(index) {
-        Some(Some(e)) => Ok(Some(period_key_from_expr(e, env)?)),
+        Some(Some(e)) => {
+            let empty = RowData::default();
+            let value = eval_expr(e, &empty, env)?;
+            if matches!(value, Value::Undefined | Value::Null) {
+                return Ok(None);
+            }
+            Ok(Some(period_key_from_value(&value)?))
+        }
         _ => Ok(None),
     }
 }

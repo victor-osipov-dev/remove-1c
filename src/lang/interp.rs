@@ -7546,6 +7546,21 @@ impl Interp {
                 Ok(Value::String(format_value(&arg(0), &fmt)))
             }
             "текущаядата" | "currentdate" => Ok(Value::Date(crate::app::now_date())),
+            "моментвремени" | "pointintime" => {
+                let mut m = BTreeMap::new();
+                m.insert(MARKER_KEY.to_string(), Value::String("МоментВремени".into()));
+                m.insert("Дата".to_string(), arg(0));
+                m.insert("Ссылка".to_string(), arg(1));
+                Ok(Value::Structure(m))
+            }
+            "граница" | "boundary" => {
+                let mut m = BTreeMap::new();
+                m.insert(MARKER_KEY.to_string(), Value::String("Граница".into()));
+                m.insert("\u{1}1c_args".to_string(), Value::Array(args.to_vec()));
+                m.insert("Значение".to_string(), arg(0));
+                m.insert("ВидГраницы".to_string(), arg(1));
+                Ok(Value::Structure(m))
+            }
             "текущаядатасеанса" | "currentsessiondate" => {
                 let session = self
                     .db
@@ -24848,6 +24863,18 @@ impl Interp {
                                     let state = RecordSetState { register: reg.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
                                     let id = self.record_sets.len(); self.record_sets.push(state);
                                     Ok(self.record_set_marker(id))
+                                }
+                                _ => Ok(Value::Undefined),
+                            }
+                        }
+                        "движениядокумента" | "documentmovements" => {
+                            let doc_type = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let doc_number = s.get("\u{1}1c_doc_number").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            match m.as_str() {
+                                "записать" | "write" => {
+                                    let ids: Vec<usize> = self.record_sets.iter().enumerate().filter(|(_,rs)| match &rs.registrar { Value::Ref(r)=> names_eq(&r.object,&doc_type) && r.key==doc_number, _=>false }).map(|(i,_)| i).collect();
+                                    for id in ids { self.write_record_set_state(id, args)?; }
+                                    Ok(Value::Undefined)
                                 }
                                 _ => Ok(Value::Undefined),
                             }
