@@ -5822,6 +5822,11 @@ impl Interp {
                         if let Some(v) = self.resolve_global_common_var(name)? {
                             return Ok(v);
                         }
+                        // UPP-style global variables (гл...) are often initialized in app/global modules
+                        // not fully modeled here; treat as Undefined to keep business logic running.
+                        if norm(name).starts_with("гл") {
+                            return Ok(Value::Undefined);
+                        }
                         Err(LangError::Runtime(format!(
                             "переменная не определена: {}",
                             name
