@@ -5410,6 +5410,37 @@ fn build_configuration_with_resources(
         }
     }
     if let Some(resources) = resources.as_deref() {
+        for draft in &drafts {
+            let key = draft.desc.guid.to_ascii_lowercase();
+            if !used.contains(&key) {
+                continue;
+            }
+            let Some((obj_name, kind)) = object_meta.get(&key) else {
+                continue;
+            };
+            if *kind != ObjectKind::Catalog {
+                continue;
+            }
+            let mut keys = vec![key.clone()];
+            if let Some(type_guid) = &draft.type_guid {
+                keys.push(type_guid.to_ascii_lowercase());
+            }
+            if let Some(mapping) = mapping_by_guid.get(key.as_str()) {
+                keys.push(mapping.object_guid.to_ascii_lowercase());
+                if !mapping.type_guid.is_empty() {
+                    keys.push(mapping.type_guid.to_ascii_lowercase());
+                }
+            }
+            if let Some(items) = keys
+                .iter()
+                .find_map(|k| resources.predefined_catalog_items.get(k))
+            {
+                object_extras
+                    .entry(obj_name.clone())
+                    .or_default()
+                    .predefined_catalog_items = items.clone();
+            }
+        }
         attach_dcs_templates(
             &mut object_extras,
             &extras_objects,
@@ -5718,6 +5749,8 @@ struct DecodedConfigResources {
     compiled_common_modules: BTreeMap<String, Arc<CompiledModule>>,
     /// Malformed compiled common module images recorded during loading.
     compiled_common_module_errors: Vec<String>,
+    /// Catalog predefined item name -> item code from `<guid>.1c` resources.
+    predefined_catalog_items: HashMap<String, BTreeMap<String, String>>,
 }
 
 /// Decodes template metadata (CONFIG class 2 `Template`) and wraps the
@@ -6007,6 +6040,56 @@ fn decode_dcs_templates(
 /// (plain text or binary module container), then numeric-suffix module
 /// resources (`.1` record set / help, `.2`/`.3` manager and object modules,
 /// `.14`/`.15`/`.16` chart modules).
+/// Decodes `<catalog guid>.1c` value-table resources holding catalog
+/// predefined items. Each predefined item in the V8 tree is a `[2, index, 7,
+/// ...type/guid descriptors..., {"S", name}, {"S", code}, {"S", description},
+/// ...]` record; the map is `predefined name -> item code`.
+fn decode_predefined_catalog_resources(
+    config_entries: &[crate::storage::dt::DtEntry],
+) -> HashMap<String, BTreeMap<String, String>> {
+    let mut out = HashMap::new();
+    for entry in config_entries {
+        if !entry.name.ends_with(".1c") {
+            continue;
+        }
+        let Some(cf) = decode_config_file(entry.name.clone(), &entry.data) else {
+            continue;
+        };
+        let mut items = BTreeMap::new();
+        collect_predefined_catalog_items(&cf.value, &mut items);
+        if !items.is_empty() {
+            out.insert(config_file_base_lower(&entry.name), items);
+        }
+    }
+    out
+}
+
+fn collect_predefined_catalog_items(v: &V8Value, out: &mut BTreeMap<String, String>) {
+    if let V8Value::List(items) = v {
+        if items.len() >= 8
+            && items[0].as_f64() == Some(2.0)
+            && items[2].as_f64() == Some(7.0)
+        {
+            let str_pair = |i: usize| match items.get(i) {
+                Some(V8Value::List(pair))
+                    if pair.len() >= 2 && pair[0].as_str() == Some("S") =>
+                {
+                    pair[1].as_str().map(|s| s.to_string())
+                }
+                _ => None,
+            };
+            if let (Some(name), Some(code)) = (str_pair(6), str_pair(7)) {
+                if !name.is_empty() {
+                    out.insert(name, code);
+                }
+            }
+        }
+        for item in items {
+            collect_predefined_catalog_items(item, out);
+        }
+    }
+}
+
 fn decode_config_resources(
     config_entries: &[crate::storage::dt::DtEntry],
     file_to_guid: &HashMap<String, String>,
@@ -6059,6 +6142,7 @@ fn decode_config_resources(
         dcs_templates: Vec::new(),
         compiled_common_modules,
         compiled_common_module_errors,
+        predefined_catalog_items: decode_predefined_catalog_resources(config_entries),
     }
 }
 
@@ -6096,7 +6180,10 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
         // raw payloads are released as soon as the pass finishes.
         let mut resource_entries: Vec<crate::storage::dt::DtEntry> = Vec::new();
         for entry in &entry_refs {
-            if entry.name.ends_with(".0") || auxiliary_resource_suffix(&entry.name).is_some() {
+            if entry.name.ends_with(".0")
+                || entry.name.ends_with(".1c")
+                || auxiliary_resource_suffix(&entry.name).is_some()
+            {
                 if entry.name.ends_with(".0")
                     && template_guids.contains(&config_file_base_lower(&entry.name))
                 {
@@ -6284,6 +6371,7 @@ fn cf_entry_used_by_config(name: &str) -> bool {
     !name.contains('.')
         || name.ends_with(".0")
         || name.ends_with(".a")
+        || name.ends_with(".1c")
         || auxiliary_resource_suffix(name).is_some()
 }
 
@@ -6566,6 +6654,7 @@ fn build_configuration_from_cf_entries(
         dcs_templates,
         compiled_common_modules: compiled_modules,
         compiled_common_module_errors: compiled_errors,
+        predefined_catalog_items: decode_predefined_catalog_resources(&config_entries),
     };
     let mut config = build_configuration_with_resources(
         &files,
@@ -7019,6 +7108,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         dcs_templates,
         compiled_common_modules: compiled_modules,
         compiled_common_module_errors: compiled_errors,
+        predefined_catalog_items: decode_predefined_catalog_resources(&config_entries),
     };
     let mut config = build_configuration_with_resources(
         &files,

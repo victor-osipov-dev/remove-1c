@@ -7472,6 +7472,20 @@ impl Interp {
                         // item's real reference key (code): predefined names such
                         // as `Код2530` correspond to item code `2530`.
                         if let Some(db) = &self.db {
+                            if let Some(code) = db
+                                .config
+                                .object_extras_for(&catalog)
+                                .and_then(|e| {
+                                    e.predefined_catalog_items
+                                        .iter()
+                                        .find(|(n, _)| names_eq(n, name))
+                                        .map(|(_, code)| code.clone())
+                                })
+                            {
+                                if !code.is_empty() {
+                                    return Ok(Value::Ref(Ref::new(&catalog, &code)));
+                                }
+                            }
                             let items = db
                                 .catalogs
                                 .iter()
@@ -25810,6 +25824,13 @@ impl Interp {
             }
         }
         let exec_params = effective_query_params(&text, &merged_params);
+        if let Some(path) = std::env::var_os("REMOVE1C_QUERY_DUMP") {
+            if text.contains("РедактируемыеРеквизитыКодаДоходаНДФЛ") {
+                let mut side = std::path::PathBuf::from(&path);
+                side.set_extension("params.txt");
+                let _ = std::fs::write(side, format!("{:#?}", exec_params));
+            }
+        }
         let initial_temps: BTreeMap<String, crate::query::QueryResult> = manager
             .and_then(|mid| self.temp_table_managers.get(mid))
             .map(|state| {

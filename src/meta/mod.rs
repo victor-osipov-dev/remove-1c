@@ -757,6 +757,10 @@ pub struct ObjectExtras {
     /// exposed via [`Configuration::functional_option_storage`]; per-object
     /// extras leave it empty.
     pub functional_option_storages: BTreeMap<String, FunctionalOptionStorage>,
+    /// Catalog predefined item name -> loaded item code, decoded from the
+    /// catalog's `<guid>.1c` value-table resource (predefined items metadata).
+    /// Per-object extras of catalogs; empty for other objects.
+    pub predefined_catalog_items: BTreeMap<String, String>,
 }
 
 /// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
