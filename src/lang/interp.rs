@@ -7468,7 +7468,46 @@ impl Interp {
                     Value::DocumentsRoot => self.documents_root_property(name),
                     Value::CatalogManager(catalog) => {
                         // `Справочники.X.<PredefinedName>` returns a reference to
-                        // the predefined catalog item (modeled key = item name).
+                        // the predefined catalog item. Resolve it to the loaded
+                        // item's real reference key (code): predefined names such
+                        // as `Код2530` correspond to item code `2530`.
+                        if let Some(db) = &self.db {
+                            let items = db
+                                .catalogs
+                                .iter()
+                                .find(|(k, _)| names_eq(k, &catalog))
+                                .map(|(_, items)| items.as_slice());
+                            if let Some(items) = items {
+                                if let Some(item) = items
+                                    .iter()
+                                    .find(|i| i.code.eq_ignore_ascii_case(name))
+                                {
+                                    return Ok(Value::Ref(Ref::new(&catalog, &item.code)));
+                                }
+                                let stripped = ["Код", "Code"]
+                                    .iter()
+                                    .find_map(|prefix| {
+                                        name.get(..prefix.len())
+                                            .filter(|head| head.eq_ignore_ascii_case(prefix))
+                                            .and_then(|_| name.get(prefix.len()..))
+                                    })
+                                    .map(str::trim);
+                                if let Some(code) = stripped {
+                                    if let Some(item) = items
+                                        .iter()
+                                        .find(|i| i.code.eq_ignore_ascii_case(code))
+                                    {
+                                        return Ok(Value::Ref(Ref::new(&catalog, &item.code)));
+                                    }
+                                }
+                                if let Some(item) = items
+                                    .iter()
+                                    .find(|i| i.description.eq_ignore_ascii_case(name))
+                                {
+                                    return Ok(Value::Ref(Ref::new(&catalog, &item.code)));
+                                }
+                            }
+                        }
                         Ok(Value::Ref(Ref::new(&catalog, name)))
                     }
                     Value::CatalogObject(id) => self.get_catalog_property(id, name),
