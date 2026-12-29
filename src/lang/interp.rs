@@ -14361,6 +14361,9 @@ impl Interp {
                     "общиемодули" | "commonmodules" => {
                         return Ok(self.common_modules_collection())
                     }
+                    "функциональныеопции" | "functionaloptions" => {
+                        return Ok(self.functional_options_collection())
+                    }
                     "подсистемы" | "subsystems" => return Ok(self.subsystems_collection()),
                     "элементыстиля" | "styleelements" => {
                         return Ok(named_marker("ЭлементыСтиля", "ЭлементыСтиля"))
@@ -14905,6 +14908,7 @@ impl Interp {
                         | "формы" | "forms" | "команды" | "commands" | "макеты" | "templates"
                         | "значенияперечисления" | "enumvalues"
                         | "периодичностьрегистрасведений" | "inforegisterperiodicity"
+                        | "хранение" | "storage"
                 ) => Ok(s
                     .iter()
                     .find(|(k, _)| names_eq(k, name))
@@ -15433,6 +15437,23 @@ impl Interp {
         }
     }
 
+    /// `Метаданные.ФункциональныеОпции`: all decoded functional options as
+    /// metadata markers carrying their storage attribute (`Хранение`).
+    fn functional_options_collection(&self) -> Value {
+        let items: Vec<Value> = self
+            .db
+            .as_ref()
+            .map(|db| {
+                db.config
+                    .functional_option_storages()
+                    .keys()
+                    .map(|name| self.synthetic_metadata_marker("ФункциональныеОпции", name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::collection_marker("МетаданныеКоллекция", "ФункциональныеОпции", items)
+    }
+
     fn synthetic_metadata_marker(&self, collection: &str, object_name: &str) -> Value {
         let canonical = Self::metadata_collection_canonical(collection);
         let canonical = if canonical.is_empty() {
@@ -15463,6 +15484,74 @@ impl Interp {
             "ИмяКоллекции".to_string(),
             Value::String(canonical.to_string()),
         );
+        if canonical == "ФункциональныеОпции" {
+            if let Some(db) = &self.db {
+                if let Some(storage) = db.config.functional_option_storage(object_name) {
+                    let (owner_kind, owner_name, attribute) = match storage {
+                        crate::meta::FunctionalOptionStorage::Constant(name) => {
+                            let attr = db
+                                .config
+                                .objects
+                                .iter()
+                                .find(|o| o.kind == ObjectKind::Constant && names_eq(&o.name, name))
+                                .and_then(|o| o.attributes.first().map(|a| a.name.clone()))
+                                .unwrap_or_else(|| "Значение".to_string());
+                            (ObjectKind::Constant, name.clone(), attr)
+                        }
+                        crate::meta::FunctionalOptionStorage::Attribute {
+                            owner_kind,
+                            owner,
+                            attribute,
+                        } => (owner_kind.clone(), owner.clone(), attribute.clone()),
+                        crate::meta::FunctionalOptionStorage::Unresolved(_) => {
+                            (ObjectKind::Constant, String::new(), String::new())
+                        }
+                    };
+                    if !owner_name.is_empty() {
+                        let owner_full = format!(
+                            "{}.{}",
+                            Self::metadata_singular_name(&owner_kind),
+                            owner_name
+                        );
+                        let mut attr_marker = BTreeMap::new();
+                        attr_marker.insert(
+                            MARKER_KEY.to_string(),
+                            Value::String("ОбъектМетаданных".into()),
+                        );
+                        attr_marker
+                            .insert("Имя".to_string(), Value::String(attribute.clone()));
+                        attr_marker
+                            .insert("Синоним".to_string(), Value::String(attribute.clone()));
+                        attr_marker.insert(
+                            "ПолноеИмя".to_string(),
+                            Value::String(format!("{}.Реквизиты.{}", owner_full, attribute)),
+                        );
+                        attr_marker.insert(
+                            "ИмяКоллекции".to_string(),
+                            Value::String("Реквизиты".into()),
+                        );
+                        if let Some(ty) = db
+                            .config
+                            .objects
+                            .iter()
+                            .find(|o| o.kind == owner_kind && names_eq(&o.name, &owner_name))
+                            .and_then(|o| {
+                                o.attributes
+                                    .iter()
+                                    .find(|a| names_eq(&a.name, &attribute))
+                                    .map(|a| a.ty.clone())
+                            })
+                        {
+                            attr_marker.insert(
+                                "Тип".to_string(),
+                                Self::metadata_type_marker(&ty),
+                            );
+                        }
+                        s.insert("Хранение".to_string(), Value::Structure(attr_marker));
+                    }
+                }
+            }
+        }
         Value::Structure(s)
     }
 

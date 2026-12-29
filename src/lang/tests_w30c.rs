@@ -1407,3 +1407,54 @@ fn fill_property_values_ignores_source_without_named_properties() {
     .output;
     assert_eq!(res, vec!["Да"]);
 }
+
+#[test]
+fn functional_option_metadata_exposes_storage_attribute_and_parent() {
+    use crate::meta::{Attribute, AttributeRole, FunctionalOptionStorage, ObjectKind, TypeDef};
+    let mut config = crate::meta::demo::demo_configuration();
+    let catalog = config
+        .objects
+        .iter_mut()
+        .find(|o| o.kind == ObjectKind::Catalog)
+        .expect("demo catalog");
+    let owner_name = catalog.name.clone();
+    catalog.attributes.push(Attribute {
+        name: "ОпцияХранилище".into(),
+        synonym: "Опция хранилище".into(),
+        ty: TypeDef::Boolean,
+        required: false,
+        role: AttributeRole::Attribute,
+    });
+    let mut storages = std::collections::BTreeMap::new();
+    storages.insert(
+        "МояОпция".to_string(),
+        FunctionalOptionStorage::Attribute {
+            owner_kind: ObjectKind::Catalog,
+            owner: owner_name.clone(),
+            attribute: "ОпцияХранилище".into(),
+        },
+    );
+    config.set_functional_option_storages(storages);
+    let db = Db::new(config);
+    let res = run_module_with_db(
+        &db,
+        r#"
+        Сообщить(Строка(Метаданные.ФункциональныеОпции.Количество()));
+        МО = Метаданные.ФункциональныеОпции["МояОпция"];
+        Сообщить(МО.Хранение.Родитель().ПолноеИмя());
+        Сообщить(МО.Хранение.Имя);
+        Сообщить(МО.ПолноеИмя());
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(
+        res,
+        vec![
+            "1",
+            &format!("Справочник.{}", owner_name),
+            "ОпцияХранилище",
+            "ФункциональнаяОпция.МояОпция",
+        ]
+    );
+}
