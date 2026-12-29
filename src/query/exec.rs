@@ -6390,7 +6390,7 @@ fn date_literal_value(digits: &str) -> Result<Value, QueryError> {
         (0, 0, 0)
     };
     Ok(Value::Date(format!(
-        "{:02}.{:02}.{:04} {}:{:02}:{:02}",
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
         d, mo, y, h, mi, se
     )))
 }

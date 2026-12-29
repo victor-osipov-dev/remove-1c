@@ -1589,6 +1589,54 @@ pub fn build_dt_db(
     let mut ref_maps: HashMap<String, HashMap<Vec<u8>, Ref>> = HashMap::new();
     let mut ref_by_id: HashMap<Vec<u8>, Ref> = HashMap::new();
     for (plan, rows) in tables.iter().zip(collected.iter()) {
+        if plan.kind == ObjectKind::Enumeration {
+            // Enumeration fields in raw tables store the value GUID; map it
+            // to the same `Ref(enum name, member name)` used by BSL
+            // (`Перечисления.X.Y`) and by `db.enumerations`.
+            let id_pos = plan
+                .fields
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case("ID"));
+            let order_pos = plan
+                .fields
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case("EnumOrder"));
+            let mut items: Vec<(f64, Vec<u8>)> = Vec::new();
+            if let Some(id_pos) = id_pos {
+                for row in rows {
+                    let Some(id) = plan
+                        .field_position(&plan.fields[id_pos], row.len())
+                        .and_then(|p| at(row, p))
+                        .and_then(binary_key)
+                    else {
+                        continue;
+                    };
+                    let order = order_pos
+                        .and_then(|idx| plan.field_position(&plan.fields[idx], row.len()))
+                        .and_then(|p| at(row, p))
+                        .map(dt_number)
+                        .unwrap_or(0.0);
+                    items.push((order, id));
+                }
+            }
+            items.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let names: Vec<String> = config
+                .object(&plan.object)
+                .map(|m| m.attributes.iter().map(|a| a.name.clone()).collect())
+                .unwrap_or_default();
+            let mut map = HashMap::new();
+            for (index, (_, id)) in items.into_iter().enumerate() {
+                let key = names.get(index).cloned().unwrap_or_else(|| hex(&id));
+                map.insert(id, Ref::new(&plan.object, &key));
+            }
+            for (id, reference) in &map {
+                ref_by_id.entry(id.clone()).or_insert_with(|| reference.clone());
+            }
+            ref_maps.insert(plan.table.clone(), map);
+            continue;
+        }
         let key_field = match plan.kind {
             ObjectKind::Catalog
             | ObjectKind::ChartOfAccounts

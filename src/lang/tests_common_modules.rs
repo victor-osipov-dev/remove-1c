@@ -341,7 +341,7 @@ fn parser_supports_adjacent_string_literals_and_12_digit_dates() {
         "#,
     )
     .unwrap();
-    assert_eq!(res.output, vec!["часть1часть2", "01.01.0001 0:00:00"]);
+    assert_eq!(res.output, vec!["часть1часть2", "01.01.0001 00:00:00"]);
 }
 
 #[test]

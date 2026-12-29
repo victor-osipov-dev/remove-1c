@@ -3078,7 +3078,7 @@ mod tests {
         assert!(form.open_error.is_none(), "{:?}", form.open_error);
         assert_eq!(
             form.get("Заголовок"),
-            Some(&Value::String("Отчёт с 01.01.0001 0:00:00".into()))
+            Some(&Value::String("Отчёт с 01.01.0001 00:00:00".into()))
         );
         assert!(form.messages.iter().any(|m| m.contains("Форма создана")));
         assert!(form.messages.iter().any(|m| m.contains("Форма открыта")));
@@ -3172,7 +3172,7 @@ mod tests {
         form.run_event(&mut db, FormEvent::CreateAtServer).unwrap();
         assert_eq!(
             form.get("Заголовок"),
-            Some(&Value::String("Отчёт с 01.02.2026 0:00:00".into()))
+            Some(&Value::String("Отчёт с 01.02.2026 00:00:00".into()))
         );
         assert_eq!(form.rekvizit("НетТакого"), Value::Undefined);
         // Attribute insertion order: layout/model attributes first.

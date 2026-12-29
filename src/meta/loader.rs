@@ -10479,6 +10479,22 @@ mod tests {
     }
 
     #[test]
+    fn predefined_catalog_items_decode_names_and_masked_codes() {
+        let text = r##"{2,106,7,
+            {"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,f150dc5c-585b-4005-ae4c-6af7b086877b}},
+            {"B",0},
+            {"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000000}},
+            {"S","Код2530"},
+            {"S","ХХХ3"},
+            {"S","Оплата труда в натуральной форме"},
+            {"N",0},0}"##;
+        let value = parse_v8_json(text).unwrap();
+        let mut items = BTreeMap::new();
+        collect_predefined_catalog_items(&value, &mut items);
+        assert_eq!(items.get("Код2530").map(String::as_str), Some("ХХХ3"));
+    }
+
+    #[test]
     fn inflates_real_infobase_payloads_when_available() {
         let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
         if !path.exists() {

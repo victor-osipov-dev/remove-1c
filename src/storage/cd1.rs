@@ -70,7 +70,7 @@ impl fmt::Display for DateTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:02}.{:02}.{:04} {}:{:02}:{:02}",
+            "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
             self.day, self.month, self.year, self.hour, self.minute, self.second
         )
     }

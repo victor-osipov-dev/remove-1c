@@ -8711,7 +8711,7 @@ mod tests {
 
         let boundaries = db.sequence_boundaries("SeqA");
         assert_eq!(boundaries.len(), 1);
-        assert_eq!(boundaries[0].period.as_deref(), Some("01.02.2026 9:30:00"));
+        assert_eq!(boundaries[0].period.as_deref(), Some("01.02.2026 09:30:00"));
         assert_eq!(
             boundaries[0].dims.get("Org"),
             Some(&Value::String("OrgA".into()))
@@ -8949,18 +8949,18 @@ mod tests {
                     calc_kind: Value::Ref(Ref::new("CalcChart", "K1")),
                     active: true,
                     storno: false,
-                    action_period: Some("01.01.2026 0:00:00".into()),
-                    action_period_from: Some("10.01.2026 0:00:00".into()),
-                    action_period_till: Some("31.01.2026 0:00:00".into()),
-                    base_period_from: Some("01.12.2025 0:00:00".into()),
-                    base_period_till: Some("31.12.2025 0:00:00".into()),
+                    action_period: Some("01.01.2026 00:00:00".into()),
+                    action_period_from: Some("10.01.2026 00:00:00".into()),
+                    action_period_till: Some("31.01.2026 00:00:00".into()),
+                    base_period_from: Some("01.12.2025 00:00:00".into()),
+                    base_period_till: Some("31.12.2025 00:00:00".into()),
                     dims: RowMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),
                     resources: RowMap::from([("Amount".into(), Value::Number(123.45))]),
                 },
                 CalculationRecord {
                     recorder: None,
                     line_no: 2,
-                    period: Some("10.02.2026 8:15:00".into()),
+                    period: Some("10.02.2026 08:15:00".into()),
                     calc_kind: Value::Null,
                     active: false,
                     storno: true,
@@ -9044,23 +9044,23 @@ mod tests {
         assert!(!first.storno);
         assert_eq!(
             first.action_period.as_deref(),
-            Some("01.01.2026 0:00:00")
+            Some("01.01.2026 00:00:00")
         );
         assert_eq!(
             first.action_period_from.as_deref(),
-            Some("10.01.2026 0:00:00")
+            Some("10.01.2026 00:00:00")
         );
         assert_eq!(
             first.action_period_till.as_deref(),
-            Some("31.01.2026 0:00:00")
+            Some("31.01.2026 00:00:00")
         );
         assert_eq!(
             first.base_period_from.as_deref(),
-            Some("01.12.2025 0:00:00")
+            Some("01.12.2025 00:00:00")
         );
         assert_eq!(
             first.base_period_till.as_deref(),
-            Some("31.12.2025 0:00:00")
+            Some("31.12.2025 00:00:00")
         );
         assert_eq!(
             first.dims.get("Org"),
@@ -9070,7 +9070,7 @@ mod tests {
         let second = &records[1];
         assert!(second.recorder.is_none());
         assert_eq!(second.line_no, 2);
-        assert_eq!(second.period.as_deref(), Some("10.02.2026 8:15:00"));
+        assert_eq!(second.period.as_deref(), Some("10.02.2026 08:15:00"));
         assert_eq!(second.calc_kind, Value::Null);
         assert!(!second.active);
         assert!(second.storno);

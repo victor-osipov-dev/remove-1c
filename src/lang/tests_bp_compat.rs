@@ -131,7 +131,7 @@ fn strings_dates_quarters_temporary_storage_and_noops() {
         vec![
             "2",
             "0",
-            "01.04.2026 0:00:00",
+            "01.04.2026 00:00:00",
             "30.06.2026 23:59:59",
             "[a ][ b]",
             "Да",

@@ -1,4 +1,4 @@
-﻿//! Data-only snapshot persistence for the enterprise runtime.
+//! Data-only snapshot persistence for the enterprise runtime.
 //!
 //! A snapshot stores the DATA part of a [`Db`] (catalogs, documents, registers,
 //! constants, enumerations, event log, counters, ...) and never the
@@ -2696,9 +2696,9 @@ mod tests {
                 calc_kind: Value::Ref(Ref::new("CalcChart", "K1")),
                 active: true,
                 storno: false,
-                action_period: Some("01.01.2026 0:00:00".into()),
-                action_period_from: Some("10.01.2026 0:00:00".into()),
-                action_period_till: Some("31.01.2026 0:00:00".into()),
+                action_period: Some("01.01.2026 00:00:00".into()),
+                action_period_from: Some("10.01.2026 00:00:00".into()),
+                action_period_till: Some("31.01.2026 00:00:00".into()),
                 base_period_from: None,
                 base_period_till: None,
                 dims: RowMap::from([("Org".into(), Value::Ref(Ref::new("Org", "O1")))]),

@@ -2557,7 +2557,7 @@ fn parse_dcs_date(text: &str) -> Option<String> {
         .map(|v| v as u32)
         .unwrap_or(0);
     Some(format!(
-        "{:02}.{:02}.{:04} {}:{:02}:{:02}",
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
         day, month, year, hour, minute, second
     ))
 }
@@ -7037,12 +7037,12 @@ mod tests {
                 vec![
                     s("Альфа"),
                     n(100.0),
-                    Value::Date("01.01.2020 0:00:00".into())
+                    Value::Date("01.01.2020 00:00:00".into())
                 ],
                 vec![
                     s("Гамма"),
                     n(60.0),
-                    Value::Date("01.01.2020 0:00:00".into())
+                    Value::Date("01.01.2020 00:00:00".into())
                 ],
             ]
         );
@@ -7055,7 +7055,7 @@ mod tests {
             vec![vec![
                 s("Альфа"),
                 n(100.0),
-                Value::Date("01.01.2020 0:00:00".into())
+                Value::Date("01.01.2020 00:00:00".into())
             ]]
         );
         let mut base = BTreeMap::new();

@@ -8769,10 +8769,7 @@ impl Interp {
             .find(|a| names_eq(&a.name, name))
             .map(|a| a.name.clone())
             .unwrap_or_else(|| name.to_string());
-        Some(Value::Ref(Ref::new(
-            &format!("Перечисление.{}", meta.name),
-            &canonical,
-        )))
+        Some(Value::Ref(Ref::new(&meta.name, &canonical)))
     }
 
     fn resolve_global_common_var(&mut self, name: &str) -> Result<Option<Value>, LangError> {
@@ -13854,6 +13851,19 @@ impl Interp {
                         }
                     }
                     return Ok(Value::Undefined);
+                }
+                if let Some(db) = &self.db {
+                    if let Some(meta) = db.config.objects.iter().find(|o| {
+                        o.kind == ObjectKind::Enumeration && names_eq(&o.name, own_name)
+                    }) {
+                        let canonical = meta
+                            .attributes
+                            .iter()
+                            .find(|a| names_eq(&a.name, name))
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| name.to_string());
+                        return Ok(Value::Ref(Ref::new(&meta.name, &canonical)));
+                    }
                 }
                 Ok(Value::Ref(Ref::new(
                     &format!("Перечисление.{}", own_name),
@@ -20135,6 +20145,14 @@ impl Interp {
             };
         }
         if let Some(db) = &self.db {
+            if db.config.objects.iter().any(|o| {
+                o.kind == ObjectKind::Enumeration && names_eq(&o.name, &r.object)
+            }) {
+                return Ok(match prop.as_str() {
+                    "ссылка" | "ref" => Value::Ref(r.clone()),
+                    _ => Value::Undefined,
+                });
+            }
             if let Some(item) = db.catalog_item(&r.object, &r.key) {
                 return Ok(match prop.as_str() {
                     "наименование" | "description" => Value::String(item.description.clone()),
@@ -20183,6 +20201,13 @@ impl Interp {
     fn ref_get_object(&mut self, r: &Ref) -> Result<Value, LangError> {
         if r.object.starts_with("Перечисление.") {
             return Ok(Value::Ref(r.clone()));
+        }
+        if let Some(db) = &self.db {
+            if db.config.objects.iter().any(|o| {
+                o.kind == ObjectKind::Enumeration && names_eq(&o.name, &r.object)
+            }) {
+                return Ok(Value::Ref(r.clone()));
+            }
         }
         let catalog = {
             let db = self
@@ -29546,7 +29571,7 @@ impl Interp {
                                             r.fields.insert(
                                                 "ВидДвижения".into(),
                                                 Value::Ref(Ref::new(
-                                                    &format!("Перечисление.{}", enum_name),
+                                                    enum_name,
                                                     if is_expense { "Расход" } else { "Приход" },
                                                 )),
                                             );
@@ -33950,7 +33975,7 @@ fn parse_date_parts(s: &str) -> Option<DateParts> {
 
 fn format_date_parts(p: DateParts) -> String {
     let (y, mo, d, h, mi, se) = p;
-    format!("{:02}.{:02}.{:04} {}:{:02}:{:02}", d, mo, y, h, mi, se)
+    format!("{:02}.{:02}.{:04} {:02}:{:02}:{:02}", d, mo, y, h, mi, se)
 }
 
 fn date_arg_parts(v: &Value) -> Option<DateParts> {
@@ -37103,7 +37128,7 @@ fn parse_date_literal(s: &str) -> Value {
         } else {
             (0, 0, 0)
         };
-        Value::Date(format!("{:02}.{:02}.{:04} {}:{:02}:{:02}", d, mo, y, h, mi, se))
+        Value::Date(format!("{:02}.{:02}.{:04} {:02}:{:02}:{:02}", d, mo, y, h, mi, se))
     } else {
         // Already a display-form date string.
         Value::Date(s.to_string())
@@ -37342,7 +37367,7 @@ mod tests {
             vec![
                 "2026.12.15 13:19:13",
                 "16.12.2026 13:19:13",
-                "16.12.2026 1:19:13",
+                "16.12.2026 01:19:13",
                 "14.12.2026 13:19:13",
                 "38447",
                 "28.02.2026 15:15:00",
