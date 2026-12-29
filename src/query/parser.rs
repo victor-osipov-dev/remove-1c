@@ -148,6 +148,7 @@ pub enum Expr {
     /// Postfix field dereference on a primary expression, e.g.
     /// `ВЫРАЗИТЬ(Т.Сотрудник КАК Справочник.Сотрудники).ФизическоеЛицо`.
     Deref { expr: Box<Expr>, path: Vec<String> },
+    /// `выражение ССЫЛКА <ИмяТаблицы>`: checks that a value is a reference to
     InList { expr: Box<Expr>, list: Vec<Expr> },
     /// Parenthesized tuple `(a, b, ...)` used e.g. in
     /// `(a, b) В (ВЫБРАТЬ ...)`.
@@ -866,7 +867,16 @@ impl Parser {
                         let next_is_predicate = match self.tokens.get(self.pos + 1) {
                             Some(Tok::Ident(next)) => words_include(
                                 next,
-                                &["в", "in", "между", "between", "подобно", "like"],
+                                &[
+                                    "в",
+                                    "in",
+                                    "между",
+                                    "between",
+                                    "подобно",
+                                    "like",
+                                    "ссылка",
+                                    "ref",
+                                ],
                             ),
                             _ => false,
                         };

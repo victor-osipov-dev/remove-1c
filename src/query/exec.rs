@@ -2312,6 +2312,17 @@ fn build_raw_source(table: &RawTable, alias: Option<&str>) -> SourceData {
 
 /// Recognizes a 1C query object-kind prefix (`Справочник`/`Catalog`,
 /// `РегистрБухгалтерии`/`AccountingRegister`, ...).
+/// Splits a reference object name into an explicit metadata kind prefix
+/// (`Перечисление.ВидыТуров`) and the bare object name.
+fn ref_object_parts(object: &str) -> (Option<ObjectKind>, &str) {
+    if let Some((prefix, rest)) = object.split_once('.') {
+        if let Some(kind) = kind_prefix_kind(prefix) {
+            return (Some(kind), rest);
+        }
+    }
+    (None, object)
+}
+
 fn kind_prefix_kind(name: &str) -> Option<ObjectKind> {
     match name.to_lowercase().as_str() {
         "справочник" | "справочникссылка" | "catalog" | "catalogref" => {
@@ -7746,36 +7757,37 @@ fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, QueryError> {
 /// Evaluates `left ССЫЛКА <TypePath>`: whether `left` is a reference of the
 /// named metadata type (e.g. `Документ.ДоговорРаботыУслуги`).
 fn ref_matches_type(db: &Db, value: &Value, type_expr: &Expr) -> bool {
-    let Value::Ref(r) = value else { return false };
-    let Expr::Field(path) = type_expr else { return false };
-    let Some(last) = path.last() else { return false };
-    let object = r.object.rsplit('.').next().unwrap_or(&r.object);
-    if !object.eq_ignore_ascii_case(last) {
+    let Value::Ref(r) = value else {
+        return false;
+    };
+    let Expr::Field(path) = type_expr else {
+        return false;
+    };
+    let (prefixed_kind, object_name) = ref_object_parts(&r.object);
+    if object_name.is_empty() {
         return false;
     }
-    if path.len() >= 2 {
-        let prefix = path[path.len() - 2].as_str();
-        if let Some(want_kind) = kind_prefix_kind(prefix) {
-            let actual_kind = r
-                .object
-                .split('.')
-                .next()
-                .and_then(kind_prefix_kind)
-                .or_else(|| {
-                    db.config
-                        .objects
-                        .iter()
-                        .find(|o| o.name.eq_ignore_ascii_case(object))
-                        .map(|o| o.kind.clone())
-                });
-            if actual_kind != Some(want_kind) {
-                return false;
-            }
-        }
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    let Some(wanted_kind) = kind_prefix_kind(first) else {
+        return rest.is_empty() && object_name.eq_ignore_ascii_case(first);
+    };
+    let actual_kind = prefixed_kind.or_else(|| {
+        db.config
+            .objects
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(object_name))
+            .map(|o| o.kind.clone())
+    });
+    if actual_kind.as_ref() != Some(&wanted_kind) {
+        return false;
     }
-    true
+    match rest.first() {
+        Some(expected) => object_name.eq_ignore_ascii_case(expected),
+        None => true,
+    }
 }
-
 /// SQL NULL is only `Value::Null`. 1C keeps `Неопределено` (Undefined) as a
 /// distinct value: `Неопределено ЕСТЬ NULL` is false and `ЕСТЬNULL` does not
 /// replace it.

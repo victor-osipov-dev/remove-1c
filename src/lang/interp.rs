@@ -15202,6 +15202,37 @@ impl Interp {
             }
             "наборданныхзапроссхемыкомпоновкиданных"
             | "datacompositionschemadatasetquery" => self.dcs_dataset_property(s, name),
+            "источникданныхсхемыкомпоновкиданных"
+            | "datacompositionschemadatasource" => {
+                let (schema_id, index) = dcs_dataset_parts(s)?;
+                let (source_name, source_type) = self
+                    .dcs_schemas
+                    .get(schema_id)
+                    .and_then(|state| {
+                        let name = state.schema.data_sources.get(index)?.clone();
+                        let ty = state
+                            .schema
+                            .data_source_types
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_default();
+                        Some((name, ty))
+                    })
+                    .ok_or_else(|| {
+                        LangError::Runtime("источник данных схемы компоновки не найден".into())
+                    })?;
+                match norm(name).as_str() {
+                    "имя" | "name" => Ok(Value::String(source_name)),
+                    "представление" | "presentation" | "синоним" | "synonym" => {
+                        Ok(Value::String(source_name))
+                    }
+                    "тип" | "type" => Ok(Value::String(data_source_type_name(&source_type))),
+                    _ => Err(LangError::Runtime(format!(
+                        "у ИсточникаДанныхСхемыКомпоновкиДанных нет свойства {}",
+                        name
+                    ))),
+                }
+            }
             "процессоркомпоновкиданных" | "datacompositionprocessor" => {
                 self.dcs_processor_property(s, name)
             }
@@ -16330,6 +16361,7 @@ impl Interp {
             | "textdocument"
             | "связьпараметравыбора" | "choiceparameterlink"
             | "диалогвыборафайла" | "filedialog"
+            | "диалогредактированиястандартногопериода" | "standardperiodeditdialog"
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
             | "datahashing"
             | "сочетаниеклавиш"
@@ -17388,6 +17420,16 @@ impl Interp {
                     items,
                 ))
             }
+            "источникиданных" | "datasources" => {
+                let items: Vec<Value> = (0..self.dcs_schemas[id].schema.data_sources.len())
+                    .map(|index| dcs_data_source_marker(id, index))
+                    .collect();
+                Ok(dcs_collection_marker(
+                    "ИсточникиДанныхСхемыКомпоновкиДанных",
+                    id,
+                    items,
+                ))
+            }
             "параметры" | "parameters" => {
                 let items: Vec<Value> = self.dcs_schemas[id]
                     .schema
@@ -18157,6 +18199,10 @@ impl Interp {
             "наборыданныхсхемыкомпоновкиданных" | "datacompositionschemadatasets" => {
                 self.call_dcs_datasets_method(s, m, name, args)
             }
+            "источникиданныхсхемыкомпоновкиданных"
+            | "datacompositionschemadatasources" => {
+                self.call_dcs_data_sources_method(s, m, name, args)
+            }
             "наборданныхзапроссхемыкомпоновкиданных"
             | "datacompositionschemadatasetquery" => self.call_dcs_dataset_method(s, m, name),
             "параметрысхемыкомпоновкиданных" | "datacompositionschemaparameters" => {
@@ -18331,6 +18377,53 @@ impl Interp {
             "скопировать" | "copy" => Ok(Value::Structure(s.clone())),
             _ => Err(LangError::Runtime(format!(
                 "метод НаборыДанныхСхемыКомпоновкиДанных.{} не поддерживается",
+                name
+            ))),
+        }
+    }
+
+    fn call_dcs_data_sources_method(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        m: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let schema_id = streaming_id(&Value::Structure(s.clone()))
+            .filter(|id| *id < self.dcs_schemas.len())
+            .ok_or_else(|| LangError::Runtime("объект СхемаКомпоновкиДанных не найден".into()))?;
+        match m {
+            "количество" | "count" => Ok(Value::Number(
+                self.dcs_schemas[schema_id].schema.data_sources.len() as f64,
+            )),
+            "получить" | "get" => {
+                let index = args
+                    .first()
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as isize)
+                    .unwrap_or(-1);
+                if index >= 0
+                    && (index as usize) < self.dcs_schemas[schema_id].schema.data_sources.len()
+                {
+                    Ok(dcs_data_source_marker(schema_id, index as usize))
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+            "найти" | "find" => {
+                let wanted = args.first().map(|v| v.to_1c_string()).unwrap_or_default();
+                let found = self.dcs_schemas[schema_id]
+                    .schema
+                    .data_sources
+                    .iter()
+                    .position(|source| names_eq(source, &wanted));
+                Ok(found
+                    .map(|index| dcs_data_source_marker(schema_id, index))
+                    .unwrap_or(Value::Undefined))
+            }
+            "скопировать" | "copy" => Ok(Value::Structure(s.clone())),
+            _ => Err(LangError::Runtime(format!(
+                "метод ИсточникиДанныхСхемыКомпоновкиДанных.{} не поддерживается",
                 name
             ))),
         }
@@ -28617,8 +28710,21 @@ impl Interp {
                         },
                         "константа" | "константаменеджерзначения" => match m.as_str() {
                             "получить" | "get" => {
-                                let v = self.marker_property_of(s, "Значение")?;
-                                Ok(self.coerce_constant_value(&own, v))
+                                let value = self.marker_property_of(s, "Значение")?;
+                                let value = self.coerce_constant_value(&own, value);
+                                if matches!(value, Value::Undefined) {
+                                    if let Some(db) = &self.db {
+                                        if let Some(meta) = db.config.objects.iter().find(|o| {
+                                            o.kind == ObjectKind::Constant
+                                                && names_eq(&o.name, &own)
+                                        }) {
+                                            if let Some(attr) = meta.attributes.first() {
+                                                return Ok(attr.ty.default_value());
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(value)
                             }
                             "установить" | "set" => {
                                 let value = self.coerce_constant_value(&own, arg(0));
@@ -30799,6 +30905,33 @@ impl Interp {
                         | "domattributecollection" => {
                             self.call_dom_collection_method(target, kind, m.as_str(), args)
                         }
+                        "диалогредактированиястандартногопериода"
+                        | "standardperiodeditdialog" => match m.as_str() {
+                            // Headless model: the dialog opens with the period assigned
+                            // to `Диалог.Период` and is confirmed unchanged.
+                            "редактировать" | "edit" => Ok(Value::Bool(true)),
+                            "показать" | "show" => {
+                                let period = s
+                                    .get("Период")
+                                    .cloned()
+                                    .unwrap_or(Value::Undefined);
+                                if let Some(notice) = args.first() {
+                                    if !matches!(notice, Value::Undefined | Value::Null) {
+                                        self.form_notifications.push(FormNotification {
+                                            event: "ДиалогРедактированияСтандартногоПериода".into(),
+                                            data: period,
+                                        });
+                                    }
+                                }
+                                Ok(Value::Undefined)
+                            }
+                            "редактироватьасинх" | "editasync" => Ok(Value::Undefined),
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ДиалогРедактированияСтандартногоПериода.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "описаниеоповещения" | "notificationdescription" => match m.as_str() {
                             "скопировать" | "copy" => Ok(target.clone()),
                             _ => Err(LangError::Runtime(format!(
@@ -30809,6 +30942,8 @@ impl Interp {
                         "схемакомпоновкиданных" | "datacompositionschema"
                         | "настройкикомпоновкиданных" | "datacompositionsettings"
                         | "наборыданныхсхемыкомпоновкиданных" | "datacompositionschemadatasets"
+                        | "источникиданныхсхемыкомпоновкиданных"
+                        | "datacompositionschemadatasources"
                         | "наборданныхзапроссхемыкомпоновкиданных"
                         | "datacompositionschemadatasetquery"
                         | "параметрысхемыкомпоновкиданных" | "datacompositionschemaparameters"
@@ -31931,6 +32066,28 @@ fn dcs_collection_marker(kind: &str, id: usize, items: Vec<Value>) -> Value {
     s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
     s.insert(ID_KEY.to_string(), Value::Number(id as f64));
     s.insert(ITEMS_KEY.to_string(), Value::Array(items));
+    Value::Structure(s)
+}
+
+/// 1C name of a DCS data source type from its XML spelling.
+fn data_source_type_name(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "local" | "локальный" => "Локальный".into(),
+        "external" | "внешний" => "Внешний".into(),
+        "" => "Локальный".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Marker of one data source of a DCS schema (`ИсточникДанныхСхемыКомпоновкиДанных`).
+fn dcs_data_source_marker(schema_id: usize, index: usize) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(
+        MARKER_KEY.to_string(),
+        Value::String("ИсточникДанныхСхемыКомпоновкиДанных".into()),
+    );
+    s.insert(ID_KEY.to_string(), Value::Number(schema_id as f64));
+    s.insert(INDEX_KEY.to_string(), Value::Number(index as f64));
     Value::Structure(s)
 }
 
