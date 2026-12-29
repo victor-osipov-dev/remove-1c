@@ -5709,19 +5709,18 @@ fn validate_expr_full(
                 }
                 return Ok(());
             }
-            let takes_period_keyword = matches!(
-                lower.as_str(),
+            let period_arg_index = match lower.as_str() {
                 "добавитькдате"
-                    | "adddate"
-                    | "началопериода"
-                    | "beginofperiod"
-                    | "конецпериода"
-                    | "endofperiod"
-                    | "разностьдат"
-                    | "datediff"
-            );
+                | "adddate"
+                | "началопериода"
+                | "beginofperiod"
+                | "конецпериода"
+                | "endofperiod" => Some(1),
+                "разностьдат" | "datediff" => Some(2),
+                _ => None,
+            };
             for (i, arg) in args.iter().enumerate() {
-                if i == 1 && takes_period_keyword {
+                if Some(i) == period_arg_index {
                     let is_keyword = match arg {
                         Expr::Str(_) => true,
                         Expr::Field(path) if path.len() == 1 => {
@@ -7288,6 +7287,60 @@ fn eval_function_with(
             let start = period_bucket_start(key, p);
             let end = next_period_bucket_start(start, p) - 1;
             Ok(Value::Date(format_date_key(end)))
+        }
+        "разностьдат" | "datediff" => {
+            if args.len() < 3 {
+                return Err(QueryError::Syntax(
+                    "РАЗНОСТЬДАТ requires two dates and a period".into(),
+                ));
+            }
+            let first = eval_arg(&args[0])?;
+            let second = eval_arg(&args[1])?;
+            if is_null_value(&first) || is_null_value(&second) {
+                return Ok(Value::Null);
+            }
+            let (Some(k1), Some(k2)) =
+                (date_key_of_value(&first), date_key_of_value(&second))
+            else {
+                return Ok(Value::Null);
+            };
+            let Some(unit) = period_unit_from_expr(&args[2]) else {
+                return Ok(Value::Null);
+            };
+            let day1 = k1.div_euclid(86400);
+            let day2 = k2.div_euclid(86400);
+            let secs1 = k1.rem_euclid(86400);
+            let secs2 = k2.rem_euclid(86400);
+            let diff = match unit.as_str() {
+                "секунда" | "second" => (k2 - k1) as f64,
+                "минута" | "minute" => (k2 - k1) as f64 / 60.0,
+                "час" | "hour" => (k2 - k1) as f64 / 3600.0,
+                "день" | "day" => (day2 - day1) as f64,
+                "неделя" | "week" => ((day2 - day1) / 7) as f64,
+                "месяц" | "month" | "квартал" | "quarter" | "год" | "year" => {
+                    let (y1, m1, d1) = civil_from_days(day1);
+                    let (y2, m2, d2) = civil_from_days(day2);
+                    let mut months = (y2 - y1) * 12 + (m2 as i64 - m1 as i64);
+                    // Complete months: a partial trailing month does not count.
+                    if months > 0 && (d2, secs2) < (d1, secs1) {
+                        months -= 1;
+                    } else if months < 0 && (d2, secs2) > (d1, secs1) {
+                        months += 1;
+                    }
+                    match unit.as_str() {
+                        "квартал" | "quarter" => (months / 3) as f64,
+                        "год" | "year" => (months / 12) as f64,
+                        _ => months as f64,
+                    }
+                }
+                _ => {
+                    return Err(QueryError::Syntax(format!(
+                        "РАЗНОСТЬДАТ: unsupported period '{}'",
+                        unit
+                    )))
+                }
+            };
+            Ok(Value::Number(diff))
         }
         _ => Err(QueryError::Unsupported(format!(
             "query function '{}' is not supported",

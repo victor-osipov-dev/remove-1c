@@ -1460,6 +1460,26 @@ fn functional_option_metadata_exposes_storage_attribute_and_parent() {
 }
 
 #[test]
+fn query_raznost_dat_and_period_keyword_arguments() {
+    let db = demo_db();
+    let res = run_module_with_db(
+        &db,
+        r#"
+        Запрос = Новый Запрос;
+        Запрос.Текст = "ВЫБРАТЬ
+            |	РАЗНОСТЬДАТ(ДАТАВРЕМЯ(2017, 1, 31, 23, 59, 59), ДАТАВРЕМЯ(2017, 7, 31, 23, 59, 59), МЕСЯЦ) КАК М,
+            |	РАЗНОСТЬДАТ(ДАТАВРЕМЯ(2017, 1, 31, 23, 59, 59), ДАТАВРЕМЯ(2017, 7, 31, 23, 59, 59), ДЕНЬ) КАК Д,
+            |	РАЗНОСТЬДАТ(ДАТАВРЕМЯ(2017, 1, 31), ДАТАВРЕМЯ(2019, 1, 31), ГОД) КАК Г";
+        Р = Запрос.Выполнить().Выгрузить();
+        Сообщить("" + Р[0].М + "|" + Р[0].Д + "|" + Р[0].Г);
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(res, vec!["6|181|2"]);
+}
+
+#[test]
 fn query_parser_accepts_nested_join_chain_without_braces() {
     let query = r#"
         ВЫБРАТЬ
