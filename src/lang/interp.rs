@@ -2567,6 +2567,10 @@ pub struct Interp {
     temp_counter: u64,
     /// Parsed common modules keyed by lowercase module name.
     common_module_cache: HashMap<String, Rc<CommonModuleProgram>>,
+    /// Cached return values of common-module functions with
+    /// `ВозвратЗначенийФункций = В течение сеанса` (`return_values_reuse == 2`),
+    /// keyed by module, routine and argument values (`ПовтИсп` modules).
+    common_return_cache: HashMap<String, Value>,
     /// Module-level variables of common modules (persist between calls within
     /// one interpreter session).
     common_module_vars: HashMap<String, HashMap<String, Value>>,
@@ -3357,6 +3361,7 @@ impl Interp {
             temp_storage: HashMap::new(),
             temp_counter: 0,
             common_module_cache: HashMap::new(),
+        common_return_cache: HashMap::new(),
             common_module_vars: HashMap::new(),
             common_stack: Vec::new(),
             session_params: BTreeMap::new(),
@@ -4222,6 +4227,36 @@ impl Interp {
                     bool_entry("ЭтоMacOSКлиент", false),
                     bool_entry("ПривилегированныйРежимУстановленПриЗапуске", false),
                 ])
+            }
+            "параметрыобработчикаобновления" | "updatehandlerparameters" => {
+                // Standard BSP session parameter initialized during infobase
+                // startup (`ОбновлениеИнформационнойБазыСлужебный.
+                // НовыеПараметрыОбработчикаОбновления`).
+                let mut s = BTreeMap::new();
+                for (key, value) in [
+                    ("ЗапускатьТолькоВГлавномУзле", Value::Bool(false)),
+                    ("ЗапускатьИВПодчиненномУзлеРИБСФильтрами", Value::Bool(false)),
+                    ("ОчередьОтложеннойОбработки", Value::Number(0.0)),
+                    ("РежимВыполнения", Value::String(String::new())),
+                    (
+                        "РежимВыполненияОтложенныхОбработчиков",
+                        Value::String(String::new()),
+                    ),
+                    ("ЕстьОбработанныеОбъекты", Value::Bool(false)),
+                    ("КлючЗаписиПрогрессаОбновления", Value::Undefined),
+                    ("ИмяОбработчика", Value::String(String::new())),
+                    ("ИзменяемыеОбъекты", Value::String(String::new())),
+                    ("ИдентификаторТранзакции", Value::String(String::new())),
+                    ("АктуальныеДанные", Value::Undefined),
+                    ("ОбработаныАктуальныеДанные", Value::Undefined),
+                    ("ОбработанныеТаблицыРегистраторов", Value::Undefined),
+                    ("ДатаПоследнейЗаписиПрогресса", Value::Undefined),
+                    ("ОбработаноОбъектов", Value::Number(0.0)),
+                    ("Многопоточный", Value::Bool(false)),
+                ] {
+                    s.insert(key.to_string(), value);
+                }
+                Value::Structure(s)
             }
             _ => Value::Undefined,
         }
@@ -8890,7 +8925,7 @@ impl Interp {
 
     fn invoke_common_routine(
         &mut self,
-        _module_name: &str,
+        module_name: &str,
         key: String,
         program: Rc<CommonModuleProgram>,
         f: &FunctionDef,
@@ -8902,6 +8937,28 @@ impl Interp {
                 "превышена допустимая глубина вложенности вызовов (рекурсия) при вызове {}",
                 f.name
             )));
+        }
+        let reuse = self
+            .db
+            .as_ref()
+            .and_then(|db| db.config.common_module(module_name))
+            .map(|m| m.return_values_reuse)
+            .unwrap_or(0);
+        let cache_key = if reuse == 2 && f.is_function && outs.is_empty() {
+            Some(format!(
+                "{}\u{1}{}\u{1}{:?}",
+                module_name.to_lowercase(),
+                f.name.to_lowercase(),
+                args
+            ))
+        } else {
+            None
+        };
+        if let Some(cached) = cache_key
+            .as_ref()
+            .and_then(|k| self.common_return_cache.get(k))
+        {
+            return Ok(cached.clone());
         }
         if let Some(directive) = f.directive {
             if directive.is_client() && !self.context.is_client() {
@@ -8967,6 +9024,9 @@ impl Interp {
         };
         if !bindings.is_empty() {
             self.copy_out_params(&bindings, &final_frame)?;
+        }
+        if let Some(key) = cache_key {
+            self.common_return_cache.insert(key, value.clone());
         }
         Ok(value)
     }
@@ -10862,11 +10922,51 @@ impl Interp {
         while table.column_types.len() < table.columns.len() - 1 {
             table.column_types.push(Self::described_type_marker(&[]));
         }
+        let default_value = Self::value_table_column_default(&type_desc);
         table.column_types.push(type_desc);
         for row in &mut table.rows {
-            row.insert(name.to_string(), Value::Undefined);
+            row.insert(name.to_string(), default_value.clone());
         }
         Ok(Value::Undefined)
+    }
+
+    /// Default cell value for a `ТаблицаЗначений` column type: 1C initializes
+    /// new cells with the type default (0 for Число, "" for Строка, Ложь for
+    /// Булево, empty date) rather than Неопределено; unnamed/arbitrary or
+    /// composite types stay Неопределено.
+    fn value_table_column_default(type_desc: &Value) -> Value {
+        let type_name = match type_desc {
+            Value::String(s) => s.clone(),
+            Value::Structure(_) => {
+                let types = Self::type_description_types(type_desc);
+                if types.len() != 1 {
+                    return Value::Undefined;
+                }
+                types[0].clone()
+            }
+            _ => return Value::Undefined,
+        };
+        match norm(&type_name).as_str() {
+            "число" | "number" => Value::Number(0.0),
+            "строка" | "string" => Value::String(String::new()),
+            "булево" | "boolean" => Value::Bool(false),
+            "дата" | "date" => Value::Date(String::new()),
+            _ => Value::Undefined,
+        }
+    }
+
+    fn vt_empty_row(&self, table_id: usize) -> Result<BTreeMap<String, Value>, LangError> {
+        let table = self.vt_table(table_id)?;
+        let mut row = BTreeMap::new();
+        for (idx, column) in table.columns.iter().enumerate() {
+            let default = table
+                .column_types
+                .get(idx)
+                .map(Self::value_table_column_default)
+                .unwrap_or(Value::Undefined);
+            row.insert(column.clone(), default);
+        }
+        Ok(row)
     }
 
     /// Column descriptor returned by `ТаблицаЗначений.Колонки[i]`,
@@ -10909,12 +11009,9 @@ impl Interp {
     }
 
     fn vt_add_row(&mut self, table_id: usize) -> Result<Value, LangError> {
+        let row = self.vt_empty_row(table_id)?;
         let row_idx = {
             let table = self.vt_table_mut(table_id)?;
-            let mut row = BTreeMap::new();
-            for c in &table.columns {
-                row.insert(c.clone(), Value::Undefined);
-            }
             table.rows.push(row);
             table.rows.len() - 1
         };
@@ -11157,6 +11254,7 @@ impl Interp {
 
     /// `Вставить(Индекс)`: inserts an empty row and returns its handle.
     fn vt_insert_row(&mut self, table_id: usize, index: isize) -> Result<Value, LangError> {
+        let row = self.vt_empty_row(table_id)?;
         let row_idx = {
             let table = self.vt_table_mut(table_id)?;
             if index < 0 || index as usize > table.rows.len() {
@@ -11165,10 +11263,6 @@ impl Interp {
                     index,
                     table.rows.len()
                 )));
-            }
-            let mut row = BTreeMap::new();
-            for c in &table.columns {
-                row.insert(c.clone(), Value::Undefined);
             }
             table.rows.insert(index as usize, row);
             index as usize
@@ -12145,6 +12239,62 @@ impl Interp {
         }
         if let Some(exc) = &exclude {
             props.retain(|(name, _)| !exc.iter().any(|n| names_eq(n, name)));
+        }
+        // Receiver given as a property/index chain (`Структура.Поле`,
+        // `Массив[0]`, ...): mutate a copy and assign it back through the
+        // lvalue, like by-reference parameter copy-out.
+        if !matches!(&args[0], Expr::Var(_)) {
+            if let Some(lvalue) = expr_to_lvalue(&args[0]) {
+                let receiver = self.eval(&args[0])?;
+                match receiver {
+                    Value::Structure(mut s) => {
+                        let kind = s
+                            .get(MARKER_KEY)
+                            .and_then(|x| x.as_str())
+                            .map(norm)
+                            .unwrap_or_default();
+                        if kind == "фиксированнаяструктура" || kind == "fixedstructure" {
+                            return Err(LangError::Runtime(
+                                "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
+                            ));
+                        }
+                        if matches!(
+                            kind.as_str(),
+                            "элементсписказначений"
+                                | "строкадеревазначений"
+                                | "строказаписи"
+                                | "recordrow"
+                                | "менеджерзаписи"
+                                | "recordmanager"
+                        ) {
+                            let receiver = Value::Structure(s);
+                            self.fill_properties_value(&receiver, &props)?;
+                            return Ok(Value::Undefined);
+                        }
+                        for (name, value) in props {
+                            if let Some(key) = s.keys().find(|k| names_eq(k, &name)).cloned() {
+                                s.insert(key, value);
+                            }
+                        }
+                        return self.assign(&lvalue, Value::Structure(s)).map(|_| Value::Undefined);
+                    }
+                    Value::Map(mut m) => {
+                        for (name, value) in props {
+                            if let Some(pair) = m
+                                .iter_mut()
+                                .find(|(k, _)| matches!(k, Value::String(s) if names_eq(s, &name)))
+                            {
+                                pair.1 = value;
+                            }
+                        }
+                        return self.assign(&lvalue, Value::Map(m)).map(|_| Value::Undefined);
+                    }
+                    other => {
+                        self.fill_properties_value(&other, &props)?;
+                        return Ok(Value::Undefined);
+                    }
+                }
+            }
         }
         if let Expr::Var(var) = &args[0] {
             let var_key = norm(var);
@@ -14750,6 +14900,8 @@ impl Interp {
                         | "имяколлекции" | "подсистемы" | "тип" | "type" | "обязательный"
                         | "required" | "комментарий" | "comment" | "состав" | "content"
                         | "реквизиты" | "attributes" | "табличныечасти" | "tablessections"
+                        | "измерения" | "dimensions" | "ресурсы" | "resources"
+                        | "стандартныереквизиты" | "standardattributes"
                         | "формы" | "forms" | "команды" | "commands" | "макеты" | "templates"
                         | "значенияперечисления" | "enumvalues"
                         | "периодичностьрегистрасведений" | "inforegisterperiodicity"
@@ -25509,6 +25661,10 @@ impl Interp {
                 .ok_or_else(|| LangError::Runtime("объект Запрос не найден".into()))?;
             (q.text.clone(), q.params.clone(), q.temp_manager)
         };
+        // Regular 1C `Запрос` objects also accept DCS query-text extension
+        // blocks (`{ГДЕ ...}` / `{ВЫБРАТЬ ...}`) emitted by standard
+        // subsystems; outside a DCS schema the optional blocks are dropped.
+        let text = crate::query::dcs::strip_query_extensions(&text);
         let mut merged_params = params.clone();
         for value in merged_params.values_mut() {
             if let Value::ValueTable(table_id) = value {
@@ -25546,6 +25702,9 @@ impl Interp {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(path) = std::env::var_os("REMOVE1C_QUERY_DUMP") {
+            let _ = std::fs::write(&path, &text);
+        }
         let (all_results, final_temps) = {
             let statements = crate::query::parser::parse_package(&text)
                 .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?;
@@ -34940,7 +35099,7 @@ fn format_value(value: &Value, fmt: &str) -> String {
         };
         let key = k.trim().to_uppercase();
         match key.as_str() {
-            "ЧДЦ" | "ЧРД" | "ЧРГ" | "ЧН" | "ДФ" => {}
+            "ЧДЦ" | "ЧРД" | "ЧРГ" | "ЧН" | "ДФ" | "ДП" => {}
             _ => return fallback(),
         }
         params.push((key, v.to_string()));
@@ -34948,11 +35107,7 @@ fn format_value(value: &Value, fmt: &str) -> String {
     if params.is_empty() {
         return fallback();
     }
-    if params.iter().any(|(k, _)| k == "ДФ") {
-        if params.len() != 1 {
-            return fallback();
-        }
-        let pattern = &params[0].1;
+    if let Some((_, pattern)) = params.iter().find(|(k, _)| k == "ДФ") {
         return format_date_value(value, pattern).unwrap_or_else(fallback);
     }
     let Value::Number(n) = value else {
@@ -35031,13 +35186,93 @@ fn format_date_value(value: &Value, pattern: &str) -> Option<String> {
         return None;
     };
     let (y, mo, d, h, mi, se) = parse_date_parts(s)?;
-    match pattern.trim().to_lowercase().as_str() {
-        "dd.mm.yyyy" => Some(format!("{:02}.{:02}.{:04}", d, mo, y)),
-        "dd.mm.yyyy hh:mm:ss" => Some(format!(
-            "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
-            d, mo, y, h, mi, se
-        )),
-        _ => None,
+    let trimmed = pattern.trim();
+    let pattern = trimmed
+        .strip_prefix('\'')
+        .and_then(|p| p.strip_suffix('\''))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('"')
+                .and_then(|p| p.strip_suffix('"'))
+        })
+        .unwrap_or(trimmed);
+    if pattern.is_empty() {
+        return None;
+    }
+    // 1C date format tokens (case-sensitive for Cyrillic month `М` vs minute
+    // `м`): гггг/yyyy, ММ/MM, М/M, дд/dd, д/d, ЧЧ/HH, Ч/H, мм/mm, м/m, сс/ss, с/s.
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut recognized = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !matches!(
+            ch,
+            'г' | 'Г' | 'y' | 'Y' | 'М' | 'M' | 'д' | 'Д' | 'd' | 'D' | 'Ч' | 'ч' | 'H' | 'h'
+                | 'м' | 'm' | 'с' | 'С' | 's' | 'S'
+        ) {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && chars[j] == ch {
+            j += 1;
+        }
+        let run = j - i;
+        recognized = true;
+        match ch {
+            'г' | 'Г' | 'y' | 'Y' => {
+                if run >= 4 {
+                    out.push_str(&format!("{:04}", y));
+                } else {
+                    out.push_str(&format!("{:02}", y % 100));
+                }
+            }
+            'М' | 'M' => {
+                if run >= 2 {
+                    out.push_str(&format!("{:02}", mo));
+                } else {
+                    out.push_str(&mo.to_string());
+                }
+            }
+            'д' | 'Д' | 'd' | 'D' => {
+                if run >= 2 {
+                    out.push_str(&format!("{:02}", d));
+                } else {
+                    out.push_str(&d.to_string());
+                }
+            }
+            'Ч' | 'ч' | 'H' | 'h' => {
+                if run >= 2 {
+                    out.push_str(&format!("{:02}", h));
+                } else {
+                    out.push_str(&h.to_string());
+                }
+            }
+            'м' | 'm' => {
+                if run >= 2 {
+                    out.push_str(&format!("{:02}", mi));
+                } else {
+                    out.push_str(&mi.to_string());
+                }
+            }
+            'с' | 'С' | 's' | 'S' => {
+                if run >= 2 {
+                    out.push_str(&format!("{:02}", se));
+                } else {
+                    out.push_str(&se.to_string());
+                }
+            }
+            _ => {}
+        }
+        i = j;
+    }
+    if recognized {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -37011,7 +37246,7 @@ mod tests {
                 "1234,5",
                 "15.12.2026",
                 "15.12.2026 13:19:13",
-                "15.12.2026 13:19:13",
+                "2026-12-15",
             ]
         );
     }

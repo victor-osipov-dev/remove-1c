@@ -3594,6 +3594,7 @@ fn constant_value_type(
 fn parse_attr_descriptor(
     value: &V8Value,
     type_map: &HashMap<String, String>,
+    role: AttributeRole,
 ) -> Option<Attribute> {
     let list = value.as_list()?;
     if list.len() < 3 || list[0].as_f64() != Some(2.0) {
@@ -3606,7 +3607,7 @@ fn parse_attr_descriptor(
         synonym: desc.synonym,
         ty,
         required: false,
-        role: AttributeRole::Attribute,
+        role,
     })
 }
 
@@ -3615,14 +3616,50 @@ fn collect_attr_descriptors(
     type_map: &HashMap<String, String>,
     out: &mut Vec<Attribute>,
 ) {
-    if let Some(attr) = parse_attr_descriptor(value, type_map) {
+    collect_attr_descriptors_with_role(value, type_map, AttributeRole::Attribute, out);
+}
+
+fn collect_attr_descriptors_with_role(
+    value: &V8Value,
+    type_map: &HashMap<String, String>,
+    role: AttributeRole,
+    out: &mut Vec<Attribute>,
+) {
+    if let Some(attr) = parse_attr_descriptor(value, type_map, role.clone()) {
         out.push(attr);
         return;
     }
     if let V8Value::List(items) = value {
         for item in items {
-            collect_attr_descriptors(item, type_map, out);
+            collect_attr_descriptors_with_role(item, type_map, role.clone(), out);
         }
+    }
+}
+
+/// Metadata CONFIG collection GUIDs that store register dimensions, resources
+/// and attributes per register kind. Verified against real ZUP 3.1 and UPP
+/// 1.3 configurations: every register kind uses its own three collection GUIDs
+/// (the generic `3daea016-...` attribute collection stays empty on registers).
+fn register_collection_role(guid: &str) -> Option<AttributeRole> {
+    let plain = guid.trim_start_matches('{').trim_end_matches('}').to_ascii_lowercase();
+    match plain.as_str() {
+        // AccumulationRegister
+        "b64d9a43-1642-11d6-a3c7-0050bae0a776" => Some(AttributeRole::Dimension),
+        "b64d9a41-1642-11d6-a3c7-0050bae0a776" => Some(AttributeRole::Resource),
+        "b64d9a42-1642-11d6-a3c7-0050bae0a776" => Some(AttributeRole::Attribute),
+        // CalculationRegister
+        "b12fc850-8210-43c8-ae05-89567e698fbb" => Some(AttributeRole::Dimension),
+        "702b33ad-843e-41aa-8064-112cd38cc92c" => Some(AttributeRole::Resource),
+        "1b304502-2216-440b-960f-60decd04bb5d" => Some(AttributeRole::Attribute),
+        // InformationRegister
+        "13134203-f60b-11d5-a3c7-0050bae0a776" => Some(AttributeRole::Dimension),
+        "13134202-f60b-11d5-a3c7-0050bae0a776" => Some(AttributeRole::Resource),
+        "a2207540-1400-11d6-a3c7-0050bae0a776" => Some(AttributeRole::Attribute),
+        // AccountingRegister
+        "35b63b9d-0adf-4625-a047-10ae874c19a3" => Some(AttributeRole::Dimension),
+        "63405499-7491-4ce3-ac72-43433cbe4112" => Some(AttributeRole::Resource),
+        "9d28ee33-9c7e-4a1b-8f13-50aa9b36607b" => Some(AttributeRole::Attribute),
+        _ => None,
     }
 }
 
@@ -3643,6 +3680,11 @@ fn extract_object_contents(
                 if coll.len() < 2 {
                     continue;
                 }
+                let collection_role = coll
+                    .first()
+                    .and_then(|v| v.as_atom())
+                    .and_then(register_collection_role)
+                    .unwrap_or(AttributeRole::Attribute);
                 let mut has_ts = false;
                 for item in &coll[2..] {
                     if let Some(desc) = find_ts_desc(item) {
@@ -3661,7 +3703,12 @@ fn extract_object_contents(
                         if item.as_list().is_none() {
                             continue;
                         }
-                        collect_attr_descriptors(item, type_map, &mut attributes);
+                        collect_attr_descriptors_with_role(
+                            item,
+                            type_map,
+                            collection_role.clone(),
+                            &mut attributes,
+                        );
                     }
                 }
             }
@@ -10286,6 +10333,59 @@ mod tests {
         );
         assert_eq!(document.forms.len(), 1);
         assert_eq!(document.forms[0].name, "ФормаСписка");
+    }
+
+    #[test]
+    fn register_collection_guids_assign_dimension_resource_and_attribute_roles() {
+        // AccumulationRegister: collection GUIDs from real ZUP 3.1 CONFIG.
+        let text = r##"{1,{40,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb},5,
+            {3daea016-69b7-4ed4-9453-127911372fe6,0},
+            {99f328af-a77f-4572-a2d8-80ed20c81890,0},
+            {b64d9a41-1642-11d6-a3c7-0050bae0a776,1,{2,{3,{1,0,11111111-1111-1111-1111-111111111111},"Сумма",{1,"ru","Сумма"},"",0,0,00000000-0000-0000-0000-000000000000,0},{"Pattern",{"N",15,2,0}}}},
+            {b64d9a42-1642-11d6-a3c7-0050bae0a776,1,{2,{3,{1,0,22222222-2222-2222-2222-222222222222},"Сторно",{1,"ru","Сторно"},"",0,0,00000000-0000-0000-0000-000000000000,0},{"Pattern",{"B"}}}},
+            {b64d9a43-1642-11d6-a3c7-0050bae0a776,1,{2,{3,{1,0,33333333-3333-3333-3333-333333333333},"Сотрудник",{1,"ru","Сотрудник"},"",0,0,00000000-0000-0000-0000-000000000000,0},{"Pattern",{"#",aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}}}}}"##;
+        let value = parse_v8_json(text).unwrap();
+        let type_map: HashMap<String, String> = HashMap::new();
+        let forms: HashMap<String, FormMeta> = HashMap::new();
+        let (attrs, ts, _) = extract_object_contents(&value, &type_map, &forms);
+        assert!(ts.is_empty());
+        let by_name = |name: &str| attrs.iter().find(|a| a.name == name).unwrap();
+        assert_eq!(by_name("Сумма").role, AttributeRole::Resource);
+        assert_eq!(by_name("Сторно").role, AttributeRole::Attribute);
+        assert_eq!(by_name("Сотрудник").role, AttributeRole::Dimension);
+        // Information / calculation / accounting register GUID maps.
+        assert_eq!(
+            register_collection_role("13134202-f60b-11d5-a3c7-0050bae0a776"),
+            Some(AttributeRole::Resource)
+        );
+        assert_eq!(
+            register_collection_role("13134203-f60b-11d5-a3c7-0050bae0a776"),
+            Some(AttributeRole::Dimension)
+        );
+        assert_eq!(
+            register_collection_role("1b304502-2216-440b-960f-60decd04bb5d"),
+            Some(AttributeRole::Attribute)
+        );
+        assert_eq!(
+            register_collection_role("702b33ad-843e-41aa-8064-112cd38cc92c"),
+            Some(AttributeRole::Resource)
+        );
+        assert_eq!(
+            register_collection_role("b12fc850-8210-43c8-ae05-89567e698fbb"),
+            Some(AttributeRole::Dimension)
+        );
+        assert_eq!(
+            register_collection_role("35b63b9d-0adf-4625-a047-10ae874c19a3"),
+            Some(AttributeRole::Dimension)
+        );
+        assert_eq!(
+            register_collection_role("63405499-7491-4ce3-ac72-43433cbe4112"),
+            Some(AttributeRole::Resource)
+        );
+        assert_eq!(
+            register_collection_role("9d28ee33-9c7e-4a1b-8f13-50aa9b36607b"),
+            Some(AttributeRole::Attribute)
+        );
     }
 
     #[test]
