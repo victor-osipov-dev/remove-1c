@@ -703,13 +703,26 @@ impl Parser {
         &mut self,
         nested: &mut Vec<JoinClause>,
     ) -> Result<(), QueryError> {
-        while self.eat_tok(&Tok::LBrace) {
-            self.parse_join_list(nested)?;
-            if !self.eat_tok(&Tok::RBrace) {
-                return Err(QueryError::Syntax(
-                    "expected '}' closing join group".into(),
-                ));
+        loop {
+            if self.eat_tok(&Tok::LBrace) {
+                self.parse_join_list(nested)?;
+                if !self.eat_tok(&Tok::RBrace) {
+                    return Err(QueryError::Syntax(
+                        "expected '}' closing join group".into(),
+                    ));
+                }
+                continue;
             }
+            // 1C also allows a nested join chain without braces:
+            // `JOIN A JOIN B ON ... ON ...` (the inner join's ON comes first).
+            let starts_join = match self.peek() {
+                Tok::Ident(word) => is_join_word(word),
+                _ => false,
+            };
+            if starts_join {
+                self.parse_join_list(nested)?;
+            }
+            break;
         }
         Ok(())
     }

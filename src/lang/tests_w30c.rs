@@ -1458,3 +1458,22 @@ fn functional_option_metadata_exposes_storage_attribute_and_parent() {
         ]
     );
 }
+
+#[test]
+fn query_parser_accepts_nested_join_chain_without_braces() {
+    let query = r#"
+        ВЫБРАТЬ
+            А.Ссылка КАК Ссылка
+        ИЗ
+            Справочник.А КАК А
+            ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Б КАК Б
+                ЛЕВОЕ СОЕДИНЕНИЕ Справочник.В КАК В
+                ПО Б.Ссылка = В.Ссылка
+            ПО А.Ссылка = Б.Ссылка
+    "#;
+    assert!(
+        crate::query::check_syntax(query).is_ok(),
+        "{:?}",
+        crate::query::check_syntax(query)
+    );
+}
