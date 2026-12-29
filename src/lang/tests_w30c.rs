@@ -1460,6 +1460,34 @@ fn functional_option_metadata_exposes_storage_attribute_and_parent() {
 }
 
 #[test]
+fn query_correlated_in_subquery_uses_outer_row_field() {
+    let db = demo_db_with_order();
+    let res = run_module_with_db(
+        &db,
+        r#"
+        Запрос = Новый Запрос;
+        Запрос.Текст = "ВЫБРАТЬ
+            |	Т.Номенклатура КАК Н
+            |ИЗ
+            |	Заказы.Товары КАК Т
+            |ГДЕ
+            |	ИСТИНА В
+            |		(ВЫБРАТЬ ПЕРВЫЕ 1
+            |			ИСТИНА
+            |		ИЗ
+            |			Заказы.Товары КАК Т2
+            |		ГДЕ
+            |			Т2.Номенклатура = Т.Номенклатура)";
+        Р = Запрос.Выполнить().Выгрузить();
+        Сообщить(Строка(Р.Количество()));
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(res, vec!["1"]);
+}
+
+#[test]
 fn query_raznost_dat_and_period_keyword_arguments() {
     let db = demo_db();
     let res = run_module_with_db(

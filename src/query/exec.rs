@@ -14,7 +14,7 @@ use crate::meta::{
     TabularTableMapping, TypeDef,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 struct SourceSchema {
@@ -6445,12 +6445,31 @@ fn eval_expr(
             Ok(Value::Bool(found))
         }
         Expr::InSubquery { expr, query } => {
-            let rows = env
-                .subqueries
-                .get(&subquery_key(query))
-                .ok_or_else(|| {
-                    QueryError::Unsupported("subquery was not evaluated".into())
-                })?;
+            let cached = env.subqueries.get(&subquery_key(query)).cloned();
+            let correlated_rows;
+            let rows: &Vec<Vec<Value>> = match &cached {
+                Some(rows) => rows,
+                None => {
+                    // Correlated subquery: substitute references to the outer
+                    // query row (`OuterAlias.Field`) with private parameters
+                    // and evaluate the subquery for this row.
+                    let mut cloned = (**query).clone();
+                    let mut extra = BTreeMap::new();
+                    let mut counter = 0usize;
+                    substitute_query_outer(
+                        &mut cloned,
+                        row,
+                        env,
+                        &mut extra,
+                        &mut counter,
+                    )?;
+                    let mut params = env.params.clone();
+                    params.extend(extra);
+                    let result = execute_query_ctx(env.db, &cloned, &params, env.temps)?;
+                    correlated_rows = result.rows;
+                    &correlated_rows
+                }
+            };
             // 1C's `IN (subquery)` is definite (NULL operands/rows do not
             // match and yield false rather than unknown).
             if let Expr::Tuple(items) = expr.as_ref() {
@@ -8162,6 +8181,188 @@ fn format_date_key(key: i64) -> String {
     )
 }
 
+fn add_source_alias(src: &SourceRef, out: &mut HashSet<String>) {
+    if let Some(alias) = &src.alias {
+        out.insert(alias.to_lowercase());
+    } else if let Some(last) = src.path.last() {
+        out.insert(last.to_lowercase());
+    }
+}
+
+fn query_source_aliases(q: &Query) -> HashSet<String> {
+    let mut out = HashSet::new();
+    add_source_alias(&q.source, &mut out);
+    for join in &q.joins {
+        add_source_alias(&join.source, &mut out);
+    }
+    for union in &q.unions {
+        out.extend(query_source_aliases(&union.query));
+    }
+    out
+}
+
+/// Replaces references to the outer query row in a correlated subquery with
+/// private parameters (`__corr_N`) bound to the current outer row values.
+fn substitute_query_outer(
+    q: &mut Query,
+    row: &RowData,
+    env: &EvalEnv,
+    extra: &mut BTreeMap<String, Value>,
+    counter: &mut usize,
+) -> Result<(), QueryError> {
+    let aliases = query_source_aliases(q);
+    for item in &mut q.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            substitute_expr_outer(expr, row, env, &aliases, extra, counter)?;
+        }
+    }
+    substitute_source_outer(&mut q.source, row, env, &aliases, extra, counter)?;
+    for join in &mut q.joins {
+        substitute_source_outer(&mut join.source, row, env, &aliases, extra, counter)?;
+        if let Some(on) = &mut join.on {
+            substitute_expr_outer(on, row, env, &aliases, extra, counter)?;
+        }
+    }
+    if let Some(where_expr) = &mut q.where_expr {
+        substitute_expr_outer(where_expr, row, env, &aliases, extra, counter)?;
+    }
+    for expr in &mut q.group_by {
+        substitute_expr_outer(expr, row, env, &aliases, extra, counter)?;
+    }
+    if let Some(having) = &mut q.having {
+        substitute_expr_outer(having, row, env, &aliases, extra, counter)?;
+    }
+    for item in &mut q.order_by {
+        substitute_expr_outer(&mut item.expr, row, env, &aliases, extra, counter)?;
+    }
+    for union in &mut q.unions {
+        substitute_query_outer(&mut union.query, row, env, extra, counter)?;
+    }
+    if let Some(totals) = &mut q.totals {
+        for expr in &mut totals.aggregates {
+            substitute_expr_outer(expr, row, env, &aliases, extra, counter)?;
+        }
+    }
+    Ok(())
+}
+
+fn substitute_source_outer(
+    src: &mut SourceRef,
+    row: &RowData,
+    env: &EvalEnv,
+    aliases: &HashSet<String>,
+    extra: &mut BTreeMap<String, Value>,
+    counter: &mut usize,
+) -> Result<(), QueryError> {
+    for arg in &mut src.args {
+        if let Some(expr) = arg {
+            substitute_expr_outer(expr, row, env, aliases, extra, counter)?;
+        }
+    }
+    if let Some(sub) = &mut src.subquery {
+        substitute_query_outer(sub, row, env, extra, counter)?;
+    }
+    Ok(())
+}
+
+fn substitute_expr_outer(
+    expr: &mut Expr,
+    row: &RowData,
+    env: &EvalEnv,
+    inner_aliases: &HashSet<String>,
+    extra: &mut BTreeMap<String, Value>,
+    counter: &mut usize,
+) -> Result<(), QueryError> {
+    match expr {
+        Expr::Field(path) => {
+            if path.len() >= 2 {
+                let alias = path[0].to_lowercase();
+                if !inner_aliases.contains(&alias) && row.namespaces.contains_key(&alias) {
+                    if let Ok(value) = eval_expr(expr, row, env) {
+                        let name = format!("__corr_{}", *counter);
+                        *counter += 1;
+                        extra.insert(name.clone(), value);
+                        *expr = Expr::Param(name);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Deref { expr, .. } => {
+            substitute_expr_outer(expr, row, env, inner_aliases, extra, counter)
+        }
+        Expr::Aggregate { arg, .. } => {
+            if let Some(arg) = arg {
+                substitute_expr_outer(arg, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                substitute_expr_outer(op, row, env, inner_aliases, extra, counter)?;
+            }
+            for (cond, value) in whens {
+                substitute_expr_outer(cond, row, env, inner_aliases, extra, counter)?;
+                substitute_expr_outer(value, row, env, inner_aliases, extra, counter)?;
+            }
+            if let Some(e) = else_expr {
+                substitute_expr_outer(e, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
+        }
+        Expr::Func { args, .. } => {
+            for arg in args {
+                substitute_expr_outer(arg, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                substitute_expr_outer(item, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
+        }
+        Expr::InList { expr, list } => {
+            substitute_expr_outer(expr, row, env, inner_aliases, extra, counter)?;
+            for item in list {
+                substitute_expr_outer(item, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { expr, query } => {
+            substitute_expr_outer(expr, row, env, inner_aliases, extra, counter)?;
+            let mut nested = (**query).clone();
+            substitute_query_outer(&mut nested, row, env, extra, counter)?;
+            **query = nested;
+            Ok(())
+        }
+        Expr::Between { expr, low, high } => {
+            substitute_expr_outer(expr, row, env, inner_aliases, extra, counter)?;
+            substitute_expr_outer(low, row, env, inner_aliases, extra, counter)?;
+            substitute_expr_outer(high, row, env, inner_aliases, extra, counter)
+        }
+        Expr::Like { expr, pattern } => {
+            substitute_expr_outer(expr, row, env, inner_aliases, extra, counter)?;
+            substitute_expr_outer(pattern, row, env, inner_aliases, extra, counter)
+        }
+        Expr::Binary { op, left, right } => {
+            substitute_expr_outer(left, row, env, inner_aliases, extra, counter)?;
+            if *op != BinOp::Refs {
+                substitute_expr_outer(right, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn collect_expr_subqueries(
     expr: &Expr,
     db: &Db,
@@ -8172,25 +8373,29 @@ fn collect_expr_subqueries(
     match expr {
         Expr::InSubquery { expr, query } => {
             collect_expr_subqueries(expr, db, params, temps, out)?;
-            let result = execute_query_ctx(db, query, params, temps)?;
-            if result.columns.is_empty() {
-                return Err(QueryError::Syntax(
-                    "subquery in IN/В must return at least one column".into(),
-                ));
+            // Uncorrelated subqueries are evaluated once here. A correlated
+            // subquery fails with an unknown outer alias and is evaluated per
+            // outer row in `eval_expr` instead.
+            if let Ok(result) = execute_query_ctx(db, query, params, temps) {
+                if result.columns.is_empty() {
+                    return Err(QueryError::Syntax(
+                        "subquery in IN/В must return at least one column".into(),
+                    ));
+                }
+                let expected_cols = match expr.as_ref() {
+                    Expr::Tuple(items) => items.len(),
+                    _ => 1,
+                };
+                if result.columns.len() != expected_cols {
+                    return Err(QueryError::Syntax(format!(
+                        "subquery in IN/В returns {} columns, expected {}",
+                        result.columns.len(),
+                        expected_cols
+                    )));
+                }
+                out.insert(subquery_key(query), result.rows);
+                collect_subqueries(query, db, params, temps, out)?;
             }
-            let expected_cols = match expr.as_ref() {
-                Expr::Tuple(items) => items.len(),
-                _ => 1,
-            };
-            if result.columns.len() != expected_cols {
-                return Err(QueryError::Syntax(format!(
-                    "subquery in IN/В returns {} columns, expected {}",
-                    result.columns.len(),
-                    expected_cols
-                )));
-            }
-            out.insert(subquery_key(query), result.rows);
-            collect_subqueries(query, db, params, temps, out)?;
         }
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
