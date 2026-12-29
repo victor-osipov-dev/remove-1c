@@ -23,6 +23,11 @@ use crate::query::dcs::{
     DcsSchema, FilterItem, OrderItem, ParameterDef, Settings, SortDirection,
 };
 use crate::query::QueryResult as EngineQueryResult;
+use crate::query::parser::{
+    AggFunc as QAggFunc, BinOp as QBinOp, Expr as QExpr, JoinKind as QJoinKind,
+    Query as QQuery, SelectItem as QSelectItem, SourceRef as QSourceRef,
+    Statement as QStatement, UnOp as QUnOp,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
@@ -43,6 +48,55 @@ impl fmt::Display for LangError {
 }
 
 impl std::error::Error for LangError {}
+
+/// Diagnostic helper: when `REMOVE1C_ERR_TRACE=1` is set, attach the BSL
+/// source line of the innermost failing routine to a runtime error.
+fn annotate_error_line(e: LangError, line: usize) -> LangError {
+    if std::env::var_os("REMOVE1C_ERR_TRACE").is_none() || line == 0 {
+        return e;
+    }
+    match e {
+        LangError::Runtime(msg) if !msg.contains("строка ") => {
+            LangError::Runtime(format!("{} (строка {})", msg, line))
+        }
+        other => other,
+    }
+}
+
+/// Diagnostic helper: when `REMOVE1C_ERR_TRACE=1` is set, annotate a runtime
+/// error with the BSL call stack (innermost first). Errors that already carry
+/// a trace are returned unchanged.
+fn with_call_trace(e: LangError, trace: &[String]) -> LangError {
+    if std::env::var_os("REMOVE1C_ERR_TRACE").is_none() {
+        return e;
+    }
+    match e {
+        LangError::Runtime(msg) if !msg.contains(" <- ") && !trace.is_empty() => {
+            let t = trace
+                .iter()
+                .rev()
+                .take(16)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" <- ");
+            LangError::Runtime(format!("{} [{}]", msg, t))
+        }
+        other => other,
+    }
+}
+
+/// Short textual form of an expression path for runtime diagnostics.
+fn expr_desc(e: &Expr) -> String {
+    match e {
+        Expr::Var(n) => n.clone(),
+        Expr::Field { target, name } => format!("{}.{}", expr_desc(target), name),
+        Expr::Call { name, .. } => format!("{}()", name),
+        Expr::Method { target, name, .. } => format!("{}.{}()", expr_desc(target), name),
+        Expr::Index { target, .. } => format!("{}[]", expr_desc(target)),
+        Expr::New { type_name, .. } => format!("Новый {}", type_name),
+        _ => "<выражение>".into(),
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RunResult {
@@ -446,9 +500,17 @@ fn is_known_root_name(key: &str) -> bool {
             | "tasks"
             | "критерииотбора"
             | "filtercriteria"
+            | "хранилищанастроек"
+            | "settingsstorages"
+            | "wsссылки"
+            | "wsreferences"
+            | "сервисыинтеграции"
+            | "integrationservices"
+            | "боты"
+            | "bots"
             | "последовательности"
             | "sequences"
-            | "внешниисточникиданных"
+            | "внешниеисточникиданных"
             | "externaldatasources"
             | "этотменеджер"
             | "thismanager"
@@ -521,6 +583,9 @@ fn is_known_root_name(key: &str) -> bool {
             | "clientapplicationrunmode"
             | "режимиспользованиямодальности"
             | "usemodality"
+            | "типобъединениясхемызапроса"
+            | "направлениепорядкасхемызапроса"
+            | "типсоединениясхемызапроса"
     )
 }
 
@@ -532,6 +597,7 @@ const ITEMS_KEY: &str = "\u{1}1c_items";
 const MARKER_KEY_TYPES: &str = "\u{1}1c_types";
 const PATH_KEY: &str = "\u{1}1c_path";
 const ID_KEY: &str = "\u{1}1c_id";
+const SHARED_ID_KEY: &str = "\u{1}1c_shared_id";
 const INDEX_KEY: &str = "\u{1}1c_index";
 
 /// Stable modeled identifier of the executing managed form (the form property
@@ -871,6 +937,12 @@ fn marker_display_text(v: &Value) -> Option<String> {
             return Some(text.to_1c_string());
         }
     }
+    if names_eq(kind, "КолонкаТаблицыЗначений") {
+        return s
+            .get("Имя")
+            .or_else(|| s.get(NAME_KEY))
+            .map(|v| v.to_1c_string());
+    }
     None
 }
 
@@ -993,11 +1065,14 @@ fn canonical_type_name(raw: &str) -> String {
         "неопределено" | "undefined" => "Неопределено".into(),
         "null" => "Null".into(),
         "массив" | "array" => "Массив".into(),
+        "общиймодуль" | "commonmodule" => "ОбщийМодуль".into(),
+        "движениядокумента" | "documentmovements" => "ДвиженияДокумента".into(),
         "структура" | "structure" => "Структура".into(),
         "соответствие" | "map" => "Соответствие".into(),
         "таблицазначений" | "valuetable" => "ТаблицаЗначений".into(),
         "строкатаблицызначений" => "СтрокаТаблицыЗначений".into(),
         "колонкитаблицызначений" => "КолонкиТаблицыЗначений".into(),
+        "колонкатаблицызначений" | "valuetablecolumn" => "КолонкаТаблицыЗначений".into(),
         "индексытаблицызначений" | "valuetableindexes" => "ИндексыТаблицыЗначений".into(),
         "индекстаблицызначений" | "valuetableindex" => "ИндексТаблицыЗначений".into(),
         "компоновщикнастроеккомпоновкиданных" | "settingscomposer" => {
@@ -1081,6 +1156,16 @@ fn canonical_type_name(raw: &str) -> String {
         "запрос" | "query" => "Запрос".into(),
         "результатзапроса" | "queryresult" => "РезультатЗапроса".into(),
         "выборкаизрезультатазапроса" => "ВыборкаИзРезультатаЗапроса".into(),
+        "схемазапроса" | "queryschema" => "СхемаЗапроса".into(),
+        "запроссхемызапроса" => "ЗапросСхемыЗапроса".into(),
+        "запросвыборасхемызапроса" => "ЗапросВыбораСхемыЗапроса".into(),
+        "операторсхемызапроса" | "операторзапроса" => "ОператорСхемыЗапроса".into(),
+        "операторвыборасхемызапроса" => "ОператорВыбораСхемыЗапроса".into(),
+        "колонкасхемызапроса" => "КолонкаСхемыЗапроса".into(),
+        "вложенныйзапроссхемызапроса" => "ВложенныйЗапросСхемыЗапроса".into(),
+        "источниксхемызапроса" => "ИсточникСхемыЗапроса".into(),
+        "пакетзапросовсхемызапроса" => "ПакетЗапросовСхемыЗапроса".into(),
+        "выражениесхемызапроса" => "ВыражениеСхемыЗапроса".into(),
         "описаниетипов" | "typedescription" => "ОписаниеТипов".into(),
         "тип" | "type" => "Тип".into(),
         "табличнаячасть" => "ТабличнаяЧасть".into(),
@@ -1238,11 +1323,23 @@ struct RecordSetState {
     registrar: Value,
     written: bool,
     filter: BTreeMap<String, Value>,
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct RecordRowState {
     set_id: usize,
+    fields: BTreeMap<String, Value>,
+}
+
+/// Modeled `МенеджерЗаписи` state. The manager marker carries only its id;
+/// record fields and the `Выбран()` flag live here so `Прочитать()`, field
+/// assignments and `Записать()` are visible through every copy of the marker.
+#[derive(Debug, Clone, Default)]
+struct RecordManagerState {
+    register: String,
+    kind_text: String,
+    chosen: bool,
     fields: BTreeMap<String, Value>,
 }
 
@@ -1253,16 +1350,10 @@ struct RecordRowState {
 /// queries that use the same manager.
 #[derive(Debug, Clone, Default)]
 struct TempTableManagerState {
-    history: Vec<TempTableHistoryEntry>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct TempTableHistoryEntry {
-    /// Statement text with `&Параметр` references renamed to manager-local
-    /// names so they cannot collide with a later query's parameters.
-    text: String,
-    /// Values for the renamed parameters of this statement.
-    params: BTreeMap<String, Value>,
+    /// Temporary tables by lowercase name: `(original display name, contents)`.
+    tables: BTreeMap<String, (String, crate::query::QueryResult)>,
+    /// Column names of temporary tables currently present (lowercase name).
+    columns: BTreeMap<String, Vec<String>>,
 }
 
 /// Element of a modeled `СписокЗначений` with a stable id.
@@ -1366,6 +1457,17 @@ struct QuerySelectionState {
     result_id: usize,
     /// Current row index; `-1` means before the first row.
     pos: isize,
+    /// Active `СледующийПоЗначениюПоля` group contexts (outermost first).
+    /// Each context stores the field name and the value of the current group;
+    /// `Следующий()` navigates within the innermost group and
+    /// `СледующийПоЗначениюПоля` moves to the next distinct value.
+    groups: Vec<QueryGroupState>,
+}
+
+#[derive(Debug, Clone)]
+struct QueryGroupState {
+    field: String,
+    value: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -1411,6 +1513,9 @@ struct TabularRowState {
 #[derive(Debug, Clone, Default)]
 struct ValueTableState {
     columns: Vec<String>,
+    /// Type descriptions (`ОписаниеТипов`) parallel to `columns`; missing
+    /// entries model an unspecified (arbitrary) column type.
+    column_types: Vec<Value>,
     rows: Vec<BTreeMap<String, Value>>,
     /// Modeled `ТаблицаЗначений.Индексы`: each index is its ordered column
     /// list. Indexes are metadata only for the in-memory table (lookups still
@@ -1944,11 +2049,230 @@ struct CommonModuleProgram {
 /// model 1C reference semantics for mutable collections (`Структура`, `Массив`,
 /// `Соответствие`): `А = Б` makes both names resolve to the same slot until one
 /// of them is reassigned.
+/// Path step into a nested collection for 1C reference semantics.
+#[derive(Debug, Clone, PartialEq)]
+enum LocalRefStep {
+    Field(String),
+    MapKey(Value),
+    Index(usize),
+}
+
+fn nested_get_value(v: &Value, path: &[LocalRefStep]) -> Option<Value> {
+    let Some((step, rest)) = path.split_first() else {
+        return Some(v.clone());
+    };
+    let next = match (v, step) {
+        (Value::Structure(s), LocalRefStep::Field(name)) => s
+            .get(name)
+            .or_else(|| s.iter().find(|(k, _)| names_eq(k, name)).map(|(_, v)| v))?,
+        (Value::Map(m), LocalRefStep::MapKey(key)) => {
+            m.iter().find(|(k, _)| k == key).map(|(_, v)| v)?
+        }
+        (Value::Array(a), LocalRefStep::Index(i)) => a.get(*i)?,
+        _ => return None,
+    };
+    nested_get_value(next, rest)
+}
+
+fn nested_slot_mut<'a>(v: &'a mut Value, path: &[LocalRefStep]) -> Option<&'a mut Value> {
+    let Some((step, rest)) = path.split_first() else {
+        return Some(v);
+    };
+    let next = match (v, step) {
+        (Value::Structure(s), LocalRefStep::Field(name)) => {
+            let key = s
+                .keys()
+                .find(|k| names_eq(k, name))
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            s.get_mut(&key)?
+        }
+        (Value::Map(m), LocalRefStep::MapKey(key)) => {
+            m.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)?
+        }
+        (Value::Array(a), LocalRefStep::Index(i)) => a.get_mut(*i)?,
+        _ => return None,
+    };
+    nested_slot_mut(next, rest)
+}
+
+fn shared_structure_id(v: &Value) -> Option<f64> {
+    match v {
+        Value::Structure(s) => s.get(SHARED_ID_KEY).and_then(|v| v.as_number()),
+        _ => None,
+    }
+}
+
+fn sync_shared_in_value(
+    value: &mut Value,
+    id: f64,
+    source: &BTreeMap<String, Value>,
+) {
+    match value {
+        Value::Structure(s) => {
+            if s.get(SHARED_ID_KEY).and_then(|v| v.as_number()) == Some(id) {
+                let old_keys: Vec<String> = s
+                    .keys()
+                    .filter(|k| !k.starts_with('\u{1}'))
+                    .cloned()
+                    .collect();
+                for k in old_keys {
+                    if !source.contains_key(&k) {
+                        s.remove(&k);
+                    }
+                }
+                for (k, v) in source {
+                    if k == SHARED_ID_KEY {
+                        continue;
+                    }
+                    s.insert(k.clone(), v.clone());
+                }
+            } else {
+                for (_, child) in s.iter_mut() {
+                    sync_shared_in_value(child, id, source);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sync_shared_in_value(item, id, source);
+            }
+        }
+        Value::Map(items) => {
+            for (_, item) in items.iter_mut() {
+                sync_shared_in_value(item, id, source);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Applies a mutating collection method (`Вставить`, `Удалить`, `Очистить`,
+/// ...) directly to a collection value reached through a nested field/index
+/// path. Marker objects and specialized platform collections are left to the
+/// dedicated dispatch paths; returns `Ok(false)` when not applicable.
+fn try_mutate_collection_value(
+    slot: &mut Value,
+    m: &str,
+    args: &[Value],
+) -> Result<bool, LangError> {
+    match slot {
+        Value::Array(a) => {
+            match m {
+                "добавить" | "add" => {
+                    a.push(args.first().cloned().unwrap_or(Value::Undefined));
+                }
+                "очистить" | "clear" => a.clear(),
+                "вставить" | "insert" => {
+                    let idx = args
+                        .first()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as isize;
+                    let v = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    if idx < 0 || idx as usize > a.len() {
+                        return Err(LangError::Runtime(
+                            "индекс вставки вне диапазона массива".into(),
+                        ));
+                    }
+                    a.insert(idx as usize, v);
+                }
+                "удалить" | "delete" => {
+                    let idx = args
+                        .first()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as isize;
+                    if idx < 0 || idx as usize >= a.len() {
+                        return Err(LangError::Runtime(
+                            "индекс удаления вне диапазона массива".into(),
+                        ));
+                    }
+                    a.remove(idx as usize);
+                }
+                "установить" | "set" => {
+                    let idx = args
+                        .first()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(-1.0) as isize;
+                    if idx < 0 || idx as usize >= a.len() {
+                        return Err(LangError::Runtime(format!(
+                            "индекс {} вне границ массива (размер {})",
+                            idx,
+                            a.len()
+                        )));
+                    }
+                    a[idx as usize] = args.get(1).cloned().unwrap_or(Value::Undefined);
+                }
+                "заполнить" | "fill" => {
+                    let v = args.first().cloned().unwrap_or(Value::Undefined);
+                    for item in a.iter_mut() {
+                        *item = v.clone();
+                    }
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+        Value::Map(map) => {
+            match m {
+                "вставить" | "insert" => {
+                    let key = args.first().cloned().unwrap_or(Value::Undefined);
+                    let v = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    map_insert(map, key, v);
+                }
+                "удалить" | "delete" => {
+                    let key = args.first().cloned().unwrap_or(Value::Undefined);
+                    if let Some(pos) = map.iter().position(|(k, _)| *k == key) {
+                        map.remove(pos);
+                    }
+                }
+                "очистить" | "clear" => map.clear(),
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+        Value::Structure(s) if !s.contains_key(MARKER_KEY) => {
+            match m {
+                "вставить" | "insert" => {
+                    let key = args
+                        .first()
+                        .cloned()
+                        .unwrap_or(Value::Undefined)
+                        .to_1c_string();
+                    let v = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    let existing = s.keys().find(|k| names_eq(k, &key)).cloned();
+                    s.insert(existing.unwrap_or(key), v);
+                }
+                "удалить" | "delete" => {
+                    let key = args
+                        .first()
+                        .cloned()
+                        .unwrap_or(Value::Undefined)
+                        .to_1c_string();
+                    let existing = s.keys().find(|k| names_eq(k, &key)).cloned();
+                    if let Some(k) = existing {
+                        s.remove(&k);
+                    }
+                }
+                "очистить" | "clear" => s.clear(),
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Frame {
     vars: HashMap<String, Value>,
     /// Alias variable -> canonical variable in the same frame.
     aliases: HashMap<String, String>,
+    /// Variable aliasing a nested collection path in a root variable of this
+    /// frame: `Б = С.м` / `Элемент = М.Получить(Ключ)`.
+    ref_aliases: HashMap<String, (String, Vec<LocalRefStep>)>,
+    /// Variable aliasing a column value of a `ТаблицаЗначений` row:
+    /// `Условия = ОписаниеСоединения.Условия`.
+    row_aliases: HashMap<String, (usize, String)>,
 }
 
 impl std::ops::Deref for Frame {
@@ -1977,16 +2301,29 @@ impl Frame {
     }
 
     fn has_var(&self, key: &str) -> bool {
-        self.vars.contains_key(key) || self.aliases.contains_key(key)
+        self.vars.contains_key(key)
+            || self.aliases.contains_key(key)
+            || self.ref_aliases.contains_key(key)
+            || self.row_aliases.contains_key(key)
     }
 
     fn get_resolved(&self, key: &str) -> Option<Value> {
         let canon = self.canonical(key);
+        if let Some((root, path)) = self.ref_aliases.get(&canon) {
+            let root_canon = self.canonical(root);
+            let base = self.vars.get(&root_canon)?;
+            return nested_get_value(base, path);
+        }
         self.vars.get(&canon).cloned()
     }
 
     fn slot_mut(&mut self, key: &str) -> Option<&mut Value> {
         let canon = self.canonical(key);
+        if let Some((root, path)) = self.ref_aliases.get(&canon).cloned() {
+            let root_canon = self.canonical(&root);
+            let base = self.vars.get_mut(&root_canon)?;
+            return nested_slot_mut(base, &path);
+        }
         self.vars.get_mut(&canon)
     }
 
@@ -2017,14 +2354,64 @@ impl Frame {
         }
     }
 
+    fn detach_ref_aliases_of(&mut self, root: &str) {
+        let deps: Vec<String> = self
+            .ref_aliases
+            .iter()
+            .filter(|(k, (r, _))| k.as_str() != root && self.canonical(r) == root)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for dep in deps {
+            let val = self.get_resolved(&dep);
+            self.ref_aliases.remove(&dep);
+            self.aliases.remove(&dep);
+            if let Some(v) = val {
+                self.vars.insert(dep, v);
+            }
+        }
+    }
+
+    /// Detaches aliases pointing into a nested path that is about to be
+    /// replaced or removed. The detached variables keep the current value of
+    /// the referenced object (in 1C removing a key from a collection does not
+    /// invalidate a reference held in another variable).
+    fn detach_ref_aliases_under(&mut self, root: &str, prefix: &[LocalRefStep], include_self: bool) {
+        let root_canon = self.canonical(root);
+        let mut deps: Vec<String> = self
+            .ref_aliases
+            .iter()
+            .filter(|(dep, (r, p))| {
+                dep.as_str() != root_canon
+                    && self.canonical(r) == root_canon
+                    && p.starts_with(prefix)
+                    && (include_self || p.len() > prefix.len())
+            })
+            .map(|(dep, _)| dep.clone())
+            .collect();
+        deps.sort();
+        for dep in deps {
+            let val = self.get_resolved(&dep);
+            self.ref_aliases.remove(&dep);
+            self.aliases.remove(&dep);
+            if let Some(v) = val {
+                self.vars.insert(dep, v);
+            }
+        }
+    }
+
     /// Assigns `key` to a fresh value (breaks any alias the variable had).
     fn set_rebind(&mut self, key: &str, value: Value) {
         let canon = self.canonical(key);
         if canon == key {
             self.detach_aliases_of(key);
+            self.detach_ref_aliases_of(key);
+            self.ref_aliases.remove(key);
+            self.row_aliases.remove(key);
             self.vars.insert(key.to_string(), value);
         } else {
             self.aliases.remove(key);
+            self.ref_aliases.remove(key);
+            self.row_aliases.remove(key);
             self.vars.insert(key.to_string(), value);
         }
     }
@@ -2032,7 +2419,9 @@ impl Frame {
     /// Makes `key` an alias of `target` (both in this frame).
     fn bind_alias(&mut self, key: &str, target: &str) {
         let target_canon = self.canonical(target);
-        if !self.vars.contains_key(&target_canon) {
+        if !self.vars.contains_key(&target_canon)
+            && !self.ref_aliases.contains_key(&target_canon)
+        {
             return;
         }
         if self.canonical(key) == target_canon {
@@ -2044,8 +2433,29 @@ impl Frame {
         } else {
             self.aliases.remove(key);
         }
+        self.ref_aliases.remove(key);
+        self.row_aliases.remove(key);
         self.vars.remove(key);
         self.aliases.insert(key.to_string(), target_canon);
+    }
+
+    /// Makes `key` refer to the nested path `path` inside `root`.
+    fn bind_ref_alias(&mut self, key: &str, root: &str, path: Vec<LocalRefStep>) {
+        let root_canon = self.canonical(root);
+        if !self.vars.contains_key(&root_canon) || key == root_canon || path.is_empty() {
+            return;
+        }
+        let key_canon = self.canonical(key);
+        if key_canon == key {
+            self.detach_aliases_of(key);
+            self.detach_ref_aliases_of(key);
+        } else {
+            self.aliases.remove(key);
+            self.ref_aliases.remove(key);
+        }
+        self.vars.remove(key);
+        self.row_aliases.remove(key);
+        self.ref_aliases.insert(key.to_string(), (root_canon, path));
     }
 }
 
@@ -2136,6 +2546,10 @@ pub struct Interp {
     routine_stack: Vec<Option<RoutineDirective>>,
     /// Name of the running routine (`None` in the module body).
     current_routine: Option<String>,
+    /// Names of BSL routines currently being executed (for diagnostics).
+    call_trace: Vec<String>,
+    /// Line of the last executed BSL statement (diagnostics).
+    current_line: usize,
     /// Executed statements when tracing is enabled.
     trace: Option<Vec<TraceEntry>>,
     /// Interactive debugger state, when attached.
@@ -2285,6 +2699,12 @@ pub struct Interp {
     /// Modeled register record sets / rows (document posting context).
     record_sets: Vec<RecordSetState>,
     record_rows: Vec<RecordRowState>,
+    /// Modeled `РегистрСведенийМенеджерЗаписи` objects.
+    record_managers: Vec<RecordManagerState>,
+    /// Modeled `СхемаЗапроса` texts (query schema BSL objects).
+    query_schemas: Vec<String>,
+    /// Counter for identity tags shared by copies of mutable BSL structures.
+    next_shared_id: u64,
 }
 
 /// Empty placeholder configuration used to clone a [`Db`] cheaply: cloning the
@@ -2356,6 +2776,550 @@ fn expr_to_lvalue(expr: &Expr) -> Option<LValue> {
     }
 }
 
+// ---- Modeled query schema (`СхемаЗапроса`) -------------------------------
+
+fn qschema_marker(kind: &str, fields: Vec<(&str, Value)>) -> Value {
+    let mut s = BTreeMap::new();
+    s.insert(MARKER_KEY.to_string(), Value::String(kind.to_string()));
+    for (name, value) in fields {
+        s.insert(name.to_string(), value);
+    }
+    Value::Structure(s)
+}
+
+fn qschema_sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    for c in text.chars() {
+        if c == '"' {
+            in_string = !in_string;
+            out.push(c);
+        } else if !in_string && c == '#' {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn q_join_kind_text(kind: QJoinKind) -> &'static str {
+    match kind {
+        QJoinKind::Inner => "ВНУТРЕННЕЕ",
+        QJoinKind::Left => "ЛЕВОЕ",
+        QJoinKind::Right => "ПРАВОЕ",
+        QJoinKind::Full => "ПОЛНОЕ",
+        QJoinKind::Cross => "ПЕРЕКРЕСТНОЕ",
+    }
+}
+
+fn q_agg_name(func: QAggFunc) -> &'static str {
+    match func {
+        QAggFunc::Sum => "СУММА",
+        QAggFunc::Count => "КОЛИЧЕСТВО",
+        QAggFunc::Max => "МАКСИМУМ",
+        QAggFunc::Min => "МИНИМУМ",
+        QAggFunc::Avg => "СРЕДНЕЕ",
+    }
+}
+
+fn q_binop_text(op: QBinOp) -> &'static str {
+    match op {
+        QBinOp::Add => "+",
+        QBinOp::Sub => "-",
+        QBinOp::Mul => "*",
+        QBinOp::Div => "/",
+        QBinOp::Refs => "ССЫЛКА",
+        QBinOp::Eq => "=",
+        QBinOp::Ne => "<>",
+        QBinOp::Lt => "<",
+        QBinOp::Gt => ">",
+        QBinOp::Le => "<=",
+        QBinOp::Ge => ">=",
+        QBinOp::And => "И",
+        QBinOp::Or => "ИЛИ",
+    }
+}
+
+fn q_source_text(src: &QSourceRef) -> String {
+    let mut out = String::new();
+    if let Some(sub) = &src.subquery {
+        out.push('(');
+        out.push_str(&q_query_text(sub));
+        out.push(')');
+    } else if let Some(param) = &src.param {
+        out.push('&');
+        out.push_str(param);
+    } else {
+        out.push_str(&src.path.join("."));
+    }
+    if !src.args.is_empty() {
+        out.push('(');
+        let args: Vec<String> = src
+            .args
+            .iter()
+            .map(|a| a.as_ref().map(q_expr_text).unwrap_or_default())
+            .collect();
+        out.push_str(&args.join(", "));
+        out.push(')');
+    }
+    if let Some(alias) = &src.alias {
+        out.push_str(" КАК ");
+        out.push_str(alias);
+    }
+    out
+}
+
+fn q_expr_text(expr: &QExpr) -> String {
+    match expr {
+        QExpr::Number(n) => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                n.to_string()
+            }
+        }
+        QExpr::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
+        QExpr::DateLit(d) => format!("'{}'", d),
+        QExpr::Bool(b) => if *b { "ИСТИНА".into() } else { "ЛОЖЬ".into() },
+        QExpr::Undefined => "НЕОПРЕДЕЛЕНО".into(),
+        QExpr::Null => "NULL".into(),
+        QExpr::Field(path) => path.join("."),
+        QExpr::Param(name) => format!("&{}", name),
+        QExpr::Aggregate { func, arg, distinct } => {
+            let inner = match arg {
+                Some(a) => q_expr_text(a),
+                None => "*".to_string(),
+            };
+            format!(
+                "{}({}{})",
+                q_agg_name(*func),
+                if *distinct { "РАЗЛИЧНЫЕ " } else { "" },
+                inner
+            )
+        }
+        QExpr::Case { operand, whens, else_expr } => {
+            let mut out = String::from("ВЫБОР");
+            if let Some(op) = operand {
+                out.push(' ');
+                out.push_str(&q_expr_text(op));
+            }
+            for (cond, value) in whens {
+                out.push_str(" КОГДА ");
+                out.push_str(&q_expr_text(cond));
+                out.push_str(" ТОГДА ");
+                out.push_str(&q_expr_text(value));
+            }
+            if let Some(e) = else_expr {
+                out.push_str(" ИНАЧЕ ");
+                out.push_str(&q_expr_text(e));
+            }
+            out.push_str(" КОНЕЦ");
+            out
+        }
+        QExpr::Func { name, args } => {
+            let args: Vec<String> = args.iter().map(q_expr_text).collect();
+            format!("{}({})", name.to_uppercase(), args.join(", "))
+        }
+        QExpr::ValueRef(path) => format!("ЗНАЧЕНИЕ({})", path.join(".")),
+        QExpr::Cast { expr, type_name } => {
+            format!("ВЫРАЗИТЬ({} КАК {})", q_expr_text(expr), type_name)
+        }
+        QExpr::Deref { expr, path } => {
+            format!("{}.{}", q_expr_text(expr), path.join("."))
+        }
+        QExpr::InList { expr, list } => {
+            let list: Vec<String> = list.iter().map(q_expr_text).collect();
+            format!("{} В ({})", q_expr_text(expr), list.join(", "))
+        }
+        QExpr::Tuple(items) => {
+            let items: Vec<String> = items.iter().map(q_expr_text).collect();
+            format!("({})", items.join(", "))
+        }
+        QExpr::InSubquery { expr, query } => {
+            format!("{} В ({})", q_expr_text(expr), q_query_text(query))
+        }
+        QExpr::Between { expr, low, high } => {
+            format!(
+                "{} МЕЖДУ {} И {}",
+                q_expr_text(expr),
+                q_expr_text(low),
+                q_expr_text(high)
+            )
+        }
+        QExpr::Like { expr, pattern } => {
+            format!("{} ПОДОБНО {}", q_expr_text(expr), q_expr_text(pattern))
+        }
+        QExpr::IsNull { expr, negated } => {
+            if *negated {
+                format!("{} ЕСТЬ НЕ NULL", q_expr_text(expr))
+            } else {
+                format!("{} ЕСТЬ NULL", q_expr_text(expr))
+            }
+        }
+        QExpr::Unary { op, expr } => match op {
+            QUnOp::Not => format!("НЕ ({})", q_expr_text(expr)),
+            QUnOp::Neg => format!("-({})", q_expr_text(expr)),
+            QUnOp::Pos => format!("+({})", q_expr_text(expr)),
+        },
+        QExpr::Binary { op, left, right } => {
+            if *op == QBinOp::Refs {
+                format!("{} ССЫЛКА {}", q_expr_text(left), q_expr_text(right))
+            } else {
+                format!(
+                    "({} {} {})",
+                    q_expr_text(left),
+                    q_binop_text(*op),
+                    q_expr_text(right)
+                )
+            }
+        }
+    }
+}
+
+fn q_select_text(item: &QSelectItem) -> String {
+    match item {
+        QSelectItem::Star => "*".into(),
+        QSelectItem::QualifiedStar(path) => format!("{}.*", path.join(".")),
+        QSelectItem::Expr { expr, alias } => match alias {
+            Some(a) => format!("{} КАК {}", q_expr_text(expr), a),
+            None => q_expr_text(expr),
+        },
+    }
+}
+
+fn q_query_text(q: &QQuery) -> String {
+    let mut out = String::from("ВЫБРАТЬ ");
+    if q.distinct {
+        out.push_str("РАЗЛИЧНЫЕ ");
+    }
+    if let Some(top) = q.top {
+        out.push_str(&format!("ПЕРВЫЕ {} ", top));
+    }
+    let select: Vec<String> = q.select.iter().map(q_select_text).collect();
+    out.push_str(&select.join(", "));
+    if let Some(into) = &q.into {
+        out.push_str(&format!(" ПОМЕСТИТЬ {}", into));
+    }
+    let has_from = !q.source.path.is_empty()
+        || q.source.subquery.is_some()
+        || q.source.param.is_some();
+    if has_from {
+        out.push_str(" ИЗ ");
+        out.push_str(&q_source_text(&q.source));
+    }
+    for join in &q.joins {
+        out.push(' ');
+        out.push_str(q_join_kind_text(join.kind));
+        out.push_str(" СОЕДИНЕНИЕ ");
+        out.push_str(&q_source_text(&join.source));
+        if let Some(on) = &join.on {
+            out.push_str(" ПО ");
+            out.push_str(&q_expr_text(on));
+        }
+    }
+    if let Some(w) = &q.where_expr {
+        out.push_str(" ГДЕ ");
+        out.push_str(&q_expr_text(w));
+    }
+    if !q.group_by.is_empty() {
+        let groups: Vec<String> = q.group_by.iter().map(q_expr_text).collect();
+        out.push_str(" СГРУППИРОВАТЬ ПО ");
+        out.push_str(&groups.join(", "));
+    }
+    if let Some(h) = &q.having {
+        out.push_str(" ИМЕЮЩИЕ ");
+        out.push_str(&q_expr_text(h));
+    }
+    if !q.order_by.is_empty() {
+        let orders: Vec<String> = q
+            .order_by
+            .iter()
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    q_expr_text(&o.expr),
+                    if o.desc { " УБЫВ" } else { "" }
+                )
+            })
+            .collect();
+        out.push_str(" УПОРЯДОЧИТЬ ПО ");
+        out.push_str(&orders.join(", "));
+    }
+    for union in &q.unions {
+        out.push_str(if union.all {
+            " ОБЪЕДИНИТЬ ВСЕ "
+        } else {
+            " ОБЪЕДИНИТЬ "
+        });
+        out.push_str(&q_query_text(&union.query));
+    }
+    out
+}
+
+fn qschema_table_marker(src: &QSourceRef) -> Value {
+    if let Some(sub) = &src.subquery {
+        return qschema_marker(
+            "ВложенныйЗапросСхемыЗапроса",
+            vec![
+                ("Запрос", qschema_query_value(sub, false)),
+                (
+                    "Псевдоним",
+                    Value::String(src.alias.clone().unwrap_or_default()),
+                ),
+            ],
+        );
+    }
+    let name = if let Some(param) = &src.param {
+        format!("&{}", param)
+    } else {
+        src.path.join(".")
+    };
+    let alias = src.alias.clone().unwrap_or_else(|| {
+        src.path
+            .last()
+            .cloned()
+            .unwrap_or_else(|| name.trim_start_matches('&').to_string())
+    });
+    qschema_marker(
+        "ТаблицаСхемыЗапроса",
+        vec![
+            ("ИмяТаблицы", Value::String(name)),
+            ("Псевдоним", Value::String(alias)),
+        ],
+    )
+}
+
+fn qschema_source_wrapper(src: &QSourceRef, joins: Vec<Value>) -> Value {
+    qschema_marker(
+        "ИсточникСхемыЗапроса",
+        vec![
+            ("Источник", qschema_table_marker(src)),
+            ("Соединения", Value::Array(joins)),
+        ],
+    )
+}
+
+fn qschema_join_marker(
+    kind: QJoinKind,
+    src: &QSourceRef,
+    on: Option<&QExpr>,
+) -> Value {
+    qschema_marker(
+        "СоединениеСхемыЗапроса",
+        vec![
+            ("Источник", qschema_source_wrapper(src, Vec::new())),
+            (
+                "ТипСоединения",
+                Value::String(q_join_kind_text(kind).into()),
+            ),
+            (
+                "Условие",
+                Value::String(on.map(q_expr_text).unwrap_or_default()),
+            ),
+        ],
+    )
+}
+
+fn q_split_and<'a>(expr: &'a QExpr, out: &mut Vec<&'a QExpr>) {
+    if let QExpr::Binary {
+        op: QBinOp::And,
+        left,
+        right,
+    } = expr
+    {
+        q_split_and(left, out);
+        q_split_and(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn qschema_operator_value(q: &QQuery, union_key: Option<&str>) -> Value {
+    let mut conditions: Vec<Value> = Vec::new();
+    if let Some(w) = &q.where_expr {
+        let mut parts = Vec::new();
+        q_split_and(w, &mut parts);
+        for p in parts {
+            conditions.push(Value::String(q_expr_text(p)));
+        }
+    }
+    if let Some(h) = &q.having {
+        let mut parts = Vec::new();
+        q_split_and(h, &mut parts);
+        for p in parts {
+            conditions.push(Value::String(q_expr_text(p)));
+        }
+    }
+    let grouping: Vec<Value> = q
+        .group_by
+        .iter()
+        .map(|e| Value::String(q_expr_text(e)))
+        .collect();
+    let mut joins = Vec::new();
+    for join in &q.joins {
+        match &join.on {
+            Some(on) => {
+                let mut parts = Vec::new();
+                q_split_and(on, &mut parts);
+                for part in parts {
+                    joins.push(qschema_join_marker(
+                        join.kind,
+                        &join.source,
+                        Some(part),
+                    ));
+                }
+            }
+            None => joins.push(qschema_join_marker(join.kind, &join.source, None)),
+        }
+    }
+    let mut sources = Vec::new();
+    let has_from = !q.source.path.is_empty()
+        || q.source.subquery.is_some()
+        || q.source.param.is_some();
+    if has_from {
+        sources.push(qschema_source_wrapper(&q.source, joins));
+        for join in &q.joins {
+            sources.push(qschema_source_wrapper(&join.source, Vec::new()));
+        }
+    }
+    qschema_marker(
+        "ОператорСхемыЗапроса",
+        vec![
+            (
+                "ТипОбъединения",
+                Value::Ref(Ref::new(
+                    "Перечисление.ТипОбъединенияСхемыЗапроса",
+                    union_key.unwrap_or("ОбъединитьВсе"),
+                )),
+            ),
+            ("ВыбиратьРазличные", Value::Bool(q.distinct)),
+            (
+                "КоличествоПолучаемыхЗаписей",
+                match q.top {
+                    Some(n) => Value::Number(n as f64),
+                    None => Value::Undefined,
+                },
+            ),
+            ("Группировка", Value::Array(grouping)),
+            ("Отбор", Value::Array(conditions)),
+            ("Имеющие", Value::Array(Vec::new())),
+            ("Источники", Value::Array(sources)),
+        ],
+    )
+}
+
+fn qschema_collect_branches<'a>(
+    q: &'a QQuery,
+    all: Option<bool>,
+    out: &mut Vec<(&'a QQuery, Option<bool>)>,
+) {
+    out.push((q, all));
+    for u in &q.unions {
+        qschema_collect_branches(&u.query, Some(u.all), out);
+    }
+}
+
+fn qschema_query_value(q: &QQuery, allowed: bool) -> Value {
+    let mut branches: Vec<(&QQuery, Option<bool>)> = Vec::new();
+    qschema_collect_branches(q, None, &mut branches);
+    let operators: Vec<Value> = branches
+        .iter()
+        .enumerate()
+        .map(|(index, (branch, all))| {
+            let union_key = if index == 0 {
+                None
+            } else if *all == Some(true) {
+                Some("ОбъединитьВсе")
+            } else {
+                Some("Объединить")
+            };
+            qschema_operator_value(branch, union_key)
+        })
+        .collect();
+    let first = branches
+        .first()
+        .map(|(b, _)| *b)
+        .unwrap_or(q);
+    let mut columns: Vec<Value> = Vec::new();
+    for (idx, item) in first.select.iter().enumerate() {
+        let alias = match item {
+            QSelectItem::Expr { expr, alias } => alias.clone().unwrap_or_else(|| {
+                if let QExpr::Field(path) = expr {
+                    path.last().cloned().unwrap_or_else(|| format!("Поле{}", idx + 1))
+                } else {
+                    format!("Поле{}", idx + 1)
+                }
+            }),
+            QSelectItem::Star => "*".to_string(),
+            QSelectItem::QualifiedStar(path) => format!("{}.*", path.join(".")),
+        };
+        let mut fields: Vec<Value> = Vec::new();
+        for (branch, _) in &branches {
+            let text = match branch.select.get(idx) {
+                Some(sel) => match sel {
+                    QSelectItem::Expr { expr, .. } => q_expr_text(expr),
+                    other => q_select_text(other),
+                },
+                None => "NULL".to_string(),
+            };
+            fields.push(Value::String(text));
+        }
+        columns.push(qschema_marker(
+            "КолонкаСхемыЗапроса",
+            vec![
+                ("Псевдоним", Value::String(alias)),
+                ("Поля", Value::Array(fields)),
+            ],
+        ));
+    }
+    let orders: Vec<Value> = first
+        .order_by
+        .iter()
+        .map(|o| {
+            qschema_marker(
+                "ВыражениеУпорядочиванияСхемыЗапроса",
+                vec![
+                    ("Элемент", Value::String(q_expr_text(&o.expr))),
+                    (
+                        "Направление",
+                        Value::Ref(Ref::new(
+                            "Перечисление.НаправлениеПорядкаСхемыЗапроса",
+                            if o.desc { "ПоУбыванию" } else { "ПоВозрастанию" },
+                        )),
+                    ),
+                ],
+            )
+        })
+        .collect();
+    qschema_marker(
+        "ЗапросСхемыЗапроса",
+        vec![
+            ("ВыбиратьРазрешенные", Value::Bool(allowed)),
+            (
+                "ТаблицаДляПомещения",
+                Value::String(q.into.clone().unwrap_or_default()),
+            ),
+            ("Порядок", Value::Array(orders)),
+            ("Операторы", Value::Array(operators)),
+            ("Колонки", Value::Array(columns)),
+        ],
+    )
+}
+
+fn qschema_package_value(text: &str) -> Result<Value, String> {
+    let cleaned = qschema_sanitize(text);
+    let allowed = cleaned.to_uppercase().contains("РАЗРЕШЕННЫЕ");
+    let statements = crate::query::parser::parse_package(&cleaned).map_err(|e| e.to_string())?;
+    let mut package = Vec::new();
+    for stmt in statements {
+        if let QStatement::Query(q) = stmt {
+            package.push(qschema_query_value(&q, allowed));
+        }
+    }
+    Ok(Value::Array(package))
+}
+
 impl Default for Interp {
     fn default() -> Self {
         Interp::new()
@@ -2384,6 +3348,8 @@ impl Interp {
             context: RoutineDirective::Server,
             routine_stack: Vec::new(),
             current_routine: None,
+            call_trace: Vec::new(),
+            current_line: 0,
             trace: None,
             debugger: None,
             debug_hook: None,
@@ -2455,6 +3421,9 @@ impl Interp {
             report_builders: Vec::new(),
             record_sets: Vec::new(),
             record_rows: Vec::new(),
+            record_managers: Vec::new(),
+            query_schemas: Vec::new(),
+            next_shared_id: 1,
         }
     }
 
@@ -4700,7 +5669,10 @@ impl Interp {
                     frame.insert(norm(p), value);
                 }
                 interp.frames.push(frame);
+                interp.call_trace.push(f.name.clone());
                 let result = interp.exec_block(&f.body);
+                let result = result.map_err(|e| with_call_trace(e, &interp.call_trace));
+                interp.call_trace.pop();
                 let final_frame = interp.frames.pop().unwrap_or_default();
                 result?;
                 if event.passes_cancel() {
@@ -4947,8 +5919,21 @@ impl Interp {
 
     fn get_var(&self, name: &str) -> Option<Value> {
         let key = norm(name);
+        // Scratch variables used by the compiled-module host bridge. They
+        // live in `self.frames` even while a common-module context is active,
+        // and must stay visible regardless of the active module scope.
+        if key == "__compiled_host_target__" || key == "__compiled_host_index__" {
+            for frame in self.frames.iter().rev() {
+                if let Some(v) = frame.get_resolved(&key) {
+                    return Some(v);
+                }
+            }
+        }
         if let Some(ctx) = self.common_stack.last() {
             for frame in ctx.frames.iter().rev() {
+                if let Some((handle, field)) = frame.row_aliases.get(&key).cloned() {
+                    return self.vt_row_get(handle, &field).ok();
+                }
                 if let Some(v) = frame.get_resolved(&key) {
                     return Some(v);
                 }
@@ -4960,6 +5945,9 @@ impl Interp {
                 .cloned();
         }
         for frame in self.frames.iter().rev() {
+            if let Some((handle, field)) = frame.row_aliases.get(&key).cloned() {
+                return self.vt_row_get(handle, &field).ok();
+            }
             if let Some(v) = frame.get_resolved(&key) {
                 return Some(v);
             }
@@ -5025,6 +6013,18 @@ impl Interp {
     fn var_mut(&mut self, name: &str) -> Option<&mut Value> {
         let key = norm(name);
         if let Some(module_key) = self.common_stack.last().map(|ctx| ctx.key.clone()) {
+            let mut row_alias = None;
+            if let Some(ctx) = self.common_stack.last() {
+                for frame in ctx.frames.iter().rev() {
+                    if let Some(found) = frame.row_aliases.get(&key) {
+                        row_alias = Some(found.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some((handle, field)) = row_alias {
+                return self.vt_row_field_slot_mut(handle, &field);
+            }
             if let Some(ctx) = self.common_stack.last_mut() {
                 for frame in ctx.frames.iter_mut().rev() {
                     if frame.has_var(&key) {
@@ -5036,6 +6036,16 @@ impl Interp {
                 .common_module_vars
                 .get_mut(&module_key)
                 .and_then(|vars| vars.get_mut(&key));
+        }
+        let mut row_alias = None;
+        for frame in self.frames.iter().rev() {
+            if let Some(found) = frame.row_aliases.get(&key) {
+                row_alias = Some(found.clone());
+                break;
+            }
+        }
+        if let Some((handle, field)) = row_alias {
+            return self.vt_row_field_slot_mut(handle, &field);
         }
         for frame in self.frames.iter_mut().rev() {
             if frame.has_var(&key) {
@@ -5072,6 +6082,7 @@ impl Interp {
         self.tick()?;
         match stmt {
             Stmt::Located(line, inner) => {
+                self.current_line = *line;
                 self.debug_statement(*line)?;
                 if self.trace.is_some() {
                     let locals: BTreeMap<String, Value> = self
@@ -5111,13 +6122,20 @@ impl Interp {
                     }
                 }
                 let v = self.eval(value)?;
-                if let (LValue::Var(dst), Expr::Var(src)) = (target, value) {
+                if let LValue::Var(dst) = target {
                     if matches!(
                         v,
                         Value::Structure(_) | Value::Array(_) | Value::Map(_)
-                    ) && self.try_bind_var_alias(dst, src)
-                    {
-                        return Ok(Flow::None);
+                    ) {
+                        if let Expr::Var(src) = value {
+                            if self.try_bind_var_alias(dst, src) {
+                                return Ok(Flow::None);
+                            }
+                        } else if self.try_bind_row_field_alias(dst, value) {
+                            return Ok(Flow::None);
+                        } else if self.try_bind_nested_alias(dst, value) {
+                            return Ok(Flow::None);
+                        }
                     }
                 }
                 self.assign(target, v)?;
@@ -5161,7 +6179,52 @@ impl Interp {
                             .and_then(|v| v.as_str())
                             .map(|k| norm(k))
                             .unwrap_or_default();
-                        if collection_kind == "наборзаписей" || collection_kind == "recordset" {
+                        if collection_kind == "движениядокумента"
+                            || collection_kind == "documentmovements"
+                        {
+                            let doc_type = s
+                                .get(NAME_KEY)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let doc_number = s
+                                .get("\u{1}1c_doc_number")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let doc_date = s
+                                .get("\u{1}1c_doc_date")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let registers: Vec<String> = self
+                                .db
+                                .as_ref()
+                                .and_then(|db| {
+                                    db.config
+                                        .object_extras_for(&doc_type)
+                                        .map(|e| {
+                                            e.registers
+                                                .iter()
+                                                .map(|r| r.name.clone())
+                                                .filter(|n| !n.is_empty())
+                                                .collect()
+                                        })
+                                })
+                                .unwrap_or_default();
+                            let mut sets = Vec::with_capacity(registers.len());
+                            for reg in registers {
+                                if let Ok(marker) = self.get_or_create_doc_record_set(
+                                    &doc_type,
+                                    &doc_number,
+                                    &doc_date,
+                                    &reg,
+                                ) {
+                                    sets.push(marker);
+                                }
+                            }
+                            sets
+                        } else if collection_kind == "наборзаписей" || collection_kind == "recordset" {
                             if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
                                 if let Some(st) = self.record_sets.get(id) {
                                     st.rows.iter().copied().map(|rid| self.record_row_marker(rid)).collect()
@@ -5241,6 +6304,17 @@ impl Interp {
                         .into_iter()
                         .map(|(k, v)| key_value_marker(k, v))
                         .collect(),
+                    // 1C: iterating table columns yields column descriptors.
+                    Value::ValueTableColumns(id) => {
+                        let n = self
+                            .value_tables
+                            .get(id)
+                            .map(|t| t.columns.len())
+                            .unwrap_or(0);
+                        (0..n)
+                            .filter_map(|i| self.vt_column_marker_at(id, i).ok())
+                            .collect()
+                    }
                     // 1C: iterating a value table yields row handles.
                     Value::ValueTable(id) => {
                         let n = self
@@ -5250,12 +6324,7 @@ impl Interp {
                             .unwrap_or(0);
                         let mut items = Vec::with_capacity(n);
                         for row in 0..n {
-                            let handle = self.value_table_rows.len();
-                            self.value_table_rows.push(ValueTableRowState {
-                                table_id: id,
-                                row,
-                            });
-                            items.push(Value::ValueTableRow(handle));
+                            items.push(self.vt_row_handle_for(id, row));
                         }
                         items
                     }
@@ -5364,6 +6433,274 @@ impl Interp {
         }
     }
 
+    fn local_frame(&self) -> Option<&Frame> {
+        if let Some(ctx) = self.common_stack.last() {
+            ctx.frames.last()
+        } else {
+            self.frames.last()
+        }
+    }
+
+    fn local_frame_mut(&mut self) -> Option<&mut Frame> {
+        if let Some(ctx) = self.common_stack.last_mut() {
+            ctx.frames.last_mut()
+        } else {
+            self.frames.last_mut()
+        }
+    }
+
+    fn current_root_path_value(&self, root: &str, path: &[LocalRefStep]) -> Option<Value> {
+        let frame = self.local_frame()?;
+        let root_canon = frame.canonical(root);
+        let base = frame.vars.get(&root_canon)?;
+        nested_get_value(base, path)
+    }
+
+    /// Recognises an expression that refers to a variable or a nested
+    /// collection path (`М.Получить(К)`, `С.м`, `М[К]`, `Т[0]`) in the current
+    /// frame, so assignments can preserve 1C reference semantics.
+    fn referenced_mutable_path(&mut self, expr: &Expr) -> Option<(String, Vec<LocalRefStep>)> {
+        match expr {
+            Expr::Var(name) => {
+                let key = norm(name);
+                let frame = self.local_frame()?;
+                let canon = frame.canonical(&key);
+                if let Some((root, path)) = frame.ref_aliases.get(&canon) {
+                    let root_canon = frame.canonical(root);
+                    if frame.vars.contains_key(&root_canon) {
+                        return Some((root_canon, path.clone()));
+                    }
+                    return None;
+                }
+                if frame.vars.contains_key(&canon) {
+                    return Some((canon, Vec::new()));
+                }
+                None
+            }
+            Expr::Field { target, name } => {
+                let (root, mut path) = self.referenced_mutable_path(target)?;
+                let base = self.current_root_path_value(&root, &path)?;
+                if matches!(base, Value::Structure(_)) {
+                    path.push(LocalRefStep::Field(name.clone()));
+                    Some((root, path))
+                } else {
+                    None
+                }
+            }
+            Expr::Index { target, index } => {
+                let (root, mut path) = self.referenced_mutable_path(target)?;
+                let base = self.current_root_path_value(&root, &path)?;
+                let idx = self.eval(index).ok()?;
+                let step = match (&base, &idx) {
+                    (Value::Map(_), _) => LocalRefStep::MapKey(idx),
+                    (Value::Array(_), Value::Number(n)) => {
+                        if *n < 0.0 {
+                            return None;
+                        }
+                        LocalRefStep::Index(*n as usize)
+                    }
+                    (Value::Structure(_), _) => LocalRefStep::Field(idx.to_1c_string()),
+                    _ => return None,
+                };
+                path.push(step);
+                Some((root, path))
+            }
+            Expr::Method {
+                target,
+                name,
+                args,
+            } if matches!(
+                norm(name).as_str(),
+                "получить" | "get" | "элемент" | "item"
+            ) =>
+            {
+                let (root, mut path) = self.referenced_mutable_path(target)?;
+                let base = self.current_root_path_value(&root, &path)?;
+                let idx_expr = args.first()?;
+                let idx = self.eval(idx_expr).ok()?;
+                let step = match (&base, &idx) {
+                    (Value::Map(_), _) => LocalRefStep::MapKey(idx),
+                    (Value::Array(_), Value::Number(n)) => {
+                        if *n < 0.0 {
+                            return None;
+                        }
+                        LocalRefStep::Index(*n as usize)
+                    }
+                    (Value::Structure(_), _) => LocalRefStep::Field(idx.to_1c_string()),
+                    _ => return None,
+                };
+                path.push(step);
+                Some((root, path))
+            }
+            _ => None,
+        }
+    }
+
+    /// Gives a local structure argument a shared identity tag and returns the
+    /// updated value. Copies inserted into collections keep the tag, so later
+    /// mutations of either the variable or a stored copy can be synchronized.
+    fn prepare_shared_arg_values(&mut self, args: &[Expr], vals: &mut [Value]) {
+        for (index, aexpr) in args.iter().enumerate() {
+            if !matches!(vals.get(index), Some(Value::Structure(_))) {
+                continue;
+            }
+            let Some((root, path)) = self.referenced_mutable_path(aexpr) else {
+                continue;
+            };
+            let needs_id = self
+                .current_root_path_value(&root, &path)
+                .map(|v| matches!(&v, Value::Structure(s) if !s.contains_key(SHARED_ID_KEY)))
+                .unwrap_or(false);
+            if needs_id {
+                self.next_shared_id += 1;
+                let id = self.next_shared_id as f64;
+                if let Some(frame) = self.local_frame_mut() {
+                    let canon = frame.canonical(&root);
+                    if let Some(slot) = frame
+                        .vars
+                        .get_mut(&canon)
+                        .and_then(|v| nested_slot_mut(v, &path))
+                    {
+                        if let Value::Structure(s) = slot {
+                            if !s.contains_key(SHARED_ID_KEY) {
+                                s.insert(SHARED_ID_KEY.to_string(), Value::Number(id));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(v) = self.current_root_path_value(&root, &path) {
+                vals[index] = v;
+            }
+        }
+    }
+
+    /// After one copy of a mutable structure is changed in place, copy its
+    /// fields into every other structure with the same identity tag in the
+    /// current frame (1C mutable collections are reference values).
+    fn sync_shared_value(&mut self, value: &Value) {
+        let Some(id) = shared_structure_id(value) else {
+            return;
+        };
+        let Value::Structure(source) = value else {
+            return;
+        };
+        let source = source.clone();
+        for ctx in self.common_stack.iter_mut() {
+            for frame in ctx.frames.iter_mut() {
+                for (_, root_value) in frame.vars.iter_mut() {
+                    sync_shared_in_value(root_value, id, &source);
+                }
+            }
+        }
+        for frame in self.frames.iter_mut() {
+            for (_, root_value) in frame.vars.iter_mut() {
+                sync_shared_in_value(root_value, id, &source);
+            }
+        }
+    }
+
+    /// Before mutating a collection reached through a local variable/path,
+    /// detach aliases that point to the replaced/deleted key/element so they
+    /// keep the old object instead of becoming dangling. Aliases to the
+    /// collection itself stay bound for in-place mutations such as Очистить.
+    fn prepare_collection_mutation_aliases(&mut self, target: &Expr, m: &str, args: &[Value]) {
+        let Some((root, path)) = self.referenced_mutable_path(target) else {
+            return;
+        };
+        let Some(base) = self.current_root_path_value(&root, &path) else {
+            return;
+        };
+        let mut prefix = path.clone();
+        let include_self = match (&base, m) {
+            (Value::Structure(s), "вставить" | "insert" | "удалить" | "delete")
+                if !s.contains_key(MARKER_KEY) =>
+            {
+                let Some(k) = args.first() else { return };
+                prefix.push(LocalRefStep::Field(k.to_1c_string()));
+                true
+            }
+            (Value::Map(_), "вставить" | "insert" | "удалить" | "delete") => {
+                let Some(k) = args.first() else { return };
+                prefix.push(LocalRefStep::MapKey(k.clone()));
+                true
+            }
+            (Value::Array(_), "установить" | "set") => {
+                let Some(n) = args.first().and_then(|v| v.as_number()) else {
+                    return;
+                };
+                if n < 0.0 {
+                    return;
+                }
+                prefix.push(LocalRefStep::Index(n as usize));
+                true
+            }
+            (Value::Structure(s), "очистить" | "clear")
+                if !s.contains_key(MARKER_KEY) =>
+            {
+                false
+            }
+            (Value::Map(_), "очистить" | "clear")
+            | (Value::Array(_), "очистить" | "clear" | "заполнить" | "fill") => false,
+            (Value::Array(_), "вставить" | "insert" | "удалить" | "delete") => {
+                // Element indices shift; detach all element aliases.
+                false
+            }
+            _ => return,
+        };
+        if let Some(frame) = self.local_frame_mut() {
+            let root_canon = frame.canonical(&root);
+            frame.detach_ref_aliases_under(&root_canon, &prefix, include_self);
+        }
+    }
+
+    /// Binds `dst = Row.Field` where `Row` is a `ТаблицаЗначений` row handle,
+    /// so mutations through `dst` change the table row column in place.
+    fn try_bind_row_field_alias(&mut self, dst: &str, expr: &Expr) -> bool {
+        let Expr::Field { target, name } = expr else {
+            return false;
+        };
+        let Ok(Value::ValueTableRow(handle)) = self.eval(target) else {
+            return false;
+        };
+        let key = norm(dst);
+        let frame = if let Some(ctx) = self.common_stack.last_mut() {
+            ctx.frames.last_mut()
+        } else {
+            self.frames.last_mut()
+        };
+        let Some(frame) = frame else { return false };
+        if !frame.has_var(&key) {
+            return false;
+        }
+        frame.row_aliases.insert(key, (handle, name.clone()));
+        true
+    }
+
+    fn try_bind_nested_alias(&mut self, dst: &str, expr: &Expr) -> bool {
+        let Some((root, path)) = self.referenced_mutable_path(expr) else {
+            return false;
+        };
+        if path.is_empty() {
+            return false;
+        }
+        // Only alias paths that are really backed by a stored nested
+        // collection value (skip synthetic marker properties such as
+        // `МВТ.Таблицы`).
+        if self.current_root_path_value(&root, &path).is_none() {
+            return false;
+        }
+        let dst_key = norm(dst);
+        let Some(frame) = self.local_frame_mut() else {
+            return false;
+        };
+        if !frame.has_var(&dst_key) {
+            return false;
+        }
+        frame.bind_ref_alias(&dst_key, &root, path);
+        true
+    }
+
     fn try_bind_var_alias(&mut self, dst: &str, src: &str) -> bool {
         let dst_key = norm(dst);
         let src_key = norm(src);
@@ -5416,6 +6753,9 @@ impl Interp {
                         }
                     }
                     if assigned {
+                        if let Some(v) = self.get_var(&root) {
+                            self.sync_shared_value(&v);
+                        }
                         return Ok(());
                     }
                 }
@@ -5495,8 +6835,49 @@ impl Interp {
                         )),
                     }
                 } else {
-                    let t = self.eval(target)?;
                     let idx = self.eval(index)?;
+                    if let Some((root, path)) = self.referenced_mutable_path(target) {
+                        let mut done = false;
+                        if let Some(frame) = self.local_frame_mut() {
+                            let canon = frame.canonical(&root);
+                            if let Some(container) = frame
+                                .vars
+                                .get_mut(&canon)
+                                .and_then(|v| nested_slot_mut(v, &path))
+                            {
+                                match (container, idx.clone()) {
+                                    (Value::Array(a), Value::Number(n)) => {
+                                        let i = n as isize;
+                                        if i < 0 || i as usize >= a.len() {
+                                            return Err(LangError::Runtime(format!(
+                                                "индекс {} вне границ массива (размер {})",
+                                                i,
+                                                a.len()
+                                            )));
+                                        }
+                                        a[i as usize] = value.clone();
+                                        done = true;
+                                    }
+                                    (Value::Map(m), key) => {
+                                        map_insert(m, key, value.clone());
+                                        done = true;
+                                    }
+                                    (Value::Structure(s), k) => {
+                                        s.insert(k.to_1c_string(), value.clone());
+                                        done = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if done {
+                            if let Some(v) = self.current_root_path_value(&root, &path) {
+                                self.sync_shared_value(&v);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    let t = self.eval(target)?;
                     self.assign_index(&t, idx, value)
                 }
             }
@@ -5576,10 +6957,18 @@ impl Interp {
                     "критерииотбора" | "filtercriteria" => {
                         Ok(marker_object("КритерииОтбора"))
                     }
+                    "хранилищанастроек" | "settingsstorages" => {
+                        Ok(marker_object("ХранилищаНастроек"))
+                    }
+                    "wsссылки" | "wsreferences" => Ok(marker_object("WSСсылки")),
+                    "сервисыинтеграции" | "integrationservices" => {
+                        Ok(marker_object("СервисыИнтеграции"))
+                    }
+                    "боты" | "bots" => Ok(marker_object("Боты")),
                     "последовательности" | "sequences" => {
                         Ok(marker_object("Последовательности"))
                     }
-                    "внешниисточникиданных" | "externaldatasources" => {
+                    "внешниеисточникиданных" | "externaldatasources" => {
                         Ok(marker_object("ВнешниеИсточникиДанных"))
                     }
                     "фабрикаxdto" | "фабрикахдто" | "xdtofactory" => {
@@ -5655,6 +7044,18 @@ impl Interp {
                     "видграницы" | "bordertype" => {
                         Ok(named_marker("Перечисление", "ВидГраницы"))
                     }
+                    "типобъединениясхемызапроса" => Ok(named_marker(
+                        "Перечисление",
+                        "ТипОбъединенияСхемыЗапроса",
+                    )),
+                    "направлениепорядкасхемызапроса" => Ok(named_marker(
+                        "Перечисление",
+                        "НаправлениеПорядкаСхемыЗапроса",
+                    )),
+                    "типсоединениясхемызапроса" => Ok(named_marker(
+                        "Перечисление",
+                        "ТипСоединенияСхемыЗапроса",
+                    )),
                     "типузлаxml" | "xmlnodetype" => {
                         Ok(named_marker("Перечисление", "ТипУзлаXML"))
                     }
@@ -5786,6 +7187,9 @@ impl Interp {
                     "типплатформы" | "platformtype" => {
                         Ok(named_marker("Перечисление", "ТипПлатформы"))
                     }
+                    "типвнешнейкомпоненты" | "externalcomponenttype" => {
+                        Ok(named_marker("Перечисление", "ТипВнешнейКомпоненты"))
+                    }
                     "частидаты" | "dateparts" => {
                         Ok(named_marker("Перечисление", "ЧастиДаты"))
                     }
@@ -5820,6 +7224,13 @@ impl Interp {
                             return Ok(Value::Structure(marker));
                         }
                         if let Some(v) = self.resolve_global_common_var(name)? {
+                            return Ok(v);
+                        }
+                        // Inside an enumeration manager/object module unqualified
+                        // identifiers refer to values of that enumeration
+                        // (`КатегорииДоходовНДФЛ.СФиксированнойДатой...` uses
+                        // `ДоходВНатуральнойФормеОтТрудовойДеятельности`).
+                        if let Some(v) = self.resolve_enum_module_member(name) {
                             return Ok(v);
                         }
                         // UPP-style global variables (гл...) are often initialized in app/global modules
@@ -6000,6 +7411,16 @@ impl Interp {
                                 Some(mid) => Ok(self.temp_manager_marker(mid)),
                                 None => Ok(Value::Undefined),
                             }
+                        } else if matches!(prop.as_str(), "параметры" | "parameters") {
+                            let q = self.queries.get(id).ok_or_else(|| {
+                                LangError::Runtime("объект Запрос не найден".into())
+                            })?;
+                            Ok(Value::Map(
+                                q.params
+                                    .iter()
+                                    .map(|(k, v)| (Value::String(k.clone()), v.clone()))
+                                    .collect(),
+                            ))
                         } else {
                             Err(LangError::Runtime(format!(
                                 "у объекта Запрос нет свойства {}",
@@ -6026,10 +7447,23 @@ impl Interp {
                             name
                         ))),
                     },
+                    Value::ValueTableColumns(id) => {
+                        let idx = self
+                            .value_tables
+                            .get(id)
+                            .and_then(|t| t.columns.iter().position(|c| names_eq(c, name)))
+                            .ok_or_else(|| {
+                                LangError::Runtime(format!(
+                                    "колонка {} не найдена в таблице значений",
+                                    name
+                                ))
+                            })?;
+                        self.vt_column_marker_at(id, idx)
+                    }
                     Value::ValueTableRow(id) => self.vt_row_get(id, name),
                     other => Err(LangError::Runtime(format!(
-                        "обращение к полю {} у значения типа {}",
-                        name, other
+                        "обращение к полю {} у значения типа {} (в {})",
+                        name, other, expr_desc(target)
                     ))),
                 }
             }
@@ -6102,9 +7536,102 @@ impl Interp {
                     outs.push(out_arg_of_expr(a));
                     vals.push(self.eval(a)?);
                 }
-                // Mutating methods need a variable lvalue.
+                // Mutating methods need a variable lvalue. Structure arguments
+                // inserted into collections keep a shared identity tag so
+                // subsequent changes to either copy stay visible.
+                let m_norm = norm(name);
+                if let Expr::Var(var) = target.as_ref() {
+                    if matches!(
+                        m_norm.as_str(),
+                        "прочитать" | "read" | "записать" | "write"
+                    ) {
+                        let is_constant_set = matches!(
+                            self.get_var(var),
+                            Some(Value::Structure(ref s))
+                                if s.get(MARKER_KEY).and_then(|v| v.as_str())
+                                    .map(|k| names_eq(k, "НаборКонстант"))
+                                    .unwrap_or(false)
+                        );
+                        if is_constant_set {
+                            if matches!(m_norm.as_str(), "прочитать" | "read") {
+                                let keys: Vec<String> = match self.get_var(var) {
+                                    Some(Value::Structure(s)) => s
+                                        .keys()
+                                        .filter(|k| !k.starts_with('\u{1}'))
+                                        .cloned()
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                let updates: Vec<(String, Value)> = if let Some(db) = &self.db {
+                                    keys.into_iter()
+                                        .map(|k| {
+                                            let value = db
+                                                .constants
+                                                .iter()
+                                                .find(|(ck, _)| names_eq(ck, &k))
+                                                .map(|(_, v)| v.clone())
+                                                .unwrap_or(Value::Undefined);
+                                            (k, value)
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                if let Some(Value::Structure(s)) = self.var_mut(var) {
+                                    for (k, v) in updates {
+                                        if let Some(existing) =
+                                            s.keys().find(|ek| names_eq(ek, &k)).cloned()
+                                        {
+                                            s.insert(existing, v);
+                                        } else {
+                                            s.insert(k, v);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let entries: Vec<(String, Value)> = match self.get_var(var) {
+                                    Some(Value::Structure(s)) => s
+                                        .iter()
+                                        .filter(|(k, _)| !k.starts_with('\u{1}'))
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                if let Some(db) = self.db.as_mut() {
+                                    for (k, v) in entries {
+                                        let key = db
+                                            .constants
+                                            .keys()
+                                            .find(|ek| names_eq(ek, &k))
+                                            .cloned()
+                                            .unwrap_or(k);
+                                        db.constants.insert(key, v);
+                                    }
+                                }
+                            }
+                            return Ok(Value::Undefined);
+                        }
+                    }
+                }
+                if matches!(
+                    m_norm.as_str(),
+                    "добавить"
+                        | "add"
+                        | "вставить"
+                        | "insert"
+                        | "установить"
+                        | "set"
+                        | "заполнить"
+                        | "fill"
+                ) {
+                    self.prepare_shared_arg_values(args, &mut vals);
+                }
+                self.prepare_collection_mutation_aliases(target, &m_norm, &vals);
                 if let Expr::Var(var) = target.as_ref() {
                     if let Some(result) = self.try_mutating_method(var, name, &vals)? {
+                        if let Some(v) = self.get_var(var) {
+                            self.sync_shared_value(&v);
+                        }
                         return Ok(result);
                     }
                 }
@@ -6112,7 +7639,40 @@ impl Interp {
                     if let Some(result) =
                         self.try_mutating_field_method(base, member, name, &vals)?
                     {
+                        if let Ok(v) = self.eval(base) {
+                            self.sync_shared_value(&v);
+                        }
                         return Ok(result);
+                    }
+                }
+                // Mutating a nested collection value (`Результат.ПоКоллекциям.
+                // Вставить(...)`, `С.внутр.Массив.Добавить(...)`) must change
+                // the collection stored in the root variable in place.
+                if let Some((root, path)) = self.referenced_mutable_path(target) {
+                    if !path.is_empty() {
+                        let mut handled = false;
+                        if let Some(frame) = self.local_frame_mut() {
+                            let canon = frame.canonical(&root);
+                            if let Some(slot) = frame.vars.get_mut(&canon) {
+                                if let Some(nested) = nested_slot_mut(slot, &path) {
+                                    handled = try_mutate_collection_value(
+                                        nested,
+                                        &norm(name),
+                                        &vals,
+                                    )?;
+                                }
+                            }
+                        }
+                        if handled {
+                            let mut parent_path = path.clone();
+                            parent_path.pop();
+                            if let Some(v) =
+                                self.current_root_path_value(&root, &parent_path)
+                            {
+                                self.sync_shared_value(&v);
+                            }
+                            return Ok(Value::Undefined);
+                        }
                     }
                 }
                 let t = self.eval(target)?;
@@ -6177,6 +7737,15 @@ impl Interp {
                                 .to_string();
                             return self.form_collection_field(&kind, &own, &k);
                         }
+                        if kind == "временныетаблицызапроса" || kind == "querytemptables" {
+                            let mid = streaming_id(&Value::Structure(s.clone()))
+                                .unwrap_or(usize::MAX);
+                            let names = self.temp_manager_table_names(mid);
+                            if let Some(name) = names.iter().find(|n| names_eq(n, &k)) {
+                                return Ok(self.temp_table_marker(mid, name));
+                            }
+                            return Ok(Value::Undefined);
+                        }
                         if kind == "элементсписказначений" {
                             let marker = Value::Structure(s);
                             return self.list_element_property(&marker, &k);
@@ -6231,6 +7800,34 @@ impl Interp {
                             .and_then(|v| v.as_str())
                             .map(|x| norm(x))
                             .unwrap_or_default();
+                        if kind == "наборзаписей" || kind == "recordset" {
+                            let set_id = s
+                                .get(ID_KEY)
+                                .and_then(|v| v.as_number())
+                                .map(|n| n as usize)
+                                .filter(|id| *id < self.record_sets.len())
+                                .ok_or_else(|| {
+                                    LangError::Runtime("набор записей не найден".into())
+                                })?;
+                            let idx = n as isize;
+                            let row_id = self
+                                .record_sets
+                                .get(set_id)
+                                .and_then(|st| {
+                                    if idx >= 0 {
+                                        st.rows.get(idx as usize).copied()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .ok_or_else(|| {
+                                    LangError::Runtime(format!(
+                                        "индекс {} вне границ набора записей",
+                                        idx
+                                    ))
+                                })?;
+                            return Ok(self.record_row_marker(row_id));
+                        }
                         if kind == "буфердвоичныхданных" {
                             let id = streaming_id(&Value::Structure(s.clone()))
                                 .filter(|id| *id < self.binary_buffers.len())
@@ -6269,6 +7866,18 @@ impl Interp {
                                     )
                                 })?;
                             return Ok(self.dcs_appearance_marker(child));
+                        }
+                        if kind == "временныетаблицызапроса" || kind == "querytemptables" {
+                            let mid = streaming_id(&Value::Structure(s.clone()))
+                                .unwrap_or(usize::MAX);
+                            let names = self.temp_manager_table_names(mid);
+                            let idx = n as isize;
+                            if idx >= 0 && (idx as usize) < names.len() {
+                                return Ok(self.temp_table_marker(mid, &names[idx as usize]));
+                            }
+                            return Err(LangError::Runtime(
+                                "индекс вне границ коллекции временных таблиц".into(),
+                            ));
                         }
                         if kind == "страницыформы" || kind == "formpages" {
                             let idx = n.max(0.0) as usize;
@@ -6362,11 +7971,13 @@ impl Interp {
                             )))
                         }
                     }
-                    (Value::Map(m), key) => Ok(m
-                        .into_iter()
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| v)
-                        .unwrap_or(Value::Undefined)),
+                    (Value::Map(m), key) => {
+                        let found = m
+                            .iter()
+                            .find(|(k, _)| *k == key)
+                            .map(|(_, v)| v.clone());
+                        Ok(found.unwrap_or(Value::Undefined))
+                    }
                     (Value::QuerySelection(id), Value::String(k)) => {
                         self.selection_field(id, &k)
                     }
@@ -6385,14 +7996,27 @@ impl Interp {
                     (Value::ValueTable(id), Value::Number(n)) => {
                         self.vt_row_handle(id, n as isize)
                     }
-                    (Value::ValueTableColumns(id), Value::Number(n)) => self
-                        .value_tables
-                        .get(id)
-                        .and_then(|t| t.columns.get(n as usize))
-                        .map(|c| Value::String(c.clone()))
-                        .ok_or_else(|| {
-                            LangError::Runtime("индекс вне границ колонок таблицы значений".into())
-                        }),
+                    (Value::ValueTableColumns(id), Value::Number(n)) => {
+                        if n < 0.0 {
+                            return Err(LangError::Runtime(
+                                "индекс вне границ колонок таблицы значений".into(),
+                            ));
+                        }
+                        self.vt_column_marker_at(id, n as usize)
+                    }
+                    (Value::ValueTableColumns(id), Value::String(k)) => {
+                        let idx = self
+                            .value_tables
+                            .get(id)
+                            .and_then(|t| t.columns.iter().position(|c| names_eq(c, &k)))
+                            .ok_or_else(|| {
+                                LangError::Runtime(format!(
+                                    "колонка {} не найдена в таблице значений",
+                                    k
+                                ))
+                            })?;
+                        self.vt_column_marker_at(id, idx)
+                    }
                     (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_get(id, &k),
                     (t, i) => Err(LangError::Runtime(format!(
                         "индексация {} значением {} не поддерживается",
@@ -6422,22 +8046,60 @@ impl Interp {
                 } else {
                     type_name.clone()
                 };
-                let type_name = &resolved_name;
-                match norm(type_name).as_str() {
-                    "массив" | "array" => {
-                        if vals.len() == 1 {
-                            if let Value::Number(n) = vals[0] {
-                                if n < 0.0 || n > 10_000_000.0 {
-                                    return Err(LangError::Runtime("недопустимый размер массива".into()));
+                self.construct_value(&resolved_name, vals)
+            }
+        }
+    }
+
+    /// Implements `Новый <Тип>(...)` construction. Shared with compiled-module
+    /// host calls (`New` opcode in `CompiledVm`) so both engines construct
+    /// platform objects identically.
+    pub(crate) fn construct_value(
+        &mut self,
+        type_name: &str,
+        vals: Vec<Value>,
+    ) -> Result<Value, LangError> {
+        // Native add-ins (`AddIn.<Vendor>.<Component>`, e.g. the СЛК licence
+        // extension) are external binary components not available in this
+        // headless engine. Fail explicitly instead of handing back an inert
+        // generic object that would only fail later on the first method call.
+        if norm(type_name).starts_with("addin.") {
+            return Err(LangError::Runtime(format!(
+                "внешняя компонента {} не поддерживается (AddIn недоступна)",
+                type_name
+            )));
+        }
+        match norm(type_name).as_str() {
+            "массив" | "array" => {
+                if vals.len() == 1 {
+                    if let Value::Number(n) = vals[0] {
+                        if n < 0.0 || n > 10_000_000.0 {
+                            return Err(LangError::Runtime("недопустимый размер массива".into()));
+                        }
+                        return Ok(Value::Array(vec![Value::Undefined; n as usize]));
+                    }
+                }
+                Ok(Value::Array(vals))
+            }
+            "структура" | "structure" => {
+                let mut s = BTreeMap::new();
+                if let Some(first) = vals.first() {
+                    match first {
+                        Value::Structure(src) => {
+                            for (k, v) in src {
+                                if !k.starts_with('\u{1}') {
+                                    s.insert(k.clone(), v.clone());
                                 }
-                                return Ok(Value::Array(vec![Value::Undefined; n as usize]));
                             }
                         }
-                        Ok(Value::Array(vals))
-                    }
-                    "структура" | "structure" => {
-                        let mut s = BTreeMap::new();
-                        if let Some(first) = vals.first() {
+                        Value::Map(items) => {
+                            for (k, v) in items {
+                                if let Value::String(key) = k {
+                                    s.insert(key.clone(), v.clone());
+                                }
+                            }
+                        }
+                        _ => {
                             let keys = match first {
                                 Value::String(text) => text.clone(),
                                 other => {
@@ -6456,27 +8118,27 @@ impl Interp {
                                 s.insert((*key).to_string(), value);
                             }
                         }
-                        Ok(Value::Structure(s))
                     }
-                    "соответствие" | "map" => Ok(Value::Map(Vec::new())),
-                    "запрос" | "query" => {
-                        let text = vals
-                            .first()
-                            .map(|v| match v {
-                                Value::Undefined | Value::Null => String::new(),
-                                other => other.to_1c_string(),
-                            })
-                            .unwrap_or_default();
-                        let id = self.queries.len();
-                        let mut query = QueryObject::default();
-                        query.text = text;
-                        self.queries.push(query);
-                        Ok(Value::Query(id))
-                    }
-                    "таблицазначений" | "valuetable" => Ok(self.vt_new_table()),
-                    other => self.new_platform_object(other, vals),
                 }
+                Ok(Value::Structure(s))
             }
+            "соответствие" | "map" => Ok(Value::Map(Vec::new())),
+            "запрос" | "query" => {
+                let text = vals
+                    .first()
+                    .map(|v| match v {
+                        Value::Undefined | Value::Null => String::new(),
+                        other => other.to_1c_string(),
+                    })
+                    .unwrap_or_default();
+                let id = self.queries.len();
+                let mut query = QueryObject::default();
+                query.text = text;
+                self.queries.push(query);
+                Ok(Value::Query(id))
+            }
+            "таблицазначений" | "valuetable" => Ok(self.vt_new_table()),
+            other => self.new_platform_object(other, vals),
         }
     }
 
@@ -6772,7 +8434,7 @@ impl Interp {
                 })?;
             let mut source = db
                 .config
-                .object_extras_for(&obj.name)
+                .object_extras_for_kind(&obj.name, &obj.kind)
                 .map(|e| e.manager_module.clone())
                 .unwrap_or_default();
             if source.trim().is_empty() && obj.kind == ObjectKind::Constant {
@@ -6894,7 +8556,7 @@ impl Interp {
                 reg_item.insert("Значение".to_string(), Value::Undefined);
                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                let state = RecordSetState { register: object_name.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                let state = RecordSetState { register: object_name.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
                 let id = self.record_sets.len(); self.record_sets.push(state);
                 Ok(self.record_set_marker(id))
             }
@@ -6908,6 +8570,47 @@ impl Interp {
     /// Calls an exported routine of an object's manager module. Built-in
     /// manager methods are dispatched before this fallback.
     fn call_manager_module_exported(
+        &mut self,
+        kind: ObjectKind,
+        object_name: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, LangError> {
+        let is_chart = kind == ObjectKind::ChartOfCalculationTypes;
+        let err = match self.call_manager_module_own(kind, object_name, method, args) {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        // Charts of calculation types (ЗУП): exported manager methods such as
+        // `ПланыВидовРасчета.Начисления.РазовыеНачисления()` live in the paired
+        // common modules `ПланВидовРасчета<Имя>Расширенный` / `...Базовый`,
+        // not in the manager module itself.
+        if is_chart {
+            let msg = err.to_string();
+            if msg.contains("не найден в модуле менеджера") || msg.contains("нет модуля менеджера")
+            {
+                for suffix in ["Расширенный", "Базовый"] {
+                    let module_name = format!("ПланВидовРасчета{}{}", object_name, suffix);
+                    if self.common_module_name(&module_name).is_none() {
+                        continue;
+                    }
+                    let Ok((key, program)) = self.common_module_program(&module_name) else {
+                        continue;
+                    };
+                    let Some(f) = program.funcs.get(&norm(method)).cloned() else {
+                        continue;
+                    };
+                    if !f.exported {
+                        continue;
+                    }
+                    return self.invoke_common_routine(&module_name, key, program, &f, args, &[]);
+                }
+            }
+        }
+        Err(err)
+    }
+
+    fn call_manager_module_own(
         &mut self,
         kind: ObjectKind,
         object_name: &str,
@@ -6937,11 +8640,46 @@ impl Interp {
 
     fn common_module_name(&self, name: &str) -> Option<String> {
         let db = self.db.as_ref()?;
-        db.config
+        if let Some(m) = db
+            .config
             .common_modules
             .iter()
             .find(|m| names_eq(&m.name, name))
-            .map(|m| m.name.clone())
+        {
+            return Some(m.name.clone());
+        }
+        // Image-only (compiled) common modules are also addressable by name
+        // (`Модуль.Метод(...)`); their exports are dispatched through
+        // `call_common_module_exported` -> `try_call_compiled_common_module`.
+        db.config
+            .compiled_common_modules()
+            .find(|(n, _)| names_eq(n, name))
+            .map(|(n, _)| n.to_string())
+    }
+
+    /// Resolves an unqualified enum value name inside the module of that
+    /// enumeration (manager/object module key `\u{1}manager:<norm name>:<kind>`).
+    fn resolve_enum_module_member(&self, name: &str) -> Option<Value> {
+        let key = self.common_stack.last()?.key.as_str();
+        let rest = key.strip_prefix("\u{1}manager:")?;
+        let (module_norm, kind) = rest.rsplit_once(':')?;
+        if kind != "Enumeration" {
+            return None;
+        }
+        let db = self.db.as_ref()?;
+        let meta = db.config.objects.iter().find(|o| {
+            o.kind == ObjectKind::Enumeration && norm(&o.name) == module_norm
+        })?;
+        let canonical = meta
+            .attributes
+            .iter()
+            .find(|a| names_eq(&a.name, name))
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| name.to_string());
+        Some(Value::Ref(Ref::new(
+            &format!("Перечисление.{}", meta.name),
+            &canonical,
+        )))
     }
 
     fn resolve_global_common_var(&mut self, name: &str) -> Result<Option<Value>, LangError> {
@@ -7048,16 +8786,21 @@ impl Interp {
             }
             (module.clone(), proc.name.clone())
         };
+        let mut host = InterpCompiledHost {
+            interp: self,
+            heap: Vec::new(),
+            refs: Vec::new(),
+        };
         let compiled_args: Vec<crate::meta::loader::CompiledValue> = args
             .iter()
-            .map(lang_value_to_compiled)
+            .map(|a| host.intern(a.clone()))
             .collect();
-        let mut host = InterpCompiledHost { interp: self };
-        let mut vm = crate::meta::loader::CompiledVm::with_host(&module, &mut host);
-        let result = vm
-            .call(&proc_name, &compiled_args)
-            .map_err(|e| LangError::Runtime(format!("compiled-модуль {}.{}: {}", module_name, method, e)))?;
-        Ok(Some(compiled_to_lang_value(result)))
+        let result = {
+            let mut vm = crate::meta::loader::CompiledVm::with_host(&module, &mut host);
+            vm.call(&proc_name, &compiled_args)
+                .map_err(|e| LangError::Runtime(format!("compiled-модуль {}.{}: {}", module_name, method, e)))?
+        };
+        Ok(Some(host.resolve(&result)))
     }
 
     fn build_routine_frame(
@@ -7190,7 +8933,14 @@ impl Interp {
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.enter_routine(Some(&f.name), 1);
         }
+        self.call_trace.push(f.name.clone());
         let result = self.exec_block(&f.body);
+        let line = self.current_line;
+        let result = result.map_err(|e| {
+            let e = annotate_error_line(e, line);
+            with_call_trace(e, &self.call_trace)
+        });
+        self.call_trace.pop();
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.leave_routine();
         }
@@ -7262,7 +9012,14 @@ impl Interp {
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.enter_routine(Some(name), 1);
         }
+        self.call_trace.push(name.to_string());
         let result = self.exec_block(&f.body);
+        let line = self.current_line;
+        let result = result.map_err(|e| {
+            let e = annotate_error_line(e, line);
+            with_call_trace(e, &self.call_trace)
+        });
+        self.call_trace.pop();
         if let Some(debugger) = self.debugger.as_mut() {
             debugger.leave_routine();
         }
@@ -7372,6 +9129,14 @@ impl Interp {
             }
             "значениезаполнено" | "valueisfilled" => {
                 let value = arg(0);
+                if let Value::ValueTable(id) = &value {
+                    return Ok(Value::Bool(
+                        self.value_tables
+                            .get(*id)
+                            .map(|t| !t.rows.is_empty())
+                            .unwrap_or(false),
+                    ));
+                }
                 if let Some(kind) = marker_kind(&value) {
                     if names_eq(kind, "Файл") {
                         let path = Self::file_path_text(&value).unwrap_or_default();
@@ -7506,11 +9271,16 @@ impl Interp {
             "сред" | "mid" => {
                 let s = arg(0).to_1c_string();
                 let start = args.get(1).and_then(|v| v.as_number()).unwrap_or(1.0) as isize;
-                let len = args.get(2).and_then(|v| v.as_number()).unwrap_or(0.0).max(0.0) as usize;
                 let chars: Vec<char> = s.chars().collect();
                 // 1C Сред is 1-based.
                 let from = (start - 1).max(0) as usize;
-                Ok(Value::String(chars.into_iter().skip(from).take(len).collect()))
+                // The third argument is optional: without it the rest of the
+                // string is returned (this is how 1C code slices a remainder).
+                let take = match args.get(2).and_then(|v| v.as_number()) {
+                    Some(n) => n.max(0.0) as usize,
+                    None => chars.len().saturating_sub(from),
+                };
+                Ok(Value::String(chars.into_iter().skip(from).take(take).collect()))
             }
             "цел" | "int" => {
                 let n = arg(0).as_number().unwrap_or(0.0);
@@ -7983,7 +9753,8 @@ impl Interp {
             }
             "праводоступа" | "accessright" => Ok(Value::Bool(true)),
             "получитьфункциональнуюопцию" | "getfunctionaloption" => {
-                Ok(Value::Bool(false))
+                let option_name = arg(0).to_1c_string();
+                self.functional_option_value(&option_name, args.get(1))
             }
             "получитьнавигационнуюссылку" | "getnavigationalink" => {
                 Ok(Value::String(String::new()))
@@ -8076,6 +9847,11 @@ impl Interp {
                 }
                 Ok(Value::Undefined)
             }
+            // Native external components (e.g. the СЛК licence extension) are
+            // not shipped with this headless engine: report failure so callers
+            // take their documented "component unavailable" branch instead
+            // of crashing on a missing component object.
+            "подключитьвнешнююкомпоненту" | "connectexternalcomponent" => Ok(Value::Bool(false)),
             // Modeled UI / transaction / diagnostic entry points: accepted as
             // no-ops (the headless interpreter has no interactive shell or
             // transaction manager) so object modules using them keep running.
@@ -9069,7 +10845,12 @@ impl Interp {
         Value::ValueTable(id)
     }
 
-    fn vt_columns_add(&mut self, table_id: usize, name: &str) -> Result<Value, LangError> {
+    fn vt_columns_add(
+        &mut self,
+        table_id: usize,
+        name: &str,
+        type_desc: Value,
+    ) -> Result<Value, LangError> {
         let table = self.vt_table_mut(table_id)?;
         if table.columns.iter().any(|c| names_eq(c, name)) {
             return Err(LangError::Runtime(format!(
@@ -9078,10 +10859,53 @@ impl Interp {
             )));
         }
         table.columns.push(name.to_string());
+        while table.column_types.len() < table.columns.len() - 1 {
+            table.column_types.push(Self::described_type_marker(&[]));
+        }
+        table.column_types.push(type_desc);
         for row in &mut table.rows {
             row.insert(name.to_string(), Value::Undefined);
         }
         Ok(Value::Undefined)
+    }
+
+    /// Column descriptor returned by `ТаблицаЗначений.Колонки[i]`,
+    /// `Колонки.Найти(...)` and iteration over `Колонки`.
+    fn vt_column_marker_at(&self, table_id: usize, idx: usize) -> Result<Value, LangError> {
+        let table = self.vt_table(table_id)?;
+        let name = table.columns.get(idx).cloned().ok_or_else(|| {
+            LangError::Runtime("индекс вне границ колонок таблицы значений".into())
+        })?;
+        let ty = table
+            .column_types
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| Self::described_type_marker(&[]));
+        let mut m = BTreeMap::new();
+        m.insert(
+            MARKER_KEY.to_string(),
+            Value::String("КолонкаТаблицыЗначений".into()),
+        );
+        m.insert(NAME_KEY.to_string(), Value::String(name.clone()));
+        m.insert("Имя".to_string(), Value::String(name.clone()));
+        m.insert("Заголовок".to_string(), Value::String(name.clone()));
+        m.insert("Синоним".to_string(), Value::String(name));
+        m.insert("ТипЗначения".to_string(), ty);
+        m.insert(ID_KEY.to_string(), Value::Number(table_id as f64));
+        m.insert(INDEX_KEY.to_string(), Value::Number(idx as f64));
+        Ok(Value::Structure(m))
+    }
+
+    fn vt_column_marker(&self, table_id: usize, col: &str) -> Result<Value, LangError> {
+        let table = self.vt_table(table_id)?;
+        let idx = table
+            .columns
+            .iter()
+            .position(|c| names_eq(c, col))
+            .ok_or_else(|| {
+                LangError::Runtime(format!("колонка {} не найдена в таблице значений", col))
+            })?;
+        self.vt_column_marker_at(table_id, idx)
     }
 
     fn vt_add_row(&mut self, table_id: usize) -> Result<Value, LangError> {
@@ -9094,12 +10918,24 @@ impl Interp {
             table.rows.push(row);
             table.rows.len() - 1
         };
+        Ok(self.vt_row_handle_for(table_id, row_idx))
+    }
+
+    /// Returns the canonical handle for the row at `(table_id, row)`. Reusing
+    /// an existing handle makes two references to the same row compare equal
+    /// (`=`, `Соответствие` keys, etc.), as in 1C.
+    fn vt_row_handle_for(&mut self, table_id: usize, row: usize) -> Value {
+        if let Some((idx, _)) = self
+            .value_table_rows
+            .iter()
+            .enumerate()
+            .find(|(_, h)| h.table_id == table_id && h.row == row)
+        {
+            return Value::ValueTableRow(idx);
+        }
         let handle = self.value_table_rows.len();
-        self.value_table_rows.push(ValueTableRowState {
-            table_id,
-            row: row_idx,
-        });
-        Ok(Value::ValueTableRow(handle))
+        self.value_table_rows.push(ValueTableRowState { table_id, row });
+        Value::ValueTableRow(handle)
     }
 
     fn vt_row_handle(&mut self, table_id: usize, index: isize) -> Result<Value, LangError> {
@@ -9110,12 +10946,7 @@ impl Interp {
                 index, len
             )));
         }
-        let handle = self.value_table_rows.len();
-        self.value_table_rows.push(ValueTableRowState {
-            table_id,
-            row: index as usize,
-        });
-        Ok(Value::ValueTableRow(handle))
+        Ok(self.vt_row_handle_for(table_id, index as usize))
     }
 
     fn vt_row_parts(&self, handle: usize) -> Result<(usize, usize), LangError> {
@@ -9157,6 +10988,13 @@ impl Interp {
         Ok(())
     }
 
+    fn vt_row_field_slot_mut(&mut self, handle: usize, name: &str) -> Option<&mut Value> {
+        let (table_id, row_idx) = self.vt_row_parts(handle).ok()?;
+        let column = self.vt_column(table_id, name).ok()?;
+        let table = self.vt_table_mut(table_id).ok()?;
+        table.rows.get_mut(row_idx)?.get_mut(&column)
+    }
+
     fn vt_delete_row(&mut self, table_id: usize, index: isize) -> Result<Value, LangError> {
         let table = self.vt_table_mut(table_id)?;
         if index < 0 || index as usize >= table.rows.len() {
@@ -9166,7 +11004,13 @@ impl Interp {
                 table.rows.len()
             )));
         }
-        table.rows.remove(index as usize);
+        let index = index as usize;
+        table.rows.remove(index);
+        for h in &mut self.value_table_rows {
+            if h.table_id == table_id && h.row > index {
+                h.row -= 1;
+            }
+        }
         Ok(Value::Undefined)
     }
 
@@ -9329,28 +11173,159 @@ impl Interp {
             table.rows.insert(index as usize, row);
             index as usize
         };
-        let handle = self.value_table_rows.len();
-        self.value_table_rows.push(ValueTableRowState {
-            table_id,
-            row: row_idx,
-        });
-        Ok(Value::ValueTableRow(handle))
+        for h in &mut self.value_table_rows {
+            if h.table_id == table_id && h.row >= row_idx {
+                h.row += 1;
+            }
+        }
+        Ok(self.vt_row_handle_for(table_id, row_idx))
+    }
+
+    fn vt_copy(
+        &mut self,
+        table_id: usize,
+        rows_filter: &Value,
+        cols_filter: &Value,
+    ) -> Result<Value, LangError> {
+        let src = self.vt_table(table_id)?.clone();
+        let mut columns = src.columns.clone();
+        let mut column_types = src.column_types.clone();
+        if !matches!(cols_filter, Value::Undefined | Value::Null) {
+            let requested: Vec<String> = match cols_filter {
+                Value::String(s) => s
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                Value::Array(items) => items.iter().map(|v| v.to_1c_string()).collect(),
+                other => vec![other.to_1c_string()],
+            };
+            if !requested.is_empty() {
+                let mut new_columns = Vec::new();
+                let mut new_types = Vec::new();
+                for name in requested {
+                    if let Some(pos) = columns.iter().position(|c| names_eq(c, &name)) {
+                        new_columns.push(columns[pos].clone());
+                        new_types.push(
+                            column_types
+                                .get(pos)
+                                .cloned()
+                                .unwrap_or_else(|| Self::described_type_marker(&[])),
+                        );
+                    }
+                }
+                columns = new_columns;
+                column_types = new_types;
+            }
+        }
+        let mut filter_conditions: Vec<(String, Value)> = Vec::new();
+        match rows_filter {
+            Value::Structure(s) => {
+                for (k, v) in s.iter() {
+                    if k.starts_with('\u{1}') {
+                        continue;
+                    }
+                    let col = src
+                        .columns
+                        .iter()
+                        .find(|c| names_eq(c, k))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в таблице значений",
+                                k
+                            ))
+                        })?;
+                    filter_conditions.push((col, v.clone()));
+                }
+            }
+            Value::Map(m) => {
+                for (k, v) in m {
+                    let key = k.to_1c_string();
+                    let col = src
+                        .columns
+                        .iter()
+                        .find(|c| names_eq(c, &key))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в таблице значений",
+                                key
+                            ))
+                        })?;
+                    filter_conditions.push((col, v.clone()));
+                }
+            }
+            _ => {}
+        }
+        let selected_rows: Vec<BTreeMap<String, Value>> = match rows_filter {
+            Value::Array(items) if !items.is_empty() => {
+                let mut indices: Vec<usize> = Vec::new();
+                for item in items {
+                    if let Value::ValueTableRow(handle) = item {
+                        if let Ok((tid, ridx)) = self.vt_row_parts(*handle) {
+                            if tid == table_id && !indices.contains(&ridx) {
+                                indices.push(ridx);
+                            }
+                        }
+                    }
+                }
+                indices
+                    .into_iter()
+                    .filter_map(|i| src.rows.get(i).cloned())
+                    .collect()
+            }
+            Value::Structure(_) | Value::Map(_) => src
+                .rows
+                .iter()
+                .filter(|row| {
+                    filter_conditions.iter().all(|(col, value)| {
+                        row.get(col).cloned().unwrap_or(Value::Undefined) == *value
+                    })
+                })
+                .cloned()
+                .collect(),
+            _ => src.rows.clone(),
+        };
+        let mut rows = Vec::with_capacity(selected_rows.len());
+        for row in selected_rows {
+            let mut new_row = BTreeMap::new();
+            for c in &columns {
+                new_row.insert(
+                    c.clone(),
+                    row.get(c).cloned().unwrap_or(Value::Undefined),
+                );
+            }
+            rows.push(new_row);
+        }
+        let state = ValueTableState {
+            columns,
+            column_types,
+            rows,
+            ..Default::default()
+        };
+        let new_id = self.value_tables.len();
+        self.value_tables.push(state);
+        Ok(Value::ValueTable(new_id))
     }
 
     fn vt_columns_find(&self, table_id: usize, name: &str) -> Result<Value, LangError> {
         let table = self.vt_table(table_id)?;
-        Ok(table
-            .columns
-            .iter()
-            .find(|c| names_eq(c, name))
-            .map(|c| Value::String(c.clone()))
-            .unwrap_or(Value::Undefined))
+        match table.columns.iter().position(|c| names_eq(c, name)) {
+            Some(idx) => self.vt_column_marker_at(table_id, idx),
+            None => Ok(Value::Undefined),
+        }
     }
 
     fn vt_columns_remove(&mut self, table_id: usize, name: &str) -> Result<Value, LangError> {
-        let column = self.vt_column(table_id, name)?;
         let table = self.vt_table_mut(table_id)?;
-        table.columns.retain(|c| *c != column);
+        let Some(idx) = table.columns.iter().position(|c| names_eq(c, name)) else {
+            return Ok(Value::Undefined);
+        };
+        let column = table.columns.remove(idx);
+        if idx < table.column_types.len() {
+            table.column_types.remove(idx);
+        }
         for row in &mut table.rows {
             row.remove(&column);
         }
@@ -9456,37 +11431,74 @@ impl Interp {
             (group, sum)
         };
         let source = self.vt_table(table_id)?.clone();
+        // 1C `Свернуть` mutates the table in place, keeps only grouping and
+        // summarised columns, and returns Undefined (it is a procedure).
+        let mut new_columns = Vec::new();
+        let mut new_types = Vec::new();
+        for (idx, c) in source.columns.iter().enumerate() {
+            if group_cols.contains(c) || sum_cols.contains(c) {
+                new_columns.push(c.clone());
+                new_types.push(
+                    source
+                        .column_types
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| Self::described_type_marker(&[])),
+                );
+            }
+        }
         let mut new_table = ValueTableState {
-            columns: source.columns.clone(),
+            columns: new_columns,
+            column_types: new_types,
             rows: Vec::new(),
             indexes: Vec::new(),
         };
         let mut groups: Vec<(Vec<Value>, usize)> = Vec::new();
+        let mut row_map: Vec<usize> = Vec::with_capacity(source.rows.len());
         for row in &source.rows {
             let key: Vec<Value> = group_cols
                 .iter()
                 .map(|c| row.get(c).cloned().unwrap_or(Value::Undefined))
                 .collect();
             if let Some((_, idx)) = groups.iter().find(|(k, _)| *k == key) {
+                row_map.push(*idx);
                 let target = &mut new_table.rows[*idx];
                 for c in &sum_cols {
                     let incoming = row.get(c).cloned().unwrap_or(Value::Undefined);
                     let current = target.get(c).cloned().unwrap_or(Value::Undefined);
                     match (current.as_number(), incoming.as_number()) {
-                        (Some(a), Some(b)) if !matches!(current, Value::Undefined) => {
+                        (Some(a), Some(b)) => {
                             target.insert(c.clone(), Value::Number(a + b));
+                        }
+                        (None, Some(b)) => {
+                            target.insert(c.clone(), Value::Number(b));
                         }
                         _ => {}
                     }
                 }
             } else {
-                groups.push((key, new_table.rows.len()));
-                new_table.rows.push(row.clone());
+                let idx = new_table.rows.len();
+                groups.push((key, idx));
+                row_map.push(idx);
+                let mut new_row = BTreeMap::new();
+                for c in &new_table.columns {
+                    new_row.insert(
+                        c.clone(),
+                        row.get(c).cloned().unwrap_or(Value::Undefined),
+                    );
+                }
+                new_table.rows.push(new_row);
             }
         }
-        let id = self.value_tables.len();
-        self.value_tables.push(new_table);
-        Ok(Value::ValueTable(id))
+        *self.vt_table_mut(table_id)? = new_table;
+        for h in &mut self.value_table_rows {
+            if h.table_id == table_id {
+                if let Some(mapped) = row_map.get(h.row) {
+                    h.row = *mapped;
+                }
+            }
+        }
+        Ok(Value::Undefined)
     }
 
     fn vt_choose_row(&mut self, table_id: usize) -> Result<Value, LangError> {
@@ -9520,6 +11532,92 @@ impl Interp {
             rows.push(Value::Structure(s));
         }
         Ok(Value::Array(rows))
+    }
+
+    /// `ТаблицаЗначений.ВыгрузитьКолонки(<Колонки>)`: a new value table with
+    /// the selected columns and all rows.
+    fn vt_unload_columns(&mut self, table_id: usize, columns: &Value) -> Result<Value, LangError> {
+        let table = self.vt_table(table_id)?;
+        let cols: Vec<String> = match columns {
+            Value::Undefined | Value::Null => table.columns.clone(),
+            other => {
+                let requested = Self::requested_column_names(other);
+                let mut chosen = Vec::new();
+                for r in &requested {
+                    let canonical = table
+                        .columns
+                        .iter()
+                        .find(|c| names_eq(c, r))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в таблице значений",
+                                r
+                            ))
+                        })?;
+                    if !chosen.contains(&canonical) {
+                        chosen.push(canonical);
+                    }
+                }
+                chosen
+            }
+        };
+        let column_types: Vec<Value> = cols
+            .iter()
+            .map(|c| {
+                table
+                    .columns
+                    .iter()
+                    .position(|x| x == c)
+                    .and_then(|i| table.column_types.get(i).cloned())
+                    .unwrap_or_else(|| Self::described_type_marker(&[]))
+            })
+            .collect();
+        let rows: Vec<BTreeMap<String, Value>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                let mut out = BTreeMap::new();
+                for c in &cols {
+                    out.insert(
+                        c.clone(),
+                        row.get(c).cloned().unwrap_or(Value::Undefined),
+                    );
+                }
+                out
+            })
+            .collect();
+        let new_id = self.value_tables.len();
+        self.value_tables.push(ValueTableState {
+            columns: cols,
+            column_types,
+            rows,
+            indexes: Vec::new(),
+        });
+        Ok(Value::ValueTable(new_id))
+    }
+
+    fn requested_column_names(spec: &Value) -> Vec<String> {
+        let mut requested = Vec::new();
+        let mut push_text = |text: &str| {
+            for part in text.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    requested.push(p.to_string());
+                }
+            }
+        };
+        match spec {
+            Value::String(text) => push_text(text),
+            Value::Array(items) => {
+                for item in items {
+                    push_text(&item.to_1c_string());
+                }
+            }
+            Value::Undefined | Value::Null => {}
+            other => push_text(&other.to_1c_string()),
+        }
+        requested
     }
 
     /// All named properties of a value used as a source for
@@ -9588,6 +11686,33 @@ impl Interp {
                             .collect());
                     }
                 }
+                "менеджерзаписи" | "recordmanager" => {
+                    if let Value::Structure(s) = value {
+                        if let Some(id) = Self::record_manager_id(s) {
+                            if let Some(st) = self.record_managers.get(id) {
+                                return Ok(st
+                                    .fields
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect());
+                            }
+                        }
+                    }
+                    return Ok(Vec::new());
+                }
+                "строказаписи" | "recordrow" => {
+                    if let Some(id) = Self::record_row_id(value) {
+                        if let Some(row) = self.record_rows.get(id) {
+                            return Ok(row
+                                .fields
+                                .iter()
+                                .filter(|(k, _)| !k.starts_with('\u{1}'))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect());
+                        }
+                    }
+                    return Ok(Vec::new());
+                }
                 _ => {}
             }
         }
@@ -9614,6 +11739,11 @@ impl Interp {
                     out.push((key, v.clone()));
                 }
                 Ok(out)
+            }
+            Value::TabularSection(_) => {
+                // A tabular section object has methods (`Добавить`, `Очистить`)
+                // and no data properties exposed to ЗаполнитьЗначенияСвойств.
+                Ok(Vec::new())
             }
             Value::ValueTableRow(handle) => {
                 let (table_id, row_idx) = self.vt_row_parts(*handle)?;
@@ -9778,6 +11908,37 @@ impl Interp {
                     return Err(LangError::Runtime(
                         "ФиксированнаяСтруктура: изменение свойств невозможно".into(),
                     ))
+                }
+                "строказаписи" | "recordrow" => {
+                    let Some(row_id) = Self::record_row_id(receiver) else {
+                        return Ok(());
+                    };
+                    for (name, value) in props {
+                        let prop = norm(name);
+                        if prop == "период" || prop == "period" {
+                            let text = normalize_date_assignment(value.clone(), "Период")?;
+                            if let Some(row) = self.record_rows.get_mut(row_id) {
+                                if row.fields.keys().any(|k| names_eq(k, "Период")) {
+                                    row.fields.insert(
+                                        "Период".into(),
+                                        if text.is_empty() {
+                                            Value::Undefined
+                                        } else {
+                                            Value::Date(text)
+                                        },
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(row) = self.record_rows.get_mut(row_id) {
+                            if let Some(key) = row.fields.keys().find(|k| names_eq(k, name)).cloned()
+                            {
+                                row.fields.insert(key, value.clone());
+                            }
+                        }
+                    }
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -10035,10 +12196,18 @@ impl Interp {
                 }
                 if matches!(
                     kind.as_str(),
-                    "элементсписказначений" | "строкадеревазначений"
+                    "элементсписказначений" | "строкадеревазначений" | "строказаписи" | "recordrow"
                 ) {
                     let receiver = Value::Structure(s.clone());
                     self.fill_properties_value(&receiver, &props)?;
+                    return Ok(Value::Undefined);
+                }
+                if matches!(kind.as_str(), "менеджерзаписи" | "recordmanager")
+                    && s.contains_key(ID_KEY)
+                {
+                    for (name, value) in props {
+                        self.set_record_manager_field(s, &name, value, true);
+                    }
                     return Ok(Value::Undefined);
                 }
             }
@@ -10250,7 +12419,7 @@ impl Interp {
             "последовательности" | "sequences" | "последовательность" => {
                 Some(ObjectKind::Sequence)
             }
-            "внешниисточникиданных" | "externaldatasources" | "внешнийисточникданных" => {
+            "внешниеисточникиданных" | "externaldatasources" | "внешнийисточникданных" => {
                 Some(ObjectKind::ExternalDataSource)
             }
             "константы" | "constants" | "константа" | "constant" => Some(ObjectKind::Constant),
@@ -10333,6 +12502,23 @@ impl Interp {
         s.insert(MARKER_KEY.to_string(), Value::String("ОбъектМетаданных".into()));
         s.insert("Имя".to_string(), Value::String(sub.name.clone()));
         s.insert("Синоним".to_string(), Value::String(sub.synonym.clone()));
+        s.insert("Комментарий".to_string(), Value::String(sub.comment.clone()));
+        let content_items: Vec<Value> = sub
+            .content
+            .iter()
+            .map(|r| {
+                let mut m = BTreeMap::new();
+                m.insert(MARKER_KEY.to_string(), Value::String("ОбъектМетаданных".into()));
+                m.insert("Имя".to_string(), Value::String(r.name.clone()));
+                m.insert("Синоним".to_string(), Value::String(r.synonym.clone()));
+                m.insert("ПолноеИмя".to_string(), Value::String(r.name.clone()));
+                Value::Structure(m)
+            })
+            .collect();
+        s.insert(
+            "Состав".to_string(),
+            Self::collection_marker("МетаданныеКоллекция", "Состав", content_items),
+        );
         s.insert(
             "ПолноеИмя".to_string(),
             Value::String(format!("Подсистема.{}", sub.name)),
@@ -10431,6 +12617,34 @@ impl Interp {
             }
         }
         Self::collection_marker("МетаданныеПодсистемы", "Подсистемы", items)
+    }
+
+    /// Metadata descriptors for the configuration-level «ОбщиеМакеты»
+    /// collection (CONFIG class 4 templates decoded into
+    /// [`crate::meta::Configuration::common_template_defs`]).
+    fn common_template_items(&self) -> Vec<Value> {
+        let Some(db) = &self.db else {
+            return Vec::new();
+        };
+        db.config
+            .common_template_defs()
+            .iter()
+            .map(|t| {
+                let mut s = BTreeMap::new();
+                s.insert(MARKER_KEY.to_string(), Value::String("ОбъектМетаданных".into()));
+                s.insert("Имя".to_string(), Value::String(t.name.clone()));
+                s.insert("Синоним".to_string(), Value::String(t.synonym.clone()));
+                s.insert(
+                    "ПолноеИмя".to_string(),
+                    Value::String(format!("ОбщийМакет.{}", t.name)),
+                );
+                s.insert(
+                    "ИмяКоллекции".to_string(),
+                    Value::String("ОбщиеМакеты".into()),
+                );
+                Value::Structure(s)
+            })
+            .collect()
     }
 
     fn common_module_meta_marker(&self, module: &crate::meta::CommonModule) -> Value {
@@ -11280,6 +13494,47 @@ impl Interp {
             .unwrap_or("");
         let own_name = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("");
         match norm(kind).as_str() {
+            "менеджервременныхтаблиц" | "temptablesmanager" => match norm(name).as_str() {
+                "таблицы" | "tables" => {
+                    let id = s
+                        .get(ID_KEY)
+                        .and_then(|v| v.as_number())
+                        .map(|n| n.max(0.0) as usize)
+                        .unwrap_or(usize::MAX);
+                    Ok(self.temp_tables_collection_marker(id))
+                }
+                _ => Ok(Value::Undefined),
+            },
+            "временнаятаблицазапроса" | "querytemptable" => match norm(name).as_str() {
+                "имя" | "name" => Ok(Value::String(own_name.to_string())),
+                _ => Ok(Value::Undefined),
+            },
+            "схемазапроса" | "queryschema" => match norm(name).as_str() {
+                "пакетзапросов" | "querybatch" | "queries" => {
+                    let id = s
+                        .get(ID_KEY)
+                        .and_then(|v| v.as_number())
+                        .map(|n| n as usize)
+                        .filter(|id| *id < self.query_schemas.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("объект СхемаЗапроса не найден".into())
+                        })?;
+                    let text = self.query_schemas[id].clone();
+                    qschema_package_value(&text).map_err(LangError::Runtime)
+                }
+                "текстзапроса" | "querytext" | "текст" | "text" => {
+                    let id = s
+                        .get(ID_KEY)
+                        .and_then(|v| v.as_number())
+                        .map(|n| n as usize)
+                        .filter(|id| *id < self.query_schemas.len())
+                        .ok_or_else(|| {
+                            LangError::Runtime("объект СхемаЗапроса не найден".into())
+                        })?;
+                    Ok(Value::String(self.query_schemas[id].clone()))
+                }
+                _ => Ok(Value::Undefined),
+            },
             "элементформы" | "formitem" => match norm(name).as_str() {
                 "колонки" | "columns" => {
                     Ok(named_marker("КолонкиЭлементаФормы", own_name))
@@ -11366,6 +13621,13 @@ impl Interp {
                 "режимсовместимости" | "compatibilitymode" => {
                     Ok(named_marker("Перечисление", "РежимСовместимости"))
                 }
+                "периодичностьрегистрасведений" | "inforegisterperiodicity" => Ok(
+                    named_marker("Перечисление", "ПериодичностьРегистраСведений"),
+                ),
+                "вариантвстроенногоязыка" | "scriptvariant" => Ok(named_marker(
+                    "Перечисление",
+                    "ВариантВстроенногоЯзыка",
+                )),
                 _ => Ok(Value::Undefined),
             },
             "параметрыформы" => Ok(self
@@ -11400,7 +13662,7 @@ impl Interp {
                             .find(|(k, _)| names_eq(k, own_name))
                             .map(|(_, v)| v.clone())
                         {
-                            return Ok(v);
+                            return Ok(self.coerce_constant_value(own_name, v));
                         }
                     }
                     Ok(Value::Undefined)
@@ -11496,7 +13758,7 @@ impl Interp {
             "последовательности" | "sequences" => {
                 Ok(Self::manager_marker(&ObjectKind::Sequence, name))
             }
-            "внешниисточникиданных" | "externaldatasources" => {
+            "внешниеисточникиданных" | "externaldatasources" => {
                 Ok(Self::manager_marker(&ObjectKind::ExternalDataSource, name))
             }
             "менеджеробъекта" => {
@@ -11605,6 +13867,67 @@ impl Interp {
                 let doc_date = s.get("\u{1}1c_doc_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 self.get_or_create_doc_record_set(&doc_type, &doc_number, &doc_date, name)
             }
+            "дополнительныесвойстванаборазаписей" | "recordsetadditionalproperties" => {
+                let id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize);
+                if let Some(id) = id {
+                    if let Some(st) = self.record_sets.get(id) {
+                        if let Some((_, v)) = st.extra.iter().find(|(k, _)| names_eq(k, name)) {
+                            return Ok(v.clone());
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "колонкатаблицызначений" | "valuetablecolumn" => {
+                let table_id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize);
+                let idx = s
+                    .get(INDEX_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize)
+                    .or_else(|| {
+                        s.get(NAME_KEY)
+                            .and_then(|v| v.as_str())
+                            .or_else(|| s.get("Имя").and_then(|v| v.as_str()))
+                            .and_then(|name| {
+                                table_id.and_then(|id| {
+                                    self.value_tables
+                                        .get(id)
+                                        .and_then(|t| t.columns.iter().position(|c| names_eq(c, name)))
+                                })
+                            })
+                    });
+                let live_name = table_id
+                    .zip(idx)
+                    .and_then(|(id, i)| self.value_tables.get(id).and_then(|t| t.columns.get(i).cloned()));
+                let name_out = live_name.unwrap_or_else(|| own_name.to_string());
+                match norm(name).as_str() {
+                    "имя" | "name" | "заголовок" | "title" | "синоним" | "synonym" => {
+                        Ok(Value::String(name_out))
+                    }
+                    "индекс" | "index" => Ok(Value::Number(idx.map(|i| i as f64).unwrap_or(-1.0))),
+                    "типзначения" | "valuedtype" => {
+                        let ty = table_id
+                            .zip(idx)
+                            .and_then(|(id, i)| {
+                                self.value_tables
+                                    .get(id)
+                                    .and_then(|t| t.column_types.get(i).cloned())
+                            })
+                            .unwrap_or_else(|| Self::described_type_marker(&[]));
+                        Ok(ty)
+                    }
+                    "владелец" | "owner" => Ok(table_id
+                        .map(|id| Value::ValueTable(id))
+                        .unwrap_or(Value::Undefined)),
+                    _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
+                }
+            }
             "наборзаписей" | "recordset" => {
                 let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
                 if let Some(id) = id {
@@ -11620,6 +13943,9 @@ impl Interp {
                             }
                             "записи" | "records" => self.record_set_rows_value(id),
                             "количество" | "count" => Value::Number(st.rows.len() as f64),
+                            "дополнительныесвойства" | "additionalproperties" => {
+                                return Ok(self.record_set_extra_marker(id));
+                            }
                             "метаданные" | "metadata" => {
                                 let reg = st.register.clone();
                                 let kind = st.kind.clone();
@@ -11920,6 +14246,12 @@ impl Interp {
                     "свойстваобъектов" | "objectproperties" => {
                         return Ok(named_marker("СвойстваОбъектов", "СвойстваОбъектов"))
                     }
+                    "вариантвстроенногоязыка" | "scriptvariant" => {
+                        return Ok(Value::Ref(Ref::new(
+                            "Перечисление.ВариантВстроенногоЯзыка",
+                            "Русский",
+                        )))
+                    }
                     "основнойрежимзапуска" | "defaultrunmode" => {
                         return Ok(Value::Ref(Ref::new(
                             "Перечисление.РежимЗапускаКлиентскогоПриложения",
@@ -11935,10 +14267,14 @@ impl Interp {
                 let canonical = Self::metadata_collection_canonical(name);
                 if canonical.is_empty() {
                     if let Some(pseudo) = Self::metadata_pseudo_collection_name(name) {
+                        let items = match pseudo {
+                            "ОбщиеМакеты" => self.common_template_items(),
+                            _ => Vec::new(),
+                        };
                         return Ok(Self::collection_marker(
                             "МетаданныеКоллекция",
                             pseudo,
-                            Vec::new(),
+                            items,
                         ));
                     }
                     // Metadata collections not modeled by the clone (e.g.
@@ -11955,16 +14291,46 @@ impl Interp {
             }
             "метаданныеопределяемыетипы" | "definedtypes" | "метаданныеопределяемыхтипов" => {
                 let mut st = BTreeMap::new();
-                let type_name = match norm(name).as_str() {
-                    "организация" | "organization" => "СправочникСсылка.Организации".to_string(),
-                    "контрагентбэд" => "СправочникСсылка.Контрагенты".to_string(),
-                    "контрагент" => "СправочникСсылка.Контрагенты".to_string(),
-                    "номенклатура" => "СправочникСсылка.Номенклатура".to_string(),
+                let key = norm(name);
+                let has_catalog = |catalog: &str| {
+                    self.db
+                        .as_ref()
+                        .map(|db| {
+                            db.config.objects.iter().any(|o| {
+                                o.kind == ObjectKind::Catalog && names_eq(&o.name, catalog)
+                            })
+                        })
+                        .unwrap_or(false)
+                };
+                let mut types: Vec<String> = match key.as_str() {
+                    "организация" | "organization" => {
+                        vec!["СправочникСсылка.Организации".to_string()]
+                    }
+                    "контрагентбэд" | "контрагент" => {
+                        vec!["СправочникСсылка.Контрагенты".to_string()]
+                    }
+                    "номенклатура" => vec!["СправочникСсылка.Номенклатура".to_string()],
+                    "территориявыполненияработворганизации" => {
+                        // Modeled composition: the territory reference either
+                        // points to a dedicated territory catalog or to the
+                        // organization's structural unit (subdivision).
+                        let mut candidates = Vec::new();
+                        for c in ["ТерриторииВыполненияРабот", "ПодразделенияОрганизаций"] {
+                            if has_catalog(c) {
+                                candidates.push(format!("СправочникСсылка.{}", c));
+                            }
+                        }
+                        if candidates.is_empty() {
+                            candidates.push(format!("СправочникСсылка.{}", name));
+                        }
+                        candidates
+                    }
                     // Modeled: undefined-type names are not loaded from CONFIG
                     // metadata yet; expose a deterministic reference type so
                     // `.Тип.Типы()`/`ПривестиЗначение()` keep working.
-                    _ => format!("СправочникСсылка.{}", name),
+                    _ => vec![format!("СправочникСсылка.{}", name)],
                 };
+                types.dedup();
                 st.insert(
                     MARKER_KEY.to_string(),
                     Value::String("ОбъектМетаданных".into()),
@@ -11979,10 +14345,7 @@ impl Interp {
                     "ИмяКоллекции".to_string(),
                     Value::String("ОпределяемыеТипы".into()),
                 );
-                st.insert(
-                    "Тип".to_string(),
-                    Self::described_type_marker(&[type_name.to_string()]),
-                );
+                st.insert("Тип".to_string(), Self::described_type_marker(&types));
                 Ok(Value::Structure(st))
             }
             "метаданныеобщиемодули" | "метаданныеобщихмодулей" => {
@@ -12378,16 +14741,22 @@ impl Interp {
                 self.metadata_object_marker(own_name, name)
             }
             "объектметаданных" => match norm(name).as_str() {
-                "имя" | "name" | "синоним" | "synonym" | "полноеимя" | "fullname"
-                | "имяколлекции" | "подсистемы" | "тип" | "type" | "обязательный"
-                | "required" => Ok(s
-                    .get(name)
-                    .cloned()
-                    .or_else(|| {
-                        s.iter()
-                            .find(|(k, _)| names_eq(k, name))
-                            .map(|(_, v)| v.clone())
-                    })
+                "движения" | "movements" => {
+                    Ok(s.get("Движения").cloned().unwrap_or(Value::Undefined))
+                }
+                _ if matches!(
+                    norm(name).as_str(),
+                    "имя" | "name" | "синоним" | "synonym" | "полноеимя" | "fullname"
+                        | "имяколлекции" | "подсистемы" | "тип" | "type" | "обязательный"
+                        | "required" | "комментарий" | "comment" | "состав" | "content"
+                        | "реквизиты" | "attributes" | "табличныечасти" | "tablessections"
+                        | "формы" | "forms" | "команды" | "commands" | "макеты" | "templates"
+                        | "значенияперечисления" | "enumvalues"
+                        | "периодичностьрегистрасведений" | "inforegisterperiodicity"
+                ) => Ok(s
+                    .iter()
+                    .find(|(k, _)| names_eq(k, name))
+                    .map(|(_, v)| v.clone())
                     .unwrap_or(Value::Undefined)),
                 _ => Ok(Value::Undefined),
             },
@@ -12840,6 +15209,43 @@ impl Interp {
                 self.dcs_selection_property(s, name)
             }
             "построительотчета" | "reportbuilder" => self.report_builder_property(s, name),
+            "менеджерзаписи" | "recordmanager" => {
+                let key = norm(name);
+                if matches!(key.as_str(), "выбран" | "selected") {
+                    let chosen = Self::record_manager_id(s)
+                        .and_then(|id| self.record_managers.get(id))
+                        .map(|st| st.chosen)
+                        .unwrap_or(false);
+                    return Ok(Value::Bool(chosen));
+                }
+                if matches!(key.as_str(), "этоновый" | "isnew") {
+                    let chosen = Self::record_manager_id(s)
+                        .and_then(|id| self.record_managers.get(id))
+                        .map(|st| st.chosen)
+                        .unwrap_or(false);
+                    return Ok(Value::Bool(!chosen));
+                }
+                if matches!(key.as_str(), "регистратор" | "recorder") {
+                    if let Some(st) = Self::record_manager_id(s)
+                        .and_then(|id| self.record_managers.get(id))
+                    {
+                        if let Some((_, v)) = st.fields.iter().find(|(k, _)| names_eq(k, "Регистратор")) {
+                            return Ok(v.clone());
+                        }
+                    }
+                }
+                if let Some(st) = Self::record_manager_id(s)
+                    .and_then(|id| self.record_managers.get(id))
+                {
+                    return Ok(st
+                        .fields
+                        .iter()
+                        .find(|(k, _)| names_eq(k, name))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Undefined));
+                }
+                Ok(Value::Undefined)
+            }
             _ => Ok(Value::Undefined),
         }
     }
@@ -12962,6 +15368,28 @@ impl Interp {
         let Some((kind_part, rest)) = trimmed.split_once('.') else {
             return Ok(Value::Undefined);
         };
+        if matches!(norm(kind_part).as_str(), "общиймакет" | "commontemplate") {
+            if let Some(db) = &self.db {
+                if db.config.common_template_def(rest).is_some() {
+                    let mut s = BTreeMap::new();
+                    s.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("ОбъектМетаданных".into()),
+                    );
+                    s.insert("Имя".to_string(), Value::String(rest.to_string()));
+                    s.insert(
+                        "ПолноеИмя".to_string(),
+                        Value::String(format!("ОбщийМакет.{}", rest)),
+                    );
+                    s.insert(
+                        "ИмяКоллекции".to_string(),
+                        Value::String("ОбщиеМакеты".into()),
+                    );
+                    return Ok(Value::Structure(s));
+                }
+            }
+            return Ok(Value::Undefined);
+        }
         let Some(kind) = Self::metadata_kind_for_collection(kind_part) else {
             return Ok(Value::Undefined);
         };
@@ -13006,7 +15434,16 @@ impl Interp {
                 .config
                 .objects
                 .iter()
-                .find(|o| names_eq(&o.name, register))
+                .find(|o| {
+                    names_eq(&o.name, register)
+                        && matches!(
+                            o.kind,
+                            ObjectKind::AccumulationRegister
+                                | ObjectKind::AccountingRegister
+                                | ObjectKind::InformationRegister
+                                | ObjectKind::CalculationRegister
+                        )
+                })
             {
                 for a in &obj.attributes {
                     match a.role {
@@ -13584,7 +16021,14 @@ impl Interp {
                 }
                 Ok(make_picture_marker(&name, &bytes))
             }
-            "фиксированныймассив" | "fixedarray" => Ok(Value::Array(vals)),
+            "фиксированныймассив" | "fixedarray" => match vals.first() {
+                None | Some(Value::Undefined) | Some(Value::Null) => Ok(Value::Array(Vec::new())),
+                Some(Value::Array(items)) => Ok(Value::Array(items.clone())),
+                Some(other) => Err(LangError::Runtime(format!(
+                    "ФиксированныйМассив: ожидался массив, получено {}",
+                    other
+                ))),
+            },
             "фиксированнаяструктура" | "fixedstructure" => {
                 let mut fields: BTreeMap<String, Value> = BTreeMap::new();
                 match vals.first() {
@@ -13637,19 +16081,44 @@ impl Interp {
             "структура" | "structure" => {
                 let mut s = BTreeMap::new();
                 if let Some(first) = vals.first() {
-                    let keys = first.to_1c_string();
-                    let names: Vec<&str> = keys
-                        .split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|k| !k.is_empty())
-                        .collect();
-                    for (i, key) in names.iter().enumerate() {
-                        let value = vals.get(i + 1).cloned().unwrap_or(Value::Undefined);
-                        s.insert((*key).to_string(), value);
+                    match first {
+                        Value::Structure(src) => {
+                            for (k, v) in src {
+                                if !k.starts_with('\u{1}') {
+                                    s.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        Value::Map(items) => {
+                            for (k, v) in items {
+                                if let Value::String(key) = k {
+                                    s.insert(key.clone(), v.clone());
+                                }
+                            }
+                        }
+                        _ => {
+                            let keys = first.to_1c_string();
+                            let names: Vec<&str> = keys
+                                .split(|c: char| c == ',' || c.is_whitespace())
+                                .filter(|k| !k.is_empty())
+                                .collect();
+                            for (i, key) in names.iter().enumerate() {
+                                let value = vals.get(i + 1).cloned().unwrap_or(Value::Undefined);
+                                s.insert((*key).to_string(), value);
+                            }
+                        }
                     }
                 }
                 Ok(Value::Structure(s))
             }
-            "фиксированноесоответствие" | "fixedmap" => Ok(Value::Map(Vec::new())),
+            "фиксированноесоответствие" | "fixedmap" => match vals.first() {
+                None | Some(Value::Undefined) | Some(Value::Null) => Ok(Value::Map(Vec::new())),
+                Some(Value::Map(items)) => Ok(Value::Map(items.clone())),
+                Some(other) => Err(LangError::Runtime(format!(
+                    "ФиксированноеСоответствие: ожидалось соответствие, получено {}",
+                    other
+                ))),
+            },
             "цвет" | "color" => {
                 let mut s = BTreeMap::new();
                 s.insert("Красный".into(), vals.first().cloned().unwrap_or(Value::Number(0.0)));
@@ -13847,6 +16316,11 @@ impl Interp {
                 s.insert("ДатаНачала".to_string(), Value::Date(String::new()));
                 Ok(Value::Structure(s))
             }
+            "схемазапроса" | "queryschema" => {
+                self.query_schemas.push(String::new());
+                let id = self.query_schemas.len() - 1;
+                Ok(streaming_marker("СхемаЗапроса", id))
+            }
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
@@ -13857,7 +16331,7 @@ impl Interp {
             | "связьпараметравыбора" | "choiceparameterlink"
             | "диалогвыборафайла" | "filedialog"
             | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
-            | "datahashing" | "схемазапроса" | "queryschema"
+            | "datahashing"
             | "сочетаниеклавиш"
             | "keycombination" | "моментвремени" | "pointintime"
             | "выражениесхемызапроса"
@@ -14214,7 +16688,7 @@ impl Interp {
             ));
         };
         for column in &result.columns {
-            self.vt_columns_add(table_id, column)?;
+            self.vt_columns_add(table_id, column, Self::described_type_marker(&[]))?;
         }
         for row in &result.rows {
             let handle = self.vt_add_row(table_id)?;
@@ -16648,6 +19122,256 @@ impl Interp {
         marker_object("Метаданные")
     }
 
+    fn coerce_constant_value(&self, name: &str, value: Value) -> Value {
+        if let Some(db) = &self.db {
+            if let Some(ty) = db
+                .config
+                .object_extras_for(name)
+                .and_then(|e| e.constant_type.as_ref())
+            {
+                return ty.coerce_value(value);
+            }
+        }
+        value
+    }
+
+    /// Evaluates `ПолучитьФункциональнуюОпцию(<Имя>[, <Параметры>])` against
+    /// the loaded configuration: resolves the option's storage (decoded from
+    /// the CONFIG functional option record) and reads its value.
+    ///
+    /// - Constant storage: `db.constants`, falling back to the declared
+    ///   constant type default when the base has no row;
+    /// - catalog attribute storage: the attribute of the catalog item passed
+    ///   by reference in `Параметры` (or of the only item of the catalog);
+    /// - information register resource/dimension storage: the field of the
+    ///   register record matching the parameters (or of the default record
+    ///   with empty reference dimensions);
+    /// - when no record matches, the declared attribute type default is
+    ///   returned (`Ложь` when metadata type is unavailable).
+    ///
+    /// Without a database (modeled-only evaluation) the option is `Ложь`.
+    fn functional_option_value(
+        &self,
+        name: &str,
+        params: Option<&Value>,
+    ) -> Result<Value, LangError> {
+        let Some(db) = &self.db else {
+            return Ok(Value::Bool(false));
+        };
+        let Some(storage) = db.config.functional_option_storage(name) else {
+            return Err(LangError::Runtime(format!(
+                "функциональная опция {} не найдена",
+                name
+            )));
+        };
+        // `Неопределено`/`Null` parameter values are treated as not supplied
+        // (1C checks every value of the unspecified dimension).
+        let param_pairs: Vec<(String, Value)> = match params {
+            Some(Value::Structure(m)) => m
+                .iter()
+                .filter(|(_, v)| !matches!(v, Value::Undefined | Value::Null))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let declared_default = |owner: &str, attribute: &str| -> Value {
+            db.config
+                .objects
+                .iter()
+                .find(|o| names_eq(&o.name, owner))
+                .and_then(|o| o.attributes.iter().find(|a| names_eq(&a.name, attribute)))
+                .map(|a| a.ty.default_value())
+                .unwrap_or(Value::Bool(false))
+        };
+        let storage = storage.clone();
+        match storage {
+            crate::meta::FunctionalOptionStorage::Constant(storage) => {
+                let value = db
+                    .constants
+                    .iter()
+                    .find(|(k, _)| names_eq(k, &storage))
+                    .map(|(_, v)| v.clone());
+                match value {
+                    Some(v) => Ok(self.coerce_constant_value(&storage, v)),
+                    None => Ok(db
+                        .config
+                        .object_extras_for(&storage)
+                        .and_then(|e| e.constant_type.as_ref())
+                        .map(|ty| ty.default_value())
+                        .unwrap_or(Value::Undefined)),
+                }
+            }
+            crate::meta::FunctionalOptionStorage::Attribute {
+                owner_kind,
+                owner,
+                attribute,
+            } => {
+                if owner_kind == ObjectKind::Catalog {
+                    // Explicit catalog item reference in the option parameters.
+                    let explicit = param_pairs.iter().find_map(|(_, v)| match v {
+                        Value::Ref(r) if names_eq(&r.object, &owner) => Some(r),
+                        _ => None,
+                    });
+                    if let Some(r) = explicit {
+                        return Ok(db
+                            .catalog_item(&r.object, &r.key)
+                            .and_then(|item| {
+                                item.attrs
+                                    .iter()
+                                    .find(|(k, _)| names_eq(k, &attribute))
+                                    .map(|(_, v)| v.clone())
+                            })
+                            .unwrap_or_else(|| declared_default(&owner, &attribute)));
+                    }
+                    // No explicit item parameter: 1C checks every item of the
+                    // catalog. For a Boolean option it is true when at least
+                    // one item has the attribute set; a single matching item
+                    // yields its value; otherwise the declared default.
+                    let mut values: Vec<Value> = Vec::new();
+                    if let Some((_, items)) =
+                        db.catalogs.iter().find(|(k, _)| names_eq(k, &owner))
+                    {
+                        for item in items.iter().filter(|i| !i.marked) {
+                            if let Some((_, v)) =
+                                item.attrs.iter().find(|(k, _)| names_eq(k, &attribute))
+                            {
+                                values.push(v.clone());
+                            }
+                        }
+                    }
+                    if values.iter().any(|v| matches!(v, Value::Bool(true))) {
+                        return Ok(Value::Bool(true));
+                    }
+                    if values.len() == 1 {
+                        return Ok(values[0].clone());
+                    }
+                    return Ok(declared_default(&owner, &attribute));
+                }
+                if owner_kind == ObjectKind::InformationRegister {
+                    let Some((_, recs)) = db
+                        .information_registers
+                        .iter()
+                        .find(|(k, _)| names_eq(k, &owner))
+                    else {
+                        return Ok(declared_default(&owner, &attribute));
+                    };
+                    let field_of = |rec: &crate::core::InformationRecord,
+                                    key: &str|
+                     -> Option<Value> {
+                        rec.dims
+                            .iter()
+                            .find(|(k, _)| names_eq(k, key))
+                            .map(|(_, v)| v.clone())
+                            .or_else(|| {
+                                rec.resources
+                                    .iter()
+                                    .find(|(k, _)| names_eq(k, key))
+                                    .map(|(_, v)| v.clone())
+                            })
+                    };
+                    // Records consistent with every supplied parameter whose
+                    // name is present in the record; `matched` counts how many
+                    // supplied parameters were found.
+                    let mut candidates: Vec<(&crate::core::InformationRecord, usize)> =
+                        Vec::new();
+                    for rec in recs.iter() {
+                        let mut matched = 0usize;
+                        let mut ok = true;
+                        for (pk, pv) in &param_pairs {
+                            if let Some(rv) = field_of(rec, pk) {
+                                matched += 1;
+                                if !value_text_equal(pv, &rv) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            candidates.push((rec, matched));
+                        }
+                    }
+                    if candidates.is_empty() {
+                        return Ok(declared_default(&owner, &attribute));
+                    }
+                    let best = candidates.iter().map(|(_, m)| *m).max().unwrap_or(0);
+                    // All supplied parameters are present in the record: exact
+                    // lookup. For periodic registers 1C takes the latest
+                    // record (slice of last).
+                    if !param_pairs.is_empty() && best == param_pairs.len() {
+                        let chosen = candidates
+                            .iter()
+                            .filter(|(_, m)| *m == best)
+                            .map(|(r, _)| *r)
+                            .max_by(|a, b| {
+                                let ka = a.period.as_deref().and_then(parse_date_parts);
+                                let kb = b.period.as_deref().and_then(parse_date_parts);
+                                ka.cmp(&kb)
+                            })
+                            .unwrap();
+                        return Ok(field_of(chosen, &attribute)
+                            .unwrap_or_else(|| declared_default(&owner, &attribute)));
+                    }
+                    // Incomplete parameters (or none): 1C aggregates over the
+                    // matching records. For periodic registers only the latest
+                    // record of each dimension combination is relevant. For a
+                    // Boolean option the result is true when at least one
+                    // selected record has the attribute set; a single selected
+                    // record yields its value; ambiguity falls back to default.
+                    let mut groups: std::collections::BTreeMap<
+                        String,
+                        (&crate::core::InformationRecord, Option<DateParts>),
+                    > = std::collections::BTreeMap::new();
+                    for (rec, _) in &candidates {
+                        let mut parts: Vec<String> = Vec::new();
+                        for (k, v) in rec.dims.iter() {
+                            if !names_eq(k, &attribute) {
+                                parts.push(format!("{}={:?}", k.to_lowercase(), v));
+                            }
+                        }
+                        for (k, v) in rec.resources.iter() {
+                            if !names_eq(k, &attribute) {
+                                parts.push(format!("{}={:?}", k.to_lowercase(), v));
+                            }
+                        }
+                        parts.sort();
+                        let key = parts.join("|");
+                        let period = rec.period.as_deref().and_then(parse_date_parts);
+                        match groups.get(&key) {
+                            Some((_, prev)) if *prev >= period => {}
+                            _ => {
+                                groups.insert(key, (*rec, period));
+                            }
+                        }
+                    }
+                    let mut values: Vec<Value> = groups
+                        .values()
+                        .filter_map(|(rec, _)| field_of(rec, &attribute))
+                        .collect();
+                    if values.iter().any(|v| matches!(v, Value::Bool(true))) {
+                        return Ok(Value::Bool(true));
+                    }
+                    if values.len() == 1 {
+                        return Ok(values.remove(0));
+                    }
+                    if !values.is_empty() && values.iter().all(|v| matches!(v, Value::Bool(_))) {
+                        return Ok(Value::Bool(false));
+                    }
+                    return Ok(declared_default(&owner, &attribute));
+                }
+                Err(LangError::Runtime(format!(
+                    "функциональная опция {} хранится в объекте {} ({:?}), этот вид хранения не поддерживается",
+                    name, owner, owner_kind
+                )))
+            }
+            crate::meta::FunctionalOptionStorage::Unresolved(guid) => Err(LangError::Runtime(
+                format!(
+                    "функциональная опция {}: не удалось определить объект хранения (GUID {})",
+                    name, guid
+                ),
+            )),
+        }
+    }
+
     fn meta_marker_from_meta(&self, meta: &MetadataObject) -> Value {
         let singular = Self::metadata_singular_name(&meta.kind);
         let owner_full = format!("{}.{}", singular, meta.name);
@@ -16660,6 +19384,97 @@ impl Interp {
             "ИмяКоллекции".to_string(),
             Value::String(Self::metadata_singular_name(&meta.kind).to_string()),
         );
+        if meta.kind == ObjectKind::Constant {
+            if let Some(db) = &self.db {
+                if let Some(ty) = db
+                    .config
+                    .object_extras_for(&meta.name)
+                    .and_then(|e| e.constant_type.as_ref())
+                {
+                    s.insert("Тип".to_string(), Self::metadata_type_marker(ty));
+                }
+            }
+        }
+        if meta.kind == ObjectKind::InformationRegister {
+            let periodicity = if meta.periodic {
+                "Секунда"
+            } else {
+                "Непериодический"
+            };
+            s.insert(
+                "ПериодичностьРегистраСведений".to_string(),
+                Value::Ref(Ref::new(
+                    "Перечисление.ПериодичностьРегистраСведений",
+                    periodicity,
+                )),
+            );
+        }
+        if meta.kind == ObjectKind::Document {
+            if let Some(db) = &self.db {
+                if let Some(extras) = db.config.object_extras_for(&meta.name) {
+                    let movements: Vec<Value> = extras
+                        .registers
+                        .iter()
+                        .map(|r| {
+                            let expected_kind = match r.kind_code {
+                                29 | 30 | 32 | 33 => Some(ObjectKind::InformationRegister),
+                                28 | 26 => Some(ObjectKind::AccumulationRegister),
+                                21 | 24 | 25 | 27 => Some(ObjectKind::CalculationRegister),
+                                22 => Some(ObjectKind::AccountingRegister),
+                                _ => None,
+                            };
+                            let is_register = |k: &ObjectKind| {
+                                matches!(
+                                    k,
+                                    ObjectKind::AccumulationRegister
+                                        | ObjectKind::InformationRegister
+                                        | ObjectKind::AccountingRegister
+                                        | ObjectKind::CalculationRegister
+                                )
+                            };
+                            let target = db.config.objects.iter().find(|o| {
+                                !r.name.is_empty()
+                                    && names_eq(&o.name, &r.name)
+                                    && is_register(&o.kind)
+                                    && expected_kind
+                                        .as_ref()
+                                        .map(|ek| ek == &o.kind)
+                                        .unwrap_or(true)
+                            });
+                            let kind = target
+                                .map(|o| o.kind.clone())
+                                .or(expected_kind)
+                                .unwrap_or(ObjectKind::AccumulationRegister);
+                            let singular = Self::metadata_singular_name(&kind);
+                            let name = target.map(|o| o.name.clone()).unwrap_or_else(|| r.name.clone());
+                            let synonym = target
+                                .map(|o| o.synonym.clone())
+                                .unwrap_or_else(|| r.synonym.clone());
+                            let mut m = BTreeMap::new();
+                            m.insert(
+                                MARKER_KEY.to_string(),
+                                Value::String("ОбъектМетаданных".into()),
+                            );
+                            m.insert("Имя".to_string(), Value::String(name.clone()));
+                            m.insert("Синоним".to_string(), Value::String(synonym));
+                            m.insert(
+                                "ПолноеИмя".to_string(),
+                                Value::String(format!("{}.{}", singular, name)),
+                            );
+                            m.insert(
+                                "ИмяКоллекции".to_string(),
+                                Value::String("Движения".into()),
+                            );
+                            Value::Structure(m)
+                        })
+                        .collect();
+                    s.insert(
+                        "Движения".to_string(),
+                        Self::metadata_collection_marker("Движения", movements),
+                    );
+                }
+            }
+        }
         let is_register = matches!(
             meta.kind,
             ObjectKind::InformationRegister
@@ -16731,6 +19546,88 @@ impl Interp {
         s.insert(
             "Ресурсы".to_string(),
             Self::metadata_collection_marker("Ресурсы", resources),
+        );
+        // Standard attributes of registers (`СтандартныеРеквизиты`): the
+        // available set follows the register kind and raw table mapping.
+        let mut standard_names: Vec<String> = Vec::new();
+        let mut push_std = |name: &str| {
+            if !standard_names.iter().any(|n| names_eq(n, name)) {
+                standard_names.push(name.to_string());
+            }
+        };
+        match meta.kind {
+            ObjectKind::InformationRegister
+            | ObjectKind::AccumulationRegister
+            | ObjectKind::AccountingRegister
+            | ObjectKind::CalculationRegister => {
+                let mapping = if let Some(db) = &self.db {
+                    db.config.object_table_of_kind(&meta.name, &meta.kind).cloned()
+                } else {
+                    None
+                };
+                if meta.periodic
+                    || mapping.as_ref().map(|m| m.period_field.is_some()).unwrap_or(false)
+                    || matches!(
+                        meta.kind,
+                        ObjectKind::AccumulationRegister
+                            | ObjectKind::AccountingRegister
+                            | ObjectKind::CalculationRegister
+                    )
+                {
+                    push_std("Период");
+                }
+                if mapping
+                    .as_ref()
+                    .map(|m| m.recorder_field.is_some())
+                    .unwrap_or(matches!(
+                        meta.kind,
+                        ObjectKind::AccumulationRegister
+                            | ObjectKind::AccountingRegister
+                            | ObjectKind::CalculationRegister
+                    ))
+                {
+                    push_std("Регистратор");
+                    // The modeled direct information-register source exposes
+                    // only Период/Регистратор as standard fields; record-set
+                    // registers also carry line number and activity.
+                    if meta.kind != ObjectKind::InformationRegister {
+                        push_std("НомерСтроки");
+                        push_std("Активность");
+                    }
+                    if meta.kind == ObjectKind::AccumulationRegister {
+                        push_std("ВидДвижения");
+                    }
+                }
+                if meta.kind == ObjectKind::CalculationRegister {
+                    for name in [
+                        "ВидРасчета",
+                        "ПериодДействия",
+                        "ПериодДействияНачало",
+                        "ПериодДействияКонец",
+                        "БазовыйПериодНачало",
+                        "БазовыйПериодКонец",
+                        "Сторно",
+                    ] {
+                        push_std(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let standard: Vec<Value> = standard_names
+            .iter()
+            .map(|name| {
+                Self::metadata_named_member_marker(
+                    &owner_full,
+                    "СтандартныеРеквизиты",
+                    name,
+                    name,
+                )
+            })
+            .collect();
+        s.insert(
+            "СтандартныеРеквизиты".to_string(),
+            Self::metadata_collection_marker("СтандартныеРеквизиты", standard),
         );
         let tabular: Vec<Value> = meta
             .tabular_sections
@@ -17100,7 +19997,10 @@ impl Interp {
             if let Some(period) = &r.period { out.insert("Период".into(), Value::Date(period.clone())); }
             for (k,v) in &r.dims { out.insert(k.to_string(), v.clone()); }
             for (k,v) in &r.resources { out.insert(k.to_string(), v.clone()); }
-        } else if let Some(obj) = db.config.objects.iter().find(|o| names_eq(&o.name, register)) {
+        } else if let Some(obj) = db
+            .config
+            .object_of_kind(register, ObjectKind::InformationRegister)
+        {
             for a in &obj.attributes { out.insert(a.name.clone(), a.ty.default_value()); }
         }
         Ok(Value::Structure(out))
@@ -17190,33 +20090,31 @@ impl Interp {
         Ok(Value::Array(rows))
     }
 
-    fn new_record_manager_marker(&self, register: &str, kind: ObjectKind) -> Value {
-        let mut s = BTreeMap::new();
-        s.insert(MARKER_KEY.to_string(), Value::String("МенеджерЗаписи".into()));
-        s.insert(NAME_KEY.to_string(), Value::String(register.to_string()));
-        s.insert(
-            NAME_KEY.to_string() + "_kind",
-            Value::String(match kind {
-                ObjectKind::AccumulationRegister => "accumulation".into(),
-                ObjectKind::AccountingRegister => "accounting".into(),
-                _ => "information".into(),
-            }),
-        );
+    fn new_record_manager_marker(&mut self, register: &str, kind: ObjectKind) -> Value {
+        let kind_text = match kind {
+            ObjectKind::AccumulationRegister => "accumulation",
+            ObjectKind::AccountingRegister => "accounting",
+            ObjectKind::CalculationRegister => "calculation",
+            _ => "information",
+        }
+        .to_string();
+        let mut fields = BTreeMap::new();
         if let Some(db) = &self.db {
-            if let Some(obj) = db
-                .config
-                .objects
-                .iter()
-                .find(|o| names_eq(&o.name, register))
-            {
+            if let Some(obj) = db.config.object_of_kind(register, kind.clone()) {
                 for a in &obj.attributes {
-                    s.entry(a.name.clone())
+                    fields
+                        .entry(a.name.clone())
                         .or_insert_with(|| a.ty.default_value());
                 }
             }
         }
         if kind == ObjectKind::InformationRegister {
-            s.entry("Период".to_string()).or_insert(Value::Undefined);
+            fields.entry("Период".to_string()).or_insert(Value::Undefined);
+        }
+        if kind == ObjectKind::AccumulationRegister {
+            for field in ["Период", "ВидДвижения", "Активность"] {
+                fields.entry(field.to_string()).or_insert(Value::Undefined);
+            }
         }
         if kind == ObjectKind::AccountingRegister {
             for field in [
@@ -17228,10 +20126,207 @@ impl Interp {
                 "СубконтоДт",
                 "СубконтоКт",
             ] {
-                s.entry(field.to_string()).or_insert(Value::Undefined);
+                fields.entry(field.to_string()).or_insert(Value::Undefined);
             }
         }
+        let id = self.record_managers.len();
+        self.record_managers.push(RecordManagerState {
+            register: register.to_string(),
+            kind_text: kind_text.clone(),
+            chosen: false,
+            fields,
+        });
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("МенеджерЗаписи".into()));
+        s.insert(NAME_KEY.to_string(), Value::String(register.to_string()));
+        s.insert(NAME_KEY.to_string() + "_kind", Value::String(kind_text));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
         Value::Structure(s)
+    }
+
+    /// Id of the `МенеджерЗаписи` state referenced by a marker structure.
+    fn record_manager_id(s: &BTreeMap<String, Value>) -> Option<usize> {
+        s.get(ID_KEY)
+            .and_then(|v| v.as_number())
+            .map(|n| n as usize)
+    }
+
+    /// Field map handed to `write_register_manager_marker`: the marker's own
+    /// metadata keys plus the current record manager fields.
+    fn record_manager_write_map(&self, s: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for key in [MARKER_KEY.to_string(), NAME_KEY.to_string(), NAME_KEY.to_string() + "_kind"] {
+            if let Some(v) = s.get(&key) {
+                out.insert(key, v.clone());
+            }
+        }
+        if let Some(id) = Self::record_manager_id(s) {
+            if let Some(st) = self.record_managers.get(id) {
+                for (k, v) in &st.fields {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Assign a field of a modeled `МенеджерЗаписи`. When `only_existing` is
+    /// set (like `ЗаполнитьЗначенияСвойств`) missing fields are not created.
+    fn set_record_manager_field(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+        name: &str,
+        value: Value,
+        only_existing: bool,
+    ) {
+        let Some(id) = Self::record_manager_id(s) else {
+            return;
+        };
+        let Some(st) = self.record_managers.get_mut(id) else {
+            return;
+        };
+        let existing = st
+            .fields
+            .keys()
+            .find(|k| names_eq(k, name))
+            .cloned();
+        match existing {
+            Some(key) => {
+                st.fields.insert(key, value);
+            }
+            None if !only_existing => {
+                st.fields.insert(name.to_string(), value);
+            }
+            None => {}
+        }
+    }
+
+    /// `МенеджерЗаписи.Прочитать()`: reads the record identified by the
+    /// manager's current dimension values and sets the `Выбран()` flag.
+    fn read_record_manager_marker(
+        &mut self,
+        s: &BTreeMap<String, Value>,
+    ) -> Result<Value, LangError> {
+        let Some(id) = Self::record_manager_id(s) else {
+            return Ok(Value::Undefined);
+        };
+        let Some(st) = self.record_managers.get(id).cloned() else {
+            return Ok(Value::Undefined);
+        };
+        if st.kind_text != "information" {
+            if let Some(state) = self.record_managers.get_mut(id) {
+                state.chosen = false;
+            }
+            return Ok(Value::Undefined);
+        }
+        let register = st.register.clone();
+        let period_value = st
+            .fields
+            .iter()
+            .find(|(k, _)| names_eq(k, "Период"))
+            .map(|(_, v)| v.clone());
+        let period_text = match period_value {
+            Some(Value::Undefined) | Some(Value::Null) | None => None,
+            Some(v) => {
+                let text = normalize_date_assignment(v, "Период")?;
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            }
+        };
+        let attrs: Vec<(String, crate::meta::AttributeRole)> = self
+            .db
+            .as_ref()
+            .and_then(|db| {
+                db.config
+                    .object_of_kind(&register, ObjectKind::InformationRegister)
+            })
+            .map(|o| {
+                o.attributes
+                    .iter()
+                    .map(|a| (a.name.clone(), a.role))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let meta_known = !attrs.is_empty();
+        let key_fields: Vec<(String, Value)> = st
+            .fields
+            .iter()
+            .filter(|(k, _)| !names_eq(k, "Период") && !k.starts_with('\u{1}'))
+            .filter(|(k, _)| {
+                if !meta_known {
+                    return true;
+                }
+                !matches!(
+                    attrs.iter().find(|(n, _)| names_eq(n, k)),
+                    Some((_, crate::meta::AttributeRole::Resource))
+                )
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let found = self.db.as_ref().and_then(|db| {
+            db.information_records(&register)
+                .iter()
+                .find(|rec| {
+                    if rec.period.is_some() || period_text.is_some() {
+                        let rec_period = rec.period.clone().unwrap_or_default();
+                        let want_period = period_text.clone().unwrap_or_default();
+                        if !dates_text_equal(&rec_period, &want_period) {
+                            return false;
+                        }
+                    }
+                    key_fields.iter().all(|(k, v)| {
+                        match rec.dims.iter().find(|(rk, _)| names_eq(rk, k)) {
+                            Some((_, rv)) => value_text_equal(rv, v),
+                            None => {
+                                matches!(v, Value::Undefined | Value::Null)
+                                    || v.to_1c_string().is_empty()
+                            }
+                        }
+                    })
+                })
+                .cloned()
+        });
+        match found {
+            Some(rec) => {
+                if let Some(state) = self.record_managers.get_mut(id) {
+                    state.chosen = true;
+                    if let Some(p) = rec.period.clone() {
+                        let key = state
+                            .fields
+                            .keys()
+                            .find(|k| names_eq(k, "Период"))
+                            .cloned()
+                            .unwrap_or_else(|| "Период".to_string());
+                        state.fields.insert(
+                            key,
+                            if p.is_empty() {
+                                Value::Undefined
+                            } else {
+                                parse_date_literal(&p)
+                            },
+                        );
+                    }
+                    for (k, v) in rec.dims.iter().chain(rec.resources.iter()) {
+                        let key = state
+                            .fields
+                            .keys()
+                            .find(|f| names_eq(f, k))
+                            .cloned()
+                            .unwrap_or_else(|| k.to_string());
+                        state.fields.insert(key, v.clone());
+                    }
+                }
+            }
+            None => {
+                if let Some(state) = self.record_managers.get_mut(id) {
+                    state.chosen = false;
+                }
+            }
+        }
+        Ok(Value::Undefined)
     }
 
     fn write_register_manager_marker(&mut self, s: &BTreeMap<String, Value>) -> Result<Value, LangError> {
@@ -17256,7 +20351,10 @@ impl Interp {
         let attrs: Vec<(String, crate::meta::AttributeRole)> = self
             .db
             .as_ref()
-            .and_then(|db| db.config.objects.iter().find(|o| names_eq(&o.name, &register)))
+            .and_then(|db| {
+                db.config
+                    .object_of_kind(&register, ObjectKind::InformationRegister)
+            })
             .map(|o| {
                 o.attributes
                     .iter()
@@ -17328,7 +20426,10 @@ impl Interp {
         let attrs: Vec<(String, crate::meta::AttributeRole)> = self
             .db
             .as_ref()
-            .and_then(|db| db.config.objects.iter().find(|o| names_eq(&o.name, register)))
+            .and_then(|db| {
+                db.config
+                    .object_of_kind(register, ObjectKind::AccountingRegister)
+            })
             .map(|o| {
                 o.attributes
                     .iter()
@@ -17425,6 +20526,69 @@ impl Interp {
         s.insert(NAME_KEY.to_string() + "_kind", Value::String(st.kind_text.clone()));
         s.insert(ID_KEY.to_string(), Value::Number(id as f64));
         Value::Structure(s)
+    }
+
+    fn record_set_extra_marker(&self, id: usize) -> Value {
+        let Some(st) = self.record_sets.get(id) else {
+            return Value::Undefined;
+        };
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ДополнительныеСвойстваНабораЗаписей".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn record_set_extra_call(
+        &mut self,
+        id: usize,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, LangError> {
+        let Some(st) = self.record_sets.get_mut(id) else {
+            return Ok(None);
+        };
+        let m = norm(method);
+        let find_key = |map: &BTreeMap<String, Value>, name: &str| {
+            map.keys().find(|k| names_eq(k, name)).cloned()
+        };
+        let out = match m.as_str() {
+            "свойство" | "property" => {
+                let key = args.first().cloned().unwrap_or(Value::Undefined).to_1c_string();
+                Some(Value::Bool(find_key(&st.extra, &key).is_some()))
+            }
+            "получить" | "get" => {
+                let key = args.first().cloned().unwrap_or(Value::Undefined).to_1c_string();
+                Some(
+                    find_key(&st.extra, &key)
+                        .and_then(|k| st.extra.get(&k).cloned())
+                        .unwrap_or(Value::Undefined),
+                )
+            }
+            "вставить" | "insert" => {
+                let key = args.first().cloned().unwrap_or(Value::Undefined).to_1c_string();
+                let val = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let existing = find_key(&st.extra, &key);
+                st.extra.insert(existing.unwrap_or(key), val);
+                Some(Value::Undefined)
+            }
+            "удалить" | "delete" => {
+                let key = args.first().cloned().unwrap_or(Value::Undefined).to_1c_string();
+                if let Some(k) = find_key(&st.extra, &key) {
+                    st.extra.remove(&k);
+                }
+                Some(Value::Undefined)
+            }
+            "очистить" | "clear" => {
+                st.extra.clear();
+                Some(Value::Undefined)
+            }
+            "количество" | "count" => Some(Value::Number(st.extra.len() as f64)),
+            _ => None,
+        };
+        Ok(out)
     }
 
     fn record_row_marker(&self, row_id: usize) -> Value {
@@ -17524,6 +20688,72 @@ impl Interp {
         Some(Value::Ref(Ref::new(object_name, &item.code)))
     }
 
+    /// Names of the registers a document records movements to, according to
+    /// metadata (`Документ.Метаданные().Движения`). Empty when the metadata
+    /// of the document has no decoded register list.
+    fn doc_movement_register_names(&self, doc_type: &str) -> Vec<String> {
+        self.db
+            .as_ref()
+            .and_then(|db| db.config.object_extras_for(doc_type))
+            .map(|e| e.registers.iter().map(|r| r.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether `register_name` can be a movement of documents of `doc_type`.
+    fn doc_movement_register_exists(&self, doc_type: &str, register_name: &str) -> bool {
+        let names = self.doc_movement_register_names(doc_type);
+        if !names.is_empty() {
+            return names.iter().any(|n| names_eq(n, register_name));
+        }
+        if self.record_sets.iter().any(|rs| {
+            names_eq(&rs.register, register_name)
+                && matches!(&rs.registrar, Value::Ref(r) if names_eq(&r.object, doc_type))
+        }) {
+            return true;
+        }
+        // Metadata did not decode the document's register list: accept a
+        // configured register with that name.
+        self.db
+            .as_ref()
+            .map(|db| {
+                db.config.objects.iter().any(|o| {
+                    names_eq(&o.name, register_name)
+                        && matches!(
+                            o.kind,
+                            ObjectKind::AccumulationRegister
+                                | ObjectKind::InformationRegister
+                                | ObjectKind::AccountingRegister
+                                | ObjectKind::CalculationRegister
+                        )
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// When `Отбор.Регистратор` is set on a record set, 1C binds the set to
+    /// that recorder: new rows get it as their `Регистратор` and existing rows
+    /// follow the filter.
+    fn record_set_sync_registrar(&mut self, set_id: usize, field: &str, val: &Value) {
+        if !names_eq(field, "Регистратор") {
+            return;
+        }
+        let Value::Ref(r) = val else { return; };
+        if r.key.is_empty() {
+            return;
+        }
+        let Some(st) = self.record_sets.get_mut(set_id) else {
+            return;
+        };
+        st.registrar = val.clone();
+        let rows = st.rows.clone();
+        for rid in rows {
+            if let Some(row) = self.record_rows.get_mut(rid) {
+                row.fields
+                    .insert("Регистратор".to_string(), Value::Ref(r.clone()));
+            }
+        }
+    }
+
     fn get_or_create_doc_record_set(
         &mut self,
         doc_type: &str,
@@ -17541,12 +20771,41 @@ impl Interp {
             return Ok(self.record_set_marker(idx));
         }
         self.require_db()?;
-        let obj = self.db.as_ref().and_then(|db|
+        let obj = self.db.as_ref().and_then(|db| {
+            let expected_kind = db
+                .config
+                .object_extras_for(doc_type)
+                .and_then(|e| {
+                    e.registers
+                        .iter()
+                        .find(|r| names_eq(&r.name, register_name))
+                })
+                .and_then(|r| match r.kind_code {
+                    29 | 30 | 32 | 33 => Some(ObjectKind::InformationRegister),
+                    28 | 26 => Some(ObjectKind::AccumulationRegister),
+                    21 | 24 | 25 | 27 => Some(ObjectKind::CalculationRegister),
+                    22 => Some(ObjectKind::AccountingRegister),
+                    _ => None,
+                });
             db.config
                 .objects
                 .iter()
-                .find(|o| names_eq(&o.name, register_name))
-                .cloned());
+                .find(|o| {
+                    names_eq(&o.name, register_name)
+                        && matches!(
+                            o.kind,
+                            ObjectKind::AccumulationRegister
+                                | ObjectKind::InformationRegister
+                                | ObjectKind::AccountingRegister
+                                | ObjectKind::CalculationRegister
+                        )
+                        && expected_kind
+                            .as_ref()
+                            .map(|k| k == &o.kind)
+                            .unwrap_or(true)
+                })
+                .cloned()
+        });
         let Some(obj) = obj else {
             return Err(LangError::Runtime(format!(
                 "регистр не найден: {}",
@@ -17583,6 +20842,7 @@ impl Interp {
             registrar: Value::Ref(Ref::new(doc_type, doc_number)),
             written: false,
             filter,
+            extra: BTreeMap::new(),
         };
         let id = self.record_sets.len();
         self.record_sets.push(state);
@@ -17600,7 +20860,7 @@ impl Interp {
         let mut fields = BTreeMap::new();
         // defaults from metadata
         if let Some(db) = &self.db {
-            if let Some(obj) = db.config.objects.iter().find(|o| names_eq(&o.name, &register)) {
+            if let Some(obj) = db.config.object_of_kind(&register, kind.clone()) {
                 for a in &obj.attributes {
                     fields.entry(a.name.clone()).or_insert_with(|| a.ty.default_value());
                 }
@@ -17672,6 +20932,196 @@ impl Interp {
         Value::Array(st.rows.iter().copied().map(|rid| self.record_row_marker(rid)).collect())
     }
 
+    /// Columns of a record set in metadata order plus standard register fields.
+    fn record_set_columns(&self, register: &str, kind: &ObjectKind) -> Vec<String> {
+        let mut cols: Vec<String> = Vec::new();
+        let mut add = |c: &str| {
+            if !cols.iter().any(|x| names_eq(x, c)) {
+                cols.push(c.to_string());
+            }
+        };
+        if let Some(obj) = self
+            .db
+            .as_ref()
+            .and_then(|db| db.config.object_of_kind(register, kind.clone()))
+        {
+            for a in &obj.attributes {
+                add(&a.name);
+            }
+        }
+        match kind {
+            ObjectKind::AccumulationRegister => {
+                add("Период");
+                add("ВидДвижения");
+                add("Регистратор");
+                add("НомерСтроки");
+                add("Активность");
+            }
+            ObjectKind::AccountingRegister => {
+                add("Период");
+                add("Регистратор");
+                add("НомерСтроки");
+                add("Активность");
+                add("СчетДт");
+                add("СчетКт");
+                add("СубконтоДт");
+                add("СубконтоКт");
+            }
+            ObjectKind::CalculationRegister => {
+                add("Период");
+                add("Регистратор");
+                add("НомерСтроки");
+                add("Активность");
+                add("ВидРасчета");
+                add("Сторно");
+                add("ПериодДействия");
+                add("ПериодДействияНачало");
+                add("ПериодДействияКонец");
+                add("ПериодРегистрации");
+                add("БазовыйПериодНачало");
+                add("БазовыйПериодКонец");
+            }
+            ObjectKind::InformationRegister => {
+                add("Период");
+                add("Регистратор");
+                add("НомерСтроки");
+                add("Активность");
+            }
+            _ => {}
+        }
+        cols
+    }
+
+    fn record_set_unload_columns(
+        &mut self,
+        set_id: usize,
+        columns: &Value,
+    ) -> Result<Value, LangError> {
+        let (register, kind, row_ids) = {
+            let st = self
+                .record_sets
+                .get(set_id)
+                .ok_or_else(|| LangError::Runtime("набор записей не найден".into()))?;
+            (st.register.clone(), st.kind.clone(), st.rows.clone())
+        };
+        let all_cols = self.record_set_columns(&register, &kind);
+        // Include any extra fields present in the rows after a Загрузить.
+        let mut all_cols = all_cols;
+        for rid in &row_ids {
+            if let Some(row) = self.record_rows.get(*rid) {
+                for k in row.fields.keys() {
+                    if !k.starts_with('\u{1}') && !all_cols.iter().any(|c| names_eq(c, k)) {
+                        all_cols.push(k.clone());
+                    }
+                }
+            }
+        }
+        let selected: Vec<String> = match columns {
+            Value::Undefined | Value::Null => all_cols.clone(),
+            other => {
+                let requested = Self::requested_column_names(other);
+                let mut chosen = Vec::new();
+                for r in &requested {
+                    let canonical = all_cols
+                        .iter()
+                        .find(|c| names_eq(c, r))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в наборе записей {}",
+                                r, register
+                            ))
+                        })?;
+                    if !chosen.contains(&canonical) {
+                        chosen.push(canonical);
+                    }
+                }
+                chosen
+            }
+        };
+        let column_types: Vec<Value> = selected
+            .iter()
+            .map(|c| {
+                self.db
+                    .as_ref()
+                    .and_then(|db| db.config.object_of_kind(&register, kind.clone()))
+                    .and_then(|o| o.attributes.iter().find(|a| names_eq(&a.name, c)))
+                    .map(|a| Self::metadata_type_marker(&a.ty))
+                    .unwrap_or_else(|| Self::described_type_marker(&[]))
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(row_ids.len());
+        for rid in row_ids {
+            let Some(row) = self.record_rows.get(rid) else {
+                continue;
+            };
+            let mut out = BTreeMap::new();
+            for c in &selected {
+                let value = row
+                    .fields
+                    .iter()
+                    .find(|(k, _)| names_eq(k, c))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined);
+                out.insert(c.clone(), value);
+            }
+            rows.push(out);
+        }
+        let id = self.value_tables.len();
+        self.value_tables.push(ValueTableState {
+            columns: selected,
+            column_types,
+            rows,
+            indexes: Vec::new(),
+        });
+        Ok(Value::ValueTable(id))
+    }
+
+    fn record_set_load(&mut self, set_id: usize, source: &Value) -> Result<Value, LangError> {
+        let source_rows: Vec<BTreeMap<String, Value>> = match source {
+            Value::ValueTable(tid) => self.vt_table(*tid)?.rows.clone(),
+            Value::Array(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    if let Value::Structure(s) = item {
+                        out.push(
+                            s.iter()
+                                .filter(|(k, _)| !k.starts_with('\u{1}'))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        );
+                    }
+                }
+                out
+            }
+            Value::Undefined | Value::Null => Vec::new(),
+            other => {
+                return Err(LangError::Runtime(format!(
+                    "НаборЗаписей.Загрузить: ожидалась таблица значений, получено {}",
+                    other
+                )))
+            }
+        };
+        self.record_set_clear(set_id);
+        for src in source_rows {
+            let row_marker = self.record_set_add_row(set_id)?;
+            if let Some(rid) = Self::record_row_id(&row_marker) {
+                if let Some(row) = self.record_rows.get_mut(rid) {
+                    for (k, v) in src {
+                        let existing = row
+                            .fields
+                            .keys()
+                            .find(|x| names_eq(x, &k))
+                            .cloned()
+                            .unwrap_or_else(|| k.clone());
+                        row.fields.insert(existing, v);
+                    }
+                }
+            }
+        }
+        Ok(Value::Undefined)
+    }
+
     fn write_record_set_state(&mut self, set_id: usize, args: &[Value]) -> Result<Value, LangError> {
         let (register, kind, registrar, replace, rows) = {
             let st = self.record_sets.get(set_id).ok_or_else(|| LangError::Runtime("набор записей не найден".into()))?;
@@ -17701,15 +21151,19 @@ impl Interp {
         let reg_attrs: Vec<(String, crate::meta::AttributeRole, crate::meta::TypeDef)> = self
             .db
             .as_ref()
-            .and_then(|db| db.config.objects.iter().find(|o| names_eq(&o.name, &register)))
+            .and_then(|db| db.config.object_of_kind(&register, kind.clone()))
             .map(|o| o.attributes.iter().map(|a| (a.name.clone(), a.role, a.ty.clone())).collect())
             .unwrap_or_default();
 
         for row_id in rows {
             let Some(row) = self.record_rows.get(row_id).cloned() else { continue; };
             let mut fields = row.fields.clone();
-            // fill registrar/period defaults
-            if !fields.contains_key("Регистратор") {
+            // The record set's bound registrar overrides row defaults when set.
+            if let Value::Ref(r) = &registrar {
+                if !r.key.is_empty() {
+                    fields.insert("Регистратор".into(), registrar.clone());
+                }
+            } else if !fields.contains_key("Регистратор") {
                 fields.insert("Регистратор".into(), registrar.clone());
             }
             match kind {
@@ -17798,10 +21252,26 @@ impl Interp {
             record_kind,
         };
         let db = self.require_db_mut()?;
-        match db.config.object(register) {
-            Some(m) if m.kind == ObjectKind::AccumulationRegister => {}
-            Some(_) => return Err(LangError::Runtime(format!("{} не является регистром накопления", register))),
-            None => return Err(LangError::Runtime(format!("регистр не найден: {}", register))),
+        if db
+            .config
+            .object_of_kind(register, ObjectKind::AccumulationRegister)
+            .is_none()
+        {
+            if db
+                .config
+                .objects
+                .iter()
+                .any(|o| names_eq(&o.name, register))
+            {
+                return Err(LangError::Runtime(format!(
+                    "{} не является регистром накопления",
+                    register
+                )));
+            }
+            return Err(LangError::Runtime(format!(
+                "регистр не найден: {}",
+                register
+            )));
         }
         db.registers.entry(register.to_string()).or_default().push(movement);
         Ok(())
@@ -18382,6 +21852,19 @@ impl Interp {
                 .clone();
             return Ok(self.meta_marker_from_meta(&meta));
         }
+        if prop == "движения" || prop == "movements" {
+            let doc = self
+                .document_objects
+                .get(id)
+                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
+            let mut dv = BTreeMap::new();
+            dv.insert("\u{1}1c_kind".to_string(), Value::String("ДвиженияДокумента".into()));
+            dv.insert("\u{1}1c_name".to_string(), Value::String(doc.meta.name.clone()));
+            dv.insert("\u{1}1c_doc_type".to_string(), Value::String(doc.meta.name.clone()));
+            dv.insert("\u{1}1c_doc_number".to_string(), Value::String(doc.number.clone()));
+            dv.insert("\u{1}1c_doc_date".to_string(), Value::String(doc.date.clone()));
+            return Ok(Value::Structure(dv));
+        }
         if prop == "обменданными" || prop == "datachange" {
             let mut s = BTreeMap::new();
             s.insert("Загрузка".to_string(), Value::Bool(false));
@@ -18620,6 +22103,154 @@ impl Interp {
             .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
         rows.clear();
         Ok(Value::Undefined)
+    }
+
+    /// `ТабличнаяЧасть.Выгрузить(Отбор, Колонки)`: copies the tabular section
+    /// rows into a new `ТаблицаЗначений` with the requested columns in the
+    /// tabular section's metadata order. `Отбор` (when a structure) keeps only
+    /// rows whose column values match every condition.
+    fn tabular_section_unload(
+        &mut self,
+        sec_id: usize,
+        filter: &Value,
+        columns: &Value,
+    ) -> Result<Value, LangError> {
+        let (doc_id, section) = self.section_parts(sec_id)?;
+        let (attrs, source_rows) = {
+            let doc = self
+                .document_objects
+                .get(doc_id)
+                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
+            let ts = doc
+                .meta
+                .tabular_sections
+                .iter()
+                .find(|t| t.name == section)
+                .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
+            let attrs: Vec<(String, crate::meta::TypeDef)> = ts
+                .attributes
+                .iter()
+                .map(|a| (a.name.clone(), a.ty.clone()))
+                .collect();
+            let rows = doc.sections.get(&section).cloned().unwrap_or_default();
+            (attrs, rows)
+        };
+        let all_names: Vec<String> = attrs.iter().map(|(n, _)| n.clone()).collect();
+        let selected: Vec<String> = match columns {
+            Value::Undefined | Value::Null => all_names.clone(),
+            spec => {
+                let mut requested: Vec<String> = Vec::new();
+                let mut push_list = |text: &str| {
+                    for part in text.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            requested.push(p.to_string());
+                        }
+                    }
+                };
+                match spec {
+                    Value::String(text) => push_list(text),
+                    Value::Array(items) => {
+                        for item in items {
+                            push_list(&item.to_1c_string());
+                        }
+                    }
+                    other => push_list(&other.to_1c_string()),
+                }
+                let mut found_names = Vec::new();
+                for r in &requested {
+                    let found = all_names
+                        .iter()
+                        .find(|n| names_eq(n, r))
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в табличной части {}",
+                                r, section
+                            ))
+                        })?;
+                    if !found_names.contains(&found) {
+                        found_names.push(found);
+                    }
+                }
+                all_names
+                    .iter()
+                    .filter(|n| found_names.contains(n))
+                    .cloned()
+                    .collect()
+            }
+        };
+        let conditions: Vec<(String, Value)> = match filter {
+            Value::Structure(fs) => fs
+                .iter()
+                .filter(|(k, _)| !k.starts_with('\u{1}'))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            Value::Map(items) => items
+                .iter()
+                .filter_map(|(k, v)| match k {
+                    Value::String(s) => Some((s.clone(), v.clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut resolved_conditions = Vec::new();
+        for (name, value) in conditions {
+            let canonical = attrs
+                .iter()
+                .find(|(n, _)| names_eq(n, &name))
+                .map(|(n, _)| n.clone())
+                .ok_or_else(|| {
+                    LangError::Runtime(format!(
+                        "колонка {} не найдена в табличной части {}",
+                        name, section
+                    ))
+                })?;
+            resolved_conditions.push((canonical, value));
+        }
+        let column_types: Vec<Value> = selected
+            .iter()
+            .map(|name| {
+                attrs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, ty)| Self::metadata_type_marker(ty))
+                    .unwrap_or_else(|| Self::described_type_marker(&[]))
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for source in &source_rows {
+            let matches = resolved_conditions.iter().all(|(col, want)| {
+                let actual = source
+                    .iter()
+                    .find(|(k, _)| names_eq(k, col))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined);
+                &actual == want
+            });
+            if !matches {
+                continue;
+            }
+            let mut row = BTreeMap::new();
+            for col in &selected {
+                let value = source
+                    .iter()
+                    .find(|(k, _)| names_eq(k, col))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined);
+                row.insert(col.clone(), value);
+            }
+            rows.push(row);
+        }
+        let id = self.value_tables.len();
+        self.value_tables.push(ValueTableState {
+            columns: selected,
+            column_types,
+            rows,
+            indexes: Vec::new(),
+        });
+        Ok(Value::ValueTable(id))
     }
 
     fn get_row_property(&self, row_id: usize, name: &str) -> Result<Value, LangError> {
@@ -19086,6 +22717,79 @@ impl Interp {
                         self.assign_object_property(name, value);
                         Ok(())
                     }
+                    "колонкатаблицызначений" | "valuetablecolumn" => {
+                        let prop = norm(name);
+                        if !matches!(prop.as_str(), "имя" | "name") {
+                            return Err(LangError::Runtime(format!(
+                                "у колонки таблицы значений нельзя изменить свойство {}",
+                                name
+                            )));
+                        }
+                        let table_id = s
+                            .get(ID_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                            .ok_or_else(|| {
+                                LangError::Runtime("таблица значений для колонки не найдена".into())
+                            })?;
+                        let idx = if let Some(i) = s
+                            .get(INDEX_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                        {
+                            i
+                        } else {
+                            let old = s
+                                .get(NAME_KEY)
+                                .and_then(|v| v.as_str())
+                                .or_else(|| s.get("Имя").and_then(|v| v.as_str()))
+                                .unwrap_or("");
+                            self.value_tables
+                                .get(table_id)
+                                .and_then(|t| {
+                                    t.columns.iter().position(|c| names_eq(c, old))
+                                })
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "колонка таблицы значений не найдена".into(),
+                                    )
+                                })?
+                        };
+                        let new_name = value.to_1c_string();
+                        let old_name = {
+                            let table = self.vt_table(table_id)?;
+                            let old = table.columns.get(idx).cloned().ok_or_else(|| {
+                                LangError::Runtime("колонка таблицы значений не найдена".into())
+                            })?;
+                            if table.columns.iter().enumerate().any(|(i, c)| {
+                                i != idx && names_eq(c, &new_name)
+                            }) {
+                                return Err(LangError::Runtime(format!(
+                                    "колонка {} уже существует в таблице значений",
+                                    new_name
+                                )));
+                            }
+                            old
+                        };
+                        if old_name == new_name {
+                            return Ok(());
+                        }
+                        let table = self.vt_table_mut(table_id)?;
+                        if let Some(slot) = table.columns.get_mut(idx) {
+                            *slot = new_name.clone();
+                        }
+                        for row in &mut table.rows {
+                            match row.remove(&old_name) {
+                                Some(v) => {
+                                    row.insert(new_name.clone(), v);
+                                }
+                                None => {
+                                    row.entry(new_name.clone()).or_insert(Value::Undefined);
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
                     "наборзаписей" | "recordset" => {
                         let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
                         let Some(id) = id else {
@@ -19147,37 +22851,37 @@ impl Interp {
                         let Some(id) = id else { return Ok(()); };
                         if let Some(st) = self.record_sets.get_mut(id) {
                             let mut fm = BTreeMap::new();
-                            fm.insert("Значение".to_string(), value);
+                            fm.insert("Значение".to_string(), value.clone());
                             fm.insert("Использование".to_string(), Value::Bool(true));
                             let existing = st.filter.keys().find(|k| names_eq(k, name)).cloned();
                             st.filter.insert(existing.unwrap_or_else(|| name.to_string()), Value::Structure(fm));
                         }
+                        self.record_set_sync_registrar(id, name, &value);
                         Ok(())
                     }
                     "элементотборанабора" | "filteritem" => {
                         let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
                         let field = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let Some(id) = id else { return Ok(()); };
+                        let prop = norm(name);
+                        let is_value_prop = prop == "значение" || prop == "value";
                         if let Some(st) = self.record_sets.get_mut(id) {
                             let key = st.filter.keys().find(|k| names_eq(k, &field)).cloned().unwrap_or(field.clone());
                             let entry = st.filter.entry(key).or_insert_with(|| Value::Structure(BTreeMap::new()));
                             if let Value::Structure(fm) = entry {
-                                let prop = norm(name);
-                                if prop == "значение" || prop == "value" { fm.insert("Значение".to_string(), value); }
-                                else if prop == "использование" || prop == "use" { fm.insert("Использование".to_string(), value); }
-                                else { fm.insert(name.to_string(), value); }
+                                if is_value_prop { fm.insert("Значение".to_string(), value.clone()); }
+                                else if prop == "использование" || prop == "use" { fm.insert("Использование".to_string(), value.clone()); }
+                                else { fm.insert(name.to_string(), value.clone()); }
                             }
+                        }
+                        if is_value_prop {
+                            self.record_set_sync_registrar(id, &field, &value);
                         }
                         Ok(())
                     }
-                    "менеджерзаписи" => {
-                        // allow setting fields on record manager markers (used as plain structures)
-                        // fall through to variable-based nested assignment is not possible here;
-                        // mutate by rebuilding is not possible since we only have &Value.
-                        // But actual usage goes through assign() nested path / var mutation; this is a safety net.
-                        Err(LangError::Runtime(
-                            "присваивание полю менеджера записи возможно только через переменную".into(),
-                        ))
+                    "менеджерзаписи" | "recordmanager" => {
+                        self.set_record_manager_field(s, name, value, false);
+                        Ok(())
                     }
                     _ => Err(LangError::Runtime(
                         "присваивание полю структуры возможно только через переменную".into(),
@@ -19280,6 +22984,11 @@ impl Interp {
                         let existing = row.fields.keys().find(|k| names_eq(k, &key)).cloned();
                         row.fields.insert(existing.unwrap_or(key), value);
                     }
+                    return Ok(());
+                }
+                "менеджерзаписи" | "recordmanager" => {
+                    let key = index.to_1c_string();
+                    self.set_record_manager_field(s, &key, value, false);
                     return Ok(());
                 }
                 _ => {}
@@ -19415,6 +23124,16 @@ impl Interp {
             None => return Ok(None),
         };
         match current {
+            Value::ValueTableRow(id) => {
+                let Some(slot) = self.vt_row_field_slot_mut(id, member) else {
+                    return Ok(None);
+                };
+                if try_mutate_collection_value(slot, &m, args)? {
+                    Ok(Some(Value::Undefined))
+                } else {
+                    Ok(None)
+                }
+            }
             Value::CatalogObject(id) => {
                 if !matches!(mem.as_str(), "дополнительныесвойства" | "additionalproperties") {
                     return Ok(None);
@@ -19495,6 +23214,20 @@ impl Interp {
                         }
                     }
                 }
+                // НаборЗаписей.ДополнительныеСвойства.<Метод>(...)
+                if names_eq(&kind, "НаборЗаписей") || names_eq(&kind, "RecordSet") {
+                    if mem == "дополнительныесвойства" || mem == "additionalproperties" {
+                        if let Some(id) = current_s
+                            .get(ID_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                        {
+                            if let Some(v) = self.record_set_extra_call(id, &m, args)? {
+                                return Ok(Some(v));
+                            }
+                        }
+                    }
+                }
                 // ДвиженияДокумента.<Регистр>.<Метод>(...)
                 if names_eq(&kind, "ДвиженияДокумента") {
                     let doc_type = current_s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -19517,6 +23250,22 @@ impl Interp {
                         "выгрузить" | "unload" => {
                             let v = self.call_method(&self.record_set_marker(set_id), "Выгрузить", args)?;
                             return Ok(Some(v));
+                        }
+                        "выгрузитьколонки" | "unloadcolumns" => {
+                            let cols = args.first().cloned().unwrap_or(Value::Undefined);
+                            return Ok(Some(self.record_set_unload_columns(set_id, &cols)?));
+                        }
+                        "загрузить" | "load" => {
+                            let src = args.first().cloned().unwrap_or(Value::Undefined);
+                            return Ok(Some(self.record_set_load(set_id, &src)?));
+                        }
+                        "пустой" | "isempty" => {
+                            let empty = self
+                                .record_sets
+                                .get(set_id)
+                                .map(|st| st.rows.is_empty())
+                                .unwrap_or(true);
+                            return Ok(Some(Value::Bool(empty)));
                         }
                         _ => {
                             // allow property-like method fallback? no
@@ -21481,6 +25230,184 @@ impl Interp {
         Value::Structure(s)
     }
 
+    /// Collection returned by `МенеджерВременныхТаблиц.Таблицы`
+    /// (`ВременныеТаблицыЗапроса`); its id is the owning manager's id.
+    fn temp_tables_collection_marker(&self, manager_id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ВременныеТаблицыЗапроса".into()),
+        );
+        s.insert(ID_KEY.to_string(), Value::Number(manager_id as f64));
+        Value::Structure(s)
+    }
+
+    fn new_constant_set(&self, names: &str) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("НаборКонстант".into()),
+        );
+        for raw in names.split(',') {
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let mut canonical = name.to_string();
+            let mut value = Value::Undefined;
+            if let Some(db) = &self.db {
+                if let Some((k, v)) = db
+                    .constants
+                    .iter()
+                    .find(|(k, _)| names_eq(k, name))
+                {
+                    canonical = k.clone();
+                    value = v.clone();
+                } else if let Some(ty) = db
+                    .config
+                    .object_extras_for_kind(name, &ObjectKind::Constant)
+                    .and_then(|e| e.constant_type.as_ref())
+                {
+                    value = ty.default_value();
+                }
+            }
+            s.entry(canonical).or_insert(value);
+        }
+        Value::Structure(s)
+    }
+
+    fn temp_manager_columns(&self, manager_id: usize, name: &str) -> Vec<String> {
+        self.temp_table_managers
+            .get(manager_id)
+            .and_then(|state| {
+                state
+                    .columns
+                    .iter()
+                    .find(|(k, _)| names_eq(k, name))
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    fn temp_table_marker(&self, manager_id: usize, name: &str) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ВременнаяТаблицаЗапроса".into()),
+        );
+        s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
+        s.insert(ID_KEY.to_string(), Value::Number(manager_id as f64));
+        let columns = self.temp_manager_columns(manager_id, name);
+        s.insert(
+            "Колонки".to_string(),
+            Value::Array(columns.into_iter().map(Value::String).collect()),
+        );
+        Value::Structure(s)
+    }
+
+    /// Names of temporary tables currently present in a modeled manager.
+    fn temp_manager_table_names(&self, id: usize) -> Vec<String> {
+        self.temp_table_managers
+            .get(id)
+            .map(|state| {
+                state
+                    .tables
+                    .values()
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Query parameter descriptor for a document object tabular section
+    /// (`&ТаблицаНДФЛ` bound to `ДокументОбъект.НДФЛ`).
+    fn tabular_section_query_descriptor(&self, section_id: usize) -> Option<Value> {
+        let st = self.tab_sections.get(section_id)?;
+        let doc = self.document_objects.get(st.doc_id)?;
+        let ts = doc
+            .meta
+            .tabular_sections
+            .iter()
+            .find(|t| names_eq(&t.name, &st.section))?;
+        let columns: Vec<Value> = ts
+            .attributes
+            .iter()
+            .map(|a| Value::String(a.name.clone()))
+            .collect();
+        let source_rows = doc
+            .sections
+            .iter()
+            .find(|(k, _)| names_eq(k, &st.section))
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_default();
+        let rows: Vec<Value> = source_rows
+            .iter()
+            .map(|row| {
+                let mut fields = BTreeMap::new();
+                for attr in &ts.attributes {
+                    fields.insert(
+                        attr.name.clone(),
+                        lookup_attr(row, &attr.name)
+                            .cloned()
+                            .unwrap_or(Value::Undefined),
+                    );
+                }
+                Value::Structure(fields)
+            })
+            .collect();
+        let mut descriptor = BTreeMap::new();
+        descriptor.insert(QUERY_TABLE_MARKER_KEY.to_string(), Value::Bool(true));
+        descriptor.insert(QUERY_TABLE_COLUMNS_KEY.to_string(), Value::Array(columns));
+        descriptor.insert(QUERY_TABLE_ROWS_KEY.to_string(), Value::Array(rows));
+        Some(Value::Structure(descriptor))
+    }
+
+    /// Table descriptor for a query parameter that is a record set
+    /// (`НаборЗаписей`): 1C lets record sets be used as query tables.
+    fn record_set_query_descriptor(&self, set_id: usize) -> Option<Value> {
+        let st = self.record_sets.get(set_id)?;
+        let mut columns = self.record_set_columns(&st.register, &st.kind);
+        for rid in &st.rows {
+            if let Some(row) = self.record_rows.get(*rid) {
+                for k in row.fields.keys() {
+                    if !k.starts_with('\u{1}') && !columns.iter().any(|c| names_eq(c, k)) {
+                        columns.push(k.clone());
+                    }
+                }
+            }
+        }
+        let column_values: Vec<Value> = columns
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect();
+        let mut rows = Vec::with_capacity(st.rows.len());
+        for rid in &st.rows {
+            let Some(row) = self.record_rows.get(*rid) else {
+                continue;
+            };
+            let mut fields = BTreeMap::new();
+            for c in &columns {
+                let value = row
+                    .fields
+                    .iter()
+                    .find(|(k, _)| names_eq(k, c))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined);
+                fields.insert(c.clone(), value);
+            }
+            rows.push(Value::Structure(fields));
+        }
+        let mut descriptor = BTreeMap::new();
+        descriptor.insert(QUERY_TABLE_MARKER_KEY.to_string(), Value::Bool(true));
+        descriptor.insert(
+            QUERY_TABLE_COLUMNS_KEY.to_string(),
+            Value::Array(column_values),
+        );
+        descriptor.insert(QUERY_TABLE_ROWS_KEY.to_string(), Value::Array(rows));
+        Some(Value::Structure(descriptor))
+    }
+
     fn exec_query_object(&mut self, id: usize, package: bool) -> Result<Value, LangError> {
         let (text, params, manager) = {
             let q = self
@@ -21489,85 +25416,114 @@ impl Interp {
                 .ok_or_else(|| LangError::Runtime("объект Запрос не найден".into()))?;
             (q.text.clone(), q.params.clone(), q.temp_manager)
         };
-        let (combined, mut merged_params) = match manager {
-            Some(mid) => {
-                let state = self.temp_table_managers.get(mid).ok_or_else(|| {
-                    LangError::Runtime("менеджер временных таблиц не найден".into())
-                })?;
-                if state.history.is_empty() {
-                    (text.clone(), BTreeMap::new())
-                } else {
-                    let mut texts = Vec::with_capacity(state.history.len());
-                    let mut history_params = BTreeMap::new();
-                    for entry in &state.history {
-                        texts.push(entry.text.clone());
-                        for (k, v) in &entry.params {
-                            history_params.insert(k.clone(), v.clone());
-                        }
-                    }
-                    (format!("{};\n{}", texts.join(";\n"), text), history_params)
-                }
-            }
-            None => (text.clone(), BTreeMap::new()),
-        };
-        for (k, v) in &params {
-            merged_params.insert(k.clone(), v.clone());
-        }
-        let mut merged_params = merged_params;
+        let mut merged_params = params.clone();
         for value in merged_params.values_mut() {
             if let Value::ValueTable(table_id) = value {
                 if let Some(table) = self.value_tables.get(*table_id) {
                     *value = query_param_table_descriptor(table);
                 }
+            } else if let Value::TabularSection(section_id) = value {
+                if let Some(descriptor) = self.tabular_section_query_descriptor(*section_id) {
+                    *value = descriptor;
+                }
+            } else if let Some(set_id) = Self::record_set_id(value) {
+                if let Some(descriptor) = self.record_set_query_descriptor(set_id) {
+                    *value = descriptor;
+                }
             }
         }
-        let exec_params = effective_query_params(&combined, &merged_params);
-        let result = {
+        let exec_params = effective_query_params(&text, &merged_params);
+        let initial_temps: BTreeMap<String, crate::query::QueryResult> = manager
+            .and_then(|mid| self.temp_table_managers.get(mid))
+            .map(|state| {
+                state
+                    .tables
+                    .iter()
+                    .map(|(k, (_, res))| (k.clone(), res.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut display_names: BTreeMap<String, String> = manager
+            .and_then(|mid| self.temp_table_managers.get(mid))
+            .map(|state| {
+                state
+                    .tables
+                    .iter()
+                    .map(|(k, (name, _))| (k.clone(), name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (all_results, final_temps) = {
+            let statements = crate::query::parser::parse_package(&text)
+                .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?;
+            for st in &statements {
+                match st {
+                    crate::query::parser::Statement::Destroy(name) => {
+                        display_names.remove(&name.to_lowercase());
+                    }
+                    crate::query::parser::Statement::Query(q) => {
+                        if let Some(name) = &q.into {
+                            display_names.insert(name.to_lowercase(), name.clone());
+                        }
+                    }
+                }
+            }
             let db = self.db.as_ref().ok_or_else(|| {
                 LangError::Runtime("выполнение запроса без контекста базы данных".into())
             })?;
-            crate::query::execute(db, &combined, &exec_params)
-                .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?
+            crate::query::execute_statements_with_state(
+                db,
+                &statements,
+                &exec_params,
+                &initial_temps,
+            )
+            .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?
+        };
+        let result = if package {
+            all_results
+        } else {
+            vec![all_results.into_iter().last().unwrap_or(
+                crate::query::QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                },
+            )]
         };
         if let Some(mid) = manager {
-            let start_idx = self
-                .temp_table_managers
-                .get(mid)
-                .map(|state| state.history.len())
-                .unwrap_or(0);
-            let new_stmts: Vec<String> = split_query_statements(&text)
-                .into_iter()
-                .filter(|st| query_temp_effect(st).is_some())
-                .collect();
-            let mut entries = Vec::with_capacity(new_stmts.len());
-            for (offset, stmt) in new_stmts.into_iter().enumerate() {
-                // Rename parameters per history entry so a later query using
-                // the same parameter names cannot alter already-created
-                // temporary tables when the history is replayed.
-                let prefix = format!("__mvt{}_{}_", mid, start_idx + offset);
-                let renamed = rename_query_parameters(&stmt, &prefix);
-                let mut entry_params = BTreeMap::new();
-                for (k, v) in &params {
-                    let converted = merged_params
-                        .get(k)
-                        .cloned()
-                        .unwrap_or_else(|| v.clone());
-                    entry_params.insert(format!("{}{}", prefix, k), converted);
-                }
-                entries.push(TempTableHistoryEntry {
-                    text: renamed,
-                    params: entry_params,
-                });
-            }
             if let Some(state) = self.temp_table_managers.get_mut(mid) {
-                state.history.extend(entries);
+                state.tables = final_temps
+                    .into_iter()
+                    .map(|(k, res)| {
+                        let display = display_names
+                            .get(&k)
+                            .cloned()
+                            .unwrap_or_else(|| k.clone());
+                        (k, (display, res))
+                    })
+                    .collect();
+                state.columns = state
+                    .tables
+                    .iter()
+                    .map(|(k, (_, res))| (k.clone(), res.columns.clone()))
+                    .collect();
             }
         }
-        let result_id = self.query_results.len();
-        self.query_results.push(result);
         if package {
-            Ok(Value::Array(vec![Value::QueryResult(result_id)]))
+            let mut ids = Vec::with_capacity(result.len());
+            for res in result {
+                let result_id = self.query_results.len();
+                self.query_results.push(res);
+                ids.push(Value::QueryResult(result_id));
+            }
+            Ok(Value::Array(ids))
         } else {
+            let result_id = self.query_results.len();
+            self.query_results.push(result.into_iter().next().unwrap_or(
+                crate::query::QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                },
+            ));
             Ok(Value::QueryResult(result_id))
         }
     }
@@ -24138,6 +28094,35 @@ impl Interp {
         let m = norm(name);
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
         match target {
+            Value::CatalogsRoot | Value::DocumentsRoot => match m.as_str() {
+                "типвсессылки" | "allrefstype" => {
+                    let db = self.db.as_ref().ok_or_else(|| {
+                        LangError::Runtime("нет контекста базы данных".into())
+                    })?;
+                    let (kind, prefix) = match target {
+                        Value::CatalogsRoot => (ObjectKind::Catalog, "СправочникСсылка"),
+                        _ => (ObjectKind::Document, "ДокументСсылка"),
+                    };
+                    let types: Vec<Value> = db
+                        .config
+                        .objects
+                        .iter()
+                        .filter(|o| o.kind == kind)
+                        .map(|o| Value::String(format!("{}.{}", prefix, o.name)))
+                        .collect();
+                    let mut s = BTreeMap::new();
+                    s.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("ОписаниеТипов".into()),
+                    );
+                    s.insert(MARKER_KEY_TYPES.to_string(), Value::Array(types));
+                    Ok(Value::Structure(s))
+                }
+                _ => Err(LangError::Runtime(format!(
+                    "метод {} у значения типа {} не поддерживается",
+                    name, target
+                ))),
+            },
             Value::String(s) => match m.as_str() {
                 "врег" | "upper" => Ok(Value::String(s.to_uppercase())),
                 "нрег" | "lower" => Ok(Value::String(s.to_lowercase())),
@@ -24156,6 +28141,14 @@ impl Interp {
                         std::cmp::Ordering::Greater => 1.0,
                     };
                     Ok(Value::Number(ord))
+                }
+                "содержитагрегатнуюфункцию" | "containsaggregatefunction" => {
+                    let upper = s.to_uppercase();
+                    Ok(Value::Bool(
+                        ["СУММА(", "КОЛИЧЕСТВО(", "МИНИМУМ(", "МАКСИМУМ(", "СРЕДНЕЕ("]
+                            .iter()
+                            .any(|f| upper.contains(f)),
+                    ))
                 }
                 "разделить" | "split" => {
                     let sep = arg(0).to_1c_string();
@@ -24179,9 +28172,13 @@ impl Interp {
                 }
                 "сред" | "mid" => {
                     let start = arg(0).as_number().unwrap_or(1.0) as isize;
-                    let len = arg(1).as_number().unwrap_or(0.0).max(0.0) as usize;
                     let chars: Vec<char> = s.chars().collect();
                     let from = (start - 1).max(0) as usize;
+                    // Without the length argument the remainder is returned.
+                    let len = match args.get(1).and_then(|v| v.as_number()) {
+                        Some(n) => n.max(0.0) as usize,
+                        None => chars.len().saturating_sub(from),
+                    };
                     Ok(Value::String(chars.into_iter().skip(from).take(len).collect()))
                 }
                 "найти" | "find" => {
@@ -24233,6 +28230,72 @@ impl Interp {
                 if let Some(kind) = s.get(MARKER_KEY).and_then(|v| v.as_str()) {
                     let own = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
                     return match norm(kind).as_str() {
+                        "константы" | "constants" => match m.as_str() {
+                            "создатьнабор" | "createnodeset" => {
+                                Ok(self.new_constant_set(&arg(0).to_1c_string()))
+                            }
+                            _ => Err(LangError::Runtime(format!(
+                                "метод Константы.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "наборконстант" | "constantset" => match m.as_str() {
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            "количество" | "count" => Ok(Value::Number(
+                                s.keys()
+                                    .filter(|k| !k.starts_with('\u{1}'))
+                                    .count() as f64,
+                            )),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод НаборКонстант.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "схемазапроса" | "queryschema" => match m.as_str() {
+                            "установитьтекстзапроса" | "setquerytext" => {
+                                let id = streaming_id(target)
+                                    .filter(|id| *id < self.query_schemas.len())
+                                    .ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "объект СхемаЗапроса не найден".into(),
+                                        )
+                                    })?;
+                                let text = arg(0).to_1c_string();
+                                // Validate by building the modeled query schema
+                                // package immediately, as 1C parses the text here.
+                                qschema_package_value(&text)
+                                    .map_err(LangError::Runtime)?;
+                                self.query_schemas[id] = text;
+                                Ok(Value::Undefined)
+                            }
+                            "получитьтекстзапроса" | "getquerytext" => {
+                                let id = streaming_id(target)
+                                    .filter(|id| *id < self.query_schemas.len())
+                                    .ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "объект СхемаЗапроса не найден".into(),
+                                        )
+                                    })?;
+                                Ok(Value::String(self.query_schemas[id].clone()))
+                            }
+                            "скопировать" | "copy" => {
+                                let id = streaming_id(target)
+                                    .filter(|id| *id < self.query_schemas.len())
+                                    .ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "объект СхемаЗапроса не найден".into(),
+                                        )
+                                    })?;
+                                let state = self.query_schemas[id].clone();
+                                self.query_schemas.push(state);
+                                let new_id = self.query_schemas.len() - 1;
+                                Ok(streaming_marker("СхемаЗапроса", new_id))
+                            }
+                            _ => Err(LangError::Runtime(format!(
+                                "метод СхемаЗапроса.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "описаниетипов" => match m.as_str() {
                             "типы" | "types" => Ok(Value::Array(
                                 Self::type_description_types(target)
@@ -24422,6 +28485,73 @@ impl Interp {
                                 name
                             ))),
                         },
+                        "временныетаблицызапроса" | "querytemptables" => match m.as_str() {
+                            "количество" | "count" => {
+                                let id = streaming_id(target).unwrap_or(usize::MAX);
+                                Ok(Value::Number(
+                                    self.temp_manager_table_names(id).len() as f64,
+                                ))
+                            }
+                            "найти" | "find" => {
+                                let id = streaming_id(target).unwrap_or(usize::MAX);
+                                let wanted = arg(0);
+                                let wanted_name = match &wanted {
+                                    Value::Structure(s)
+                                        if marker_kind(&Value::Structure(s.clone()))
+                                            .map(|k| names_eq(k, "ВременнаяТаблицаЗапроса"))
+                                            .unwrap_or(false) =>
+                                    {
+                                        s.get(NAME_KEY)
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string()
+                                    }
+                                    other => other.to_1c_string(),
+                                };
+                                let names = self.temp_manager_table_names(id);
+                                Ok(names
+                                    .iter()
+                                    .find(|n| names_eq(n, &wanted_name))
+                                    .map(|n| self.temp_table_marker(id, n))
+                                    .unwrap_or(Value::Undefined))
+                            }
+                            "индекс" | "index" => {
+                                let id = streaming_id(target).unwrap_or(usize::MAX);
+                                let needle = arg(0);
+                                let needle_name = match &needle {
+                                    Value::Structure(s)
+                                        if marker_kind(&Value::Structure(s.clone()))
+                                            .map(|k| names_eq(k, "ВременнаяТаблицаЗапроса"))
+                                            .unwrap_or(false) =>
+                                    {
+                                        s.get(NAME_KEY)
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string()
+                                    }
+                                    other => other.to_1c_string(),
+                                };
+                                let names = self.temp_manager_table_names(id);
+                                Ok(names
+                                    .iter()
+                                    .position(|n| names_eq(n, &needle_name))
+                                    .map(|i| Value::Number(i as f64))
+                                    .unwrap_or(Value::Undefined))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ВременныеТаблицыЗапроса.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "временнаятаблицазапроса" | "querytemptable" => match m.as_str() {
+                            "имя" | "name" => Ok(Value::String(own.clone())),
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ВременнаяТаблицаЗапроса.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "менеджервременныхтаблиц" | "temptablesmanager" => match m.as_str() {
                             "закрыть" | "close" => {
                                 let id = streaming_id(target).ok_or_else(|| {
@@ -24430,7 +28560,8 @@ impl Interp {
                                     )
                                 })?;
                                 if let Some(state) = self.temp_table_managers.get_mut(id) {
-                                    state.history.clear();
+                                    state.tables.clear();
+                                    state.columns.clear();
                                 }
                                 Ok(Value::Undefined)
                             }
@@ -24485,9 +28616,12 @@ impl Interp {
                             ),
                         },
                         "константа" | "константаменеджерзначения" => match m.as_str() {
-                            "получить" | "get" => self.marker_property_of(s, "Значение"),
+                            "получить" | "get" => {
+                                let v = self.marker_property_of(s, "Значение")?;
+                                Ok(self.coerce_constant_value(&own, v))
+                            }
                             "установить" | "set" => {
-                                let value = arg(0);
+                                let value = self.coerce_constant_value(&own, arg(0));
                                 let db = self.require_db_mut()?;
                                 let key = db
                                     .constants
@@ -24512,7 +28646,7 @@ impl Interp {
                                 reg_item.insert("Значение".to_string(), Value::Undefined);
                                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::InformationRegister, kind_text: "information".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::InformationRegister, kind_text: "information".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
                                 let id = self.record_sets.len(); self.record_sets.push(state);
                                 Ok(self.record_set_marker(id))
                             }
@@ -24536,7 +28670,7 @@ impl Interp {
                                 reg_item.insert("Значение".to_string(), Value::Undefined);
                                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccumulationRegister, kind_text: "accumulation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccumulationRegister, kind_text: "accumulation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
                                 let id = self.record_sets.len(); self.record_sets.push(state);
                                 Ok(self.record_set_marker(id))
                             }
@@ -24559,7 +28693,7 @@ impl Interp {
                                 reg_item.insert("Значение".to_string(), Value::Undefined);
                                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccountingRegister, kind_text: "accounting".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccountingRegister, kind_text: "accounting".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
                                 let id = self.record_sets.len(); self.record_sets.push(state);
                                 Ok(self.record_set_marker(id))
                             }
@@ -24840,11 +28974,12 @@ impl Interp {
                                     if let Some(id) = set_id {
                                         if let Some(st) = self.record_sets.get_mut(id) {
                                             let mut fm = BTreeMap::new();
-                                            fm.insert("Значение".to_string(), val);
+                                            fm.insert("Значение".to_string(), val.clone());
                                             fm.insert("Использование".to_string(), Value::Bool(true));
                                             let existing = st.filter.keys().find(|k| names_eq(k, &field)).cloned();
-                                            st.filter.insert(existing.unwrap_or(field), Value::Structure(fm));
+                                            st.filter.insert(existing.unwrap_or(field.clone()), Value::Structure(fm));
                                         }
+                                        self.record_set_sync_registrar(id, &field, &val);
                                     }
                                     Ok(Value::Undefined)
                                 }
@@ -24860,7 +28995,7 @@ impl Interp {
                                     reg_item.insert("Значение".to_string(), Value::Undefined);
                                     reg_item.insert("Использование".to_string(), Value::Bool(false));
                                     filter.insert("ОбъектПерерасчета".to_string(), Value::Structure(reg_item));
-                                    let state = RecordSetState { register: reg.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter };
+                                    let state = RecordSetState { register: reg.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
                                     let id = self.record_sets.len(); self.record_sets.push(state);
                                     Ok(self.record_set_marker(id))
                                 }
@@ -24870,15 +29005,84 @@ impl Interp {
                         "движениядокумента" | "documentmovements" => {
                             let doc_type = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let doc_number = s.get("\u{1}1c_doc_number").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let doc_date = s.get("\u{1}1c_doc_date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let belongs = |rs: &RecordSetState| -> bool {
+                                matches!(&rs.registrar, Value::Ref(r) if names_eq(&r.object, &doc_type) && r.key == doc_number)
+                            };
                             match m.as_str() {
                                 "записать" | "write" => {
-                                    let ids: Vec<usize> = self.record_sets.iter().enumerate().filter(|(_,rs)| match &rs.registrar { Value::Ref(r)=> names_eq(&r.object,&doc_type) && r.key==doc_number, _=>false }).map(|(i,_)| i).collect();
+                                    let ids: Vec<usize> = self.record_sets.iter().enumerate().filter(|(_,rs)| belongs(rs)).map(|(i,_)| i).collect();
                                     for id in ids { self.write_record_set_state(id, args)?; }
                                     Ok(Value::Undefined)
                                 }
+                                "свойство" | "property" => {
+                                    let key = arg(0).to_1c_string();
+                                    Ok(Value::Bool(self.doc_movement_register_exists(&doc_type, &key)))
+                                }
+                                "получить" | "get" | "найти" | "find" => {
+                                    let key = arg(0).to_1c_string();
+                                    if self.doc_movement_register_exists(&doc_type, &key) {
+                                        self.get_or_create_doc_record_set(&doc_type, &doc_number, &doc_date, &key)
+                                    } else {
+                                        Ok(Value::Undefined)
+                                    }
+                                }
+                                "количество" | "count" => {
+                                    let names = self.doc_movement_register_names(&doc_type);
+                                    let n = if !names.is_empty() {
+                                        names.len()
+                                    } else {
+                                        self.record_sets.iter().filter(|rs| belongs(rs)).count()
+                                    };
+                                    Ok(Value::Number(n as f64))
+                                }
+                                "очистить" | "clear" => {
+                                    let ids: Vec<usize> = self.record_sets.iter().enumerate().filter(|(_,rs)| belongs(rs)).map(|(i,_)| i).collect();
+                                    for id in ids { self.record_set_clear(id); }
+                                    Ok(Value::Undefined)
+                                }
+                                "удалить" | "delete" => {
+                                    let key = arg(0).to_1c_string();
+                                    let ids: Vec<usize> = self.record_sets.iter().enumerate()
+                                        .filter(|(_,rs)| names_eq(&rs.register, &key) && belongs(rs))
+                                        .map(|(i,_)| i).collect();
+                                    for id in ids { self.record_set_clear(id); }
+                                    Ok(Value::Undefined)
+                                }
+                                "выгрузить" | "unload" => {
+                                    let names = self.doc_movement_register_names(&doc_type);
+                                    let mut res = BTreeMap::new();
+                                    for name in names {
+                                        let set = self.get_or_create_doc_record_set(&doc_type, &doc_number, &doc_date, &name)?;
+                                        res.insert(name, set);
+                                    }
+                                    Ok(Value::Structure(res))
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
                                 _ => Ok(Value::Undefined),
                             }
                         }
+                        "дополнительныесвойстванаборазаписей" | "recordsetadditionalproperties" => {
+                            if matches!(m.as_str(), "скопировать" | "copy") {
+                                return Ok(target.clone());
+                            }
+                            if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
+                                if let Some(v) = self.record_set_extra_call(id, &m, args)? {
+                                    return Ok(v);
+                                }
+                            }
+                            Err(LangError::Runtime(format!(
+                                "метод {} у ДополнительныеСвойства набора записей не поддерживается",
+                                name
+                            )))
+                        }
+                        "колонкатаблицызначений" | "valuetablecolumn" => match m.as_str() {
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод КолонкаТаблицыЗначений.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "наборзаписей" => {
                             let set_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
                             match m.as_str() {
@@ -24898,6 +29102,39 @@ impl Interp {
                                     }
                                     Ok(Value::Undefined)
                                 }
+                                "добавитьрасход" | "addexpense" | "добавитьприход" | "addincome" => {
+                                    let Some(id) = set_id else {
+                                        return Err(LangError::Runtime(format!(
+                                            "метод набора записей {} не поддерживается: {}",
+                                            own, name
+                                        )));
+                                    };
+                                    let is_expense = matches!(m.as_str(), "добавитьрасход" | "addexpense");
+                                    let reg_kind = self.record_sets.get(id).map(|st| st.kind.clone());
+                                    let enum_name = match reg_kind {
+                                        Some(ObjectKind::AccumulationRegister) => "ВидДвиженияНакопления",
+                                        Some(ObjectKind::AccountingRegister) => "ВидДвиженияБухгалтерии",
+                                        _ => {
+                                            return Err(LangError::Runtime(format!(
+                                                "метод набора записей {} не поддерживается для регистра {}: {}",
+                                                name, own, name
+                                            )));
+                                        }
+                                    };
+                                    let row = self.record_set_add_row(id)?;
+                                    if let Some(rid) = Self::record_row_id(&row) {
+                                        if let Some(r) = self.record_rows.get_mut(rid) {
+                                            r.fields.insert(
+                                                "ВидДвижения".into(),
+                                                Value::Ref(Ref::new(
+                                                    &format!("Перечисление.{}", enum_name),
+                                                    if is_expense { "Расход" } else { "Приход" },
+                                                )),
+                                            );
+                                        }
+                                    }
+                                    Ok(row)
+                                }
                                 "очистить" | "clear" => {
                                     if let Some(id) = set_id { self.record_set_clear(id); return Ok(Value::Undefined); }
                                     Ok(Value::Undefined)
@@ -24913,17 +29150,31 @@ impl Interp {
                                 }
                                 "выгрузить" | "unload" => {
                                     if let Some(id) = set_id {
-                                        let mut arr = Vec::new();
-                                        if let Some(st) = self.record_sets.get(id).cloned() {
-                                            for rid in st.rows {
-                                                if let Some(row) = self.record_rows.get(rid) {
-                                                    arr.push(Value::Structure(row.fields.clone()));
-                                                }
-                                            }
-                                        }
-                                        return Ok(Value::Array(arr));
+                                        return self
+                                            .record_set_unload_columns(id, &Value::Undefined);
                                     }
-                                    Ok(Value::Array(Vec::new()))
+                                    let id = self.value_tables.len();
+                                    self.value_tables.push(ValueTableState::default());
+                                    Ok(Value::ValueTable(id))
+                                }
+                                "выгрузитьколонки" | "unloadcolumns" => {
+                                    if let Some(id) = set_id {
+                                        return self.record_set_unload_columns(id, &arg(0));
+                                    }
+                                    Err(LangError::Runtime("набор записей не найден".into()))
+                                }
+                                "загрузить" | "load" => {
+                                    if let Some(id) = set_id {
+                                        return self.record_set_load(id, &arg(0));
+                                    }
+                                    Err(LangError::Runtime("набор записей не найден".into()))
+                                }
+                                "пустой" | "isempty" => {
+                                    let empty = set_id
+                                        .and_then(|id| self.record_sets.get(id))
+                                        .map(|st| st.rows.is_empty())
+                                        .unwrap_or(true);
+                                    Ok(Value::Bool(empty))
                                 }
                                 "метаданные" | "metadata" => self.marker_property_of(s, "Метаданные"),
                                 _ => Err(LangError::Runtime(format!(
@@ -24932,9 +29183,28 @@ impl Interp {
                                 ))),
                             }
                         },
-                        "менеджерзаписи" => match m.as_str() {
-                            "записать" | "write" => self.write_register_manager_marker(s),
-                            "прочитать" | "read" => Ok(Value::Undefined),
+                        "менеджерзаписи" | "recordmanager" => match m.as_str() {
+                            "записать" | "write" => {
+                                let merged = self.record_manager_write_map(s);
+                                let res = self.write_register_manager_marker(&merged);
+                                if res.is_ok() {
+                                    if let Some(id) = Self::record_manager_id(s) {
+                                        if let Some(st) = self.record_managers.get_mut(id) {
+                                            st.chosen = true;
+                                        }
+                                    }
+                                }
+                                res
+                            }
+                            "прочитать" | "read" => self.read_record_manager_marker(s),
+                            "выбран" | "selected" => {
+                                let chosen = Self::record_manager_id(s)
+                                    .and_then(|id| self.record_managers.get(id))
+                                    .map(|st| st.chosen)
+                                    .unwrap_or(false);
+                                Ok(Value::Bool(chosen))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
                             _ => Err(LangError::Runtime(format!(
                                 "метод менеджера записи {} не поддерживается: {}",
                                 own, name
@@ -25037,7 +29307,15 @@ impl Interp {
                                     Ok(Value::Undefined)
                                 }
                                 "содержит" | "contains" => {
-                                    let wanted = arg(0).to_1c_string();
+                                    let first = arg(0);
+                                    let wanted = match &first {
+                                        Value::Structure(fields) => fields
+                                            .iter()
+                                            .find(|(k, _)| names_eq(k, "Имя"))
+                                            .map(|(_, v)| v.to_1c_string())
+                                            .unwrap_or_else(|| first.to_1c_string()),
+                                        _ => first.to_1c_string(),
+                                    };
                                     Ok(Value::Bool(items.iter().any(|item| {
                                         matches!(item, Value::Structure(fields) if fields
                                             .iter()
@@ -26637,12 +30915,14 @@ impl Interp {
                     };
                 }
                 match m.as_str() {
-                    "количество" | "count" => Ok(Value::Number(s.len() as f64)),
+                    "количество" | "count" => Ok(Value::Number(
+                        s.keys().filter(|k| !k.starts_with('\u{1}')).count() as f64,
+                    )),
                     "свойство" | "property" => {
                         let key = arg(0).to_1c_string();
                         Ok(Value::Bool(s.keys().any(|k| names_eq(k, &key))))
                     }
-                    "получить" | "get" => {
+                    "получить" | "get" | "найти" | "find" => {
                         let key = arg(0).to_1c_string();
                         Ok(s.iter()
                             .find(|(k, _)| names_eq(k, &key))
@@ -26745,6 +31025,7 @@ impl Interp {
                     self.selections.push(QuerySelectionState {
                         result_id: *id,
                         pos: -1,
+                        groups: Vec::new(),
                     });
                     Ok(Value::QuerySelection(sel_id))
                 }
@@ -26771,6 +31052,7 @@ impl Interp {
                     let table_id = self.value_tables.len();
                     self.value_tables.push(ValueTableState {
                         columns,
+                        column_types: Vec::new(),
                         rows,
                         indexes: Vec::new(),
                     });
@@ -26818,29 +31100,172 @@ impl Interp {
             },
             Value::QuerySelection(id) => match m.as_str() {
                 "следующий" | "next" => {
+                    let total = {
+                        let sel = self.selections.get(*id).ok_or_else(|| {
+                            LangError::Runtime("выборка не найдена".into())
+                        })?;
+                        self.query_results
+                            .get(sel.result_id)
+                            .ok_or_else(|| {
+                                LangError::Runtime("результат запроса не найден".into())
+                            })?
+                            .rows
+                            .len() as isize
+                    };
                     let sel = self.selections.get_mut(*id).ok_or_else(|| {
                         LangError::Runtime("выборка не найдена".into())
                     })?;
-                    let total = self
-                        .query_results
-                        .get(sel.result_id)
-                        .ok_or_else(|| LangError::Runtime("результат запроса не найден".into()))?
-                        .rows
-                        .len() as isize;
                     let next = sel.pos + 1;
-                    if next < total {
-                        sel.pos = next;
-                        Ok(Value::Bool(true))
-                    } else {
+                    if next >= total {
                         sel.pos = total;
-                        Ok(Value::Bool(false))
+                        return Ok(Value::Bool(false));
                     }
+                    if !sel.groups.is_empty() {
+                        let res = &self.query_results[sel.result_id];
+                        let row = &res.rows[next as usize];
+                        let inside = sel.groups.iter().all(|g| {
+                            res.column_index(&g.field)
+                                .map(|ci| {
+                                    value_text_equal(
+                                        &row.get(ci).cloned().unwrap_or(Value::Undefined),
+                                        &g.value,
+                                    )
+                                })
+                                .unwrap_or(false)
+                        });
+                        if !inside {
+                            // Конец текущей группы: курсор остаётся на её
+                            // последней записи.
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                    sel.pos = next;
+                    Ok(Value::Bool(true))
+                }
+                "следующийпозначениюполя" | "nextbyfieldvalue" => {
+                    let field = arg(0).to_1c_string();
+                    let (res, total, field_key) = {
+                        let sel = self.selections.get(*id).ok_or_else(|| {
+                            LangError::Runtime("выборка не найдена".into())
+                        })?;
+                        let res = self.query_results.get(sel.result_id).ok_or_else(|| {
+                            LangError::Runtime("результат запроса не найден".into())
+                        })?;
+                        let ci = res.column_index(&field).ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "поле выборки не найдено: {}",
+                                field
+                            ))
+                        })?;
+                        (res, res.rows.len() as isize, res.columns[ci].to_lowercase())
+                    };
+                    let row_value = |p: isize, ci: usize| -> Value {
+                        res.rows
+                            .get(p as usize)
+                            .and_then(|r| r.get(ci))
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                    };
+                    let row_matches_group = |p: isize, g: &QueryGroupState| -> bool {
+                        res.column_index(&g.field)
+                            .map(|ci| value_text_equal(&row_value(p, ci), &g.value))
+                            .unwrap_or(false)
+                    };
+                    let field_ci = res.column_index(&field_key).unwrap_or(0);
+                    let sel = self.selections.get_mut(*id).ok_or_else(|| {
+                        LangError::Runtime("выборка не найдена".into())
+                    })?;
+                    if let Some(level) = sel
+                        .groups
+                        .iter()
+                        .position(|g| names_eq(&g.field, &field_key))
+                    {
+                        sel.groups.truncate(level + 1);
+                        if sel.pos < 0 {
+                            if total == 0 {
+                                sel.groups.truncate(level);
+                                return Ok(Value::Bool(false));
+                            }
+                            sel.pos = 0;
+                            sel.groups[level].value = row_value(0, field_ci);
+                            return Ok(Value::Bool(true));
+                        }
+                        let mut p = sel.pos + 1;
+                        while p < total {
+                            if !sel.groups[..level]
+                                .iter()
+                                .all(|g| row_matches_group(p, g))
+                            {
+                                break;
+                            }
+                            if !value_text_equal(
+                                &row_value(p, field_ci),
+                                &sel.groups[level].value,
+                            ) {
+                                sel.pos = p;
+                                sel.groups[level].value = row_value(p, field_ci);
+                                return Ok(Value::Bool(true));
+                            }
+                            p += 1;
+                        }
+                        // Группа закончилась; курсор остаётся на её последней
+                        // записи, контекст снимается.
+                        sel.groups.truncate(level);
+                        return Ok(Value::Bool(false));
+                    }
+                    if total == 0 {
+                        return Ok(Value::Bool(false));
+                    }
+                    if sel.groups.is_empty() {
+                        if sel.pos < 0 {
+                            sel.pos = 0;
+                            sel.groups.push(QueryGroupState {
+                                field: field_key,
+                                value: row_value(0, field_ci),
+                            });
+                            return Ok(Value::Bool(true));
+                        }
+                        let cur = row_value(sel.pos, field_ci);
+                        let mut p = sel.pos + 1;
+                        while p < total {
+                            if !value_text_equal(&row_value(p, field_ci), &cur) {
+                                sel.pos = p;
+                                sel.groups.push(QueryGroupState {
+                                    field: field_key,
+                                    value: row_value(p, field_ci),
+                                });
+                                return Ok(Value::Bool(true));
+                            }
+                            p += 1;
+                        }
+                        sel.pos = total;
+                        return Ok(Value::Bool(false));
+                    }
+                    // Вложенный цикл по новому полю: первая запись текущей
+                    // группы родителя является первой записью новой группы.
+                    let pos = sel.pos;
+                    if pos < 0 || pos >= total {
+                        return Ok(Value::Bool(false));
+                    }
+                    let in_parent = sel
+                        .groups
+                        .iter()
+                        .all(|g| row_matches_group(pos, g));
+                    if !in_parent {
+                        return Ok(Value::Bool(false));
+                    }
+                    sel.groups.push(QueryGroupState {
+                        field: field_key,
+                        value: row_value(pos, field_ci),
+                    });
+                    Ok(Value::Bool(true))
                 }
                 "сбросить" | "reset" => {
                     let sel = self.selections.get_mut(*id).ok_or_else(|| {
                         LangError::Runtime("выборка не найдена".into())
                     })?;
                     sel.pos = -1;
+                    sel.groups.clear();
                     Ok(Value::Undefined)
                 }
                 "количество" | "count" => {
@@ -26955,6 +31380,7 @@ impl Interp {
                     if let Some(found) = found {
                         if let Some(sel) = self.selections.get_mut(*id) {
                             sel.pos = found as isize;
+                            sel.groups.clear();
                         }
                         Ok(Value::Bool(true))
                     } else {
@@ -27146,6 +31572,23 @@ impl Interp {
                     self.section_row_handle(*id, idx)
                 }
                 "очистить" | "clear" => self.clear_tabular_section(*id),
+                "выгрузить" | "unload" => {
+                    let (filter, columns) = if args.len() >= 2 {
+                        (arg(0), arg(1))
+                    } else if let Some(first) = args.first() {
+                        // Single argument: a structure is a row filter, a
+                        // string/array is a column list (1C allows both
+                        // parameter orders in `Выгрузить(Отбор, Колонки)`).
+                        if matches!(first, Value::Structure(_) | Value::Map(_)) {
+                            (first.clone(), Value::Undefined)
+                        } else {
+                            (Value::Undefined, first.clone())
+                        }
+                    } else {
+                        (Value::Undefined, Value::Undefined)
+                    };
+                    self.tabular_section_unload(*id, &filter, &columns)
+                }
                 _ => Err(LangError::Runtime(format!(
                     "метод табличной части {} не поддерживается",
                     name
@@ -27183,6 +31626,10 @@ impl Interp {
                     let col = arg(0).to_1c_string();
                     self.vt_unload_column(*id, &col)
                 }
+                "выгрузитьколонки" | "unloadcolumns" => {
+                    let cols = arg(0);
+                    self.vt_unload_columns(*id, &cols)
+                }
                 "загрузитьколонку" | "loadcolumn" => {
                     let array = arg(0);
                     let col = arg(1).to_1c_string();
@@ -27206,7 +31653,16 @@ impl Interp {
                     self.vt_insert_row(*id, idx)
                 }
                 "скопировать" | "copy" => {
-                    let state = self.vt_table(*id)?.clone();
+                    self.vt_copy(*id, &arg(0), &arg(1))
+                }
+                "скопироватьколонки" | "copycolumns" => {
+                    let src = self.vt_table(*id)?.clone();
+                    let state = ValueTableState {
+                        columns: src.columns,
+                        column_types: src.column_types,
+                        rows: Vec::new(),
+                        indexes: src.indexes,
+                    };
                     let new_id = self.value_tables.len();
                     self.value_tables.push(state);
                     Ok(Value::ValueTable(new_id))
@@ -27299,7 +31755,11 @@ impl Interp {
                 // and ignored (modeled).
                 "добавить" | "add" => {
                     let col = arg(0).to_1c_string();
-                    self.vt_columns_add(*id, &col)
+                    let ty = match args.get(1) {
+                        Some(v) if !matches!(v, Value::Undefined | Value::Null) => v.clone(),
+                        _ => Self::described_type_marker(&[]),
+                    };
+                    self.vt_columns_add(*id, &col, ty)
                 }
                 "вставить" | "insert" => {
                     let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
@@ -27309,6 +31769,10 @@ impl Interp {
                             "КолонкиТаблицыЗначений.Вставить: не указано имя колонки".into(),
                         ));
                     }
+                    let ty = match args.get(2) {
+                        Some(v) if !matches!(v, Value::Undefined | Value::Null) => v.clone(),
+                        _ => Self::described_type_marker(&[]),
+                    };
                     let table = self.vt_table_mut(*id)?;
                     if idx < 0 || idx as usize > table.columns.len() {
                         return Err(LangError::Runtime(format!(
@@ -27323,7 +31787,12 @@ impl Interp {
                             col
                         )));
                     }
-                    table.columns.insert(idx as usize, col.clone());
+                    let at = idx as usize;
+                    table.columns.insert(at, col.clone());
+                    while table.column_types.len() < table.columns.len() - 1 {
+                        table.column_types.push(Self::described_type_marker(&[]));
+                    }
+                    table.column_types.insert(at, ty);
                     for row in &mut table.rows {
                         row.insert(col.clone(), Value::Undefined);
                     }
@@ -27350,6 +31819,7 @@ impl Interp {
                 "очистить" | "clear" => {
                     let table = self.vt_table_mut(*id)?;
                     table.columns.clear();
+                    table.column_types.clear();
                     for row in &mut table.rows {
                         row.clear();
                     }
@@ -27371,18 +31841,32 @@ impl Interp {
                             })?;
                         self.vt_columns_remove(*id, &name)
                     } else {
-                        let name = victim.to_1c_string();
+                        let name = if marker_kind(&victim)
+                            .map(|k| names_eq(k, "КолонкаТаблицыЗначений"))
+                            .unwrap_or(false)
+                        {
+                            if let Value::Structure(s) = &victim {
+                                s.iter()
+                                    .find(|(k, _)| names_eq(k, "Имя"))
+                                    .map(|(_, v)| v.to_1c_string())
+                                    .unwrap_or_else(|| victim.to_1c_string())
+                            } else {
+                                victim.to_1c_string()
+                            }
+                        } else {
+                            victim.to_1c_string()
+                        };
                         self.vt_columns_remove(*id, &name)
                     }
                 }
                 "получить" | "get" => {
                     let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
-                    Ok(self
-                        .vt_table(*id)?
-                        .columns
-                        .get(idx.max(0) as usize)
-                        .map(|c| Value::String(c.clone()))
-                        .unwrap_or(Value::Undefined))
+                    if idx < 0 {
+                        return Err(LangError::Runtime(
+                            "индекс вне границ колонок таблицы значений".into(),
+                        ));
+                    }
+                    self.vt_column_marker_at(*id, idx as usize)
                 }
                 _ => Err(LangError::Runtime(format!(
                     "метод колонок таблицы значений {} не поддерживается",
@@ -27417,10 +31901,26 @@ impl Interp {
                     name
                 ))),
             },
-            other => Err(LangError::Runtime(format!(
-                "метод {} у значения типа {} не поддерживается",
-                name, other
-            ))),
+            other => {
+                let trace = if self.call_trace.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " [{}]",
+                        self.call_trace
+                            .iter()
+                            .rev()
+                            .take(12)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" <- ")
+                    )
+                };
+                Err(LangError::Runtime(format!(
+                    "метод {} у значения типа {} не поддерживается{}",
+                    name, other, trace
+                )))
+            }
         }
     }
 }
@@ -28215,7 +32715,10 @@ fn assign_nested_structure_field(
                 | "результатdomxpath"
                 | "domxpathresult"
                 | "разыменовательпространствименdom"
-        ) || (matches!(kind.as_str(), "наборзаписей" | "recordset") && s.contains_key(ID_KEY)) {
+        ) || (matches!(kind.as_str(), "наборзаписей" | "recordset") && s.contains_key(ID_KEY))
+            || (matches!(kind.as_str(), "менеджерзаписи" | "recordmanager")
+                && s.contains_key(ID_KEY))
+        {
             return Ok(false);
         }
         if matches!(kind.as_str(), "форма" | "form" | "объектформы" | "formobject")
@@ -28297,16 +32800,41 @@ fn coerce_number_cell(value: Value, column: &str) -> Result<Value, LangError> {
     }
 }
 
+fn dates_text_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (parse_date_parts(a), parse_date_parts(b)) {
+        (Some(pa), Some(pb)) => date_to_secs(pa) == date_to_secs(pb),
+        _ => false,
+    }
+}
+
+fn value_text_equal(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Value::Ref(x), Value::Ref(y)) => names_eq(&x.object, &y.object) && x.key == y.key,
+        (Value::Date(_) | Value::String(_), Value::Date(_) | Value::String(_)) => {
+            dates_text_equal(&a.to_1c_string(), &b.to_1c_string())
+        }
+        (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
+        (Value::Number(x), Value::Number(y)) => (x - y).abs() < 1e-9,
+        _ => a.to_1c_string() == b.to_1c_string(),
+    }
+}
+
 fn normalize_date_assignment(value: Value, field: &str) -> Result<String, LangError> {
     match value {
         Value::Date(s) | Value::String(s) => {
             let trimmed = s.trim().to_string();
-            if (trimmed.len() == 8 || trimmed.len() == 14)
-                && trimmed.chars().all(|c| c.is_ascii_digit())
-            {
-                if let Value::Date(d) = parse_date_literal(&trimmed) {
-                    return Ok(d);
-                }
+            if let Some((y, mo, d, h, mi, se)) = parse_date_parts(&trimmed) {
+                // Canonical zero-padded form matches stored DB/DT periods.
+                return Ok(format!(
+                    "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+                    d, mo, y, h, mi, se
+                ));
             }
             Ok(trimmed)
         }
@@ -28777,7 +33305,7 @@ fn query_words(text: &str) -> Vec<String> {
     if !current.is_empty() {
         out.push(current);
     }
-    out.into_iter().map(|w| w.to_lowercase()).collect()
+    out
 }
 
 /// `Some((is_create, name))` when the query statement creates or destroys a
@@ -28787,11 +33315,13 @@ fn query_temp_effect(statement: &str) -> Option<(bool, String)> {
     if words.is_empty() {
         return None;
     }
-    if words[0] == "уничтожить" || words[0] == "destroy" {
+    let first = words[0].to_lowercase();
+    if first == "уничтожить" || first == "destroy" {
         return words.get(1).cloned().map(|n| (false, n));
     }
     for i in 0..words.len() {
-        if words[i] == "поместить" || words[i] == "into" {
+        let lower = words[i].to_lowercase();
+        if lower == "поместить" || lower == "into" {
             if let Some(name) = words.get(i + 1) {
                 return Some((true, name.clone()));
             }
@@ -28847,6 +33377,24 @@ fn str_find(hay: &str, needle: &str, backward: bool, start: Option<f64>) -> usiz
 /// `(year, month, day, hour, minute, second)`.
 type DateParts = (i64, i64, i64, i64, i64, i64);
 
+fn parse_iso_datetime_parts(y: i64, mo: i64, d: i64, time: &str) -> Option<DateParts> {
+    let tparts: Vec<&str> = time.split(':').collect();
+    if tparts.len() < 2 || tparts.len() > 3 {
+        return None;
+    }
+    let h: i64 = tparts[0].trim().parse().ok()?;
+    let mi: i64 = tparts[1].trim().parse().ok()?;
+    let se: i64 = if tparts.len() == 3 {
+        tparts[2].trim().parse().ok()?
+    } else {
+        0
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
+        return None;
+    }
+    Some((y, mo, d, h, mi, se))
+}
+
 fn parse_date_parts(s: &str) -> Option<DateParts> {
     let t = s.trim();
     if t.is_empty() {
@@ -28878,13 +33426,36 @@ fn parse_date_parts(s: &str) -> Option<DateParts> {
     let mut parts = t.split_whitespace();
     let date_part = parts.next()?;
     let time_part = parts.next().unwrap_or("");
-    let dparts: Vec<&str> = date_part.split('.').collect();
-    if dparts.len() != 3 {
-        return None;
-    }
-    let d: i64 = dparts[0].trim().parse().ok()?;
-    let mo: i64 = dparts[1].trim().parse().ok()?;
-    let y: i64 = dparts[2].trim().parse().ok()?;
+    let (y, mo, d) = if date_part.contains('-') {
+        // ISO-like date literal: `YYYY-MM-DD` (optionally with `T` time).
+        let (dp, tp) = match date_part.split_once('T').or_else(|| date_part.split_once('t')) {
+            Some((dp, tp)) => (dp, Some(tp)),
+            None => (date_part, None),
+        };
+        let dparts: Vec<&str> = dp.split('-').collect();
+        if dparts.len() != 3 {
+            return None;
+        }
+        let y: i64 = dparts[0].trim().parse().ok()?;
+        let mo: i64 = dparts[1].trim().parse().ok()?;
+        let d: i64 = dparts[2].trim().parse().ok()?;
+        if let Some(tp) = tp {
+            // Reuse the time parser below by treating it as the time part.
+            if time_part.is_empty() {
+                return parse_iso_datetime_parts(y, mo, d, tp);
+            }
+        }
+        (y, mo, d)
+    } else {
+        let dparts: Vec<&str> = date_part.split('.').collect();
+        if dparts.len() != 3 {
+            return None;
+        }
+        let d: i64 = dparts[0].trim().parse().ok()?;
+        let mo: i64 = dparts[1].trim().parse().ok()?;
+        let y: i64 = dparts[2].trim().parse().ok()?;
+        (y, mo, d)
+    };
     let (h, mi, se) = if time_part.is_empty() {
         (0, 0, 0)
     } else {
@@ -31914,6 +36485,7 @@ fn read_internal_value(
             let id = tables.len();
             tables.push(ValueTableState {
                 columns: columns.clone(),
+                column_types: Vec::new(),
                 rows: Vec::new(),
                 indexes: Vec::new(),
             });
@@ -31959,7 +36531,14 @@ fn value_from_internal_string(
 }
 
 fn parse_date_literal(s: &str) -> Value {
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+        if let Some(parts) = parse_date_parts(s) {
+            return Value::Date(format_date_parts(parts));
+        }
+        // Already a display-form date string.
+        return Value::Date(s.to_string());
+    }
+    let digits = s.to_string();
     if matches!(digits.len(), 8 | 12 | 14) {
         let y: i32 = digits[0..4].parse().unwrap_or(0);
         let mo: u32 = digits[4..6].parse().unwrap_or(0);
@@ -32769,6 +37348,96 @@ mod tests {
             LangError::Runtime(ref m) if m.contains("нет контекста базы данных")
         ));
     }
+
+    #[test]
+    fn compiled_host_preserves_nested_container_aliasing_and_iteration() {
+        use crate::meta::loader::{CompiledHost, CompiledValue};
+
+        fn inner(x: f64) -> Value {
+            let mut m = BTreeMap::new();
+            m.insert("x".to_string(), Value::Number(x));
+            Value::Structure(m)
+        }
+        fn outer(x: f64) -> Value {
+            let mut m = BTreeMap::new();
+            m.insert("inner".to_string(), inner(x));
+            Value::Structure(m)
+        }
+
+        let mut interp = Interp::new();
+        // `eval_field_on`/`eval_index_on` stage temporaries in the current frame.
+        interp.frames.push(Frame::default());
+        let mut host = InterpCompiledHost {
+            interp: &mut interp,
+            heap: Vec::new(),
+            refs: Vec::new(),
+        };
+
+        // Reading a nested structure property yields an alias handle: writes
+        // through it must update the outer structure in place.
+        let outer_h = host.intern(outer(1.0));
+        let inner_h = host.get_property(&outer_h, "inner").unwrap();
+        host.set_property(&inner_h, "x", CompiledValue::Number(5.0)).unwrap();
+        assert_eq!(host.resolve(&outer_h), outer(5.0));
+
+        // Iterating a structure returns pair wrappers; `Значение` of a pair
+        // whose value is a container is an alias handle as well.
+        let pairs = host.iterate(&outer_h).unwrap();
+        assert_eq!(pairs.len(), 1);
+        let key = host.get_property(&pairs[0], "Ключ").unwrap();
+        assert_eq!(host.resolve(&key), Value::String("inner".into()));
+        let val_h = host.get_property(&pairs[0], "Значение").unwrap();
+        host.set_property(&val_h, "x", CompiledValue::Number(7.0)).unwrap();
+        assert_eq!(host.resolve(&outer_h), outer(7.0));
+
+        // Map element access (`Соответствие[Ключ]`) aliases nested containers.
+        let m = vec![(Value::String("k".into()), inner(1.0))];
+        let map_h = host.intern(Value::Map(m));
+        let map_val = host
+            .get_index(&map_h, &CompiledValue::String("k".into()))
+            .unwrap();
+        host.set_property(&map_val, "x", CompiledValue::Number(9.0)).unwrap();
+        match host.resolve(&map_h) {
+            Value::Map(entries) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].1, inner(9.0));
+            }
+            other => panic!("expected map, got {:?}", other),
+        }
+
+        // Array elements alias too, both via iteration and via index.
+        let arr_h = host.intern(Value::Array(vec![inner(1.0)]));
+        let items = host.iterate(&arr_h).unwrap();
+        host.set_property(&items[0], "x", CompiledValue::Number(3.0)).unwrap();
+        assert_eq!(host.resolve(&arr_h), Value::Array(vec![inner(3.0)]));
+        let arr_item = host.get_index(&arr_h, &CompiledValue::Number(0.0)).unwrap();
+        host.set_property(&arr_item, "x", CompiledValue::Number(4.0)).unwrap();
+        assert_eq!(host.resolve(&arr_h), Value::Array(vec![inner(4.0)]));
+
+        // Two independent equal structures must stay distinct host objects.
+        let a = host.intern(Value::Structure(BTreeMap::new()));
+        let b = host.intern(Value::Structure(BTreeMap::new()));
+        assert_ne!(a, b);
+        host.set_property(&a, "only_a", CompiledValue::Bool(true)).unwrap();
+        assert_eq!(host.resolve(&b), Value::Structure(BTreeMap::new()));
+
+        // `ЗаполнитьЗначенияСвойств` updates only existing keys (1C semantics).
+        let mut base = BTreeMap::new();
+        base.insert("x".to_string(), Value::Number(1.0));
+        let base_h = host.intern(Value::Structure(base));
+        let mut src = BTreeMap::new();
+        src.insert("x".to_string(), Value::Number(2.0));
+        src.insert("extra".to_string(), Value::Number(3.0));
+        let src_h = host.intern(Value::Structure(src));
+        host.call_function(
+            "ЗаполнитьЗначенияСвойств",
+            &[base_h.clone(), src_h],
+        )
+        .unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("x".to_string(), Value::Number(2.0));
+        assert_eq!(host.resolve(&base_h), Value::Structure(expected));
+    }
 }
 fn lang_value_to_compiled(v: &Value) -> crate::meta::loader::CompiledValue {
     match v {
@@ -32794,23 +37463,249 @@ fn compiled_to_lang_value(v: crate::meta::loader::CompiledValue) -> Value {
         crate::meta::loader::CompiledValue::Date(d) => Value::String(d.to_string()),
         crate::meta::loader::CompiledValue::HostRef(id) => Value::String(format!("<host:{}>", id)),
         crate::meta::loader::CompiledValue::Array(_) => Value::Undefined,
+        crate::meta::loader::CompiledValue::Iterator(_) => Value::Undefined,
     }
+}
+
+#[derive(Clone, PartialEq)]
+enum RefStep {
+    Key(String),
+    MapKey(Value),
+    Index(usize),
+}
+
+#[derive(Clone, PartialEq)]
+struct RefPath {
+    root: usize,
+    steps: Vec<RefStep>,
 }
 
 struct InterpCompiledHost<'a> {
     interp: &'a mut Interp,
+    /// Heap of non-scalar values exchanged with the compiled VM through
+    /// `CompiledValue::HostRef(id)` (1-based index into this vector).
+    heap: Vec<Value>,
+    /// References to nested containers inside `heap`, preserving 1C's
+    /// reference semantics when a structure/map element is read out of a
+    /// collection and mutated.
+    refs: Vec<RefPath>,
 }
 
 impl InterpCompiledHost<'_> {
-    fn with_temp_target<T>(&mut self, target: crate::meta::loader::CompiledValue, f: impl FnOnce(&mut Interp) -> Result<T, String>) -> Result<T, String> {
-        let key = "__compiled_host_target__".to_string();
-        let val = compiled_to_lang_value(target);
-        let prev = self.interp.frames.last_mut().and_then(|fr| fr.vars.insert(key.clone(), val));
+    /// Wrap a BSL value for the compiled VM: scalars keep their native
+    /// representation, everything else becomes an opaque host handle.
+    fn intern(&mut self, v: Value) -> crate::meta::loader::CompiledValue {
+        use crate::meta::loader::CompiledValue;
+        match v {
+            Value::Undefined => CompiledValue::Undefined,
+            Value::Null => CompiledValue::Null,
+            Value::Bool(b) => CompiledValue::Bool(b),
+            Value::Number(n) => CompiledValue::Number(n),
+            Value::String(s) => CompiledValue::String(s),
+            Value::Date(s) => CompiledValue::String(s),
+            other => {
+                // Marker wrapper structures (`CompiledRef`/`CompiledPair`)
+                // describe an existing heap location/list entry, so identical
+                // wrappers must share one handle. Everything else is a fresh
+                // mutable object: deduplicating equal structures/arrays/maps
+                // would merge two independent 1C values and make mutations to
+                // one leak into the other.
+                let dedupe = matches!(
+                    &other,
+                    Value::Structure(s) if s.contains_key(MARKER_KEY)
+                );
+                if dedupe {
+                    if let Some(idx) = self.heap.iter().position(|x| *x == other) {
+                        return CompiledValue::HostRef((idx + 1) as u64);
+                    }
+                }
+                self.heap.push(other);
+                CompiledValue::HostRef(self.heap.len() as u64)
+            }
+        }
+    }
+
+    /// Resolve a compiled-VM value back to a BSL value (unwrapping host refs).
+    fn resolve(&self, v: &crate::meta::loader::CompiledValue) -> Value {
+        match v {
+            crate::meta::loader::CompiledValue::HostRef(id) => {
+                let idx = (*id as usize).saturating_sub(1);
+                let Some(value) = self.heap.get(idx) else {
+                    return Value::Undefined;
+                };
+                if let Some(path) = self.ref_path_of(value) {
+                    return Self::value_at(&self.heap, path.root, &path.steps)
+                        .unwrap_or(Value::Undefined);
+                }
+                value.clone()
+            }
+            crate::meta::loader::CompiledValue::Array(items) => {
+                Value::Array(items.iter().map(|i| self.resolve(i)).collect())
+            }
+            other => compiled_to_lang_value(other.clone()),
+        }
+    }
+
+    fn ref_path_of(&self, value: &Value) -> Option<RefPath> {
+        let Value::Structure(s) = value else {
+            return None;
+        };
+        if !matches!(s.get(MARKER_KEY).and_then(|v| v.as_str()).map(norm).as_deref(), Some("compiledref")) {
+            return None;
+        }
+        let id = s.get(ID_KEY).and_then(|v| v.as_number())? as usize;
+        self.refs.get(id).cloned()
+    }
+
+    fn value_at(heap: &[Value], root: usize, steps: &[RefStep]) -> Option<Value> {
+        let mut cur = heap.get(root)?.clone();
+        for step in steps {
+            cur = match (&cur, step) {
+                (Value::Structure(s), RefStep::Key(k)) => {
+                    let key = s.keys().find(|x| names_eq(x, k))?;
+                    s.get(key)?.clone()
+                }
+                (Value::Map(m), RefStep::MapKey(k)) => {
+                    m.iter().find(|(mk, _)| mk == k)?.1.clone()
+                }
+                (Value::Array(a), RefStep::Index(i)) => a.get(*i)?.clone(),
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    fn value_at_mut<'b>(heap: &'b mut [Value], root: usize, steps: &[RefStep]) -> Option<&'b mut Value> {
+        let mut cur = heap.get_mut(root)?;
+        for step in steps {
+            cur = match (cur, step) {
+                (Value::Structure(s), RefStep::Key(k)) => {
+                    let key = s.keys().find(|x| names_eq(x, k))?.clone();
+                    s.get_mut(&key)?
+                }
+                (Value::Map(m), RefStep::MapKey(k)) => {
+                    let pos = m.iter().position(|(mk, _)| mk == k)?;
+                    &mut m.get_mut(pos)?.1
+                }
+                (Value::Array(a), RefStep::Index(i)) => a.get_mut(*i)?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    /// Effective path for a `HostRef` that points at a container or a nested
+    /// container reference. `None` for scalars and non-host values.
+    fn host_ref_path(&self, target: &crate::meta::loader::CompiledValue) -> Option<RefPath> {
+        let crate::meta::loader::CompiledValue::HostRef(id) = target else {
+            return None;
+        };
+        let idx = (*id as usize).checked_sub(1)?;
+        let value = self.heap.get(idx)?;
+        if let Some(path) = self.ref_path_of(value) {
+            return Some(path);
+        }
+        match value {
+            Value::Structure(_) | Value::Map(_) | Value::Array(_) => {
+                Some(RefPath { root: idx, steps: Vec::new() })
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns a handle referencing the container at `path`.
+    fn container_handle(&mut self, path: RefPath) -> crate::meta::loader::CompiledValue {
+        let id = if let Some(i) = self.refs.iter().position(|p| *p == path) {
+            i
+        } else {
+            self.refs.push(path);
+            self.refs.len() - 1
+        };
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("CompiledRef".into()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        self.intern(Value::Structure(s))
+    }
+
+    fn eval_field_on(&mut self, target: Value, name: &str) -> Result<Value, String> {
+        self.with_temp_values(&[("__compiled_host_target__", target)], |interp| {
+            interp
+                .eval(&crate::lang::ast::Expr::Field {
+                    target: Box::new(crate::lang::ast::Expr::Var(
+                        "__compiled_host_target__".to_string(),
+                    )),
+                    name: name.to_string(),
+                })
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn eval_index_on(&mut self, target: Value, index: Value) -> Result<Value, String> {
+        self.with_temp_values(
+            &[
+                ("__compiled_host_target__", target),
+                ("__compiled_host_index__", index),
+            ],
+            |interp| {
+                interp
+                    .eval(&crate::lang::ast::Expr::Index {
+                        target: Box::new(crate::lang::ast::Expr::Var(
+                            "__compiled_host_target__".to_string(),
+                        )),
+                        index: Box::new(crate::lang::ast::Expr::Var(
+                            "__compiled_host_index__".to_string(),
+                        )),
+                    })
+                    .map_err(|e| e.to_string())
+            },
+        )
+    }
+
+    fn make_pair_wrapper(
+        &mut self,
+        key: Value,
+        raw_value: Value,
+        value_handle: crate::meta::loader::CompiledValue,
+    ) -> crate::meta::loader::CompiledValue {
+        let mut s = BTreeMap::new();
+        s.insert(MARKER_KEY.to_string(), Value::String("CompiledPair".into()));
+        s.insert("Ключ".to_string(), key);
+        s.insert("Значение".to_string(), raw_value);
+        if let crate::meta::loader::CompiledValue::HostRef(id) = value_handle {
+            s.insert("\u{1}1c_value_handle".to_string(), Value::Number(id as f64));
+        }
+        self.intern(Value::Structure(s))
+    }
+
+    fn resolve_args(&self, args: &[crate::meta::loader::CompiledValue]) -> Vec<Value> {
+        args.iter().map(|a| self.resolve(a)).collect()
+    }
+
+    fn with_temp_values<T>(
+        &mut self,
+        pairs: &[(&str, Value)],
+        f: impl FnOnce(&mut Interp) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut prev: Vec<(String, Option<Value>)> = Vec::with_capacity(pairs.len());
+        for (key, val) in pairs {
+            let old = self
+                .interp
+                .frames
+                .last_mut()
+                .and_then(|fr| fr.vars.insert((*key).to_string(), val.clone()));
+            prev.push(((*key).to_string(), old));
+        }
         let res = f(self.interp);
         if let Some(fr) = self.interp.frames.last_mut() {
-            match prev {
-                Some(v) => { fr.vars.insert(key, v); }
-                None => { fr.vars.remove(&key); }
+            for (key, old) in prev.into_iter().rev() {
+                match old {
+                    Some(v) => {
+                        fr.vars.insert(key, v);
+                    }
+                    None => {
+                        fr.vars.remove(&key);
+                    }
+                }
             }
         }
         res
@@ -32819,7 +37714,10 @@ impl InterpCompiledHost<'_> {
 
 impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
     fn get_global(&mut self, name: &str) -> Option<crate::meta::loader::CompiledValue> {
-        let v = self.interp.eval(&crate::lang::ast::Expr::Var(name.to_string())).ok()?;
+        let v = self
+            .interp
+            .eval(&crate::lang::ast::Expr::Var(name.to_string()))
+            .unwrap_or(Value::Undefined);
         if matches!(v, Value::Undefined) {
             let n = norm(name);
             let marker_kind = match n.as_str() {
@@ -32843,6 +37741,13 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                 "хранилищеобщихнастроек"|"commonsettingsstorage" => "ХранилищеОбщихНастроек",
                 "хранилищесистемныхнастроек"|"systemsettingsstorage" => "ХранилищеСистемныхНастроек",
                 _ => {
+                    // Common module (BSL or compiled) referenced as a global.
+                    if let Some(module_name) = self.interp.common_module_name(name) {
+                        let mut s = BTreeMap::new();
+                        s.insert("\u{1}1c_kind".to_string(), Value::String("ОбщийМодуль".to_string()));
+                        s.insert("\u{1}1c_name".to_string(), Value::String(module_name));
+                        return Some(self.intern(Value::Structure(s)));
+                    }
                     // Try resolve as config object manager marker (Enum/Catalog/etc. name).
                     if let Some(db) = &self.interp.db {
                         if let Some(obj) = db.config.objects.iter().find(|o| crate::meta::eq_ignore_case(&o.name, name)) {
@@ -32858,7 +37763,7 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                             let mut s = BTreeMap::new();
                             s.insert("\u{1}1c_kind".to_string(), Value::String(kind.to_string()));
                             s.insert("\u{1}1c_name".to_string(), Value::String(obj.name.clone()));
-                            return Some(lang_value_to_compiled(&Value::Structure(s)));
+                            return Some(self.intern(Value::Structure(s)));
                         }
                     }
                     return None;
@@ -32867,15 +37772,70 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
             let mut s = BTreeMap::new();
             s.insert("\u{1}1c_kind".to_string(), Value::String(marker_kind.to_string()));
             s.insert("\u{1}1c_name".to_string(), Value::String(marker_kind.to_string()));
-            return Some(lang_value_to_compiled(&Value::Structure(s)));
+            return Some(self.intern(Value::Structure(s)));
         }
-        Some(lang_value_to_compiled(&v))
+        Some(self.intern(v))
     }
 
     fn call_function(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
-        let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
+        let lang_args = self.resolve_args(args);
+        // `ЗаполнитьЗначенияСвойств(Приемник, Источник, ...)` mutates the
+        // receiver in place. When the compiled VM passes the receiver as a
+        // `HostRef`, the update must land in the shared heap slot so the
+        // caller observes it.
+        if matches!(norm(name).as_str(), "заполнитьзначениясвойств" | "fillpropertyvalues") {
+            if let (Some(target_arg), Some(source_arg)) = (args.first(), args.get(1)) {
+                if let Some(path) = self.host_ref_path(target_arg) {
+                    let source = self.resolve(source_arg);
+                    let mut props = self.interp.value_properties(&source).map_err(|e| e.to_string())?;
+                    let parse_list = |v: Option<&Value>| -> Option<Vec<String>> {
+                        match v {
+                            None | Some(Value::Undefined) | Some(Value::Null) => None,
+                            Some(other) => {
+                                let text = other.to_1c_string();
+                                let names: Vec<String> = text
+                                    .split(|c: char| c == ',' || c.is_whitespace())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                    .collect();
+                                (!names.is_empty()).then_some(names)
+                            }
+                        }
+                    };
+                    if let Some(inc) = parse_list(lang_args.get(2)) {
+                        props.retain(|(n, _)| inc.iter().any(|x| names_eq(x, n)));
+                    }
+                    if let Some(exc) = parse_list(lang_args.get(3)) {
+                        props.retain(|(n, _)| !exc.iter().any(|x| names_eq(x, n)));
+                    }
+                    if let Some(slot) = Self::value_at_mut(&mut self.heap, path.root, &path.steps) {
+                        match slot {
+                            Value::Structure(s) => {
+                                for (prop, value) in &props {
+                                    if let Some(key) = s.keys().find(|k| names_eq(k, prop)).cloned() {
+                                        s.insert(key, value.clone());
+                                    }
+                                }
+                                return Ok(crate::meta::loader::CompiledValue::Undefined);
+                            }
+                            Value::Map(m) => {
+                                for (prop, value) in &props {
+                                    if let Some(pair) = m.iter_mut().find(|(k, _)| {
+                                        matches!(k, Value::String(s) if names_eq(s, prop))
+                                    }) {
+                                        pair.1 = value.clone();
+                                    }
+                                }
+                                return Ok(crate::meta::loader::CompiledValue::Undefined);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         match self.interp.call_function(name, &lang_args) {
-            Ok(v) => return Ok(lang_value_to_compiled(&v)),
+            Ok(v) => return Ok(self.intern(v)),
             Err(first_err) => {
                 // Prevent recursive fallback storms.
                 thread_local! { static DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(0); }
@@ -32898,7 +37858,7 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                 };
                 if let Some(alias) = alias {
                     if let Ok(v) = self.interp.call_function(alias, &lang_args) {
-                        return Ok(lang_value_to_compiled(&v));
+                        return Ok(self.intern(v));
                     }
                 }
                 // Manual constructors for common types.
@@ -32916,7 +37876,7 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                     "соответствие" | "map" => Some(Value::Map(Vec::new())),
                     _ => None,
                 };
-                if let Some(v) = manual { return Ok(lang_value_to_compiled(&v)); }
+                if let Some(v) = manual { return Ok(self.intern(v)); }
                 // Fallback: global common modules, then any common module export (BSL or compiled).
                 let candidates: Vec<String> = self
                     .interp
@@ -32945,7 +37905,7 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
                 for module_name in candidates.iter() {
                     let res = self.interp.call_common_module_exported(module_name, name, &lang_args, &[]);
                     match res {
-                        Ok(v) => return Ok(lang_value_to_compiled(&v)),
+                        Ok(v) => return Ok(self.intern(v)),
                         Err(LangError::Runtime(msg)) if msg.contains("не найдена") || msg.contains("не экспортирована") => continue,
                         Err(e) => return Err(e.to_string()),
                     }
@@ -32959,99 +37919,393 @@ impl crate::meta::loader::CompiledHost for InterpCompiledHost<'_> {
     }
 
     fn call_method(&mut self, target: &crate::meta::loader::CompiledValue, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
-        let lang_target = compiled_to_lang_value(target.clone());
-        let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
+        let lang_target = self.resolve(target);
+        let lang_args = self.resolve_args(args);
+        // `ОбщийМодуль.Метод(...)`: route through the common-module dispatcher
+        // exactly like the AST evaluator does in `Expr::Method`.
+        if marker_kind(&lang_target).map(|k| names_eq(k, "ОбщийМодуль")).unwrap_or(false) {
+            if let Value::Structure(s) = &lang_target {
+                if let Some(module_name) = s.get(NAME_KEY).and_then(|v| v.as_str()) {
+                    let module_name = module_name.to_string();
+                    let v = self
+                        .interp
+                        .call_common_module_exported(&module_name, name, &lang_args, &[])
+                        .map_err(|e| e.to_string())?;
+                    return Ok(self.intern(v));
+                }
+            }
+        }
+        // Mutating collection methods must update the shared heap slot (or
+        // the nested container referenced by a path): compiled modules hold
+        // objects through `HostRef` handles and 1C passes them by reference,
+        // so `Массив.Добавить(...)` in a callee must be visible to the caller
+        // holding the same handle.
+        if let Some(path) = self.host_ref_path(target) {
+            if let Some(slot) = Self::value_at_mut(&mut self.heap, path.root, &path.steps) {
+                let m = norm(name);
+                match slot {
+                    Value::Array(a) => match m.as_str() {
+                        "добавить" | "add" => {
+                            a.push(lang_args.first().cloned().unwrap_or(Value::Undefined));
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        "вставить" | "insert" => {
+                            let i = lang_args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as isize;
+                            let v = lang_args.get(1).cloned().unwrap_or(Value::Undefined);
+                            if i < 0 || i as usize > a.len() {
+                                return Err("индекс вставки вне диапазона массива".into());
+                            }
+                            a.insert(i as usize, v);
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        "удалить" | "delete" => {
+                            let i = lang_args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as isize;
+                            if i < 0 || i as usize >= a.len() {
+                                return Err("индекс удаления вне диапазона массива".into());
+                            }
+                            a.remove(i as usize);
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        "установить" | "set" => {
+                            let i = lang_args.first().and_then(|v| v.as_number()).unwrap_or(-1.0) as isize;
+                            if i < 0 || i as usize >= a.len() {
+                                return Err("индекс вне границ массива".into());
+                            }
+                            a[i as usize] = lang_args.get(1).cloned().unwrap_or(Value::Undefined);
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        "очистить" | "clear" => {
+                            a.clear();
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        _ => {}
+                    },
+                    Value::Map(map) => match m.as_str() {
+                        "вставить" | "insert" => {
+                            let key = lang_args.first().cloned().unwrap_or(Value::Undefined);
+                            let v = lang_args.get(1).cloned().unwrap_or(Value::Undefined);
+                            map_insert(map, key, v);
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        "удалить" | "delete" => {
+                            let key = lang_args.first().cloned().unwrap_or(Value::Undefined);
+                            if let Some(pos) = map.iter().position(|(k, _)| *k == key) {
+                                map.remove(pos);
+                            }
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        "очистить" | "clear" => {
+                            map.clear();
+                            return Ok(crate::meta::loader::CompiledValue::Undefined);
+                        }
+                        _ => {}
+                    },
+                    Value::Structure(s) if !s.contains_key(MARKER_KEY) => {
+                        // Plain `Структура` has no own marker.
+                        match m.as_str() {
+                            "вставить" | "insert" => {
+                                let key = lang_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(Value::Undefined)
+                                    .to_1c_string();
+                                let v = lang_args.get(1).cloned().unwrap_or(Value::Undefined);
+                                let existing = s.keys().find(|k| names_eq(k, &key)).cloned();
+                                s.insert(existing.unwrap_or(key), v);
+                                return Ok(crate::meta::loader::CompiledValue::Undefined);
+                            }
+                            "удалить" | "delete" => {
+                                let key = lang_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(Value::Undefined)
+                                    .to_1c_string();
+                                let existing = s.keys().find(|k| names_eq(k, &key)).cloned();
+                                if let Some(k) = existing {
+                                    s.remove(&k);
+                                }
+                                return Ok(crate::meta::loader::CompiledValue::Undefined);
+                            }
+                            "очистить" | "clear" => {
+                                s.clear();
+                                return Ok(crate::meta::loader::CompiledValue::Undefined);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `Map.Получить(Ключ)` / `Array.Получить(Индекс)` returning a nested
+        // container: keep an aliasing handle so later writes through the
+        // returned object update the original collection.
+        if let Some(path) = self.host_ref_path(target) {
+            if matches!(norm(name).as_str(), "получить" | "get") {
+                if let (Some(base), Some(key)) =
+                    (Self::value_at(&self.heap, path.root, &path.steps), lang_args.first())
+                {
+                    let step = match (&base, key) {
+                        (Value::Map(_), _) => Some(RefStep::MapKey(key.clone())),
+                        (Value::Array(_), Value::Number(n)) if *n >= 0.0 => {
+                            Some(RefStep::Index(*n as usize))
+                        }
+                        _ => None,
+                    };
+                    if let Some(step) = step {
+                        let mut steps = path.steps.clone();
+                        steps.push(step);
+                        if let Some(v) = Self::value_at(&self.heap, path.root, &steps) {
+                            if matches!(v, Value::Structure(_) | Value::Map(_) | Value::Array(_)) {
+                                return Ok(self.container_handle(RefPath {
+                                    root: path.root,
+                                    steps,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let v = self.interp.call_method(&lang_target, name, &lang_args).map_err(|e| e.to_string())?;
-        Ok(lang_value_to_compiled(&v))
+        Ok(self.intern(v))
     }
 
     fn get_property(&mut self, target: &crate::meta::loader::CompiledValue, name: &str) -> Result<crate::meta::loader::CompiledValue, String> {
-        let target = target.clone();
+        let lang_target = self.resolve(target);
         let name = name.to_string();
-        let v = self.with_temp_target(target, |interp| {
-            interp.eval(&crate::lang::ast::Expr::Field {
-                target: Box::new(crate::lang::ast::Expr::Var("__compiled_host_target__".to_string())),
-                name,
-            }).map_err(|e| e.to_string())
-        })?;
-        Ok(lang_value_to_compiled(&v))
+        // `Для Каждого КлючЗначение Из ...` wrappers.
+        if marker_kind(&lang_target)
+            .map(|k| names_eq(k, "CompiledPair"))
+            .unwrap_or(false)
+        {
+            if let Value::Structure(s) = &lang_target {
+                let m = norm(&name);
+                if m == "ключ" || m == "key" {
+                    let v = s.get("Ключ").cloned().unwrap_or(Value::Undefined);
+                    return Ok(self.intern(v));
+                }
+                if m == "значение" || m == "value" {
+                    if let Some(Value::Number(id)) = s.get("\u{1}1c_value_handle") {
+                        return Ok(crate::meta::loader::CompiledValue::HostRef(*id as u64));
+                    }
+                    let v = s.get("Значение").cloned().unwrap_or(Value::Undefined);
+                    return Ok(self.intern(v));
+                }
+            }
+        }
+        // Reading a property out of a heap container: return an aliasing
+        // handle when the property value is itself a nested container, so
+        // subsequent writes through it update the original collection.
+        if let Some(path) = self.host_ref_path(target) {
+            if let Some(base) = Self::value_at(&self.heap, path.root, &path.steps) {
+                let res = self.eval_field_on(base.clone(), &name)?;
+                if matches!(res, Value::Structure(_) | Value::Map(_) | Value::Array(_)) {
+                    if let Value::Structure(s) = &base {
+                        if let Some(actual_key) = s.keys().find(|k| names_eq(k, &name)).cloned() {
+                            let mut steps = path.steps.clone();
+                            steps.push(RefStep::Key(actual_key));
+                            if Self::value_at(&self.heap, path.root, &steps).is_some() {
+                                return Ok(self.container_handle(RefPath {
+                                    root: path.root,
+                                    steps,
+                                }));
+                            }
+                        }
+                    }
+                }
+                return Ok(self.intern(res));
+            }
+        }
+        let v = self.eval_field_on(lang_target, &name)?;
+        Ok(self.intern(v))
     }
 
     fn set_property(&mut self, target: &crate::meta::loader::CompiledValue, name: &str, value: crate::meta::loader::CompiledValue) -> Result<(), String> {
-        let mut lang_target = compiled_to_lang_value(target.clone());
-        let lang_value = compiled_to_lang_value(value);
-        if let Value::Structure(ref mut s) = lang_target {
-            let key = norm(name);
-            let orig = s.keys().find(|k| norm(k) == key).cloned().unwrap_or_else(|| name.to_string());
-            s.insert(orig, lang_value);
-            return Ok(());
+        let lang_value = self.resolve(&value);
+        if let Some(path) = self.host_ref_path(target) {
+            if let Some(slot) = Self::value_at_mut(&mut self.heap, path.root, &path.steps) {
+                match slot {
+                    Value::Structure(s) => {
+                        let key = norm(name);
+                        let orig = s.keys().find(|k| norm(k) == key).cloned()
+                            .unwrap_or_else(|| name.to_string());
+                        s.insert(orig, lang_value);
+                        return Ok(());
+                    }
+                    Value::Map(m) => {
+                        if let Some(pair) = m.iter_mut().find(|(k, _)| {
+                            matches!(k, Value::String(s) if names_eq(s, name))
+                        }) {
+                            pair.1 = lang_value;
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-        let _ = (lang_target, lang_value);
-        Err(format!("property write `{}` is not supported by host for this target", name))
+        let lang_target = self.resolve(target);
+        self.interp.assign_property(&lang_target, name, lang_value).map_err(|e| e.to_string())
     }
 
     fn get_index(&mut self, target: &crate::meta::loader::CompiledValue, index: &crate::meta::loader::CompiledValue) -> Result<crate::meta::loader::CompiledValue, String> {
-        let lang_target = compiled_to_lang_value(target.clone());
-        let lang_index = compiled_to_lang_value(index.clone());
-        let v = self.with_temp_target(target.clone(), |interp| {
-            // Use eval of Index by temp vars
-            let key_i = "__compiled_host_index__".to_string();
-            let prev = interp.frames.last_mut().and_then(|fr| fr.vars.insert(key_i.clone(), lang_index.clone()));
-            let r = interp.eval(&crate::lang::ast::Expr::Index {
-                target: Box::new(crate::lang::ast::Expr::Var("__compiled_host_target__".to_string())),
-                index: Box::new(crate::lang::ast::Expr::Var(key_i.clone())),
-            }).map_err(|e| e.to_string());
-            if let Some(fr) = interp.frames.last_mut() {
-                match prev { Some(v) => { fr.vars.insert(key_i, v); } None => { fr.vars.remove(&key_i); } }
+        let lang_index = self.resolve(index);
+        if let Some(path) = self.host_ref_path(target) {
+            if let Some(base) = Self::value_at(&self.heap, path.root, &path.steps) {
+                let res = self.eval_index_on(base.clone(), lang_index.clone())?;
+                if matches!(res, Value::Structure(_) | Value::Map(_) | Value::Array(_)) {
+                    let step = match &base {
+                        Value::Array(_) => match &lang_index {
+                            Value::Number(n) if *n >= 0.0 => Some(RefStep::Index(*n as usize)),
+                            _ => None,
+                        },
+                        Value::Map(_) => Some(RefStep::MapKey(lang_index.clone())),
+                        Value::Structure(s) => match &lang_index {
+                            Value::String(k) => s
+                                .keys()
+                                .find(|x| names_eq(x, k))
+                                .cloned()
+                                .map(RefStep::Key),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(step) = step {
+                        let mut steps = path.steps.clone();
+                        steps.push(step);
+                        if Self::value_at(&self.heap, path.root, &steps).is_some() {
+                            return Ok(self.container_handle(RefPath {
+                                root: path.root,
+                                steps,
+                            }));
+                        }
+                    }
+                }
+                return Ok(self.intern(res));
             }
-            r
-        })?;
-        let _ = lang_target;
-        Ok(lang_value_to_compiled(&v))
+        }
+        let lang_target = self.resolve(target);
+        let v = self.eval_index_on(lang_target, lang_index)?;
+        Ok(self.intern(v))
+    }
+
+    fn set_index(&mut self, target: &crate::meta::loader::CompiledValue, index: &crate::meta::loader::CompiledValue, value: crate::meta::loader::CompiledValue) -> Result<(), String> {
+        let lang_value = self.resolve(&value);
+        let lang_index = self.resolve(index);
+        if let Some(path) = self.host_ref_path(target) {
+            if let Some(slot) = Self::value_at_mut(&mut self.heap, path.root, &path.steps) {
+                match (slot, &lang_index) {
+                    (Value::Structure(s), Value::String(k)) => {
+                        let key = norm(k);
+                        let orig = s.keys().find(|x| norm(x) == key).cloned().unwrap_or_else(|| k.clone());
+                        s.insert(orig, lang_value);
+                        return Ok(());
+                    }
+                    (Value::Array(a), Value::Number(n)) => {
+                        let i = *n as isize;
+                        if i >= 0 {
+                            let i = i as usize;
+                            if i >= a.len() { a.resize(i + 1, Value::Undefined); }
+                            a[i] = lang_value;
+                            return Ok(());
+                        }
+                    }
+                    (Value::Map(m), _) => {
+                        map_insert(m, lang_index.clone(), lang_value);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let lang_target = self.resolve(target);
+        self.interp.assign_index(&lang_target, lang_index, lang_value).map_err(|e| e.to_string())
     }
 
     fn construct(&mut self, name: &str, args: &[crate::meta::loader::CompiledValue]) -> Result<crate::meta::loader::CompiledValue, String> {
-        let lang_args: Vec<Value> = args.iter().map(|a| compiled_to_lang_value(a.clone())).collect();
-        // Try direct name, then common 1C constructor aliases.
-        let v = self.interp.call_function(name, &lang_args)
-            .or_else(|_| {
-                let alias = match norm(name).as_str() {
-                    "структура" | "structure" => "Структура",
-                    "массив" | "array" => "Массив",
-                    "соответствие" | "map" => "Соответствие",
-                    "таблицазначений" | "valuetable" => "ТаблицаЗначений",
-                    "списокзначений" | "valuelist" => "СписокЗначений",
-                    "запрос" | "query" => "Запрос",
-                    _ => return Err(String::new()),
-                };
-                self.interp.call_function(alias, &lang_args).map_err(|e| e.to_string())
-            })
-            .or_else(|_| {
-                // Manual minimal constructors.
-                match norm(name).as_str() {
-                    "структура" | "structure" => {
-                        let mut m = BTreeMap::new();
-                        if let Some(Value::String(keys)) = lang_args.get(0) {
-                            for k in keys.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                                m.insert(k.to_string(), Value::Undefined);
-                            }
-                        }
-                        Ok(Value::Structure(m))
-                    }
-                    "массив" | "array" => Ok(Value::Array(Vec::new())),
-                    "соответствие" | "map" => Ok(Value::Map(Vec::new())),
-                    _ => Err(format!("constructor `{}` is not supported by host", name)),
-                }
-            })?;
-        Ok(lang_value_to_compiled(&v))
+        let lang_args = self.resolve_args(args);
+        // Same semantics as `Новый <Тип>(...)` in the BSL evaluator.
+        let result = self
+            .interp
+            .construct_value(name, lang_args)
+            .map_err(|e| e.to_string())?;
+        Ok(self.intern(result))
     }
 
     fn iterate(&mut self, value: &crate::meta::loader::CompiledValue) -> Result<Vec<crate::meta::loader::CompiledValue>, String> {
-        let v = compiled_to_lang_value(value.clone());
-        let items = match v {
-            Value::Array(items) => items,
-            _ => return Err("iteration is not supported by host for this value".to_string()),
-        };
-        Ok(items.iter().map(lang_value_to_compiled).collect())
+        let path = self.host_ref_path(value);
+        let v = self.resolve(value);
+        match v {
+            Value::Array(items) => {
+                if let Some(path) = path {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (i, item) in items.into_iter().enumerate() {
+                        if matches!(item, Value::Structure(_) | Value::Map(_) | Value::Array(_)) {
+                            let mut steps = path.steps.clone();
+                            steps.push(RefStep::Index(i));
+                            out.push(self.container_handle(RefPath { root: path.root, steps }));
+                        } else {
+                            out.push(self.intern(item));
+                        }
+                    }
+                    return Ok(out);
+                }
+                Ok(items.into_iter().map(|i| self.intern(i)).collect())
+            }
+            Value::Structure(s) => {
+                if let Some(Value::Array(items)) = s.get(ITEMS_KEY) {
+                    return Ok(items.iter().cloned().map(|i| self.intern(i)).collect());
+                }
+                let kind = s
+                    .get(MARKER_KEY)
+                    .and_then(|m| m.as_str())
+                    .map(norm)
+                    .unwrap_or_default();
+                let iterable = !s.contains_key(MARKER_KEY)
+                    || matches!(kind.as_str(), "структура" | "structure" | "фиксированнаяструктура" | "fixedstructure");
+                if !iterable {
+                    return Err("iteration is not supported by host for this value".to_string());
+                }
+                let entries: Vec<(String, Value)> = s
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with('\u{1}'))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let Some(path) = path else {
+                    return Err("iteration is not supported by host for this value".to_string());
+                };
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, val) in entries {
+                    let value_handle = if matches!(val, Value::Structure(_) | Value::Map(_) | Value::Array(_)) {
+                        let mut steps = path.steps.clone();
+                        steps.push(RefStep::Key(k.clone()));
+                        self.container_handle(RefPath { root: path.root, steps })
+                    } else {
+                        self.intern(val.clone())
+                    };
+                    out.push(self.make_pair_wrapper(Value::String(k), val, value_handle));
+                }
+                Ok(out)
+            }
+            Value::Map(map) => {
+                let Some(path) = path else {
+                    return Err("iteration is not supported by host for this value".to_string());
+                };
+                let mut out = Vec::with_capacity(map.len());
+                for (key, val) in map {
+                    let value_handle = if matches!(val, Value::Structure(_) | Value::Map(_) | Value::Array(_)) {
+                        let mut steps = path.steps.clone();
+                        steps.push(RefStep::MapKey(key.clone()));
+                        self.container_handle(RefPath { root: path.root, steps })
+                    } else {
+                        self.intern(val.clone())
+                    };
+                    out.push(self.make_pair_wrapper(key, val, value_handle));
+                }
+                Ok(out)
+            }
+            _ => Err("iteration is not supported by host for this value".to_string()),
+        }
     }
 }

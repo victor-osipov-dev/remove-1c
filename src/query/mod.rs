@@ -181,8 +181,12 @@
 //! `<Ресурс>Остаток`; `Обороты(Начало, Конец)` -> dimensions +
 //! `<Ресурс>Оборот`; `ОстаткиИОбороты(Начало, Конец)` -> dimensions +
 //! `<Ресурс>ОстатокНачало`, `<Ресурс>ОстатокКонец`, `<Ресурс>Остаток`,
-//! `<Ресурс>Оборот`. `ДанныеГрафика` and `БазовыеДанные` are not modeled
-//! and return an explicit `Unsupported` error.
+//! `<Ресурс>Оборот`. `ДанныеГрафика` and `БазаНачисления` return modeled
+//! schedule/base rows; `ФактическийПериодДействия(Условие)` exposes active
+//! typed calculation-register records with `ПериодДействия*` fields (the
+//! displacement recalculation of action periods is not modeled yet).
+//! `БазовыеДанные` and other unknown calculation virtual tables remain
+//! explicit `Unsupported` errors.
 //!
 //! Sequences (`Последовательность.X`/`Sequence.X`, real layout `Seq...` with
 //! `Period`/`Recorder`): direct read exposes `Период`, `Регистратор` and the
@@ -197,7 +201,7 @@
 //! 1C and are not mapped (queries by object name return `UnknownTable`).
 
 mod lexer;
-mod parser;
+pub(crate) mod parser;
 mod exec;
 pub mod dcs;
 pub mod builder;
@@ -259,6 +263,37 @@ pub fn execute(
 ) -> Result<QueryResult, QueryError> {
     let statements = parser::parse_package(query)?;
     exec::execute_package(db, &statements, params)
+}
+
+/// Executes a query package and returns the result of every `ВЫБРАТЬ`
+/// statement in order (1C `Запрос.ВыполнитьПакет()`).
+pub fn execute_all(
+    db: &Db,
+    query: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<Vec<QueryResult>, QueryError> {
+    let statements = parser::parse_package(query)?;
+    exec::execute_package_all(db, &statements, params)
+}
+
+/// Executes a parsed query package, returning both the results and the
+/// schemas (column names) of temporary tables present at the end.
+pub(crate) fn execute_statements_with_temps(
+    db: &Db,
+    statements: &[parser::Statement],
+    params: &BTreeMap<String, Value>,
+) -> Result<(Vec<QueryResult>, BTreeMap<String, Vec<String>>), QueryError> {
+    exec::execute_package_all_with_temps(db, statements, params)
+}
+
+/// Executes a parsed package starting from existing temporary-table state.
+pub(crate) fn execute_statements_with_state(
+    db: &Db,
+    statements: &[parser::Statement],
+    params: &BTreeMap<String, Value>,
+    initial_temps: &BTreeMap<String, QueryResult>,
+) -> Result<(Vec<QueryResult>, BTreeMap<String, QueryResult>), QueryError> {
+    exec::execute_package_all_with_state(db, statements, params, initial_temps)
 }
 
 /// Checks the syntax of a query (or query package) without executing it.

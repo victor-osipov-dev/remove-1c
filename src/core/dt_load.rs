@@ -443,12 +443,13 @@ pub fn field_value(field: &SchemaField, value: Option<&DtValue>) -> Value {
             other => Value::Date(dt_text(other)),
         },
         Some("L") => Value::Bool(dt_number(value) != 0.0),
-        // B/R/E: object ids need reference maps to become meaningful keys.
-        Some("B") | Some("R") | Some("E") => Value::Undefined,
+        Some("B") => decode_storage_cell(value).unwrap_or(Value::Undefined),
+        // R/E: object ids need reference maps to become meaningful keys.
+        Some("R") | Some("E") => Value::Undefined,
         _ => match value {
             DtValue::Str(s) => Value::String(s.clone()),
             DtValue::Num(n) => Value::Number(*n as f64),
-            _ => Value::Undefined,
+            _ => decode_storage_cell(value).unwrap_or(Value::Undefined),
         },
     }
 }
@@ -2212,6 +2213,11 @@ pub fn build_dt_db(
                                 .map(|v| Value::String(dt_text(v)))
                                 .unwrap_or(Value::Null),
                         };
+                        let value = config
+                            .object_extras_for(&plan.object)
+                            .and_then(|e| e.constant_type.as_ref())
+                            .map(|ty| ty.coerce_value(value.clone()))
+                            .unwrap_or(value);
                         db.constants.insert(plan.object.clone(), value);
                     }
                 }
@@ -2929,14 +2935,30 @@ fn decode_scalar_code(code: &str, cell: Option<&DtValue>) -> Value {
             other => Value::Date(dt_text(other)),
         },
         "L" => Value::Bool(dt_number(value) != 0.0),
-        "B" => Value::Undefined,
+        "B" => decode_storage_cell(value).unwrap_or(Value::Undefined),
         _ => match value {
             DtValue::Str(s) => Value::String(s.clone()),
             DtValue::Num(n) => Value::Number(*n as f64),
             DtValue::Guid(g) => Value::String(hex(g)),
-            _ => Value::Undefined,
+            _ => decode_storage_cell(value).unwrap_or(Value::Undefined),
         },
     }
+}
+
+/// Decodes a `ХранилищеЗначения` cell (raw serialized bytes) into the
+/// runtime marker structure returned by `.Получить()`.
+fn decode_storage_cell(value: &DtValue) -> Option<Value> {
+    let DtValue::Bin(bytes) = value else {
+        return None;
+    };
+    let decoded = crate::storage::serialized::decode_value_storage(bytes)?;
+    let mut s = BTreeMap::new();
+    s.insert(
+        "\u{1}1c_kind".to_string(),
+        Value::String("ХранилищеЗначения".to_string()),
+    );
+    s.insert("Значение".to_string(), decoded);
+    Some(Value::Structure(s))
 }
 
 /// Decodes one complete schema field value from its raw slot sequence.

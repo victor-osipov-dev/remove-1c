@@ -94,7 +94,7 @@ enum RowContext {
 struct EvalEnv<'a> {
     db: &'a Db,
     params: &'a BTreeMap<String, Value>,
-    subqueries: HashMap<usize, Vec<Value>>,
+    subqueries: HashMap<usize, Vec<Vec<Value>>>,
     /// Temporary tables of the current query package (lowercase name ->
     /// materialized result).
     temps: &'a BTreeMap<String, QueryResult>,
@@ -219,14 +219,12 @@ fn document_names(obj: &MetadataObject) -> Vec<String> {
     names
 }
 
-/// Columns of a direct query over a typed accumulation register. 1C (verified
-/// against 8.3.27 via COM) exposes the standard record fields `Период`,
-/// `Регистратор`, `НомерСтроки`, `Активность` first, then dimensions and
-/// resources in metadata order. (`ВидДвижения` is not a direct-query field in
-/// this platform: selecting it is a query compilation error.)
+/// Columns of a direct query over a typed accumulation register. Standard
+/// record fields `Период`, `Регистратор`, `НомерСтроки`, `Активность`,
+/// `ВидДвижения` come first, then dimensions and resources in metadata order.
 fn register_names(obj: &MetadataObject) -> Vec<String> {
     let mut names = Vec::new();
-    for n in ["Период", "Регистратор", "НомерСтроки", "Активность"] {
+    for n in ["Период", "Регистратор", "НомерСтроки", "Активность", "ВидДвижения"] {
         push_unique(&mut names, n);
     }
     let (dims, resources) = register_layout(obj);
@@ -324,10 +322,13 @@ fn info_slice_namespaces(
 
 /// Columns exposed by a direct information register read: the standard
 /// `Период` field first for periodic registers, then all attributes.
-fn info_register_columns(obj: &MetadataObject) -> Vec<String> {
+fn info_register_columns(obj: &MetadataObject, subordinate: bool) -> Vec<String> {
     let mut names = Vec::new();
     if obj.periodic {
         push_unique(&mut names, "Период");
+    }
+    if subordinate {
+        push_unique(&mut names, "Регистратор");
     }
     // 1C virtual tables expose dimensions before resources.
     let (dims, resources) = register_layout(obj);
@@ -337,9 +338,24 @@ fn info_register_columns(obj: &MetadataObject) -> Vec<String> {
     names
 }
 
+fn info_register_subordinate(db: &Db, obj: &MetadataObject) -> bool {
+    if db
+        .config
+        .object_table_of_kind(&obj.name, &obj.kind)
+        .and_then(|m| m.recorder_field.as_ref())
+        .is_some()
+    {
+        return true;
+    }
+    db.information_records(&obj.name)
+        .iter()
+        .any(|r| r.recorder.is_some())
+}
+
 fn info_record_fields(
     obj: &MetadataObject,
     rec: &InformationRecord,
+    subordinate: bool,
 ) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     if obj.periodic {
@@ -347,6 +363,16 @@ fn info_record_fields(
             &mut out,
             "Период",
             Value::Date(rec.period.clone().unwrap_or_default()),
+        );
+    }
+    if subordinate {
+        push_field(
+            &mut out,
+            "Регистратор",
+            rec.recorder
+                .as_ref()
+                .map(|r| Value::Ref(r.clone()))
+                .unwrap_or(Value::Undefined),
         );
     }
     let (dims, resources) = register_layout(obj);
@@ -442,7 +468,8 @@ fn build_info_record_source(
     alias: Option<&str>,
 ) -> SourceData {
     let ns_names = info_direct_namespaces(&obj.name, alias);
-    let base_names = info_register_columns(obj);
+    let subordinate = info_register_subordinate(db, obj);
+    let base_names = info_register_columns(obj, subordinate);
     let mut schema = SourceSchema::default();
     for n in &base_names {
         schema.add_bare_name(n);
@@ -456,7 +483,7 @@ fn build_info_record_source(
         rows: Vec::new(),
     };
     for rec in db.information_records(&obj.name) {
-        let fields = info_record_fields(obj, rec);
+        let fields = info_record_fields(obj, rec, subordinate);
         build_normal_row(&mut source, fields, &ns_names);
     }
     source
@@ -489,7 +516,8 @@ fn build_info_slice_source(
     let condition = args.get(1).and_then(|a| a.as_ref());
 
     let ns_names = info_slice_namespaces(&obj.name, alias, kind);
-    let base_names = info_register_columns(obj);
+    let subordinate = info_register_subordinate(db, obj);
+    let base_names = info_register_columns(obj, subordinate);
     let mut schema = SourceSchema::default();
     for n in &base_names {
         schema.add_bare_name(n);
@@ -504,7 +532,7 @@ fn build_info_slice_source(
     };
     let records = select_info_slice(obj, db.information_records(&obj.name), bound, kind);
     for rec in records {
-        let fields = info_record_fields(obj, rec);
+        let fields = info_record_fields(obj, rec, subordinate);
         build_normal_row(&mut source, fields, &ns_names);
     }
     apply_virtual_condition(source, condition, env)
@@ -659,6 +687,14 @@ fn register_fields(
     push_field(&mut out, "Регистратор", Value::Ref(m.registrar.clone()));
     push_field(&mut out, "НомерСтроки", Value::Number(line_no as f64));
     push_field(&mut out, "Активность", Value::Bool(true));
+    push_field(
+        &mut out,
+        "ВидДвижения",
+        Value::Ref(Ref::new(
+            "ВидДвиженияНакопления",
+            if m.is_expense() { "Расход" } else { "Приход" },
+        )),
+    );
     let (dims, resources) = register_layout(obj);
     for name in dims.iter().chain(resources.iter()) {
         let value = if let Some((_, v)) = m
@@ -2278,27 +2314,39 @@ fn build_raw_source(table: &RawTable, alias: Option<&str>) -> SourceData {
 /// `РегистрБухгалтерии`/`AccountingRegister`, ...).
 fn kind_prefix_kind(name: &str) -> Option<ObjectKind> {
     match name.to_lowercase().as_str() {
-        "справочник" | "catalog" => Some(ObjectKind::Catalog),
-        "документ" | "document" => Some(ObjectKind::Document),
-        "журналдокументов" | "documentjournal" => Some(ObjectKind::DocumentJournal),
-        "бизнеспроцесс" | "businessprocess" => Some(ObjectKind::BusinessProcess),
-        "задача" | "task" => Some(ObjectKind::Task),
-        "перечисление" | "enumeration" | "enum" => Some(ObjectKind::Enumeration),
+        "справочник" | "справочникссылка" | "catalog" | "catalogref" => {
+            Some(ObjectKind::Catalog)
+        }
+        "документ" | "документссылка" | "document" | "documentref" => {
+            Some(ObjectKind::Document)
+        }
+        "журналдокументов" | "журналдокументовссылка" | "documentjournal" => {
+            Some(ObjectKind::DocumentJournal)
+        }
+        "бизнеспроцесс" | "бизнеспроцессссылка" | "businessprocess" => {
+            Some(ObjectKind::BusinessProcess)
+        }
+        "задача" | "задачассылка" | "task" => Some(ObjectKind::Task),
+        "перечисление" | "перечислениессылка" | "enumeration" | "enum" => {
+            Some(ObjectKind::Enumeration)
+        }
         "регистрнакопления" | "accumulationregister" => Some(ObjectKind::AccumulationRegister),
         "регистрсведений" | "информационныйрегистр" | "informationregister" => {
             Some(ObjectKind::InformationRegister)
         }
         "константа" | "constant" => Some(ObjectKind::Constant),
-        "плансчетов" | "chartofaccounts" => Some(ObjectKind::ChartOfAccounts),
-        "планвидовхарактеристик" | "chartofcharacteristictypes" => {
+        "плансчетов" | "плансчетовссылка" | "chartofaccounts" => {
+            Some(ObjectKind::ChartOfAccounts)
+        }
+        "планвидовхарактеристик" | "планвидовхарактеристикссылка" | "chartofcharacteristictypes" => {
             Some(ObjectKind::ChartOfCharacteristicTypes)
         }
-        "планвидоврасчета" | "chartofcalculationtypes" => {
+        "планвидоврасчета" | "планвидоврасчетассылка" | "chartofcalculationtypes" => {
             Some(ObjectKind::ChartOfCalculationTypes)
         }
         "регистрбухгалтерии" | "accountingregister" => Some(ObjectKind::AccountingRegister),
         "регистррасчета" | "calculationregister" => Some(ObjectKind::CalculationRegister),
-        "планобмена" | "exchangeplan" => Some(ObjectKind::ExchangePlan),
+        "планобмена" | "планобменассылка" | "exchangeplan" => Some(ObjectKind::ExchangePlan),
         "критерийотбора" | "filtercriterion" => Some(ObjectKind::FilterCriterion),
         "последовательность" | "sequence" => Some(ObjectKind::Sequence),
         "внешнийисточник" | "externaldatasource" => Some(ObjectKind::ExternalDataSource),
@@ -4383,6 +4431,147 @@ fn build_calculation_schedule_data_source(
     Ok(source)
 }
 
+/// Calculation register virtual table `ФактическийПериодДействия`: active
+/// register records with their action period (`ПериодДействия*`) exposed as
+/// query fields. The optional condition argument is applied by the caller.
+/// Full displacement of action periods by competing records (1C's actual
+/// action-period recalculation) is not modeled yet; records are returned with
+/// the action period stored in the register.
+fn build_calculation_actual_period_source(
+    db: &Db,
+    register_name: &str,
+    alias: Option<&str>,
+    actual_prefix: Option<&str>,
+) -> Result<SourceData, QueryError> {
+    let ns_names = virtual_namespaces_ext(
+        register_name,
+        alias,
+        &ObjectKind::CalculationRegister,
+        actual_prefix,
+        "фактическийпериоддействия",
+        "actualactionperiod",
+    );
+    let meta = db
+        .config
+        .object_of_kind(register_name, ObjectKind::CalculationRegister);
+    let mut attr_names: Vec<String> = Vec::new();
+    if let Some(meta) = meta {
+        for a in &meta.attributes {
+            push_unique(&mut attr_names, &a.name);
+        }
+    }
+    let mut base_names: Vec<String> = vec![
+        "Период".into(),
+        "ПериодРегистрации".into(),
+        "ПериодДействия".into(),
+        "ПериодДействияНачало".into(),
+        "ПериодДействияКонец".into(),
+        "БазовыйПериодНачало".into(),
+        "БазовыйПериодКонец".into(),
+        "ВидРасчета".into(),
+        "Регистратор".into(),
+        "НомерСтроки".into(),
+        "Активность".into(),
+        "Сторно".into(),
+    ];
+    for n in &attr_names {
+        push_unique(&mut base_names, n);
+    }
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names.clone(),
+        rows: Vec::new(),
+    };
+    let date_or_undef = |s: Option<&str>| -> Value {
+        match s {
+            Some(v) if !v.trim().is_empty() => Value::Date(v.to_string()),
+            _ => Value::Undefined,
+        }
+    };
+    let records = db.calculation_records(register_name);
+    for rec in records {
+        if !rec.active {
+            continue;
+        }
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        let period = date_or_undef(rec.period.as_deref());
+        push_field(&mut fields, "Период", period.clone());
+        push_field(&mut fields, "ПериодРегистрации", period);
+        push_field(
+            &mut fields,
+            "ПериодДействия",
+            date_or_undef(
+                rec.action_period
+                    .as_deref()
+                    .or(rec.action_period_from.as_deref()),
+            ),
+        );
+        push_field(
+            &mut fields,
+            "ПериодДействияНачало",
+            date_or_undef(
+                rec.action_period_from
+                    .as_deref()
+                    .or(rec.action_period.as_deref()),
+            ),
+        );
+        push_field(
+            &mut fields,
+            "ПериодДействияКонец",
+            date_or_undef(
+                rec.action_period_till
+                    .as_deref()
+                    .or(rec.action_period.as_deref()),
+            ),
+        );
+        push_field(
+            &mut fields,
+            "БазовыйПериодНачало",
+            date_or_undef(rec.base_period_from.as_deref()),
+        );
+        push_field(
+            &mut fields,
+            "БазовыйПериодКонец",
+            date_or_undef(rec.base_period_till.as_deref()),
+        );
+        push_field(&mut fields, "ВидРасчета", rec.calc_kind.clone());
+        push_field(
+            &mut fields,
+            "Регистратор",
+            rec.recorder
+                .as_ref()
+                .map(|r| Value::Ref(r.clone()))
+                .unwrap_or(Value::Undefined),
+        );
+        push_field(&mut fields, "НомерСтроки", Value::Number(rec.line_no as f64));
+        push_field(&mut fields, "Активность", Value::Bool(rec.active));
+        push_field(&mut fields, "Сторно", Value::Bool(rec.storno));
+        for name in &attr_names {
+            let value = rec
+                .dims
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .or_else(|| {
+                    rec.resources
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                })
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Value::Undefined);
+            push_field(&mut fields, name, value);
+        }
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    Ok(source)
+}
+
 fn build_calculation_base_source(
     db: &Db,
     register_name: &str,
@@ -4774,7 +4963,8 @@ fn build_direct_source(
             | ObjectKind::ChartOfCharacteristicTypes
             | ObjectKind::ChartOfCalculationTypes
             | ObjectKind::ExchangePlan
-                if db.config.object_table_of_kind(&obj.name, kind).is_none() =>
+                if db.config.object_table_of_kind(&obj.name, kind).is_none()
+                    || !db.object_items(&obj.name).is_empty() =>
             {
                 Some(build_mapped_object_source(db, obj, alias))
             }
@@ -5219,6 +5409,18 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                 if tail0.eq_ignore_ascii_case("ДанныеГрафика") || tail0.eq_ignore_ascii_case("ScheduleData") {
                     return build_calculation_schedule_data_source(db, object_name, src.alias.as_deref(), env);
                 }
+                if tail0.eq_ignore_ascii_case("ФактическийПериодДействия")
+                    || tail0.eq_ignore_ascii_case("ActualActionPeriod")
+                {
+                    let source = build_calculation_actual_period_source(
+                        db,
+                        object_name,
+                        src.alias.as_deref(),
+                        actual_prefix,
+                    )?;
+                    let condition = src.args.get(0).and_then(|a| a.as_ref());
+                    return apply_virtual_condition(source, condition, env);
+                }
                 if tail0.eq_ignore_ascii_case("БазаНачисления") || tail0.eq_ignore_ascii_case("BaseCalculation") {
                     return build_calculation_base_source(db, object_name, src.alias.as_deref(), env);
                 }
@@ -5446,7 +5648,9 @@ fn validate_expr_full(
         }
         Expr::Unary { expr, .. } => validate_expr_full(expr, schema, aliases),
         Expr::IsNull { expr, .. } => validate_expr_full(expr, schema, aliases),
-        Expr::Cast { expr, .. } => validate_expr_full(expr, schema, aliases),
+        Expr::Cast { expr, .. } | Expr::Deref { expr, .. } => {
+            validate_expr_full(expr, schema, aliases)
+        }
         Expr::ValueRef(_) => Ok(()),
         Expr::Case {
             operand,
@@ -5522,9 +5726,18 @@ fn validate_expr_full(
             }
             Ok(())
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Tuple(items) => {
+            for item in items {
+                validate_expr_full(item, schema, aliases)?;
+            }
+            Ok(())
+        }
+        Expr::Binary { op, left, right } => {
             validate_expr_full(left, schema, aliases)?;
-            validate_expr_full(right, schema, aliases)
+            if *op != BinOp::Refs {
+                validate_expr_full(right, schema, aliases)?;
+            }
+            Ok(())
         }
         Expr::InList { expr, list } => {
             validate_expr_full(expr, schema, aliases)?;
@@ -5563,9 +5776,10 @@ fn validate_expr_full(
 fn has_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Aggregate { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            has_aggregate(expr)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Deref { expr, .. } => has_aggregate(expr),
         Expr::Case {
             operand,
             whens,
@@ -5578,7 +5792,10 @@ fn has_aggregate(expr: &Expr) -> bool {
                 || else_expr.as_deref().map(has_aggregate).unwrap_or(false)
         }
         Expr::Func { args, .. } => args.iter().any(has_aggregate),
-        Expr::Binary { left, right, .. } => has_aggregate(left) || has_aggregate(right),
+        Expr::Binary { op, left, right } => {
+            has_aggregate(left) || (*op != BinOp::Refs && has_aggregate(right))
+        }
+        Expr::Tuple(items) => items.iter().any(has_aggregate),
         Expr::InList { expr, list } => {
             has_aggregate(expr) || list.iter().any(has_aggregate)
         }
@@ -5821,12 +6038,25 @@ fn raw_object_attribute(
     let mapping = db.config.object_table_of_kind(&obj.name, &obj.kind)?;
     let table = lookup_raw_table(db, &mapping.table)?;
     let id_field = mapping.id_field.as_deref().unwrap_or("ID");
-    let row_idx = (0..table.rows.len()).find(|&ri| {
+    let mut row_idx = (0..table.rows.len()).find(|&ri| {
         row_raw_value(table, ri, id_field)
             .and_then(|v| raw_ref_hex_key(&v))
-            .map(|key| key == reference.key)
+            .map(|key| key.eq_ignore_ascii_case(&reference.key))
             .unwrap_or(false)
-    })?;
+    });
+    if row_idx.is_none() {
+        // References loaded from `.dt` are keyed by code (or by a
+        // disambiguated code), not by the raw row UUID; fall back to the
+        // mapping code field.
+        if let Some(code_field) = mapping.code_field.as_deref() {
+            row_idx = (0..table.rows.len()).find(|&ri| {
+                row_raw_value(table, ri, code_field)
+                    .map(|v| raw_key_text(&v).as_deref() == Some(reference.key.as_str()))
+                    .unwrap_or(false)
+            });
+        }
+    }
+    let row_idx = row_idx?;
     let raw_field = match want {
         "код" | "code" => mapping.code_field.clone(),
         "наименование" | "description" => mapping.description_field.clone(),
@@ -5949,6 +6179,27 @@ fn ref_attribute(db: &Db, reference: &Ref, attr: &str) -> Option<Value> {
                     }
                 }
             }
+            ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes
+            | ObjectKind::ExchangePlan
+            | ObjectKind::FilterCriterion => {
+                if let Some(item) = db
+                    .object_items(&obj.name)
+                    .iter()
+                    .find(|i| i.code.eq_ignore_ascii_case(&reference.key))
+                {
+                    return Some(match want.as_str() {
+                        "код" | "code" => Value::String(item.code.clone()),
+                        "наименование" | "description" => {
+                            Value::String(item.description.clone())
+                        }
+                        "пометкаудаления" | "marked" => Value::Bool(item.marked),
+                        "ссылка" | "ref" | "reference" => Value::Ref(reference.clone()),
+                        _ => attr_value(&item.attrs, attr).unwrap_or(Value::Undefined),
+                    });
+                }
+            }
             _ => {}
         }
         if let Some(v) = raw_object_attribute(db, obj, reference, &want) {
@@ -6012,6 +6263,34 @@ fn build_projections(
                         expr: Expr::Field(vec![col.clone()]),
                         output: col.clone(),
                     });
+                }
+            }
+            SelectItem::QualifiedStar(parts) => {
+                let ns = parts
+                    .iter()
+                    .map(|s| s.to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let ns_fields = source.schema.namespaces.get(&ns).ok_or_else(|| {
+                    QueryError::UnknownField(parts.join("."))
+                })?;
+                let mut any = false;
+                for col in &source.columns {
+                    if ns_fields
+                        .values()
+                        .any(|v| v.eq_ignore_ascii_case(col))
+                    {
+                        let mut path = parts.clone();
+                        path.push(col.clone());
+                        projections.push(Projection {
+                            expr: Expr::Field(path),
+                            output: col.clone(),
+                        });
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Err(QueryError::UnknownField(parts.join(".")));
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -6119,6 +6398,13 @@ fn eval_expr(
         Expr::Undefined => Ok(Value::Undefined),
         Expr::Null => Ok(Value::Null),
         Expr::Field(path) => eval_field(path, row, env),
+        Expr::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(eval_expr(item, row, env)?);
+            }
+            Ok(Value::Array(out))
+        }
         Expr::Param(name) => lookup_param(env.params, name)
             .cloned()
             .ok_or_else(|| QueryError::Unsupported(format!("parameter not found: &{}", name))),
@@ -6135,7 +6421,13 @@ fn eval_expr(
             let mut found = false;
             for item in list {
                 let iv = eval_expr(item, row, env)?;
-                if values_equal(&v, &iv) {
+                // 1C expands array/collection parameters in `В (&Список)`.
+                if let Value::Array(items) = &iv {
+                    if items.iter().any(|x| values_equal(&v, x)) {
+                        found = true;
+                        break;
+                    }
+                } else if values_equal(&v, &iv) {
                     found = true;
                     break;
                 }
@@ -6143,8 +6435,7 @@ fn eval_expr(
             Ok(Value::Bool(found))
         }
         Expr::InSubquery { expr, query } => {
-            let v = eval_expr(expr, row, env)?;
-            let values = env
+            let rows = env
                 .subqueries
                 .get(&subquery_key(query))
                 .ok_or_else(|| {
@@ -6152,7 +6443,21 @@ fn eval_expr(
                 })?;
             // 1C's `IN (subquery)` is definite (NULL operands/rows do not
             // match and yield false rather than unknown).
-            Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
+            if let Expr::Tuple(items) = expr.as_ref() {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(eval_expr(item, row, env)?);
+                }
+                Ok(Value::Bool(rows.iter().any(|r| {
+                    r.len() == vals.len()
+                        && r.iter().zip(vals.iter()).all(|(iv, v)| values_equal(iv, v))
+                })))
+            } else {
+                let v = eval_expr(expr, row, env)?;
+                Ok(Value::Bool(rows.iter().any(|r| {
+                    r.first().map(|iv| values_equal(&v, iv)).unwrap_or(false)
+                })))
+            }
         }
         Expr::Between { expr, low, high } => {
             let v = eval_expr(expr, row, env)?;
@@ -6202,6 +6507,10 @@ fn eval_expr(
             let v = eval_expr(expr, row, env)?;
             apply_cast(v, type_name)
         }
+        Expr::Deref { expr, path } => {
+            let v = eval_expr(expr, row, env)?;
+            deref_value(v, path, env.db)
+        }
         Expr::Unary { op, expr } => {
             let v = eval_expr(expr, row, env)?;
             apply_unary(*op, v)
@@ -6225,6 +6534,10 @@ fn eval_expr(
                     Ok(l.or(r).to_value())
                 }
             }
+            BinOp::Refs => {
+                let l = eval_expr(left, row, env)?;
+                Ok(Value::Bool(ref_matches_type(env.db, &l, right)))
+            }
             _ => {
                 let l = eval_expr(left, row, env)?;
                 let r = eval_expr(right, row, env)?;
@@ -6237,6 +6550,17 @@ fn eval_expr(
 fn value_ref_value(db: &Db, path: &[String]) -> Value {
     let last = path.last().map(|s| s.as_str()).unwrap_or("");
     let lower = last.to_lowercase();
+    // Built-in platform enumerations can be referenced in queries without the
+    // `Перечисление.` prefix, e.g. `ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход)`.
+    if path.len() == 2 {
+        let head = path[0].to_lowercase();
+        if head == "виддвижениянакопления" || head == "accumulationmovementkind" {
+            return Value::Ref(Ref::new("ВидДвиженияНакопления", last));
+        }
+        if head == "виддвижениябухгалтерии" || head == "accountingmovementkind" {
+            return Value::Ref(Ref::new("ВидДвиженияБухгалтерии", last));
+        }
+    }
     if path.len() >= 2 {
         let kind = kind_prefix_kind(&path[0]);
         let raw_object = path[1].as_str();
@@ -6487,6 +6811,18 @@ fn presentation_of_value(db: &Db, v: &Value) -> String {
     }
 }
 
+/// Dereferences a field path through a reference value
+/// (`ВЫРАЗИТЬ(... КАК Справочник.X).Поле`).
+fn deref_value(mut v: Value, path: &[String], db: &Db) -> Result<Value, QueryError> {
+    for seg in path {
+        v = match v {
+            Value::Ref(r) => ref_attribute(db, &r, seg).unwrap_or(Value::Undefined),
+            _ => return Ok(Value::Undefined),
+        };
+    }
+    Ok(v)
+}
+
 fn apply_cast(value: Value, type_name: &str) -> Result<Value, QueryError> {
     let lower = type_name.trim().to_lowercase();
     if lower.starts_with("строка") || lower.starts_with("string") {
@@ -6575,6 +6911,50 @@ fn eval_function_with(
                 }
             }
             Ok(Value::Null)
+        }
+        "датавремя" | "datetime" => {
+            if !(3..=6).contains(&args.len()) {
+                return Err(QueryError::Syntax(format!(
+                    "ДАТАВРЕМЯ requires 3 to 6 arguments, got {}",
+                    args.len()
+                )));
+            }
+            let mut nums: Vec<i64> = Vec::with_capacity(6);
+            for arg in args {
+                let v = eval_arg(arg)?;
+                if is_null_value(&v) {
+                    return Ok(Value::Null);
+                }
+                let Some(n) = value_as_number(&v) else {
+                    return Err(QueryError::Syntax(
+                        "ДАТАВРЕМЯ arguments must be numbers".into(),
+                    ));
+                };
+                if !n.is_finite() || n.fract() != 0.0 {
+                    return Err(QueryError::Syntax(
+                        "ДАТАВРЕМЯ arguments must be integers".into(),
+                    ));
+                }
+                nums.push(n as i64);
+            }
+            let (y, mo, d) = (nums[0], nums[1], nums[2]);
+            let h = *nums.get(3).unwrap_or(&0);
+            let mi = *nums.get(4).unwrap_or(&0);
+            let se = *nums.get(5).unwrap_or(&0);
+            if !(1..=9999).contains(&y)
+                || !(1..=12).contains(&mo)
+                || !(1..=days_in_month(y, mo)).contains(&d)
+                || !(0..=23).contains(&h)
+                || !(0..=59).contains(&mi)
+                || !(0..=59).contains(&se)
+            {
+                return Err(QueryError::Syntax(format!(
+                    "ДАТАВРЕМЯ arguments out of range: {}-{}-{} {}:{}:{}",
+                    y, mo, d, h, mi, se
+                )));
+            }
+            let key = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se;
+            Ok(Value::Date(format_date_key(key)))
         }
         "типзначения" | "valuetype" | "type" => {
             if let Some(Expr::Field(path)) = args.first() {
@@ -6879,6 +7259,25 @@ fn eval_function_with(
             let p = parse_periodicity(&period_name)?;
             Ok(Value::Date(format_date_key(period_bucket_start(key, p))))
         }
+        "конецпериода" | "endofperiod" => {
+            if args.len() < 2 {
+                return Err(QueryError::Syntax(
+                    "КОНЕЦПЕРИОДА requires a date and a period".into(),
+                ));
+            }
+            let value = eval_arg(&args[0])?;
+            let Some(key) = date_key_of_value(&value) else {
+                return Ok(Value::Undefined);
+            };
+            let period_name = match period_unit_from_expr(&args[1]) {
+                Some(unit) => unit,
+                None => eval_arg(&args[1])?.to_1c_string(),
+            };
+            let p = parse_periodicity(&period_name)?;
+            let start = period_bucket_start(key, p);
+            let end = next_period_bucket_start(start, p) - 1;
+            Ok(Value::Date(format_date_key(end)))
+        }
         _ => Err(QueryError::Unsupported(format!(
             "query function '{}' is not supported",
             name
@@ -6966,6 +7365,10 @@ fn eval_group_expr(
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
             apply_cast(v, type_name)
         }
+        Expr::Deref { expr, path } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            deref_value(v, path, env.db)
+        }
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
                 let l = Truth::from_value(&eval_group_expr(
@@ -6991,6 +7394,10 @@ fn eval_group_expr(
                     Ok(l.or(r).to_value())
                 }
             }
+            BinOp::Refs => {
+                let l = eval_group_expr(left, source, rows, env, aliases)?;
+                Ok(Value::Bool(ref_matches_type(env.db, &l, right)))
+            }
             _ => {
                 let l = eval_group_expr(left, source, rows, env, aliases)?;
                 let r = eval_group_expr(right, source, rows, env, aliases)?;
@@ -7005,7 +7412,12 @@ fn eval_group_expr(
             let mut found = false;
             for item in list {
                 let iv = eval_group_expr(item, source, rows, env, aliases)?;
-                if values_equal(&v, &iv) {
+                if let Value::Array(items) = &iv {
+                    if items.iter().any(|x| values_equal(&v, x)) {
+                        found = true;
+                        break;
+                    }
+                } else if values_equal(&v, &iv) {
                     found = true;
                     break;
                 }
@@ -7013,14 +7425,27 @@ fn eval_group_expr(
             Ok(Value::Bool(found))
         }
         Expr::InSubquery { expr, query } => {
-            let v = eval_group_expr(expr, source, rows, env, aliases)?;
-            let values = env
+            let sub_rows = env
                 .subqueries
                 .get(&subquery_key(query))
                 .ok_or_else(|| {
                     QueryError::Unsupported("subquery was not evaluated".into())
                 })?;
-            Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
+            if let Expr::Tuple(items) = expr.as_ref() {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(eval_group_expr(item, source, rows, env, aliases)?);
+                }
+                Ok(Value::Bool(sub_rows.iter().any(|r| {
+                    r.len() == vals.len()
+                        && r.iter().zip(vals.iter()).all(|(iv, v)| values_equal(iv, v))
+                })))
+            } else {
+                let v = eval_group_expr(expr, source, rows, env, aliases)?;
+                Ok(Value::Bool(sub_rows.iter().any(|r| {
+                    r.first().map(|iv| values_equal(&v, iv)).unwrap_or(false)
+                })))
+            }
         }
         Expr::Between { expr, low, high } => {
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
@@ -7314,8 +7739,41 @@ fn eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, QueryError> {
         BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
             Ok(truth_compare(op, &l, &r).to_value())
         }
-        BinOp::And | BinOp::Or => unreachable!(),
+        BinOp::And | BinOp::Or | BinOp::Refs => unreachable!(),
     }
+}
+
+/// Evaluates `left ССЫЛКА <TypePath>`: whether `left` is a reference of the
+/// named metadata type (e.g. `Документ.ДоговорРаботыУслуги`).
+fn ref_matches_type(db: &Db, value: &Value, type_expr: &Expr) -> bool {
+    let Value::Ref(r) = value else { return false };
+    let Expr::Field(path) = type_expr else { return false };
+    let Some(last) = path.last() else { return false };
+    let object = r.object.rsplit('.').next().unwrap_or(&r.object);
+    if !object.eq_ignore_ascii_case(last) {
+        return false;
+    }
+    if path.len() >= 2 {
+        let prefix = path[path.len() - 2].as_str();
+        if let Some(want_kind) = kind_prefix_kind(prefix) {
+            let actual_kind = r
+                .object
+                .split('.')
+                .next()
+                .and_then(kind_prefix_kind)
+                .or_else(|| {
+                    db.config
+                        .objects
+                        .iter()
+                        .find(|o| o.name.eq_ignore_ascii_case(object))
+                        .map(|o| o.kind.clone())
+                });
+            if actual_kind != Some(want_kind) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// SQL NULL is only `Value::Null`. 1C keeps `Неопределено` (Undefined) as a
@@ -7644,27 +8102,35 @@ fn collect_expr_subqueries(
     db: &Db,
     params: &BTreeMap<String, Value>,
     temps: &BTreeMap<String, QueryResult>,
-    out: &mut HashMap<usize, Vec<Value>>,
+    out: &mut HashMap<usize, Vec<Vec<Value>>>,
 ) -> Result<(), QueryError> {
     match expr {
         Expr::InSubquery { expr, query } => {
             collect_expr_subqueries(expr, db, params, temps, out)?;
             let result = execute_query_ctx(db, query, params, temps)?;
-            if result.columns.len() != 1 {
+            if result.columns.is_empty() {
+                return Err(QueryError::Syntax(
+                    "subquery in IN/В must return at least one column".into(),
+                ));
+            }
+            let expected_cols = match expr.as_ref() {
+                Expr::Tuple(items) => items.len(),
+                _ => 1,
+            };
+            if result.columns.len() != expected_cols {
                 return Err(QueryError::Syntax(format!(
-                    "subquery in IN/В must return exactly one column, got {}",
-                    result.columns.len()
+                    "subquery in IN/В returns {} columns, expected {}",
+                    result.columns.len(),
+                    expected_cols
                 )));
             }
-            let values: Vec<Value> = result
-                .rows
-                .into_iter()
-                .map(|mut row| row.remove(0))
-                .collect();
-            out.insert(subquery_key(query), values);
+            out.insert(subquery_key(query), result.rows);
             collect_subqueries(query, db, params, temps, out)?;
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Deref { expr, .. } => {
             collect_expr_subqueries(expr, db, params, temps, out)?;
         }
         Expr::Aggregate { arg, .. } => {
@@ -7693,9 +8159,16 @@ fn collect_expr_subqueries(
                 collect_expr_subqueries(arg, db, params, temps, out)?;
             }
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_expr_subqueries(item, db, params, temps, out)?;
+            }
+        }
+        Expr::Binary { op, left, right } => {
             collect_expr_subqueries(left, db, params, temps, out)?;
-            collect_expr_subqueries(right, db, params, temps, out)?;
+            if *op != BinOp::Refs {
+                collect_expr_subqueries(right, db, params, temps, out)?;
+            }
         }
         Expr::InList { expr, list } => {
             collect_expr_subqueries(expr, db, params, temps, out)?;
@@ -7722,7 +8195,7 @@ fn collect_source_subqueries(
     db: &Db,
     params: &BTreeMap<String, Value>,
     temps: &BTreeMap<String, QueryResult>,
-    out: &mut HashMap<usize, Vec<Value>>,
+    out: &mut HashMap<usize, Vec<Vec<Value>>>,
 ) -> Result<(), QueryError> {
     for arg in &src.args {
         if let Some(arg) = arg {
@@ -7740,7 +8213,7 @@ fn collect_subqueries(
     db: &Db,
     params: &BTreeMap<String, Value>,
     temps: &BTreeMap<String, QueryResult>,
-    out: &mut HashMap<usize, Vec<Value>>,
+    out: &mut HashMap<usize, Vec<Vec<Value>>>,
 ) -> Result<(), QueryError> {
     collect_source_subqueries(&query.source, db, params, temps, out)?;
     for join in &query.joins {
@@ -7777,35 +8250,74 @@ pub fn execute_package(
     statements: &[Statement],
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult, QueryError> {
-    let mut temps: BTreeMap<String, QueryResult> = BTreeMap::new();
-    let mut last = QueryResult {
+    let results = execute_package_all(db, statements, params)?;
+    Ok(results.into_iter().last().unwrap_or(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
-    };
+    }))
+}
+
+/// Executes a query package and returns one result per `ВЫБРАТЬ` statement,
+/// mirroring 1C `Запрос.ВыполнитьПакет()`. `ПОМЕСТИТЬ` produces a single row
+/// with column `Количество` (number of rows placed into the temporary table);
+/// `УНИЧТОЖИТЬ` is a command and produces none.
+pub fn execute_package_all(
+    db: &Db,
+    statements: &[Statement],
+    params: &BTreeMap<String, Value>,
+) -> Result<Vec<QueryResult>, QueryError> {
+    Ok(execute_package_all_with_temps(db, statements, params)?.0)
+}
+
+/// Like [`execute_package_all`], additionally returning the schemas (column
+/// names) of temporary tables left in the package at the end.
+pub fn execute_package_all_with_temps(
+    db: &Db,
+    statements: &[Statement],
+    params: &BTreeMap<String, Value>,
+) -> Result<(Vec<QueryResult>, BTreeMap<String, Vec<String>>), QueryError> {
+    let (results, temps) =
+        execute_package_all_with_state(db, statements, params, &BTreeMap::new())?;
+    let schemas = temps
+        .into_iter()
+        .map(|(name, result)| (name, result.columns))
+        .collect();
+    Ok((results, schemas))
+}
+
+/// Like [`execute_package_all_with_temps`], but starts from an existing map
+/// of temporary tables and returns the full resulting temp-table contents.
+/// This lets `МенеджерВременныхТаблиц` keep state instead of replaying all
+/// previous statements on every query.
+pub fn execute_package_all_with_state(
+    db: &Db,
+    statements: &[Statement],
+    params: &BTreeMap<String, Value>,
+    initial_temps: &BTreeMap<String, QueryResult>,
+) -> Result<(Vec<QueryResult>, BTreeMap<String, QueryResult>), QueryError> {
+    let mut temps = initial_temps.clone();
+    let mut results = Vec::new();
     for statement in statements {
         match statement {
             Statement::Destroy(name) => {
                 temps.remove(&name.to_lowercase());
-                last = QueryResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                };
             }
             Statement::Query(query) => {
                 let result = execute_query_ctx(db, query, params, &temps)?;
                 if let Some(name) = &query.into {
+                    let count = result.rows.len() as f64;
                     temps.insert(name.to_lowercase(), result);
-                    last = QueryResult {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                    };
+                    results.push(QueryResult {
+                        columns: vec!["Количество".into()],
+                        rows: vec![vec![Value::Number(count)]],
+                    });
                 } else {
-                    last = result;
+                    results.push(result);
                 }
             }
         }
     }
-    Ok(last)
+    Ok((results, temps))
 }
 
 #[allow(dead_code)]
@@ -7994,6 +8506,7 @@ fn collect_dimension_refs(expr: &Expr, dims: &[String], out: &mut Vec<String>) {
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
+        | Expr::Deref { expr, .. }
         | Expr::Aggregate { arg: Some(expr), .. } => {
             collect_dimension_refs(expr, dims, out)
         }
@@ -8018,9 +8531,16 @@ fn collect_dimension_refs(expr: &Expr, dims: &[String], out: &mut Vec<String>) {
                 collect_dimension_refs(a, dims, out);
             }
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_dimension_refs(item, dims, out);
+            }
+        }
+        Expr::Binary { op, left, right } => {
             collect_dimension_refs(left, dims, out);
-            collect_dimension_refs(right, dims, out);
+            if *op != BinOp::Refs {
+                collect_dimension_refs(right, dims, out);
+            }
         }
         Expr::InList { expr, list } => {
             collect_dimension_refs(expr, dims, out);
@@ -8066,7 +8586,7 @@ fn rollup_accounting_source(
     let mut keys: Vec<String> = Vec::new();
     for item in &query.select {
         match item {
-            SelectItem::Star => keys = dims.clone(),
+            SelectItem::Star | SelectItem::QualifiedStar(_) => keys = dims.clone(),
             SelectItem::Expr { expr, .. } => collect_dimension_refs(expr, &dims, &mut keys),
         }
     }
@@ -8195,7 +8715,7 @@ fn execute_query_single(
 
     let select_has_agg = query.select.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => has_aggregate(expr),
-        SelectItem::Star => false,
+        SelectItem::Star | SelectItem::QualifiedStar(_) => false,
     });
     let order_has_agg = query.order_by.iter().any(|item| has_aggregate(&item.expr));
     let aggregated = !query.group_by.is_empty()

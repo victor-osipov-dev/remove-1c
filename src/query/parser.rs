@@ -93,6 +93,8 @@ pub enum AggFunc {
 #[derive(Debug, Clone)]
 pub enum SelectItem {
     Star,
+    /// `Alias.*` / `Source.Path.*`: expands all fields of the named source.
+    QualifiedStar(Vec<String>),
     Expr { expr: Expr, alias: Option<String> },
 }
 
@@ -109,6 +111,7 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Refs,
     Eq,
     Ne,
     Lt,
@@ -142,8 +145,15 @@ pub enum Expr {
     ValueRef(Vec<String>),
     /// `ВЫРАЗИТЬ(выражение КАК Тип)` (modeled cast).
     Cast { expr: Box<Expr>, type_name: String },
+    /// Postfix field dereference on a primary expression, e.g.
+    /// `ВЫРАЗИТЬ(Т.Сотрудник КАК Справочник.Сотрудники).ФизическоеЛицо`.
+    Deref { expr: Box<Expr>, path: Vec<String> },
     InList { expr: Box<Expr>, list: Vec<Expr> },
-    /// `expr В (ВЫБРАТЬ ...)`; subquery must return one column.
+    /// Parenthesized tuple `(a, b, ...)` used e.g. in
+    /// `(a, b) В (ВЫБРАТЬ ...)`.
+    Tuple(Vec<Expr>),
+    /// `expr В (ВЫБРАТЬ ...)`; subquery must return one column (or as many
+    /// columns as the left-hand tuple).
     InSubquery { expr: Box<Expr>, query: Box<Query> },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr> },
     Like { expr: Box<Expr>, pattern: Box<Expr> },
@@ -546,6 +556,8 @@ impl Parser {
         loop {
             if self.eat_tok(&Tok::Star) {
                 select.push(SelectItem::Star);
+            } else if let Some(parts) = self.try_parse_qualified_star() {
+                select.push(SelectItem::QualifiedStar(parts));
             } else {
                 let expr = self.parse_expr()?;
                 let alias = if self.eat_word(&["как", "as"]) {
@@ -583,46 +595,7 @@ impl Parser {
         };
 
         let mut joins = Vec::new();
-        loop {
-            // Comma-separated source = cross join.
-            if self.eat_tok(&Tok::Comma) {
-                let join_source = self.parse_source_ref()?;
-                joins.push(JoinClause {
-                    kind: JoinKind::Cross,
-                    source: join_source,
-                    on: None,
-                });
-                continue;
-            }
-            let kind = if self.eat_word(&["полное", "full"]) {
-                let _ = self.eat_word(&["внешнее", "outer"]);
-                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
-                JoinKind::Full
-            } else if self.eat_word(&["левое", "left"]) {
-                let _ = self.eat_word(&["внешнее", "outer"]);
-                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
-                JoinKind::Left
-            } else if self.eat_word(&["правое", "right"]) {
-                let _ = self.eat_word(&["внешнее", "outer"]);
-                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
-                JoinKind::Right
-            } else if self.eat_word(&["внутреннее", "inner"]) {
-                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
-                JoinKind::Inner
-            } else if self.eat_word(&["соединение", "join"]) {
-                JoinKind::Inner
-            } else {
-                break;
-            };
-            let join_source = self.parse_source_ref()?;
-            self.expect_word(&["по", "on"], "ПО/ON")?;
-            let on = self.parse_expr()?;
-            joins.push(JoinClause {
-                kind,
-                source: join_source,
-                on: Some(on),
-            });
-        }
+        self.parse_join_list(&mut joins)?;
 
         let where_expr = if self.eat_word(&["где", "where"]) {
             Some(self.parse_expr()?)
@@ -662,6 +635,82 @@ impl Parser {
             into,
             totals: None,
         })
+    }
+
+    fn parse_join_list(&mut self, joins: &mut Vec<JoinClause>) -> Result<(), QueryError> {
+        loop {
+            // Comma-separated source = cross join.
+            if self.eat_tok(&Tok::Comma) {
+                let join_source = self.parse_source_ref()?;
+                let mut nested = Vec::new();
+                self.parse_nested_join_groups(&mut nested)?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Cross,
+                    source: join_source,
+                    on: None,
+                });
+                joins.extend(nested);
+                continue;
+            }
+            // 1C join group `{ ... }`: its join clauses are flattened in
+            // order into the result join list.
+            if self.eat_tok(&Tok::LBrace) {
+                self.parse_join_list(joins)?;
+                if !self.eat_tok(&Tok::RBrace) {
+                    return Err(QueryError::Syntax(
+                        "expected '}' closing join group".into(),
+                    ));
+                }
+                continue;
+            }
+            let kind = if self.eat_word(&["полное", "full"]) {
+                let _ = self.eat_word(&["внешнее", "outer"]);
+                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
+                JoinKind::Full
+            } else if self.eat_word(&["левое", "left"]) {
+                let _ = self.eat_word(&["внешнее", "outer"]);
+                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
+                JoinKind::Left
+            } else if self.eat_word(&["правое", "right"]) {
+                let _ = self.eat_word(&["внешнее", "outer"]);
+                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
+                JoinKind::Right
+            } else if self.eat_word(&["внутреннее", "inner"]) {
+                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
+                JoinKind::Inner
+            } else if self.eat_word(&["соединение", "join"]) {
+                JoinKind::Inner
+            } else {
+                break;
+            };
+            let join_source = self.parse_source_ref()?;
+            let mut nested = Vec::new();
+            self.parse_nested_join_groups(&mut nested)?;
+            self.expect_word(&["по", "on"], "ПО/ON")?;
+            let on = self.parse_expr()?;
+            joins.push(JoinClause {
+                kind,
+                source: join_source,
+                on: Some(on),
+            });
+            joins.extend(nested);
+        }
+        Ok(())
+    }
+
+    fn parse_nested_join_groups(
+        &mut self,
+        nested: &mut Vec<JoinClause>,
+    ) -> Result<(), QueryError> {
+        while self.eat_tok(&Tok::LBrace) {
+            self.parse_join_list(nested)?;
+            if !self.eat_tok(&Tok::RBrace) {
+                return Err(QueryError::Syntax(
+                    "expected '}' closing join group".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn parse_source_ref(&mut self) -> Result<SourceRef, QueryError> {
@@ -875,6 +924,15 @@ impl Parser {
                         left = maybe_negate(pred, negated);
                         continue;
                     }
+                    if self.eat_word(&["ссылка", "refs"]) {
+                        let type_expr = self.parse_additive()?;
+                        left = Expr::Binary {
+                            op: BinOp::Refs,
+                            left: Box::new(left),
+                            right: Box::new(type_expr),
+                        };
+                        continue;
+                    }
                     if self.eat_word(&["между", "between"]) {
                         let low = self.parse_additive()?;
                         self.expect_word(&["и", "and"], "И/AND")?;
@@ -1003,7 +1061,52 @@ impl Parser {
         }
     }
 
+    /// Consumes `Alias.*` or `Alias.Nested.*` in a SELECT list and returns
+    /// the qualifier path. Leaves the cursor untouched when the lookahead does
+    /// not end with `.*`.
+    fn try_parse_qualified_star(&mut self) -> Option<Vec<String>> {
+        let mut i = self.pos;
+        let mut parts = Vec::new();
+        loop {
+            match self.tokens.get(i) {
+                Some(Tok::Ident(w)) => {
+                    parts.push(w.clone());
+                    i += 1;
+                }
+                _ => return None,
+            }
+            match self.tokens.get(i) {
+                Some(Tok::Dot) => {
+                    if matches!(self.tokens.get(i + 1), Some(Tok::Star)) {
+                        self.pos = i + 2;
+                        return Some(parts);
+                    }
+                    i += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, QueryError> {
+        let mut expr = self.parse_primary_atom()?;
+        // Plain field paths already consume their dots in `parse_primary_atom`,
+        // so the loop below only triggers after parenthesized expressions,
+        // `ВЫРАЗИТЬ(...)`, function calls, etc.
+        let mut path = Vec::new();
+        while self.eat_tok(&Tok::Dot) {
+            path.push(self.expect_ident("field name after '.'")?);
+        }
+        if !path.is_empty() {
+            expr = Expr::Deref {
+                expr: Box::new(expr),
+                path,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary_atom(&mut self) -> Result<Expr, QueryError> {
         match self.peek().clone() {
             Tok::Number(n) => {
                 self.advance();
@@ -1023,14 +1126,31 @@ impl Parser {
             }
             Tok::LParen => {
                 self.advance();
-                let e = self.parse_expr()?;
+                let first = self.parse_expr()?;
+                if self.eat_tok(&Tok::Comma) {
+                    let mut items = vec![first];
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if self.eat_tok(&Tok::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if !self.eat_tok(&Tok::RParen) {
+                        return Err(QueryError::Syntax(format!(
+                            "expected ')' after tuple, found {:?}",
+                            self.peek()
+                        )));
+                    }
+                    return Ok(Expr::Tuple(items));
+                }
                 if !self.eat_tok(&Tok::RParen) {
                     return Err(QueryError::Syntax(format!(
                         "expected ')', found {:?}",
                         self.peek()
                     )));
                 }
-                Ok(e)
+                Ok(first)
             }
             Tok::Ident(word) => {
                 let lower = word.to_lowercase();

@@ -1185,6 +1185,8 @@ pub enum CompiledValue {
     HostRef(u64),
     /// Ordered collection (minimal support for iterators / host round-trips).
     Array(Vec<CompiledValue>),
+    /// Opaque iterator handle allocated by `Iter` inside the VM.
+    Iterator(u64),
 }
 
 impl CompiledValue {
@@ -1220,6 +1222,7 @@ impl CompiledValue {
             CompiledValue::Date(d) => d.to_string(),
             CompiledValue::HostRef(id) => format!("<host:{}>", id),
             CompiledValue::Array(items) => format!("<array:{}>", items.len()),
+            CompiledValue::Iterator(id) => format!("<iterator:{}>", id),
         }
     }
 }
@@ -1466,6 +1469,15 @@ pub struct CompiledVm<'a> {
     step_limit: usize,
     max_depth: usize,
     host: Option<&'a mut dyn CompiledHost>,
+    iterators: Vec<IteratorState>,
+    /// Last raised exception description, consumed by `ОписаниеОшибки` (106).
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IteratorState {
+    items: Vec<CompiledValue>,
+    index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1473,6 +1485,8 @@ enum StackItem {
     Value(CompiledValue),
     Local(usize),
     Global(usize),
+    /// Reference to a VM temp slot (target for `Assign`, value when read).
+    Temp(usize),
     /// Property target for read/assign: (target, prop_name).
     Property(CompiledValue, String),
     /// Index target for read/assign: (target, index).
@@ -1503,6 +1517,8 @@ impl<'a> CompiledVm<'a> {
             step_limit: 1_000_000,
             max_depth: 8,
             host: None,
+            iterators: Vec::new(),
+            last_error: None,
         }
     }
 
@@ -1662,7 +1678,7 @@ impl<'a> CompiledVm<'a> {
                     stack.push(StackItem::Index(target, index));
                 }
                 14 => {
-                    // Iter: pop collection, push iterator state as HostRef-like array marker via temp stack.
+                    // Iter: pop collection, create a VM-owned iterator handle.
                     let coll = self.pop_value(&mut stack, &frame, ip)?;
                     let items = if let Some(host) = self.host.as_deref_mut() {
                         host.iterate(&coll).map_err(|message| CompiledEvalError::Host { at: ip, message })?
@@ -1672,56 +1688,118 @@ impl<'a> CompiledVm<'a> {
                             _ => return Err(CompiledEvalError::Host { at: ip, message: "iteration requires host or Array value".to_string() }),
                         }
                     };
-                    // Store iterator as temp pair: [index, items...] encoded in Array.
-                    let mut it = Vec::with_capacity(items.len() + 1);
-                    it.push(CompiledValue::Number(0.0));
-                    it.extend(items);
-                    stack.push(StackItem::Value(CompiledValue::Array(it)));
+                    self.iterators.push(IteratorState { items, index: 0 });
+                    let id = self.iterators.len() as u64;
+                    stack.push(StackItem::Value(CompiledValue::Iterator(id)));
                 }
                 15 => {
-                    // Next: iterator protocol for synthetic/host-backed iterators.
-                    // Supported stack layouts:
-                    //   [..., iter, var_ref] (var_ref on top)  OR  [..., var_ref, iter]
-                    let a = pop_item(&mut stack, ip)?;
-                    let b = pop_item(&mut stack, ip)?;
-                    let (var_item, it_item) = match (&a, &b) {
-                        (StackItem::Local(_) | StackItem::Global(_), StackItem::Value(CompiledValue::Array(_))) => (a, b),
-                        (StackItem::Value(CompiledValue::Array(_)), StackItem::Local(_) | StackItem::Global(_)) => (b, a),
-                        _ => (a, b), // best effort: assume top is var ref
-                    };
-                    let mut it_val = match it_item {
-                        StackItem::Value(v) => v,
-                        StackItem::Local(s) => frame.locals[s].clone(),
-                        StackItem::Global(s) => self.globals[s].clone(),
-                        _ => return Err(CompiledEvalError::UnsupportedTarget { at: ip, op: "Next(iter)" }),
-                    };
-                    let next_item = match &mut it_val {
-                        CompiledValue::Array(items) if !items.is_empty() => {
-                            let idx = match items[0] {
-                                CompiledValue::Number(n) => n as usize,
-                                _ => 0,
-                            };
-                            let data_len = items.len().saturating_sub(1);
-                            if idx < data_len {
-                                let value = items[idx + 1].clone();
-                                items[0] = CompiledValue::Number((idx + 1) as f64);
-                                Some(value)
-                            } else {
-                                None
+                    if arg == 0 {
+                        // Real 1C compiler loop: `LdLoc elemVar; Next 0; JmpFalse end`.
+                        // The variable holds the iterator handle (copied from a temp);
+                        // Next advances it, stores the next element back into the
+                        // variable and pushes a Boolean result.
+                        let target_item = pop_item(&mut stack, ip)?;
+                        let it_val = match &target_item {
+                            StackItem::Local(s) => frame.locals[*s].clone(),
+                            StackItem::Global(s) => self.globals[*s].clone(),
+                            StackItem::Temp(t) => frame.temps.get(*t).cloned().unwrap_or(CompiledValue::Undefined),
+                            StackItem::Value(v) => v.clone(),
+                            _ => return Err(CompiledEvalError::UnsupportedTarget { at: ip, op: "Next" }),
+                        };
+                        let next = match it_val {
+                            CompiledValue::Iterator(id) => {
+                                let idx = (id as usize).saturating_sub(1);
+                                let state = self.iterators.get_mut(idx).ok_or_else(|| CompiledEvalError::Host {
+                                    at: ip,
+                                    message: format!("unknown iterator handle {}", id),
+                                })?;
+                                if state.index < state.items.len() {
+                                    let v = state.items[state.index].clone();
+                                    state.index += 1;
+                                    Some(v)
+                                } else {
+                                    None
+                                }
                             }
+                            _ => return Err(CompiledEvalError::TypeError {
+                                at: ip,
+                                op: "Next",
+                                detail: format!("expected iterator, got {:?}", it_val),
+                            }),
+                        };
+                        if let Some(value) = next {
+                            match target_item {
+                                StackItem::Local(slot) => frame.locals[slot] = value,
+                                StackItem::Global(slot) => self.globals[slot] = value,
+                                StackItem::Temp(t) => {
+                                    if frame.temps.len() <= t { frame.temps.resize(t + 1, CompiledValue::Undefined); }
+                                    frame.temps[t] = value;
+                                }
+                                _ => return Err(CompiledEvalError::InvalidAssignTarget { at: ip }),
+                            }
+                            stack.push(StackItem::Value(CompiledValue::Bool(true)));
+                        } else {
+                            stack.push(StackItem::Value(CompiledValue::Bool(false)));
                         }
-                        _ => return Err(CompiledEvalError::UnsupportedTarget { at: ip, op: "Next" }),
-                    };
-                    if let Some(value) = next_item {
-                        match var_item {
-                            StackItem::Local(slot) => frame.locals[slot] = value,
-                            StackItem::Global(slot) => self.globals[slot] = value,
-                            _ => return Err(CompiledEvalError::InvalidAssignTarget { at: ip }),
-                        }
-                        stack.push(StackItem::Value(it_val));
                     } else {
-                        ip = check_jump(ip, arg, commands.len())?;
-                        continue;
+                        // Synthetic single-op form: [.., iter, var_ref]; jump to arg on end.
+                        let a = pop_item(&mut stack, ip)?;
+                        let b = pop_item(&mut stack, ip)?;
+                        let (var_item, it_item) = match (&a, &b) {
+                            (StackItem::Local(_) | StackItem::Global(_), StackItem::Value(CompiledValue::Iterator(_))) => (a, b),
+                            (StackItem::Value(CompiledValue::Iterator(_)), StackItem::Local(_) | StackItem::Global(_)) => (b, a),
+                            (StackItem::Local(_) | StackItem::Global(_), StackItem::Value(CompiledValue::Array(_))) => (a, b),
+                            (StackItem::Value(CompiledValue::Array(_)), StackItem::Local(_) | StackItem::Global(_)) => (b, a),
+                            _ => (a, b),
+                        };
+                        let mut it_val = match it_item {
+                            StackItem::Value(v) => v,
+                            StackItem::Local(s) => frame.locals[s].clone(),
+                            StackItem::Global(s) => self.globals[s].clone(),
+                            _ => return Err(CompiledEvalError::UnsupportedTarget { at: ip, op: "Next(iter)" }),
+                        };
+                        let next_item = match &mut it_val {
+                            CompiledValue::Iterator(id) => {
+                                let idx = (*id as usize).saturating_sub(1);
+                                let state = self.iterators.get_mut(idx).ok_or_else(|| CompiledEvalError::Host {
+                                    at: ip,
+                                    message: format!("unknown iterator handle {}", id),
+                                })?;
+                                if state.index < state.items.len() {
+                                    let v = state.items[state.index].clone();
+                                    state.index += 1;
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            }
+                            CompiledValue::Array(items) if !items.is_empty() => {
+                                let idx = match items[0] {
+                                    CompiledValue::Number(n) => n as usize,
+                                    _ => 0,
+                                };
+                                let data_len = items.len().saturating_sub(1);
+                                if idx < data_len {
+                                    let value = items[idx + 1].clone();
+                                    items[0] = CompiledValue::Number((idx + 1) as f64);
+                                    Some(value)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => return Err(CompiledEvalError::UnsupportedTarget { at: ip, op: "Next" }),
+                        };
+                        if let Some(value) = next_item {
+                            match var_item {
+                                StackItem::Local(slot) => frame.locals[slot] = value,
+                                StackItem::Global(slot) => self.globals[slot] = value,
+                                _ => return Err(CompiledEvalError::InvalidAssignTarget { at: ip }),
+                            }
+                            stack.push(StackItem::Value(it_val));
+                        } else {
+                            ip = check_jump(ip, arg, commands.len())?;
+                            continue;
+                        }
                     }
                 }
                 16 => {
@@ -1730,6 +1808,10 @@ impl<'a> CompiledVm<'a> {
                     match target {
                         StackItem::Local(slot) => frame.locals[slot] = rhs,
                         StackItem::Global(slot) => self.globals[slot] = rhs,
+                        StackItem::Temp(t) => {
+                            if frame.temps.len() <= t { frame.temps.resize(t + 1, CompiledValue::Undefined); }
+                            frame.temps[t] = rhs;
+                        }
                         StackItem::Property(obj, name) => {
                             let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host { at: ip, message: "property assignment requires host".to_string() })?;
                             host.set_property(&obj, &name, rhs).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
@@ -1838,6 +1920,61 @@ impl<'a> CompiledVm<'a> {
                             }
                         } else {
                             stack.push(StackItem::Value(receiver));
+                        }
+                    }
+
+                    // Index expression as receiver: `Collection[key].Method(args)`
+                    // compiles to `<target>; <index>; LdIndex; <args>; ArgNum n; CallFunc Method`.
+                    if matches!(stack.last(), Some(StackItem::Index(_, _))) {
+                        let receiver = self.pop_value(&mut stack, &frame, ip)?;
+                        let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host { at: ip, message: format!("method call `{}` requires host", name) })?;
+                        let result = host.call_method(&receiver, &name, &call_args).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
+                        frame.last_return = result;
+                        ip += 1;
+                        continue;
+                    }
+
+                    // Receiver held in a local/global variable: `Var.Method(args)`
+                    // compiles to `LdLoc/LdVar Var; <args>; ArgNum n; CallFunc Method`.
+                    // If the top of stack is still a variable slot, treat it as the
+                    // method receiver first and fall back to function resolution when
+                    // the value does not implement a method with that name.
+                    if matches!(
+                        stack.last(),
+                        Some(StackItem::Local(_)) | Some(StackItem::Global(_)) | Some(StackItem::Temp(_))
+                    ) {
+                        // A global receiver is typically a common module or a
+                        // platform object (`Модуль.Метод(...)`, `Метаданные.*`).
+                        // If the method call fails, never fall back to a local
+                        // procedure with the same name: exported wrappers in
+                        // compiled modules delegate to another module's method
+                        // of the same name, so a fallback would recurse forever
+                        // and hide the real error.
+                        let receiver_is_global = matches!(stack.last(), Some(StackItem::Global(_)));
+                        let receiver = self.pop_value(&mut stack, &frame, ip)?;
+                        let call = match self.host.as_deref_mut() {
+                            Some(host) => Some(host.call_method(&receiver, &name, &call_args)),
+                            None => None,
+                        };
+                        match call {
+                            Some(Ok(result)) => {
+                                frame.last_return = result;
+                                ip += 1;
+                                continue;
+                            }
+                            Some(Err(message))
+                                if !receiver_is_global
+                                    && (message.contains("не поддерживается")
+                                        || message.contains("is not supported by host")) =>
+                            {
+                                stack.push(StackItem::Value(receiver));
+                            }
+                            Some(Err(message)) => {
+                                return Err(CompiledEvalError::Host { at: ip, message });
+                            }
+                            None => {
+                                stack.push(StackItem::Value(receiver));
+                            }
                         }
                     }
 
@@ -1956,11 +2093,14 @@ impl<'a> CompiledVm<'a> {
                 }
                 47 => {
                     // Raise: unwind to nearest try handler.
-                    let _exc = if stack.is_empty() {
+                    let exc = if stack.is_empty() {
                         CompiledValue::Undefined
                     } else {
                         self.pop_value(&mut stack, &frame, ip).unwrap_or(CompiledValue::Undefined)
                     };
+                    if !matches!(exc, CompiledValue::Undefined) {
+                        self.last_error = Some(exc.display_1c());
+                    }
                     if let Some(h) = frame.try_handlers.pop() {
                         stack.truncate(h.stack_len);
                         // Exception value is not modeled; push Undefined as placeholder.
@@ -1971,25 +2111,34 @@ impl<'a> CompiledVm<'a> {
                     return Err(CompiledEvalError::Host { at: ip, message: "unhandled exception (Raise)".to_string() });
                 }
                 48 => {
-                    // PutTmp: store copy of top value into temp slot arg.
-                    let v = self.peek_value(&stack, &frame, ip)?;
+                    // PutTmp: initialize a temp slot. Real compiler emits it with an
+                    // empty stack before a `foreach` loop; synthetic callers may have
+                    // the initial value on the stack.
                     let idx = arg.max(0) as usize;
                     if frame.temps.len() <= idx {
                         frame.temps.resize(idx + 1, CompiledValue::Undefined);
                     }
-                    frame.temps[idx] = v;
+                    if !stack.is_empty() {
+                        let v = self.peek_value(&stack, &frame, ip)?;
+                        frame.temps[idx] = v;
+                    }
                 }
                 49 => {
-                    // LdTmp: load temp slot arg.
+                    // LdTmp: push a reference to temp slot arg (valid target and value).
                     let idx = arg.max(0) as usize;
-                    let v = frame.temps.get(idx).cloned().unwrap_or(CompiledValue::Undefined);
-                    stack.push(StackItem::Value(v));
+                    if frame.temps.len() <= idx {
+                        frame.temps.resize(idx + 1, CompiledValue::Undefined);
+                    }
+                    stack.push(StackItem::Temp(idx));
                 }
                 50 => {
-                    // PopTmp: clear temp slot arg.
-                    let idx = arg.max(0) as usize;
-                    if idx < frame.temps.len() {
-                        frame.temps[idx] = CompiledValue::Undefined;
+                    // PopTmp: operand is the number of temp variables to pop;
+                    // PopTmp 0 is a no-op (values still referenced on the stack
+                    // must remain resolvable).
+                    if arg > 0 {
+                        let n = arg as usize;
+                        let new_len = frame.temps.len().saturating_sub(n);
+                        frame.temps.truncate(new_len);
                     }
                 }
                 51 => {
@@ -2003,6 +2152,27 @@ impl<'a> CompiledVm<'a> {
                     call_args.reverse();
                     let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host { at: ip, message: format!("constructor `{}` requires host", name) })?;
                     let obj = host.construct(&name, &call_args).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
+                    stack.push(StackItem::Value(obj));
+                }
+                111 => {
+                    // Новый <dynamic type name>: compiler layout for
+                    // `Новый <expr>()` without arguments is
+                    // `<lvalue target>; <type name>; LdUndef; Новый 0`.
+                    let top = self.pop_value(&mut stack, &frame, ip)?;
+                    let (type_name, call_args) = match &top {
+                        CompiledValue::Undefined => {
+                            let type_value = self.pop_value(&mut stack, &frame, ip)?;
+                            let name = match type_value {
+                                CompiledValue::String(s) => s,
+                                other => other.display_1c(),
+                            };
+                            (name, Vec::new())
+                        }
+                        CompiledValue::String(s) => (s.clone(), Vec::new()),
+                        other => (other.display_1c(), Vec::new()),
+                    };
+                    let host = self.host.as_deref_mut().ok_or(CompiledEvalError::Host { at: ip, message: format!("constructor `{}` requires host", type_name) })?;
+                    let obj = host.construct(&type_name, &call_args).map_err(|message| CompiledEvalError::Host { at: ip, message })?;
                     stack.push(StackItem::Value(obj));
                 }
                 53 => {
@@ -2221,6 +2391,11 @@ impl<'a> CompiledVm<'a> {
                     let r = if op == 103 { na.min(nb) } else { na.max(nb) };
                     stack.push(StackItem::Value(CompiledValue::Number(r)));
                 }
+                106 => {
+                    // ОписаниеОшибки: only meaningful inside an exception handler,
+                    // where the VM currently does not model the error object yet.
+                    stack.push(StackItem::Value(CompiledValue::String(self.last_error.clone().unwrap_or_default())));
+                }
                 107 => {
                     // ТипЗнч
                     let v = self.pop_value(&mut stack, &frame, ip)?;
@@ -2233,6 +2408,7 @@ impl<'a> CompiledVm<'a> {
                         CompiledValue::Date(_) => "Дата",
                         CompiledValue::Empty => "Неопределено",
                         CompiledValue::Array(_) => "Массив",
+                        CompiledValue::Iterator(_) => "Итератор",
                         CompiledValue::HostRef(_) => "Объект",
                     }.to_string();
                     stack.push(StackItem::Value(CompiledValue::String(name)));
@@ -2304,6 +2480,7 @@ impl<'a> CompiledVm<'a> {
         match pop_item(stack, at)? {
             StackItem::Value(v) => Ok(v),
             StackItem::Local(slot) => Ok(frame.locals[slot].clone()),
+            StackItem::Temp(t) => Ok(frame.temps.get(t).cloned().unwrap_or(CompiledValue::Undefined)),
             StackItem::Global(slot) => {
                 let v = self.globals[slot].clone();
                 if matches!(v, CompiledValue::Undefined) {
@@ -2347,6 +2524,7 @@ impl<'a> CompiledVm<'a> {
         match item {
             StackItem::Value(v) => Ok(v),
             StackItem::Local(slot) => Ok(frame.locals[slot].clone()),
+            StackItem::Temp(t) => Ok(frame.temps.get(t).cloned().unwrap_or(CompiledValue::Undefined)),
             StackItem::Global(slot) => {
                 let v = self.globals[slot].clone();
                 if matches!(v, CompiledValue::Undefined) {
@@ -2405,6 +2583,7 @@ fn pop_value(
     match pop_item(stack, at)? {
         StackItem::Value(v) => Ok(v),
         StackItem::Local(slot) => Ok(frame.locals[slot].clone()),
+        StackItem::Temp(t) => Ok(frame.temps.get(t).cloned().unwrap_or(CompiledValue::Undefined)),
         StackItem::Global(slot) => Ok(globals[slot].clone()),
         StackItem::Property(_, name) => Err(CompiledEvalError::Host {
             at,
@@ -3612,5 +3791,97 @@ mod tests {
         let image = build_image(&[(4,0),(71,0),(17,0),(45,0)], &[n_const(42)], &[], &procs);
         let m = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
         assert_eq!(m.eval_proc("F", &[]).unwrap(), CompiledValue::String("42".into()));
+    }
+
+    #[test]
+    fn evaluator_supports_dynamic_new_error_description_and_index_receiver() {
+        // `Новый <type>`: local; type name; LdUndef; Новый 0; Assign; return.
+        let procs = vec![proc_entry(
+            "NewDyn",
+            17,
+            0,
+            0,
+            &[var_entry("x", 13, -1)],
+            &[],
+        )];
+        let image = build_image(
+            &[
+                (3, 0),  // LdLoc x
+                (4, 0),  // LdConst "Thing"
+                (8, 0),  // LdUndef
+                (111, 0),// Новый 0
+                (16, 0), // Assign
+                (3, 0),  // LdLoc x
+                (17, 0), // Ret
+                (45, 0), // BlckEnd
+            ],
+            &[s_const("Thing")],
+            &[],
+            &procs,
+        );
+        let m = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        let mut host = MockHost::new();
+        let mut vm = CompiledVm::with_host(&m, &mut host);
+        assert_eq!(vm.call("NewDyn", &[]).unwrap(), CompiledValue::HostRef(100));
+        assert!(host.calls.iter().any(|c| c == "new:Thing"));
+
+        // `ОписаниеОшибки` inside an exception handler returns the raised text.
+        let procs = vec![proc_entry("ErrText", 17, 0, 0, &[], &[])];
+        let image = build_image(
+            &[
+                (44, 4), // 0 BeginTry catch=4
+                (4, 0),  // 1 LdConst "boom"
+                (47, 0), // 2 Raise
+                (17, 0), // 3 Ret
+                (106, 0),// 4 ОписаниеОшибки
+                (17, 0), // 5 Ret
+                (45, 0), // 6 BlckEnd
+            ],
+            &[s_const("boom")],
+            &[],
+            &procs,
+        );
+        let m = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        assert_eq!(
+            m.eval_proc("ErrText", &[]).unwrap(),
+            CompiledValue::String("boom".into())
+        );
+
+        // `Collection[key].Method()`: index expression is the receiver.
+        let procs = vec![proc_entry(
+            "IdxCall",
+            17,
+            1,
+            0,
+            &[var_entry("coll", 13, -1)],
+            &[no_value()],
+        )];
+        let image = build_image(
+            &[
+                (3, 0),   // LdLoc coll
+                (4, 0),   // LdConst "k"
+                (13, 0),  // LdIndex
+                (18, 0),  // ArgNum 0
+                (21, 1),  // CallFunc "Get" (const index 1)
+                (5, 0),   // LdRet
+                (17, 0),  // Ret
+                (45, 0),  // BlckEnd
+            ],
+            &[s_const("k"), s_const("Get")],
+            &[],
+            &procs,
+        );
+        let m = CompiledModule::from_image_bytes(image.as_bytes()).unwrap();
+        let mut host = MockHost::new();
+        host.indices.insert(
+            (5, "s:k".into()),
+            CompiledValue::HostRef(9),
+        );
+        let mut vm = CompiledVm::with_host(&m, &mut host);
+        assert_eq!(
+            vm.call("IdxCall", &[CompiledValue::HostRef(5)]).unwrap(),
+            CompiledValue::Number(42.0)
+        );
+        assert!(host.calls.iter().any(|c| c == "m:9:Get"));
     }
 }

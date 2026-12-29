@@ -64,6 +64,21 @@ fn w26_accumulation_balances_turnovers_and_standard_fields() {
     assert_eq!(direct.rows[0][3], Value::Bool(true));
     assert_eq!(direct.rows[0][4], nom1);
     assert_eq!(direct.rows[0][5], Value::Number(2.0));
+    // `ВидДвижения` is exposed and compares equal to the built-in enum value.
+    let kinds = execute(
+        &db,
+        "ВЫБРАТЬ НомерСтроки, ВидДвижения КАК Вид \
+         ИЗ РегистрНакопления.ОстаткиТоваров \
+         ГДЕ ВидДвижения = ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход) \
+         УПОРЯДОЧИТЬ ПО НомерСтроки",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(kinds.rows.len(), 3);
+    assert_eq!(
+        kinds.rows[0][1],
+        Value::Ref(Ref::new("ВидДвиженияНакопления", "Приход"))
+    );
     assert_eq!(
         direct.rows[1][0],
         Value::Date("02.01.2027 10:00:00".into())

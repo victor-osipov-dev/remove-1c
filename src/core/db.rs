@@ -1591,15 +1591,22 @@ impl Db {
     }
 
     fn check_kind(&self, name: &str, kind: ObjectKind) -> Result<(), DbError> {
-        match self.config.object(name) {
-            None => Err(DbError::ObjectNotFound(name.into())),
-            Some(o) if o.kind == kind => Ok(()),
-            Some(_) => Err(match kind {
+        if self.config.object_of_kind(name, kind.clone()).is_some() {
+            return Ok(());
+        }
+        if self
+            .config
+            .objects
+            .iter()
+            .any(|o| o.name.eq_ignore_ascii_case(name))
+        {
+            return Err(match kind {
                 ObjectKind::Catalog => DbError::NotACatalog(name.into()),
                 ObjectKind::Document => DbError::NotADocument(name.into()),
                 _ => DbError::NotARegister(name.into()),
-            }),
+            });
         }
+        Err(DbError::ObjectNotFound(name.into()))
     }
 
     // ---- Catalogs ---------------------------------------------------------
@@ -2099,14 +2106,22 @@ impl Db {
         register: &str,
         mut record: InformationRecord,
     ) -> Result<(), DbError> {
-        let periodic = match self.config.object(register) {
-            Some(m) => {
-                if m.kind != ObjectKind::InformationRegister {
+        let periodic = match self
+            .config
+            .object_of_kind(register, ObjectKind::InformationRegister)
+        {
+            Some(m) => m.periodic,
+            None => {
+                if self
+                    .config
+                    .objects
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(register))
+                {
                     return Err(DbError::NotARegister(register.into()));
                 }
-                m.periodic
+                return Err(DbError::ObjectNotFound(register.into()));
             }
-            None => return Err(DbError::ObjectNotFound(register.into())),
         };
         if !periodic {
             record.period = None;
@@ -2173,10 +2188,20 @@ impl Db {
         register: &str,
         mut entry: AccountingEntry,
     ) -> Result<(), DbError> {
-        match self.config.object(register) {
-            Some(m) if m.kind == ObjectKind::AccountingRegister => {}
-            Some(_) => return Err(DbError::NotARegister(register.into())),
-            None => return Err(DbError::ObjectNotFound(register.into())),
+        if self
+            .config
+            .object_of_kind(register, ObjectKind::AccountingRegister)
+            .is_none()
+        {
+            if self
+                .config
+                .objects
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(register))
+            {
+                return Err(DbError::NotARegister(register.into()));
+            }
+            return Err(DbError::ObjectNotFound(register.into()));
         }
         let existing = if entry.recorder.is_some() && entry.line_no > 0 {
             self.accounting_registers
@@ -2232,10 +2257,20 @@ impl Db {
         register: &str,
         mut rec: CalculationRecord,
     ) -> Result<(), DbError> {
-        match self.config.object(register) {
-            Some(m) if m.kind == ObjectKind::CalculationRegister => {}
-            Some(_) => return Err(DbError::NotARegister(register.into())),
-            None => return Err(DbError::ObjectNotFound(register.into())),
+        if self
+            .config
+            .object_of_kind(register, ObjectKind::CalculationRegister)
+            .is_none()
+        {
+            if self
+                .config
+                .objects
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(register))
+            {
+                return Err(DbError::NotARegister(register.into()));
+            }
+            return Err(DbError::ObjectNotFound(register.into()));
         }
         let existing = if rec.recorder.is_some() && rec.line_no > 0 {
             self.calculation_registers
@@ -2417,7 +2452,10 @@ impl Db {
     /// Returns rows keyed by "dim1|dim2|..." in metadata attribute order, with
     /// the summed resources in the same order as the metadata attributes.
     pub fn register_balance(&self, register: &str) -> Result<Vec<(Vec<Value>, f64)>, DbError> {
-        let meta = match self.config.object(register) {
+        let meta = match self
+            .config
+            .object_of_kind(register, ObjectKind::AccumulationRegister)
+        {
             Some(m) => m,
             None => return Err(DbError::ObjectNotFound(register.into())),
         };

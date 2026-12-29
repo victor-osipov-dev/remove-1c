@@ -165,7 +165,8 @@ fn structures_value_lists_and_value_tables() {
         Стр = ТЗ.Добавить();
         Стр.Группа = "B"; Стр.Сумма = 7; Стр.Комментарий = "z";
         Сообщить(Строка(ТЗ.Итог("Сумма")));
-        ТЗ2 = ТЗ.Свернуть("Группа");
+        ТЗ2 = ТЗ.Скопировать();
+        ТЗ2.Свернуть("Группа");
         Сообщить(Строка(ТЗ2.Количество()));
         Сообщить(ТЗ.Колонки.Найти("Сумма"));
         ТЗ.ЗаполнитьЗначения(0, "Комментарий");
@@ -486,7 +487,7 @@ fn accounting_register_manager_writes_and_selects_records() {
     );
     let entries = db.accounting_entries("БухУчет");
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].period.as_deref(), Some("15.01.2026 0:00:00"));
+    assert_eq!(entries[0].period.as_deref(), Some("15.01.2026 00:00:00"));
     assert_eq!(entries[0].debit_account, Value::String("41".into()));
     assert_eq!(entries[0].credit_account, Value::String("60".into()));
     assert_eq!(entries[0].debit_subconto, vec![Value::String("Товар".into())]);

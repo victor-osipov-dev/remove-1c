@@ -405,6 +405,7 @@ fn direct_accumulation_register_exposes_standard_record_fields() {
             "Регистратор",
             "НомерСтроки",
             "Активность",
+            "ВидДвижения",
             "Номенклатура",
             "Количество"
         ]
@@ -4029,13 +4030,66 @@ fn calculation_register_virtual_tables() {
     let q = "ВЫБРАТЬ * ИЗ РегистрРасчета.Расчет.ДанныеГрафика".to_string();
     let dg = execute(&db, &q, &params(&[])).unwrap();
     assert!(dg.columns.iter().any(|c| c == "НомерСтроки"));
-    for vt in ["БазовыеДанные", "ФактическийПериодДействия", "Несуществующая"] {
+    for vt in ["БазовыеДанные", "Несуществующая"] {
         let q = format!("ВЫБРАТЬ * ИЗ РегистрРасчета.Расчет.{}", vt);
         assert!(matches!(
             execute(&db, &q, &params(&[])),
             Err(QueryError::Unsupported(_))
         ));
     }
+    // ФактическийПериодДействия is modeled from the typed calculation
+    // register records and applies its condition argument.
+    let mut with_records = calculation_db();
+    let doc = Ref::new("Document56", &"01".repeat(16));
+    let org_ref = Value::Ref(Ref::new("Reference1", &"11".repeat(16)));
+    let emp_ref = Value::Ref(Ref::new("Reference2", &"21".repeat(16)));
+    let mut first = crate::core::db::CalculationRecord {
+        recorder: Some(doc.clone()),
+        line_no: 1,
+        period: Some("31.01.2026 00:00:00".into()),
+        calc_kind: Value::Ref(Ref::new("Расчет", "1")),
+        active: true,
+        storno: false,
+        action_period: Some("01.01.2026 00:00:00".into()),
+        action_period_from: Some("01.01.2026 00:00:00".into()),
+        action_period_till: Some("31.01.2026 00:00:00".into()),
+        base_period_from: None,
+        base_period_till: None,
+        dims: crate::core::RowMap::new(),
+        resources: crate::core::RowMap::new(),
+    };
+    first.dims.insert("Организация".into(), org_ref.clone());
+    first.dims.insert("Сотрудник".into(), emp_ref.clone());
+    first.resources.insert("Результат".into(), Value::Number(1000.0));
+    let mut second = first.clone();
+    second.line_no = 2;
+    second.active = false;
+    with_records
+        .calculation_registers
+        .entry("Расчет".into())
+        .or_default()
+        .extend([first, second]);
+    let fpd = execute(
+        &with_records,
+        "ВЫБРАТЬ Т.Регистратор, Т.Сотрудник, Т.ПериодДействияНачало, \
+         Т.ПериодДействияКонец, Т.ПериодРегистрации, Т.Результат \
+         ИЗ РегистрРасчета.Расчет.ФактическийПериодДействия( \
+             Сотрудник = &Сотрудник И Сторно = ЛОЖЬ) КАК Т",
+        &params(&[("Сотрудник", emp_ref.clone())]),
+    )
+    .unwrap();
+    assert_eq!(fpd.rows.len(), 1);
+    assert_eq!(
+        fpd.rows[0],
+        vec![
+            Value::Ref(doc),
+            emp_ref,
+            Value::Date("01.01.2026 00:00:00".into()),
+            Value::Date("31.01.2026 00:00:00".into()),
+            Value::Date("31.01.2026 00:00:00".into()),
+            Value::Number(1000.0),
+        ]
+    );
 }
 
 #[test]
@@ -4379,6 +4433,16 @@ fn query_package_temp_tables_destroy_union_and_indexing() {
         ),
         Err(QueryError::UnknownTable(_))
     ));
+
+    // A single ПОМЕСТИТЬ statement yields one row with the placed row count.
+    let placed = execute(
+        &db,
+        "ВЫБРАТЬ Наименование ПОМЕСТИТЬ ВТ_Количество ИЗ Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(placed.columns, vec!["Количество"]);
+    assert_eq!(placed.rows, vec![vec![Value::Number(2.0)]]);
 
     // Temp table feeds UNION and is filtered by its own alias.
     let union = execute(

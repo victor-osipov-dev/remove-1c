@@ -570,6 +570,19 @@ pub fn tokenize_with_context(
                     s.push('\n');
                     line += 1;
                     col = 1;
+                    i += 1;
+                    // 1C multiline string continuation: a line starting
+                    // (after optional indentation) with `|` drops that marker
+                    // and the indentation before it from the string value.
+                    let mut j = i;
+                    while j < n && (chars[j] == ' ' || chars[j] == '\t') {
+                        j += 1;
+                    }
+                    if j < n && chars[j] == '|' {
+                        i = j + 1;
+                        col = 2;
+                    }
+                    continue;
                 } else {
                     s.push(ch);
                     col += 1;
@@ -631,25 +644,11 @@ pub fn tokenize_with_context(
                 i += 1;
                 col += 1;
             }
-            let mut comma_raw = None;
-            // Decimal part: '.' or ',' followed by a digit.
-            // A comma is not a decimal separator when the digits after it are
-            // immediately followed by a dotted fractional part: in
-            // `?(Условие = 365,30.4,30.5)` the first comma separates the
-            // condition from the literal `30.4` (found in УПП 1.3).
-            let comma_starts_dotted_number = i + 1 < n && chars[i] == ',' && {
-                let mut j = i + 1;
-                while j < n && chars[j].is_ascii_digit() {
-                    j += 1;
-                }
-                j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit()
-            };
-            if i + 1 < n
-                && (chars[i] == '.' || chars[i] == ',')
-                && chars[i + 1].is_ascii_digit()
-                && !comma_starts_dotted_number
-            {
-                let sep = chars[i];
+            let comma_raw = None;
+            // BSL numeric literals use only '.' as the decimal separator;
+            // a comma is always an argument/expression separator (e.g.
+            // `Дата(2015,1,1)` or `Окр(Сумма,2)`).
+            if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
                 s.push('.');
                 i += 1;
                 col += 1;
@@ -657,9 +656,6 @@ pub fn tokenize_with_context(
                     s.push(chars[i]);
                     i += 1;
                     col += 1;
-                }
-                if sep == ',' {
-                    comma_raw = Some(s.replace('.', ","));
                 }
             }
             let v: f64 = s
@@ -741,7 +737,7 @@ mod tests {
 
     #[test]
     fn lexes_basic_constructs() {
-        let t = tokenize("Перем А, Б;\nА = 10,5 + \"x\"\"y\"; // comment\n").unwrap();
+        let t = tokenize("Перем А, Б;\nА = 10.5 + \"x\"\"y\"; // comment\n").unwrap();
         assert!(matches!(t[0].tok, Tok::Kw(Kw::Var)));
         assert_eq!(t[1].tok, Tok::Ident("А".into()));
         assert_eq!(t[3].tok, Tok::Ident("Б".into()));
@@ -753,12 +749,14 @@ mod tests {
     #[test]
     fn number_with_comma_vs_argument_separator() {
         let t = tokenize("Ф(1, 2); Ф(1,2);").unwrap();
-        // first call: two arguments (space after comma)
+        // Both calls have two numeric arguments: BSL uses only '.' as the
+        // decimal separator, comma always separates arguments.
         assert_eq!(t[2].tok, Tok::Number(1.0));
         assert_eq!(t[3].tok, Tok::Comma);
         assert_eq!(t[4].tok, Tok::Number(2.0));
-        // second call: comma binds into the number 1.2 (1C lexer rule)
-        assert_eq!(t[9].tok, Tok::Number(1.2));
+        assert_eq!(t[9].tok, Tok::Number(1.0));
+        assert_eq!(t[10].tok, Tok::Comma);
+        assert_eq!(t[11].tok, Tok::Number(2.0));
     }
 
     #[test]

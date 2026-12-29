@@ -22,6 +22,8 @@ pub enum Tok {
     Ge,
     LParen,
     RParen,
+    LBrace,
+    RBrace,
     Comma,
     Dot,
     Semicolon,
@@ -48,6 +50,68 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, QueryError> {
         // sometimes before keywords inside a line), so the query lexer treats
         // it as whitespace outside string/date literals.
         if c.is_whitespace() || c == '|' {
+            i += 1;
+            continue;
+        }
+        // `{ВЫБРАТЬ ...}` query extension blocks (produced by ЗУП query
+        // builders for DCS field extensions) are auxiliary metadata for the
+        // data composition system; skip them when executing the query.
+        if c == '{' {
+            // `{ ... }` around join clauses is 1C join-group syntax: its
+            // contents are ordinary query text and only the brace itself is
+            // ignored. A block starting with `ВЫБРАТЬ`/`SELECT` is a DCS query
+            // extension (auxiliary field metadata) and is skipped entirely.
+            let mut j = i + 1;
+            while j < n && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let mut word = String::new();
+            while j < n && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                word.push(chars[j]);
+                j += 1;
+            }
+            let lower = word.to_lowercase();
+            if lower == "выбрать" || lower == "select" {
+                let mut depth = 1usize;
+                i += 1;
+                while i < n && depth > 0 {
+                    match chars[i] {
+                        '"' => {
+                            i += 1;
+                            while i < n {
+                                if chars[i] == '"' {
+                                    if i + 1 < n && chars[i + 1] == '"' {
+                                        i += 2;
+                                        continue;
+                                    }
+                                    i += 1;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        }
+                        '{' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        '}' => {
+                            depth -= 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if depth > 0 {
+                    return Err(QueryError::Syntax("unterminated '{' query block".into()));
+                }
+            } else {
+                out.push(Tok::LBrace);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '}' {
+            out.push(Tok::RBrace);
             i += 1;
             continue;
         }

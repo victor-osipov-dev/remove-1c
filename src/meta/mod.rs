@@ -58,6 +58,56 @@ pub enum TypeDef {
 }
 
 impl TypeDef {
+    /// Coerces a raw persisted value (for example a constant loaded from the
+    /// `DT`/`1CD` scalar table where it is stored as text `"1"`/`"0"`) to the
+    /// declared metadata type.
+    pub fn coerce_value(&self, value: crate::core::Value) -> crate::core::Value {
+        use crate::core::Value;
+        match self {
+            TypeDef::Boolean => match value {
+                Value::Bool(_) => value,
+                Value::Number(n) => Value::Bool(n != 0.0),
+                Value::String(s) => {
+                    let t = s.trim();
+                    match t.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "t" | "да" | "истина" => Value::Bool(true),
+                        "0" | "false" | "f" | "нет" | "ложь" | "" => Value::Bool(false),
+                        _ => Value::Bool(!t.is_empty()),
+                    }
+                }
+                other => other,
+            },
+            TypeDef::Number { .. } => match value {
+                Value::Number(_) => value,
+                Value::String(s) => {
+                    let t = s.trim().replace(',', ".");
+                    match t.parse::<f64>() {
+                        Ok(n) => Value::Number(n),
+                        Err(_) if t.is_empty() => Value::Number(0.0),
+                        Err(_) => Value::String(s),
+                    }
+                }
+                Value::Bool(b) => Value::Number(if b { 1.0 } else { 0.0 }),
+                other => other,
+            },
+            TypeDef::String { .. } => match value {
+                Value::String(_) => value,
+                Value::Number(_) | Value::Bool(_) | Value::Date(_) => {
+                    Value::String(value.to_1c_string())
+                }
+                other => other,
+            },
+            TypeDef::Date => match value {
+                Value::Date(_) => value,
+                Value::String(s) => Value::Date(s),
+                Value::Number(ticks) => Value::Date(
+                    crate::storage::dt::ticks_to_date(ticks as i64),
+                ),
+                other => other,
+            },
+            TypeDef::Ref { .. } | TypeDef::Any => value,
+        }
+    }
     pub fn default_value(&self) -> crate::core::Value {
         use crate::core::Value;
         match self {
@@ -561,6 +611,10 @@ pub const RLS_TEMPLATES_EXTRAS_KEY: &str = "$rls_templates";
 /// (`ObjectExtras::common_forms`), decoded from CONFIG metadata class 4.
 pub const COMMON_FORMS_EXTRAS_KEY: &str = "$common_forms";
 
+/// Reserved `object_extras` entry holding configuration-level common templates
+/// (общие макеты, CONFIG class 4 records with the template header shape).
+pub const COMMON_TEMPLATES_EXTRAS_KEY: &str = "$common_templates";
+
 /// Reserved `object_extras` entry holding the configuration's metadata
 /// reference-type GUID map (`ObjectExtras::form_type_guids`): lower-case type
 /// GUID -> metadata object name, used to resolve `#<guid>` form layout type
@@ -577,6 +631,38 @@ pub const FORM_TYPE_GUIDS_EXTRAS_KEY: &str = "$form_type_guids";
 /// [`Configuration::compiled_common_modules`]. Object names in configurations
 /// are metadata identifiers, so this key cannot collide with an object.
 pub const COMPILED_COMMON_MODULES_EXTRAS_KEY: &str = "$compiled_common_modules";
+
+/// Reserved `object_extras` entry holding the configuration's functional
+/// option storage map (`ObjectExtras::functional_option_storages`): functional
+/// option name -> metadata object that stores its value (constant, catalog
+/// attribute, information register resource/dimension). Decoded from CONFIG
+/// class 2 functional option records. Only populated on the configuration-level
+/// entry and exposed via [`Configuration::functional_option_storage`].
+pub const FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY: &str = "$functional_option_storage";
+
+/// Shared empty map returned by [`Configuration::functional_option_storages`]
+/// when the configuration carries no decoded functional option storages.
+static EMPTY_FO_STORAGES: BTreeMap<String, FunctionalOptionStorage> = BTreeMap::new();
+
+/// Where a functional option's value is stored, decoded from the CONFIG
+/// class 2 functional option record (header slot 2 references the storage
+/// metadata object or a nested descriptor of an object).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionalOptionStorage {
+    /// A constant storing the option value.
+    Constant(String),
+    /// A nested attribute (реквизит) of a catalog/document or resource /
+    /// dimension of a register; `owner_kind` is the owning object kind and
+    /// `owner` its metadata name.
+    Attribute {
+        owner_kind: ObjectKind,
+        owner: String,
+        attribute: String,
+    },
+    /// Storage reference that could not be resolved to a metadata object
+    /// (lower-case descriptor GUID from the functional option record).
+    Unresolved(String),
+}
 
 /// Object-specific metadata decoded from CONFIG beyond the core
 /// [`MetadataObject`] snapshot: commands, templates, functional options,
@@ -637,6 +723,13 @@ pub struct ObjectExtras {
     /// [`COMMON_FORMS_EXTRAS_KEY`] and exposed via
     /// [`Configuration::common_forms`]; per-object extras leave it empty.
     pub common_forms: Vec<CommonFormDef>,
+    /// Common templates (общие макеты) metadata, only populated on the
+    /// configuration-level entry [`COMMON_TEMPLATES_EXTRAS_KEY`] and exposed
+    /// via [`Configuration::common_template_defs`].
+    pub common_templates: Vec<PrintTemplateDef>,
+    /// Declared value type of a constant (constants have no attributes, their
+    /// type lives directly in the metadata header pattern).
+    pub constant_type: Option<TypeDef>,
     /// Metadata reference-type GUID (lower-case) -> metadata object name map
     /// decoded while loading a configuration from CONFIG metadata headers and
     /// `.si` mappings. Only populated on the configuration-level entry
@@ -658,6 +751,12 @@ pub struct ObjectExtras {
     /// [`COMPILED_COMMON_MODULES_EXTRAS_KEY`] and exposed via
     /// [`Configuration::compiled_module_errors`].
     pub compiled_common_module_errors: Vec<String>,
+    /// Functional option name -> storage object name decoded from CONFIG
+    /// class 2 functional option records. Only populated on the
+    /// configuration-level entry [`FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY`] and
+    /// exposed via [`Configuration::functional_option_storage`]; per-object
+    /// extras leave it empty.
+    pub functional_option_storages: BTreeMap<String, FunctionalOptionStorage>,
 }
 
 /// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
@@ -666,6 +765,9 @@ pub struct Subsystem {
     pub guid: String,
     pub name: String,
     pub synonym: String,
+    /// Subsystem comment (header field after synonym); for SLK license
+    /// subsystems it carries the 4-character license series code.
+    pub comment: String,
     /// Parent subsystem name (`None` for a top-level subsystem).
     pub parent: Option<String>,
     /// Direct child subsystem names in metadata order.
@@ -853,9 +955,23 @@ fn eq_trimmed_ignore_case(a: &str, b: &str) -> bool {
     eq_ignore_case(a.trim(), b.trim())
 }
 
+/// Key under which [`Configuration::object_extras`] stores extras for one
+/// exact metadata object kind when names are not unique across kinds.
+pub(crate) fn kind_extras_key(name: &str, kind: &ObjectKind) -> String {
+    format!("{}\u{1}{:?}", name, kind)
+}
+
 impl Configuration {
     pub fn object(&self, name: &str) -> Option<&MetadataObject> {
         self.objects.iter().find(|o| o.name == name)
+    }
+    /// Metadata object of an exact kind and name (case-insensitive). Object
+    /// names are not unique across kinds (e.g. `ПланВидовРасчета.Начисления`
+    /// and `РегистрРасчета.Начисления`).
+    pub fn object_of_kind(&self, name: &str, kind: ObjectKind) -> Option<&MetadataObject> {
+        self.objects
+            .iter()
+            .find(|o| o.kind == kind && eq_ignore_case(&o.name, name))
     }
     /// Object -> raw table/field mapping by metadata object name
     /// (case-insensitive, as in 1C). Object names are not unique across
@@ -970,6 +1086,24 @@ impl Configuration {
             .map(|extras| extras.common_forms.as_slice())
             .unwrap_or(&[])
     }
+    /// Common templates (общие макеты) metadata decoded from the
+    /// configuration, in name order (empty for demo/modeled configurations).
+    pub fn common_template_defs(&self) -> &[PrintTemplateDef] {
+        self.object_extras
+            .get(COMMON_TEMPLATES_EXTRAS_KEY)
+            .map(|extras| extras.common_templates.as_slice())
+            .unwrap_or(&[])
+    }
+    /// Finds a common template metadata item by name (case-insensitive).
+    pub fn common_template_def(&self, name: &str) -> Option<&PrintTemplateDef> {
+        let want = name.trim();
+        if want.is_empty() {
+            return None;
+        }
+        self.common_template_defs()
+            .iter()
+            .find(|t| eq_ignore_case(&t.name, want))
+    }
     /// Finds a common form by metadata name (case-insensitive, as in 1C).
     pub fn common_form(&self, name: &str) -> Option<&CommonFormDef> {
         let want = name.trim();
@@ -1056,6 +1190,51 @@ impl Configuration {
             .find(|r| r.guid.eq_ignore_ascii_case(guid))
             .map(|r| r.name.as_str())
     }
+    /// Functional option name (case-insensitive) -> name of the metadata object
+    /// that stores its value (constant, catalog attribute, information register
+    /// resource/dimension). Empty for demo/modeled configurations and for
+    /// configurations whose functional option records were not decoded.
+    pub fn functional_option_storages(&self) -> &BTreeMap<String, FunctionalOptionStorage> {
+        self.object_extras
+            .get(FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY)
+            .map(|extras| &extras.functional_option_storages)
+            .unwrap_or(&EMPTY_FO_STORAGES)
+    }
+    /// Resolves the storage of a functional option by its name
+    /// (case-insensitive).
+    pub fn functional_option_storage(&self, name: &str) -> Option<&FunctionalOptionStorage> {
+        let want = name.trim();
+        if want.is_empty() {
+            return None;
+        }
+        self.functional_option_storages()
+            .iter()
+            .find(|(k, _)| eq_ignore_case(k, want))
+            .map(|(_, v)| v)
+    }
+    /// Replaces the configuration-level functional option storage map.
+    pub fn set_functional_option_storages(
+        &mut self,
+        storages: BTreeMap<String, FunctionalOptionStorage>,
+    ) {
+        if storages.is_empty() {
+            if let Some(extras) = self
+                .object_extras
+                .get_mut(FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY)
+            {
+                extras.functional_option_storages.clear();
+                if extras == &ObjectExtras::default() {
+                    self.object_extras.remove(FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY);
+                }
+            }
+            return;
+        }
+        let extras = self
+            .object_extras
+            .entry(FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.functional_option_storages = storages;
+    }
     /// Role RLS access-restriction templates decoded from role rights
     /// resources, preserving the declaring role (empty when none were
     /// decoded). The evaluation-ready list with same-name conflict handling
@@ -1138,6 +1317,20 @@ impl Configuration {
                 .find(|(k, _)| eq_ignore_case(k, name))
                 .map(|(_, v)| v)
         })
+    }
+    /// Object-specific extras for an exact metadata kind. Metadata object
+    /// names may repeat across kinds (e.g. `ПланВидовРасчета.Начисления` and
+    /// `РегистрРасчета.Начисления`), so the loader stores kind-qualified
+    /// extras alongside the plain-name entry.
+    pub fn object_extras_for_kind(
+        &self,
+        name: &str,
+        kind: &ObjectKind,
+    ) -> Option<&ObjectExtras> {
+        let key = kind_extras_key(name, kind);
+        self.object_extras
+            .get(&key)
+            .or_else(|| self.object_extras_for(name))
     }
     /// Data composition schema (СКД) templates owned by an object, in the
     /// order they are referenced by the object metadata file.

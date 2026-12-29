@@ -70,10 +70,12 @@ use crate::meta::config_headers::{
     NamedDesc, ObjectHeader, RoleRightsFile, SequenceHeader,
 };
 use crate::meta::{
-    Attribute, AttributeRole, CommonFormDef, CommonModule, Configuration,
-    ConfigurationRlsTemplate, DcsTemplateDef, FormKind, FormMeta, MetaCommand, MetaTemplate,
+    kind_extras_key, Attribute, AttributeRole, CommonFormDef, CommonModule, Configuration,
+    ConfigurationRlsTemplate, DcsTemplateDef, FormKind, FormMeta, FunctionalOptionStorage,
+    MetaCommand, MetaTemplate,
     MetadataObject, MetadataRef, ObjectExtras, ObjectKind, COMMON_FORMS_EXTRAS_KEY,
-    COMPILED_COMMON_MODULES_EXTRAS_KEY, FORM_TYPE_GUIDS_EXTRAS_KEY, RLS_TEMPLATES_EXTRAS_KEY,
+    COMMON_TEMPLATES_EXTRAS_KEY, COMPILED_COMMON_MODULES_EXTRAS_KEY, FORM_TYPE_GUIDS_EXTRAS_KEY,
+    FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY, RLS_TEMPLATES_EXTRAS_KEY,
     PrintTemplateDef, RoleRights, Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::cf::CfFile;
@@ -2773,6 +2775,22 @@ struct ExtrasObject<'a> {
     value: &'a V8Value,
 }
 
+/// Storage object GUID of a functional option CONFIG record
+/// (`[2, desc, storage_guid, {content}, 1]`). Returns `None` when the header
+/// does not carry a GUID token in the storage slot.
+fn functional_option_storage_guid(value: &V8Value) -> Option<String> {
+    let top = value.as_list()?;
+    let header = top.get(1)?.as_list()?;
+    if header.first()?.as_f64() != Some(2.0) || header.get(1)?.as_list().is_none() {
+        return None;
+    }
+    let token = match header.get(2)? {
+        V8Value::Atom(s) | V8Value::Str(s) => s.as_str(),
+        _ => return None,
+    };
+    is_guid_token(token).then(|| token.to_ascii_lowercase())
+}
+
 /// Decode object-specific metadata for all loaded objects: commands,
 /// templates, functional options, catalog owners/hierarchy/input fields,
 /// based-on links, document registers and journals, register registrars and
@@ -2785,7 +2803,7 @@ fn collect_object_extras(
     mappings: &[MetaObjectMapping],
 ) -> HashMap<String, ObjectExtras> {
     let mut template_names: HashMap<String, (String, String)> = HashMap::new();
-    let mut options: Vec<(String, NamedDesc, Vec<String>)> = Vec::new();
+    let mut options: Vec<(String, NamedDesc, Vec<String>, Option<String>)> = Vec::new();
     // Every named metadata file by descriptor GUID: (class code, name, synonym).
     let mut all_meta: HashMap<String, (i64, String, String)> = HashMap::new();
     for cf in files {
@@ -2810,7 +2828,8 @@ fn collect_object_extras(
                 all_meta
                     .entry(desc.guid.to_ascii_lowercase())
                     .or_insert((2, desc.name.clone(), desc.synonym.clone()));
-                options.push((desc.guid.to_ascii_lowercase(), desc, tokens));
+                let storage_guid = functional_option_storage_guid(&cf.value);
+                options.push((desc.guid.to_ascii_lowercase(), desc, tokens, storage_guid));
             }
             Some(Class2Header::CommonCommand(desc)) => {
                 all_meta.entry(desc.guid.to_ascii_lowercase()).or_insert((
@@ -2855,18 +2874,30 @@ fn collect_object_extras(
     // through the descriptors of their attributes (for example the
     // «Контрагент» attribute of each document).
     let mut descriptor_owner: HashMap<String, String> = HashMap::new();
+    // Nested descriptors (attributes, tabular section attributes, register
+    // dimensions/resources, ...) -> (owning object name, kind, descriptor
+    // name), used to classify functional option storages that point at a
+    // catalog attribute / register resource instead of a top-level object.
+    let mut descriptor_details: HashMap<String, (String, ObjectKind, String)> = HashMap::new();
     for obj in objects {
         let Some(name) = guid_to_name.get(obj.guid) else {
             continue;
         };
         let mut descs: HashMap<String, (String, String)> = HashMap::new();
         collect_all_named_descs(obj.value, &mut descs);
-        for guid in descs.keys() {
+        for (guid, (dname, _)) in &descs {
             descriptor_owner
                 .entry(guid.clone())
                 .or_insert_with(|| name.clone());
+            descriptor_details
+                .entry(guid.clone())
+                .or_insert_with(|| (name.clone(), obj.kind.clone(), dname.clone()));
         }
     }
+    let object_kind_by_guid: HashMap<&str, &ObjectKind> = objects
+        .iter()
+        .map(|o| (o.guid, &o.kind))
+        .collect();
 
     let mut extras: HashMap<String, ObjectExtras> = HashMap::new();
     let mut registrars_by_register: HashMap<String, Vec<MetadataRef>> = HashMap::new();
@@ -2963,8 +2994,60 @@ fn collect_object_extras(
         }
     }
 
-    // Functional options whose content GUID list includes the object.
-    for (guid, desc, tokens) in options {
+    // Functional options whose content GUID list includes the object, plus
+    // the functional option -> storage object map (slot 2 of the record
+    // header references the constant / attribute / register resource that
+    // holds the option value).
+    let mut fo_storages: std::collections::BTreeMap<String, FunctionalOptionStorage> =
+        std::collections::BTreeMap::new();
+    for (guid, desc, tokens, storage_guid) in options {
+        if let Some(sg) = storage_guid {
+            let storage = match object_kind_by_guid.get(sg.as_str()) {
+                Some(ObjectKind::Constant) => all_meta
+                    .get(&sg)
+                    .map(|(_, name, _)| name.clone())
+                    .or_else(|| guid_to_name.get(&sg).cloned())
+                    .map(FunctionalOptionStorage::Constant)
+                    .unwrap_or(FunctionalOptionStorage::Unresolved(sg.clone())),
+                Some(kind) => match descriptor_details.get(&sg) {
+                    Some((owner, owner_kind, attr)) => FunctionalOptionStorage::Attribute {
+                        owner_kind: owner_kind.clone(),
+                        owner: owner.clone(),
+                        attribute: attr.clone(),
+                    },
+                    None => {
+                        // A top-level non-constant object: keep the owning
+                        // object kind/name with the option name as attribute
+                        // only when the object is a catalog (attribute
+                        // storage is resolved through nested descriptors in
+                        // real bases; this is a structural fallback).
+                        let owner = guid_to_name
+                            .get(&sg)
+                            .or_else(|| all_meta.get(&sg).map(|(_, n, _)| n))
+                            .cloned()
+                            .unwrap_or_default();
+                        if **kind == ObjectKind::Catalog && !owner.is_empty() {
+                            FunctionalOptionStorage::Attribute {
+                                owner_kind: (**kind).clone(),
+                                owner,
+                                attribute: desc.name.clone(),
+                            }
+                        } else {
+                            FunctionalOptionStorage::Unresolved(sg.clone())
+                        }
+                    }
+                },
+                None => match descriptor_details.get(&sg) {
+                    Some((owner, owner_kind, attr)) => FunctionalOptionStorage::Attribute {
+                        owner_kind: owner_kind.clone(),
+                        owner: owner.clone(),
+                        attribute: attr.clone(),
+                    },
+                    None => FunctionalOptionStorage::Unresolved(sg.clone()),
+                },
+            };
+            fo_storages.insert(desc.name.clone(), storage);
+        }
         let option_ref = MetadataRef {
             guid,
             kind_code: 2,
@@ -2984,6 +3067,12 @@ fn collect_object_extras(
                 entry.functional_options.push(option_ref.clone());
             }
         }
+    }
+    if !fo_storages.is_empty() {
+        extras
+            .entry(FUNCTIONAL_OPTION_STORAGE_EXTRAS_KEY.to_string())
+            .or_default()
+            .functional_option_storages = fo_storages;
     }
 
     // Document journals (class 26): header field 6 lists the documents that
@@ -3471,6 +3560,35 @@ fn parse_pattern_type(value: &V8Value, type_map: &HashMap<String, String>) -> Op
         return Some(TypeDef::Any);
     }
     Some(parse_type_spec(&list[1], type_map))
+}
+
+/// Finds the value-type `{Pattern, {...}}` record inside a constant metadata
+/// file (constants have no attributes collection; the type is stored directly
+/// in the object header, e.g. class 16 `{16, {27, {2, desc, {Pattern, ...}},...}}`).
+fn constant_value_type(
+    value: &V8Value,
+    type_map: &HashMap<String, String>,
+) -> Option<TypeDef> {
+    fn walk(v: &V8Value, type_map: &HashMap<String, String>, out: &mut Option<TypeDef>) {
+        if out.is_some() {
+            return;
+        }
+        if let V8Value::List(items) = v {
+            if items.len() >= 2 && items[0].as_str() == Some("Pattern") {
+                *out = parse_pattern_type(v, type_map);
+                return;
+            }
+            for item in items {
+                walk(item, type_map, out);
+                if out.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = None;
+    walk(value, type_map, &mut out);
+    out
 }
 
 fn parse_attr_descriptor(
@@ -4188,6 +4306,7 @@ fn parse_subsystems_impl(files: &[ConfigFile]) -> (Vec<Subsystem>, Vec<MetadataR
     struct RawSub {
         desc: NamedDesc,
         guid: String,
+        comment: String,
         content_guids: Vec<String>,
         child_guids: Vec<String>,
     }
@@ -4212,6 +4331,15 @@ fn parse_subsystems_impl(files: &[ConfigFile]) -> (Vec<Subsystem>, Vec<MetadataR
             continue;
         };
         let guid = desc.guid.to_ascii_lowercase();
+        // Comment is the string directly following the synonym in the header
+        // (`{3, desc, "Name", {"ru","Synonym"}, "Comment", ...}`).
+        let comment = inner
+            .get(1)
+            .and_then(|v| v.as_list())
+            .and_then(|header| header.get(4))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         // Content: `{0,N, {"#",type_guid,{1,target_guid}}, ... }` anywhere in
         // the subsystem body after the header.
         let mut content_guids = Vec::new();
@@ -4279,6 +4407,7 @@ fn parse_subsystems_impl(files: &[ConfigFile]) -> (Vec<Subsystem>, Vec<MetadataR
         raw.push(RawSub {
             desc,
             guid,
+            comment,
             content_guids,
             child_guids,
         });
@@ -4349,6 +4478,7 @@ fn parse_subsystems_impl(files: &[ConfigFile]) -> (Vec<Subsystem>, Vec<MetadataR
                 guid: sub.guid,
                 name: sub.desc.name.clone(),
                 synonym: sub.desc.synonym,
+                comment: sub.comment,
                 parent,
                 children,
                 child_guids: kids,
@@ -4621,6 +4751,39 @@ fn extract_common_forms(
     out.into_iter().map(|(_, _, form)| form).collect()
 }
 
+/// Common templates (общие макеты): CONFIG class 4 records with the template
+/// header shape. Object templates live in class 2 records, so class 4
+/// template descriptors form the configuration-level «ОбщиеМакеты» collection.
+fn extract_common_templates(files: &[ConfigFile]) -> Vec<PrintTemplateDef> {
+    let mut out: Vec<(String, String, PrintTemplateDef)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for cf in files {
+        let Ok(header) = CommonFormHeader::decode(&cf.value) else {
+            continue;
+        };
+        if header.kind() != CommonFormKind::Template {
+            continue;
+        }
+        let desc = header.descriptor();
+        let guid = desc.guid.to_ascii_lowercase();
+        if !seen.insert(guid.clone()) {
+            continue;
+        }
+        out.push((
+            desc.name.to_lowercase(),
+            guid.clone(),
+            PrintTemplateDef {
+                guid,
+                name: desc.name.clone(),
+                synonym: desc.synonym.clone(),
+                template: None,
+            },
+        ));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter().map(|(_, _, t)| t).collect()
+}
+
 fn build_configuration_from_files(
     files: &[ConfigFile],
     mappings: &[MetaObjectMapping],
@@ -4638,7 +4801,7 @@ fn build_configuration_from_files(
 /// * information/accumulation/accounting/calculation register: `.0` object
 ///   (normally absent/help), `.1` record set, `.2` manager;
 /// * chart of characteristic types: `.15` object, `.16` manager;
-/// * chart of calculation types: `.2` manager;
+/// * chart of calculation types: `.0` object, `.2` manager;
 /// * chart of accounts: `.14` manager;
 /// * exchange plan: `.2` object, `.3` manager;
 /// * constant and enumeration: `.0` is the value/manager module (no separate
@@ -4654,7 +4817,7 @@ fn object_module_suffixes(kind: &ObjectKind) -> (Option<u32>, Option<u32>, Optio
         | ObjectKind::AccountingRegister
         | ObjectKind::CalculationRegister => (Some(0), Some(2), Some(1)),
         ObjectKind::ChartOfCharacteristicTypes => (Some(15), Some(16), None),
-        ObjectKind::ChartOfCalculationTypes => (None, Some(2), None),
+        ObjectKind::ChartOfCalculationTypes => (Some(0), Some(3), None),
         ObjectKind::ChartOfAccounts => (None, Some(14), None),
         ObjectKind::ExchangePlan => (Some(2), Some(3), None),
         ObjectKind::Constant | ObjectKind::Enumeration => (Some(0), Some(0), None),
@@ -4770,31 +4933,53 @@ fn build_configuration_with_resources(
     // one modeled as the Configuration object (real bases contain auxiliary
     // descriptors with the same object name). Keep a name-indexed fallback in
     // addition to the exact descriptor/type GUID lookup.
-    let module_name_by_key: HashMap<String, String> = {
+    let mut mapping_by_guid: HashMap<String, &MetaObjectMapping> = HashMap::new();
+    for mapping in mappings {
+        mapping_by_guid
+            .entry(mapping.object_guid.to_ascii_lowercase())
+            .or_insert(mapping);
+    }
+    let draft_kind = |draft: &ObjectDraft| -> Option<ObjectKind> {
+        let key = draft.desc.guid.to_ascii_lowercase();
+        match mapping_by_guid.get(&key).copied() {
+            Some(m) => m.object_kind(),
+            None => object_kind_from_header(draft.value, draft.header_code),
+        }
+    };
+    let module_name_by_key: HashMap<String, (String, String)> = {
         let mut map = HashMap::new();
         for draft in &drafts {
+            // Auxiliary descriptors without a recognized object kind still
+            // carry modules that belong to an object of the same name; record
+            // them under an empty kind key for a last-resort plain-name
+            // fallback.
+            let kind_key = draft_kind(draft)
+                .map(|kind| format!("{:?}", kind))
+                .unwrap_or_default();
             if let Some(type_guid) = &draft.type_guid {
                 map.entry(type_guid.to_ascii_lowercase())
-                    .or_insert_with(|| draft.desc.name.clone());
+                    .or_insert_with(|| (draft.desc.name.clone(), kind_key.clone()));
             }
             map.entry(draft.desc.guid.to_ascii_lowercase())
-                .or_insert_with(|| draft.desc.name.clone());
+                .or_insert_with(|| (draft.desc.name.clone(), kind_key));
         }
         map
     };
     // Iterate keys in sorted order: several metadata descriptors can share the
     // same object name (auxiliary descriptors, forms, reports), and an
     // unsorted HashMap iteration made the name fallback pick a random module.
-    let name_fallback_map = |modules: Option<&HashMap<String, String>>| -> HashMap<String, String> {
+    // Names are keyed together with the metadata kind: `ПланВидовРасчета.X`
+    // and `РегистрРасчета.X` may share a name but have different modules.
+    let name_fallback_map = |modules: Option<&HashMap<String, String>>| -> HashMap<(String, String), String> {
         let Some(modules) = modules else {
             return HashMap::new();
         };
         let mut keys: Vec<&String> = modules.keys().collect();
         keys.sort();
-        let mut map: HashMap<String, String> = HashMap::new();
+        let mut map: HashMap<(String, String), String> = HashMap::new();
         for key in keys {
-            if let Some(name) = module_name_by_key.get(key) {
-                map.entry(name.clone())
+            if let Some((name, kind_key)) = module_name_by_key.get(key) {
+                map.entry((name.clone(), kind_key.clone()))
                     .or_insert_with(|| modules[key].clone());
             }
         }
@@ -4803,7 +4988,24 @@ fn build_configuration_with_resources(
     let object_modules = resources.as_deref().map(|r| &r.object_modules);
     let suffix_modules = resources.as_deref().map(|r| &r.suffix_modules);
     let modules_by_name = name_fallback_map(object_modules);
-    let suffix_by_name: HashMap<u32, HashMap<String, String>> = suffix_modules
+    let plain_modules_by_name: HashMap<String, String> = match object_modules {
+        Some(modules) => {
+            let mut keys: Vec<&String> = modules.keys().collect();
+            keys.sort();
+            let mut map: HashMap<String, String> = HashMap::new();
+            for key in keys {
+                if let Some((name, kind_key)) = module_name_by_key.get(key) {
+                    if kind_key.is_empty() {
+                        map.entry(name.clone())
+                            .or_insert_with(|| modules[key].clone());
+                    }
+                }
+            }
+            map
+        }
+        None => HashMap::new(),
+    };
+    let suffix_by_name: HashMap<u32, HashMap<(String, String), String>> = suffix_modules
         .map(|by_suffix| {
             by_suffix
                 .iter()
@@ -4851,12 +5053,6 @@ fn build_configuration_with_resources(
         }
     }
 
-    let mut mapping_by_guid: HashMap<String, &MetaObjectMapping> = HashMap::new();
-    for mapping in mappings {
-        mapping_by_guid
-            .entry(mapping.object_guid.to_ascii_lowercase())
-            .or_insert(mapping);
-    }
     let schema_tables: HashMap<&str, &SchemaTable> = {
         let mut map = HashMap::new();
         if let Some(s) = schema {
@@ -4927,7 +5123,7 @@ fn build_configuration_with_resources(
             }
         }
         let lookup_module = |modules: Option<&HashMap<String, String>>,
-                             by_name: &HashMap<String, String>|
+                             by_name: &HashMap<(String, String), String>|
          -> Option<String> {
             modules
                 .and_then(|modules| {
@@ -4936,7 +5132,12 @@ fn build_configuration_with_resources(
                         .find_map(|candidate| modules.get(candidate))
                 })
                 .cloned()
-                .or_else(|| by_name.get(&draft.desc.name).cloned())
+                .or_else(|| {
+                    by_name
+                        .get(&(draft.desc.name.clone(), format!("{:?}", kind)))
+                        .cloned()
+                })
+                .or_else(|| plain_modules_by_name.get(&draft.desc.name).cloned())
         };
         let lookup_suffix = |suffix: u32| -> Option<String> {
             if suffix == 0 {
@@ -4951,7 +5152,9 @@ fn build_configuration_with_resources(
                 .or_else(|| {
                     suffix_by_name
                         .get(&suffix)
-                        .and_then(|by_name| by_name.get(&draft.desc.name))
+                        .and_then(|by_name| {
+                            by_name.get(&(draft.desc.name.clone(), format!("{:?}", kind)))
+                        })
                         .cloned()
                 })
         };
@@ -5142,6 +5345,23 @@ fn build_configuration_with_resources(
         })
         .collect();
     let mut object_extras = collect_object_extras(files, &extras_objects, &guid_to_name, mappings);
+    for draft in &drafts {
+        let key = draft.desc.guid.to_ascii_lowercase();
+        if !used.contains(&key) {
+            continue;
+        }
+        let Some((obj_name, kind)) = object_meta.get(&key) else {
+            continue;
+        };
+        if *kind == ObjectKind::Constant {
+            if let Some(ty) = constant_value_type(&draft.value, &type_map) {
+                object_extras
+                    .entry(obj_name.clone())
+                    .or_default()
+                    .constant_type = Some(ty);
+            }
+        }
+    }
     if let Some(resources) = resources.as_deref() {
         attach_dcs_templates(
             &mut object_extras,
@@ -5155,7 +5375,7 @@ fn build_configuration_with_resources(
         if !used.contains(&key) {
             continue;
         }
-        let Some((obj_name, _)) = object_meta.get(&key) else {
+        let Some((obj_name, kind)) = object_meta.get(&key) else {
             continue;
         };
         let Some((manager_module, record_set_module)) = object_module_map.get(&key) else {
@@ -5164,12 +5384,15 @@ fn build_configuration_with_resources(
         if manager_module.is_empty() && record_set_module.is_empty() {
             continue;
         }
-        let extras = object_extras.entry(obj_name.clone()).or_default();
-        if !manager_module.is_empty() {
-            extras.manager_module = manager_module.clone();
-        }
-        if !record_set_module.is_empty() {
-            extras.record_set_module = record_set_module.clone();
+        let kind_key = kind_extras_key(obj_name, kind);
+        for entry_key in [obj_name.clone(), kind_key] {
+            let extras = object_extras.entry(entry_key).or_default();
+            if !manager_module.is_empty() {
+                extras.manager_module = manager_module.clone();
+            }
+            if !record_set_module.is_empty() {
+                extras.record_set_module = record_set_module.clone();
+            }
         }
     }
 
@@ -5183,6 +5406,13 @@ fn build_configuration_with_resources(
             .entry(COMMON_FORMS_EXTRAS_KEY.to_string())
             .or_default();
         extras.common_forms = common_forms;
+    }
+    let common_templates = extract_common_templates(files);
+    if !common_templates.is_empty() {
+        let extras = object_extras
+            .entry(COMMON_TEMPLATES_EXTRAS_KEY.to_string())
+            .or_default();
+        extras.common_templates = common_templates;
     }
     // Expose the metadata reference-type GUID map built for attribute type
     // parsing so form layouts can resolve `#<guid>` hints to the same objects.
@@ -13276,3 +13506,5 @@ mod tests {
         }
     }
 }
+
+
