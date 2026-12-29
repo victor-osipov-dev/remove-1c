@@ -11942,10 +11942,10 @@ impl Interp {
                 }
                 Ok(out)
             }
-            other => Err(LangError::Runtime(format!(
-                "ЗаполнитьЗначенияСвойств: источник типа {} не поддерживается",
-                other
-            ))),
+            // 1C copies matching properties only; a source value without
+            // exposed named properties (primitive, enum/ref value, ...) simply
+            // contributes no properties instead of raising an error.
+            _ => Ok(Vec::new()),
         }
     }
 

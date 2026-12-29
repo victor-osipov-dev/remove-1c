@@ -1391,3 +1391,19 @@ fn session_update_handler_parameters_have_standard_defaults() {
     .output;
     assert_eq!(res, vec!["[]|Нет|0", "Тест"]);
 }
+
+#[test]
+fn fill_property_values_ignores_source_without_named_properties() {
+    let res = run_module(
+        r#"
+        Ключ = Новый УникальныйИдентификатор;
+        С = Новый Структура("Имя", Ключ);
+        ЗаполнитьЗначенияСвойств(С, 42);
+        ЗаполнитьЗначенияСвойств(С, "строка");
+        Сообщить(Строка(С.Имя = Ключ));
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(res, vec!["Да"]);
+}
