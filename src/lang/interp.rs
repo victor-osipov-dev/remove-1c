@@ -7470,46 +7470,48 @@ impl Interp {
                         // `Справочники.X.<PredefinedName>` returns a reference to
                         // the predefined catalog item. Resolve it to the loaded
                         // item's real reference key (code): predefined names such
-                        // as `Код2530` correspond to item code `2530`.
+                        // as `Код2530` correspond to item code `2530`. Some `.1c`
+                        // predefined records carry masked placeholder codes
+                        // (`ХХХ3`), so the predefined map is only trusted when its
+                        // code matches a loaded item; otherwise fall back to the
+                        // name/prefix/description heuristics.
+                        let predefined_code = self
+                            .db
+                            .as_ref()
+                            .and_then(|db| db.config.object_extras_for(&catalog))
+                            .and_then(|e| {
+                                e.predefined_catalog_items
+                                    .iter()
+                                    .find(|(n, _)| names_eq(n, name))
+                                    .map(|(_, code)| code.clone())
+                            })
+                            .filter(|code| !code.is_empty());
+                        let stripped = ["Код", "Code"]
+                            .iter()
+                            .find_map(|prefix| {
+                                name.get(..prefix.len())
+                                    .filter(|head| head.eq_ignore_ascii_case(prefix))
+                                    .and_then(|_| name.get(prefix.len()..))
+                            })
+                            .map(str::trim);
                         if let Some(db) = &self.db {
-                            if let Some(code) = db
-                                .config
-                                .object_extras_for(&catalog)
-                                .and_then(|e| {
-                                    e.predefined_catalog_items
-                                        .iter()
-                                        .find(|(n, _)| names_eq(n, name))
-                                        .map(|(_, code)| code.clone())
-                                })
-                            {
-                                if !code.is_empty() {
-                                    return Ok(Value::Ref(Ref::new(&catalog, &code)));
-                                }
-                            }
                             let items = db
                                 .catalogs
                                 .iter()
                                 .find(|(k, _)| names_eq(k, &catalog))
                                 .map(|(_, items)| items.as_slice());
                             if let Some(items) = items {
-                                if let Some(item) = items
-                                    .iter()
-                                    .find(|i| i.code.eq_ignore_ascii_case(name))
+                                for candidate in [
+                                    predefined_code.as_deref(),
+                                    Some(name),
+                                    stripped,
+                                ]
+                                .into_iter()
+                                .flatten()
                                 {
-                                    return Ok(Value::Ref(Ref::new(&catalog, &item.code)));
-                                }
-                                let stripped = ["Код", "Code"]
-                                    .iter()
-                                    .find_map(|prefix| {
-                                        name.get(..prefix.len())
-                                            .filter(|head| head.eq_ignore_ascii_case(prefix))
-                                            .and_then(|_| name.get(prefix.len()..))
-                                    })
-                                    .map(str::trim);
-                                if let Some(code) = stripped {
                                     if let Some(item) = items
                                         .iter()
-                                        .find(|i| i.code.eq_ignore_ascii_case(code))
+                                        .find(|i| i.code.eq_ignore_ascii_case(candidate))
                                     {
                                         return Ok(Value::Ref(Ref::new(&catalog, &item.code)));
                                     }
@@ -7521,6 +7523,9 @@ impl Interp {
                                     return Ok(Value::Ref(Ref::new(&catalog, &item.code)));
                                 }
                             }
+                        }
+                        if let Some(code) = predefined_code {
+                            return Ok(Value::Ref(Ref::new(&catalog, &code)));
                         }
                         Ok(Value::Ref(Ref::new(&catalog, name)))
                     }

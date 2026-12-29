@@ -1480,6 +1480,34 @@ fn predefined_catalog_code_property_resolves_to_loaded_item_ref() {
 }
 
 #[test]
+fn masked_predefined_catalog_code_falls_back_to_loaded_item_code() {
+    let mut db = demo_db_with_order();
+    let mut extras = crate::meta::ObjectExtras::default();
+    extras.predefined_catalog_items.insert(
+        "Код000000001".to_string(),
+        "ХХХ1".to_string(),
+    );
+    db.config
+        .object_extras
+        .insert("Номенклатура".to_string(), extras);
+    let res = run_module_with_db(
+        &db,
+        r#"
+        С = Справочники.Номенклатура.Код000000001;
+        Сообщить(С.Код);
+        Запрос = Новый Запрос;
+        Запрос.Текст = "ВЫБРАТЬ Н.Наименование КАК Н ИЗ Справочник.Номенклатура КАК Н ГДЕ Н.Ссылка = &С";
+        Запрос.УстановитьПараметр("С", С);
+        Р = Запрос.Выполнить().Выгрузить();
+        Сообщить("" + Р.Количество() + "|" + Р[0].Н);
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(res, vec!["000000001", "1|Демо-товар"]);
+}
+
+#[test]
 fn query_correlated_in_subquery_uses_outer_row_field() {
     let db = demo_db_with_order();
     let res = run_module_with_db(
