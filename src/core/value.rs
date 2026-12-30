@@ -27,6 +27,26 @@ impl fmt::Display for Ref {
     }
 }
 
+/// Truncates a `Value::Date` to its calendar day (`00:00:00`), as performed by
+/// typed attribute assignment for date-only attributes.
+pub fn truncate_date_to_day(value: Value) -> Value {
+    match value {
+        Value::Date(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Value::Date(s);
+            }
+            let day = t.split([' ', 'T']).next().unwrap_or(t);
+            if day.len() >= 10 && day.as_bytes().get(4) == Some(&b'-') {
+                Value::Date(format!("{}T00:00:00", day))
+            } else {
+                Value::Date(format!("{} 00:00:00", day))
+            }
+        }
+        other => other,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Undefined,
@@ -84,7 +104,14 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Number(n) => *n != 0.0,
             Value::String(s) => !s.is_empty(),
-            Value::Date(s) => !s.is_empty(),
+            Value::Date(s) => {
+                let t = s.trim();
+                !(t.is_empty()
+                    || t == "01.01.0001"
+                    || t.starts_with("01.01.0001 ")
+                    || t == "0001-01-01"
+                    || t.starts_with("0001-01-01T"))
+            }
             Value::Ref(r) => !r.key.is_empty(),
             Value::Array(a) => !a.is_empty(),
             Value::Structure(s) => !s.is_empty(),
@@ -331,6 +358,27 @@ mod tests {
         assert!(Value::Number(1.0).truthy());
         assert!(!Value::String(String::new()).truthy());
         assert!(Value::Bool(true).truthy());
+    }
+
+    #[test]
+    fn empty_dates_and_date_only_truncation() {
+        assert!(!Value::Date("01.01.0001 00:00:00".into()).is_filled());
+        assert!(!Value::Date("0001-01-01T00:00:00".into()).is_filled());
+        assert!(Value::Date("31.07.2017 00:00:00".into()).is_filled());
+        assert!(Value::Date("2017-07-31T00:00:00".into()).is_filled());
+        assert_eq!(
+            truncate_date_to_day(Value::Date("31.07.2017 23:59:59".into())),
+            Value::Date("31.07.2017 00:00:00".into())
+        );
+        assert_eq!(
+            truncate_date_to_day(Value::Date("2017-07-31T23:59:59".into())),
+            Value::Date("2017-07-31T00:00:00".into())
+        );
+        assert_eq!(
+            truncate_date_to_day(Value::Date(String::new())),
+            Value::Date(String::new())
+        );
+        assert_eq!(truncate_date_to_day(Value::Undefined), Value::Undefined);
     }
 
     fn over_allocated(text: &str, extra: usize) -> String {

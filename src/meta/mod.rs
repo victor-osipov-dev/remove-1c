@@ -52,6 +52,10 @@ pub enum TypeDef {
     String { length: u32 },
     Number { length: u32, precision: u32 },
     Date,
+    /// Date with date-only composition (`DateFractions = Date`): assigning a
+    /// date/time value truncates the time part to `00:00:00`, matching the
+    /// platform's typed attribute assignment.
+    DateOnly,
     Boolean,
     Ref { object: String },
     Any,
@@ -97,14 +101,21 @@ impl TypeDef {
                 }
                 other => other,
             },
-            TypeDef::Date => match value {
-                Value::Date(_) => value,
-                Value::String(s) => Value::Date(s),
-                Value::Number(ticks) => Value::Date(
-                    crate::storage::dt::ticks_to_date(ticks as i64),
-                ),
-                other => other,
-            },
+            TypeDef::Date | TypeDef::DateOnly => {
+                let coerced = match value {
+                    Value::Date(_) => value,
+                    Value::String(s) => Value::Date(s),
+                    Value::Number(ticks) => Value::Date(
+                        crate::storage::dt::ticks_to_date(ticks as i64),
+                    ),
+                    other => other,
+                };
+                if matches!(self, TypeDef::DateOnly) {
+                    crate::core::value::truncate_date_to_day(coerced)
+                } else {
+                    coerced
+                }
+            }
             TypeDef::Ref { .. } | TypeDef::Any => value,
         }
     }
@@ -113,7 +124,7 @@ impl TypeDef {
         match self {
             TypeDef::String { .. } => Value::String(String::new()),
             TypeDef::Number { .. } => Value::Number(0.0),
-            TypeDef::Date => Value::Date(String::new()),
+            TypeDef::Date | TypeDef::DateOnly => Value::Date(String::new()),
             TypeDef::Boolean => Value::Bool(false),
             TypeDef::Ref { .. } => Value::Undefined,
             TypeDef::Any => Value::Undefined,
@@ -890,6 +901,11 @@ pub struct ObjectTableMapping {
     pub period_field: Option<String>,
     pub recorder_field: Option<String>,
     pub active_field: Option<String>,
+    /// Calculation registers only: the schema has standard action-period
+    /// fields (`ActionPeriod`/`APDateFrom`/`APDateTill`). Registers without
+    /// them accept only base period and drop action-period assignments when
+    /// recording movements, like the 1C platform.
+    pub action_period: bool,
     /// Attribute/dimension/resource name -> raw field (`Fld123` or standard).
     pub fields: BTreeMap<String, String>,
     /// Tabular sections mapped to raw sub-tables.
@@ -1541,6 +1557,27 @@ mod tests {
             number_auto: false,
             periodic: false,
         }
+    }
+
+    #[test]
+    fn type_defaults_and_date_only_coercion_match_platform() {
+        use crate::core::{Ref, Value};
+        assert_eq!(
+            TypeDef::Ref {
+                object: "Сотрудники".into()
+            }
+            .default_value(),
+            Value::Undefined
+        );
+        let _ = Ref::new("Сотрудники", "");
+        assert_eq!(
+            TypeDef::DateOnly.coerce_value(Value::Date("15.03.2026 12:34:56".into())),
+            Value::Date("15.03.2026 00:00:00".into())
+        );
+        assert_eq!(
+            TypeDef::Date.coerce_value(Value::Date("15.03.2026 12:34:56".into())),
+            Value::Date("15.03.2026 12:34:56".into())
+        );
     }
 
     #[test]

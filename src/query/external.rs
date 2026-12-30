@@ -876,7 +876,7 @@ fn parse_external_cell(cell: &str, ty: &crate::meta::TypeDef) -> Value {
                 "1" | "true" | "истина" | "да" | "yes"
             ))
         }
-        TypeDef::Date => Value::Date(cell.to_string()),
+        TypeDef::Date | TypeDef::DateOnly => Value::Date(cell.to_string()),
         _ => Value::String(cell.to_string()),
     }
 }

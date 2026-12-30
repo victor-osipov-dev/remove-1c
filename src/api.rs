@@ -1489,7 +1489,7 @@ fn type_json(ty: &crate::meta::TypeDef) -> String {
             "{{\"kind\":\"number\",\"length\":{},\"precision\":{}}}",
             length, precision
         ),
-        crate::meta::TypeDef::Date => "{\"kind\":\"date\"}".to_string(),
+        crate::meta::TypeDef::Date | crate::meta::TypeDef::DateOnly => "{\"kind\":\"date\"}".to_string(),
         crate::meta::TypeDef::Boolean => "{\"kind\":\"boolean\"}".to_string(),
         crate::meta::TypeDef::Ref { object } => {
             format!("{{\"kind\":\"ref\",\"object\":{}}}", jesc(object))

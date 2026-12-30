@@ -1155,7 +1155,8 @@ fn build_tabular_source(
 ) -> SourceData {
     let parent_names = match doc.kind {
         ObjectKind::Catalog => catalog_names(db, doc),
-        _ => document_names(doc),
+        ObjectKind::Document => document_names(doc),
+        _ => mapped_object_names(db, doc),
     };
     let row_names = tabular_names(ts);
     let mut combined_names = row_names.clone();
@@ -1187,16 +1188,22 @@ fn build_tabular_source(
         rows: Vec::new(),
     };
 
+    let hierarchical = mapped_object_hierarchical(db, doc);
     let parent_rows: Vec<Vec<(String, Value)>> = match doc.kind {
         ObjectKind::Catalog => db
             .catalog_items(&doc.name)
             .iter()
             .map(|item| binary_source_parent_fields(db, doc, item))
             .collect(),
-        _ => db
+        ObjectKind::Document => db
             .documents(&doc.name)
             .iter()
             .map(|document| document_fields(doc, document))
+            .collect(),
+        _ => db
+            .object_items(&doc.name)
+            .iter()
+            .map(|item| mapped_object_fields(doc, item, hierarchical))
             .collect(),
     };
     let item_tabular: Vec<&[crate::core::TabularRow]> = match doc.kind {
@@ -1205,10 +1212,15 @@ fn build_tabular_source(
             .iter()
             .map(|item| item.tabular_rows(&ts.name))
             .collect(),
-        _ => db
+        ObjectKind::Document => db
             .documents(&doc.name)
             .iter()
             .map(|document| document.tabular_rows(&ts.name))
+            .collect(),
+        _ => db
+            .object_items(&doc.name)
+            .iter()
+            .map(|item| item.tabular_rows(&ts.name))
             .collect(),
     };
     for (parent_fields, tab_rows) in parent_rows.into_iter().zip(item_tabular.into_iter()) {
@@ -5481,7 +5493,16 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
         // Tabular section of a typed document (priority when it has rows) or
         // a mapped object/raw sub-table.
         if let Some(obj) = target_obj {
-            if matches!(obj.kind, ObjectKind::Document | ObjectKind::Catalog) {
+            if matches!(
+                obj.kind,
+                ObjectKind::Document
+                    | ObjectKind::Catalog
+                    | ObjectKind::ChartOfAccounts
+                    | ObjectKind::ChartOfCharacteristicTypes
+                    | ObjectKind::ChartOfCalculationTypes
+                    | ObjectKind::ExchangePlan
+                    | ObjectKind::FilterCriterion
+            ) {
                 if let Some(ts) = obj
                     .tabular_sections
                     .iter()
@@ -5495,10 +5516,14 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                             .catalog_items(&obj.name)
                             .iter()
                             .any(|c| !c.tabular_rows(&ts.name).is_empty()),
-                        _ => db
+                        ObjectKind::Document => db
                             .documents(&obj.name)
                             .iter()
                             .any(|d| !d.tabular_rows(&ts.name).is_empty()),
+                        _ => db
+                            .object_items(&obj.name)
+                            .iter()
+                            .any(|i| !i.tabular_rows(&ts.name).is_empty()),
                     };
                     if !typed_has_rows {
                         if let Some(mapping) = target_mapping {
@@ -6592,7 +6617,16 @@ fn value_ref_value(db: &Db, path: &[String]) -> Value {
     }
     if path.len() >= 2 {
         let kind = kind_prefix_kind(&path[0]);
-        let raw_object = path[1].as_str();
+        // `ЗНАЧЕНИЕ(Справочник.X.Y)` carries the kind prefix, while
+        // `ЗНАЧЕНИЕ(ДокументИсправляемыйВТекущемПериоде.ПустаяСсылка)` and
+        // `ЗНАЧЕНИЕ(Начисления.ОКЛ)` name the metadata object directly.
+        let (raw_object, item_start) = if kind.is_some() {
+            (path[1].as_str(), 2usize)
+        } else if find_object(db, &path[0]).is_some() {
+            (path[0].as_str(), 1usize)
+        } else {
+            (path[1].as_str(), 2usize)
+        };
         let obj = match &kind {
             Some(k) => find_object_of_kind(db, raw_object, k),
             None => find_object(db, raw_object),
@@ -6622,6 +6656,119 @@ fn value_ref_value(db: &Db, path: &[String]) -> Value {
                 })
                 .unwrap_or_else(|| last.to_string());
             return Value::Ref(Ref::new(&object_name, &canonical));
+        }
+        // Metadata predefined/chart items referenced as
+        // `ЗНАЧЕНИЕ(ПланВидовРасчета.X.Y)` / `ЗНАЧЕНИЕ(Справочник.X.Y)`: map
+        // the source name to the loaded item's canonical code/key. Chart item
+        // codes may carry significant trailing spaces (`ОКЛ  `), so compare
+        // trimmed/normalized names against both code and description.
+        if path.len() > item_start {
+            let item_name = path[item_start..].join(".");
+            let item_norm: String = item_name
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '_')
+                .collect::<String>()
+                .to_lowercase();
+            let match_item = |items: &[crate::core::db::ObjectItem]| -> Option<String> {
+                items
+                    .iter()
+                    .find(|it| {
+                        let code_norm: String = it
+                            .code
+                            .chars()
+                            .filter(|c| !c.is_whitespace() && *c != '_')
+                            .collect::<String>()
+                            .to_lowercase();
+                        let desc_norm: String = it
+                            .description
+                            .chars()
+                            .filter(|c| !c.is_whitespace() && *c != '_')
+                            .collect::<String>()
+                            .to_lowercase();
+                        code_norm == item_norm || desc_norm == item_norm
+                    })
+                    .map(|it| it.code.clone())
+            };
+            let chart_code = match &kind {
+                Some(ObjectKind::ChartOfAccounts) => match_item(db.chart_of_account_items(&object_name)),
+                Some(ObjectKind::ChartOfCharacteristicTypes) => {
+                    match_item(db.chart_of_characteristic_type_items(&object_name))
+                }
+                Some(ObjectKind::ChartOfCalculationTypes) => {
+                    match_item(db.chart_of_calculation_type_items(&object_name))
+                }
+                Some(ObjectKind::ExchangePlan) => match_item(db.exchange_plan_items(&object_name)),
+                Some(ObjectKind::FilterCriterion) => {
+                    match_item(db.filter_criterion_items(&object_name))
+                }
+                _ => {
+                    if let Some(o) = obj {
+                        match o.kind {
+                            ObjectKind::ChartOfAccounts => match_item(db.chart_of_account_items(&object_name)),
+                            ObjectKind::ChartOfCharacteristicTypes => {
+                                match_item(db.chart_of_characteristic_type_items(&object_name))
+                            }
+                            ObjectKind::ChartOfCalculationTypes => {
+                                match_item(db.chart_of_calculation_type_items(&object_name))
+                            }
+                            ObjectKind::ExchangePlan => match_item(db.exchange_plan_items(&object_name)),
+                            ObjectKind::FilterCriterion => {
+                                match_item(db.filter_criterion_items(&object_name))
+                            }
+                            ObjectKind::Catalog => {
+                                let predefined = db
+                                    .config
+                                    .object_extras_for(&object_name)
+                                    .and_then(|e| {
+                                        e.predefined_catalog_items
+                                            .iter()
+                                            .find(|(k, _)| {
+                                                k.eq_ignore_ascii_case(&item_name)
+                                                    || k.trim().eq_ignore_ascii_case(item_name.trim())
+                                            })
+                                            .map(|(_, v)| v.clone())
+                                    });
+                                if let Some(code) = predefined {
+                                    match db.catalogs.get(&object_name).and_then(|items| {
+                                        items
+                                            .iter()
+                                            .find(|it| it.code.eq_ignore_ascii_case(&code))
+                                            .or_else(|| {
+                                                items.iter().find(|it| {
+                                                    it.description.trim().eq_ignore_ascii_case(item_name.trim())
+                                                })
+                                            })
+                                    }) {
+                                        Some(it) => Some(it.code.clone()),
+                                        None => Some(code),
+                                    }
+                                } else {
+                                    db.catalogs.get(&object_name).and_then(|items| {
+                                        match_item(
+                                            &items
+                                                .iter()
+                                                .map(|it| crate::core::db::ObjectItem {
+                                                    code: it.code.clone(),
+                                                    description: it.description.clone(),
+                                                    marked: it.marked,
+                                                    attrs: Default::default(),
+                                                    tabular: Default::default(),
+                                                })
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    })
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(code) = chart_code {
+                return Value::Ref(Ref::new(&object_name, &code));
+            }
         }
         if matches!(&kind, Some(ObjectKind::Constant)) {
             if let Some(v) = db

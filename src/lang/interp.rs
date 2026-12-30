@@ -8308,13 +8308,24 @@ impl Interp {
                 };
                 Ok(Value::Number(v))
             }
-            BinOp::Eq => Ok(Value::Bool(l == r)),
-            BinOp::Ne => Ok(Value::Bool(l != r)),
+            BinOp::Eq | BinOp::Ne => {
+                let eq = match (&l, &r) {
+                    (Value::Date(a), Value::Date(b)) => match (parse_date_parts(a), parse_date_parts(b)) {
+                        (Some(pa), Some(pb)) => date_to_secs(pa) == date_to_secs(pb),
+                        _ => a == b,
+                    },
+                    _ => l == r,
+                };
+                Ok(Value::Bool(if op == BinOp::Eq { eq } else { !eq }))
+            }
             BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
                 let ord = match (&l, &r) {
                     (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
                     (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-                    (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
+                    (Value::Date(a), Value::Date(b)) => match (parse_date_parts(a), parse_date_parts(b)) {
+                        (Some(pa), Some(pb)) => Some(date_to_secs(pa).cmp(&date_to_secs(pb))),
+                        _ => Some(a.cmp(b)),
+                    },
                     _ => {
                         return Err(LangError::Runtime(format!(
                             "сравнение {} и {}",
@@ -9414,14 +9425,28 @@ impl Interp {
                 Ok(Value::Number(round_with_mode(n, digits, mode)))
             }
             "мин" | "min" => {
-                let a = arg(0).as_number().unwrap_or(0.0);
-                let b = arg(1).as_number().unwrap_or(0.0);
-                Ok(Value::Number(a.min(b)))
+                if args.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                let mut best = arg(0);
+                for value in args.iter().skip(1) {
+                    if compare_vt_values(value, &best) == std::cmp::Ordering::Less {
+                        best = value.clone();
+                    }
+                }
+                Ok(best)
             }
             "макс" | "max" => {
-                let a = arg(0).as_number().unwrap_or(0.0);
-                let b = arg(1).as_number().unwrap_or(0.0);
-                Ok(Value::Number(a.max(b)))
+                if args.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                let mut best = arg(0);
+                for value in args.iter().skip(1) {
+                    if compare_vt_values(value, &best) == std::cmp::Ordering::Greater {
+                        best = value.clone();
+                    }
+                }
+                Ok(best)
             }
             "формат" | "format" => {
                 if args.len() < 2 {
@@ -11771,9 +11796,41 @@ impl Interp {
 
     /// All named properties of a value used as a source for
     /// `ЗаполнитьЗначенияСвойств` (structures, rows and object attributes).
-    fn value_properties(&self, value: &Value) -> Result<Vec<(String, Value)>, LangError> {
+    fn value_properties(&mut self, value: &Value) -> Result<Vec<(String, Value)>, LangError> {
         if let Some(kind) = marker_kind(value) {
             match norm(kind).as_str() {
+                "движениядокумента" | "documentmovements" => {
+                    let (doc_type, doc_number, doc_date) = match value {
+                        Value::Structure(s) => (
+                            s.get(NAME_KEY)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            s.get("\u{1}1c_doc_number")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            s.get("\u{1}1c_doc_date")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ),
+                        _ => (String::new(), String::new(), String::new()),
+                    };
+                    let names = self.doc_movement_register_names(&doc_type);
+                    let mut out = Vec::with_capacity(names.len());
+                    for reg in names {
+                        if let Ok(marker) = self.get_or_create_doc_record_set(
+                            &doc_type,
+                            &doc_number,
+                            &doc_date,
+                            &reg,
+                        ) {
+                            out.push((reg, marker));
+                        }
+                    }
+                    return Ok(out);
+                }
                 "элементсписказначений" => {
                     let props = [
                         "Значение",
@@ -16661,6 +16718,24 @@ impl Interp {
                 let id = self.query_schemas.len() - 1;
                 Ok(streaming_marker("СхемаЗапроса", id))
             }
+            "стандартныйпериод" | "standardperiod" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("СтандартныйПериод".into()),
+                );
+                let start = vals
+                    .get(0)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Date("01.01.0001 00:00:00".into()));
+                let finish = vals
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Date("01.01.0001 00:00:00".into()));
+                s.insert("ДатаНачала".to_string(), start);
+                s.insert("ДатаОкончания".to_string(), finish);
+                Ok(Value::Structure(s))
+            }
             // UI / reporting / serialization objects that are not executed by
             // the language core: modeled as property bags so scripts that only
             // create them and set fields keep running.
@@ -16671,7 +16746,7 @@ impl Interp {
             | "связьпараметравыбора" | "choiceparameterlink"
             | "диалогвыборафайла" | "filedialog"
             | "диалогредактированиястандартногопериода" | "standardperiodeditdialog"
-            | "линия" | "line" | "стандартныйпериод" | "standardperiod" | "хешированиеданных"
+            | "линия" | "line" | "хешированиеданных"
             | "datahashing"
             | "сочетаниеклавиш"
             | "keycombination" | "моментвремени" | "pointintime"
@@ -19434,7 +19509,7 @@ impl Interp {
         match ty {
             crate::meta::TypeDef::String { .. } => types.push(Value::String("Строка".into())),
             crate::meta::TypeDef::Number { .. } => types.push(Value::String("Число".into())),
-            crate::meta::TypeDef::Date => types.push(Value::String("Дата".into())),
+            crate::meta::TypeDef::Date | crate::meta::TypeDef::DateOnly => types.push(Value::String("Дата".into())),
             crate::meta::TypeDef::Boolean => types.push(Value::String("Булево".into())),
             crate::meta::TypeDef::Ref { object } => {
                 let name = object
@@ -21279,10 +21354,14 @@ impl Interp {
         if let Some(db) = &self.db {
             if let Some(obj) = db.config.object_of_kind(&register, kind.clone()) {
                 for a in &obj.attributes {
-                    fields.entry(a.name.clone()).or_insert_with(|| a.ty.default_value());
+                    fields
+                        .entry(a.name.clone())
+                        .or_insert_with(|| Self::register_field_default(&a.ty));
                 }
             }
         }
+        let subordinate = kind != ObjectKind::InformationRegister
+            || self.info_register_is_subordinate(&register);
         // standard fields
         match kind {
             ObjectKind::AccumulationRegister => {
@@ -21318,7 +21397,9 @@ impl Interp {
             }
             ObjectKind::InformationRegister => {
                 fields.entry("Период".into()).or_insert(Value::Undefined);
-                fields.entry("Регистратор".into()).or_insert(registrar);
+                if subordinate {
+                    fields.entry("Регистратор".into()).or_insert(registrar);
+                }
                 fields.entry("НомерСтроки".into()).or_insert(Value::Number(0.0));
                 fields.entry("Активность".into()).or_insert(Value::Bool(true));
             }
@@ -21572,16 +21653,20 @@ impl Interp {
             .map(|o| o.attributes.iter().map(|a| (a.name.clone(), a.role, a.ty.clone())).collect())
             .unwrap_or_default();
 
+        let subordinate = kind != ObjectKind::InformationRegister
+            || self.info_register_is_subordinate(&register);
         for row_id in rows {
             let Some(row) = self.record_rows.get(row_id).cloned() else { continue; };
             let mut fields = row.fields.clone();
             // The record set's bound registrar overrides row defaults when set.
-            if let Value::Ref(r) = &registrar {
-                if !r.key.is_empty() {
+            if subordinate {
+                if let Value::Ref(r) = &registrar {
+                    if !r.key.is_empty() {
+                        fields.insert("Регистратор".into(), registrar.clone());
+                    }
+                } else if !fields.contains_key("Регистратор") {
                     fields.insert("Регистратор".into(), registrar.clone());
                 }
-            } else if !fields.contains_key("Регистратор") {
-                fields.insert("Регистратор".into(), registrar.clone());
             }
             match kind {
                 ObjectKind::AccumulationRegister => {
@@ -21608,6 +21693,50 @@ impl Interp {
 
     fn is_number_type(ty: &crate::meta::TypeDef) -> bool {
         matches!(ty, crate::meta::TypeDef::Number { .. })
+    }
+
+    /// Default value of a register field: dates use the canonical 1C empty
+    /// date (`01.01.0001 00:00:00`) instead of an empty string, matching
+    /// records loaded from `.dt`/1CD.
+    fn register_field_default(ty: &crate::meta::TypeDef) -> Value {
+        match ty {
+            crate::meta::TypeDef::Date | crate::meta::TypeDef::DateOnly => {
+                Value::Date("01.01.0001 00:00:00".into())
+            }
+            crate::meta::TypeDef::Ref { object } => {
+                Value::Ref(crate::core::Ref::new(object.as_str(), ""))
+            }
+            _ => ty.default_value(),
+        }
+    }
+
+    fn info_register_is_subordinate(&self, register: &str) -> bool {
+        self.db
+            .as_ref()
+            .and_then(|db| {
+                db.config
+                    .object_table_of_kind(register, &ObjectKind::InformationRegister)
+            })
+            .map(|m| m.recorder_field.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Applies the platform's typed-assignment rules for register attributes.
+    /// Date-only attributes truncate an assigned date/time to midnight; a
+    /// non-reference value assigned to a reference-typed field (for example
+    /// `Ложь` or `NULL` copied by `ЗаполнитьЗначенияСвойств`) yields an empty
+    /// reference of the target type instead of leaking the raw value.
+    fn register_attr_value(v: &Value, ty: &crate::meta::TypeDef) -> Value {
+        match ty {
+            crate::meta::TypeDef::DateOnly => {
+                crate::core::value::truncate_date_to_day(v.clone())
+            }
+            crate::meta::TypeDef::Ref { object } => match v {
+                Value::Ref(_) => v.clone(),
+                _ => Value::Ref(crate::core::Ref::new(object.as_str(), "")),
+            },
+            _ => v.clone(),
+        }
     }
 
     fn write_accumulation_row(
@@ -21645,19 +21774,18 @@ impl Interp {
                         resources.insert(canon, v.as_number().unwrap_or(0.0));
                     }
                     crate::meta::AttributeRole::Dimension => {
-                        dims.insert(canon, v.clone());
+                        dims.insert(canon, Self::register_attr_value(v, &ty));
                     }
                     crate::meta::AttributeRole::Attribute => {
                         if Self::is_number_type(&ty) { resources.insert(canon, v.as_number().unwrap_or(0.0)); }
-                        else { dims.insert(canon, v.clone()); }
+                        else { dims.insert(canon, Self::register_attr_value(v, &ty)); }
                     }
                 }
-            } else {
-                // unknown field: try to infer
-                if let Some(n) = v.as_number() {
-                    // could be resource; but safer as dim unless clearly numeric resource; keep as dim
-                    let _ = n;
-                }
+            } else if reg_attrs.is_empty() {
+                // Modeled registers without metadata attributes keep arbitrary
+                // fields as dimensions; real metadata-backed registers only
+                // have the declared set (assigning/copying a non-existent
+                // field must not create extra register columns).
                 dims.insert(k.clone(), v.clone());
             }
         }
@@ -21702,11 +21830,19 @@ impl Interp {
     ) -> Result<(), LangError> {
         let mut period: Option<String> = None;
         let mut recorder: Option<crate::core::Ref> = None;
+        let subordinate = self.info_register_is_subordinate(register);
+        let explicit_roles = reg_attrs.iter().any(|(_, role, _)| {
+            matches!(
+                role,
+                crate::meta::AttributeRole::Dimension
+                    | crate::meta::AttributeRole::Resource
+            )
+        });
         let mut dims = RowMap::new();
         let mut resources = RowMap::new();
         for (k, v) in fields {
             let kn = norm(k);
-            if kn == "регистратор" || kn == "recorder" || kn == "номерстроки" || kn == "lineno" || kn == "активность" || kn == "active" { if kn=="регистратор" || kn=="recorder" { if let Value::Ref(r)=v { if !r.key.is_empty() { recorder = Some(r.clone()); } } } continue; }
+            if kn == "регистратор" || kn == "recorder" || kn == "номерстроки" || kn == "lineno" || kn == "активность" || kn == "active" { if kn=="регистратор" || kn=="recorder" { if subordinate { if let Value::Ref(r)=v { if !r.key.is_empty() { recorder = Some(r.clone()); } } } } continue; }
             if kn == "период" || kn == "period" {
                 if !matches!(v, Value::Undefined | Value::Null) {
                     let text = normalize_date_assignment(v.clone(), "Период")?;
@@ -21715,15 +21851,18 @@ impl Interp {
                 continue;
             }
             if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
-                match role {
-                    crate::meta::AttributeRole::Resource => { resources.insert(canon, v.clone()); }
-                    crate::meta::AttributeRole::Dimension => { dims.insert(canon, v.clone()); }
-                    crate::meta::AttributeRole::Attribute => {
-                        if Self::is_number_type(&ty) { resources.insert(canon, v.clone()); }
-                        else { dims.insert(canon, v.clone()); }
-                    }
+                let is_resource = if explicit_roles {
+                    role == crate::meta::AttributeRole::Resource
+                } else {
+                    matches!(role, crate::meta::AttributeRole::Resource)
+                        || (role == crate::meta::AttributeRole::Attribute && Self::is_number_type(&ty))
+                };
+                if is_resource {
+                    resources.insert(canon, v.clone());
+                } else {
+                    dims.insert(canon, Self::register_attr_value(v, &ty));
                 }
-            } else {
+            } else if reg_attrs.is_empty() {
                 dims.insert(k.clone(), v.clone());
             }
         }
@@ -21765,10 +21904,10 @@ impl Interp {
             if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
                 match role {
                     crate::meta::AttributeRole::Resource => { entry.resources.insert(canon, v.clone()); }
-                    crate::meta::AttributeRole::Dimension => { entry.dims.insert(canon, v.clone()); }
+                    crate::meta::AttributeRole::Dimension => { entry.dims.insert(canon, Self::register_attr_value(v, &ty)); }
                     crate::meta::AttributeRole::Attribute => {
                         if Self::is_number_type(&ty) { entry.resources.insert(canon, v.clone()); }
-                        else { entry.dims.insert(canon, v.clone()); }
+                        else { entry.dims.insert(canon, Self::register_attr_value(v, &ty)); }
                     }
                 }
                 continue;
@@ -21781,6 +21920,17 @@ impl Interp {
         Ok(())
     }
 
+    fn calc_register_supports_action_period(&self, register: &str) -> bool {
+        self.db
+            .as_ref()
+            .and_then(|db| {
+                db.config
+                    .object_table_of_kind(register, &ObjectKind::CalculationRegister)
+            })
+            .map(|m| m.action_period)
+            .unwrap_or(true)
+    }
+
     fn write_calculation_row(
         &mut self,
         register: &str,
@@ -21788,30 +21938,52 @@ impl Interp {
         fields: &BTreeMap<String, Value>,
         registrar: Option<&crate::core::Ref>,
     ) -> Result<(), LangError> {
+        let supports_action_period = self.calc_register_supports_action_period(register);
         let mut rec = crate::core::db::CalculationRecord::default();
+        let explicit_roles = reg_attrs.iter().any(|(_, role, _)| {
+            matches!(
+                role,
+                crate::meta::AttributeRole::Dimension
+                    | crate::meta::AttributeRole::Resource
+            )
+        });
         if let Some(r) = registrar { rec.recorder = Some(r.clone()); }
         for (k, v) in fields {
             let kn = norm(k);
             match kn.as_str() {
                 "регистратор" | "recorder" => { if let Value::Ref(r)=v { if !r.key.is_empty(){ rec.recorder = Some(r.clone()); } } continue; }
                 "номерстроки" | "lineno" | "linenumber" => { if let Some(n)=v.as_number(){ if n>0.0 { rec.line_no = n as u32; } } continue; }
-                "период" | "period" | "периодрегистрации" | "registrationperiod" => {
-                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "Период")?; if !text.is_empty() { rec.period = Some(text); } }
+                "период" | "period" => {
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        let text = normalize_date_assignment(v.clone(), "Период")?;
+                        if !text.is_empty() {
+                            rec.period = Some(normalize_calc_period(&text));
+                        }
+                    }
+                    continue;
+                }
+                "периодрегистрации" | "registrationperiod" => {
+                    if rec.period.is_none() && !matches!(v, Value::Undefined | Value::Null) {
+                        let text = normalize_date_assignment(v.clone(), "ПериодРегистрации")?;
+                        if !text.is_empty() {
+                            rec.period = Some(normalize_calc_period(&text));
+                        }
+                    }
                     continue;
                 }
                 "видрасчета" | "calckind" | "calculationkind" => { rec.calc_kind = v.clone(); continue; }
                 "активность" | "active" => { rec.active = v.truthy(); continue; }
                 "сторно" | "reversingentry" | "storno" => { rec.storno = v.truthy(); continue; }
                 "периоддействия" | "actionperiod" => {
-                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействия")?; if !text.is_empty() { rec.action_period = Some(text); } }
+                    if supports_action_period && !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействия")?; if !text.is_empty() { rec.action_period = Some(text); } }
                     continue;
                 }
                 "периоддействияначало" | "begofactionperiod" | "actionperiodfrom" => {
-                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействияНачало")?; if !text.is_empty() { rec.action_period_from = Some(text.clone()); if rec.action_period.is_none() { rec.action_period = Some(text); } } }
+                    if supports_action_period && !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействияНачало")?; if !text.is_empty() { rec.action_period_from = Some(text.clone()); if rec.action_period.is_none() { rec.action_period = Some(text); } } }
                     continue;
                 }
                 "периоддействияконец" | "endofactionperiod" | "actionperiodtill" => {
-                    if !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействияКонец")?; if !text.is_empty() { rec.action_period_till = Some(text); } }
+                    if supports_action_period && !matches!(v, Value::Undefined | Value::Null) { let text = normalize_date_assignment(v.clone(), "ПериодДействияКонец")?; if !text.is_empty() { rec.action_period_till = Some(text); } }
                     continue;
                 }
                 "базовыйпериодначало" | "begofbaseperiod" | "baseperiodfrom" => {
@@ -21825,17 +21997,25 @@ impl Interp {
                 _ => {}
             }
             if let Some((canon, role, ty)) = reg_attrs.iter().find(|(n,_,_)| names_eq(n, k)).map(|(n,r,t)|(n.clone(),*r,t.clone())) {
-                match role {
-                    crate::meta::AttributeRole::Resource => { rec.resources.insert(canon, v.clone()); }
-                    crate::meta::AttributeRole::Dimension => { rec.dims.insert(canon, v.clone()); }
-                    crate::meta::AttributeRole::Attribute => {
-                        // in 1C-tur calculation register attrs are Attribute; classify by type
-                        if Self::is_number_type(&ty) { rec.resources.insert(canon, v.clone()); }
-                        else { rec.dims.insert(canon, v.clone()); }
-                    }
+                let is_resource = if explicit_roles {
+                    role == crate::meta::AttributeRole::Resource
+                } else {
+                    matches!(role, crate::meta::AttributeRole::Resource)
+                        || (role == crate::meta::AttributeRole::Attribute && Self::is_number_type(&ty))
+                };
+                if is_resource {
+                    rec.resources.insert(canon, v.clone());
+                } else if canon.eq_ignore_ascii_case("СторноТекущегоПериода") {
+                    let stored = match v {
+                        Value::Ref(r) if !r.key.is_empty() => Value::Ref(r.clone()),
+                        _ => Value::Undefined,
+                    };
+                    rec.dims.insert(canon, stored);
+                } else {
+                    rec.dims.insert(canon, Self::register_attr_value(v, &ty));
                 }
-            } else {
-                // unknown: if numeric keep as resource, else dim
+            } else if reg_attrs.is_empty() {
+                // Modeled calculation registers without metadata attributes.
                 if matches!(v, Value::Number(_)) { rec.resources.insert(k.clone(), v.clone()); }
                 else { rec.dims.insert(k.clone(), v.clone()); }
             }
@@ -33320,11 +33500,26 @@ fn value_text_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Calculation registers store `Период` normalised to the beginning of the
+/// register periodicity bucket (monthly in ZUP: `01.MM.YYYY 00:00:00`) even
+/// when the record was assigned a registration date inside that month.
+fn normalize_calc_period(text: &str) -> String {
+    if let Some((y, mo, _, _, _, _)) = parse_date_parts(text) {
+        if (y, mo) != (1, 1) {
+            return format!("01.{:02}.{:04} 00:00:00", mo, y);
+        }
+    }
+    text.to_string()
+}
+
 fn normalize_date_assignment(value: Value, field: &str) -> Result<String, LangError> {
     match value {
         Value::Date(s) | Value::String(s) => {
             let trimmed = s.trim().to_string();
             if let Some((y, mo, d, h, mi, se)) = parse_date_parts(&trimmed) {
+                if (y, mo, d, h, mi, se) == (1, 1, 1, 0, 0, 0) {
+                    return Ok(String::new());
+                }
                 // Canonical zero-padded form matches stored DB/DT periods.
                 return Ok(format!(
                     "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",

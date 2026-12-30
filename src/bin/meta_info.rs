@@ -45,7 +45,7 @@ fn describe_typedef(ty: &TypeDef) -> String {
     match ty {
         TypeDef::String { length } => format!("String({})", length),
         TypeDef::Number { length, precision } => format!("Number({},{})", length, precision),
-        TypeDef::Date => "Date".to_string(),
+        TypeDef::Date | TypeDef::DateOnly => "Date".to_string(),
         TypeDef::Boolean => "Boolean".to_string(),
         TypeDef::Ref { object } => format!("Ref({})", object),
         TypeDef::Any => "Any".to_string(),

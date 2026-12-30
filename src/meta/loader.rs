@@ -3530,7 +3530,16 @@ fn parse_type_spec(value: &V8Value, type_map: &HashMap<String, String>) -> TypeD
         "S" => TypeDef::String {
             length: num_u32(list.get(1)),
         },
-        "D" | "T" => TypeDef::Date,
+        "D" => {
+            // Internal date pattern: `{"D"}` is date/time, `{"D","D"}`
+            // sets date composition to Date (date only, time truncated).
+            if list.get(1).and_then(|v| v.as_str()) == Some("D") {
+                TypeDef::DateOnly
+            } else {
+                TypeDef::Date
+            }
+        }
+        "T" => TypeDef::Date,
         "B" | "L" => TypeDef::Boolean,
         "#" => {
             let guid = list
@@ -5120,8 +5129,38 @@ fn build_configuration_with_resources(
             Some(m) => m.object_kind(),
             None => object_kind_from_header(draft.value, draft.header_code),
         }?;
-        let (mut attributes, tabular_sections, form_keys) =
+        let (mut attributes, mut tabular_sections, form_keys) =
             extract_object_contents(&draft.value, &type_map, &forms_by_guid);
+        if kind == ObjectKind::ChartOfCalculationTypes {
+            // The platform implicitly defines three standard tabular sections
+            // on every chart of calculation types; they are not listed in the
+            // CONFIG object metadata but exist in queries and in item data
+            // (`BaseCK`, `LeadingCK`, `DisplacedCK` schema sub-tables).
+            for std_name in [
+                "ВедущиеВидыРасчета",
+                "ВытесняющиеВидыРасчета",
+                "БазовыеВидыРасчета",
+            ] {
+                if !tabular_sections
+                    .iter()
+                    .any(|t| t.name.eq_ignore_ascii_case(std_name))
+                {
+                    tabular_sections.push(TabularSection {
+                        name: std_name.to_string(),
+                        synonym: std_name.to_string(),
+                        attributes: vec![Attribute {
+                            name: "ВидРасчета".to_string(),
+                            synonym: "ВидРасчета".to_string(),
+                            ty: TypeDef::Ref {
+                                object: draft.desc.name.clone(),
+                            },
+                            required: false,
+                            role: AttributeRole::Attribute,
+                        }],
+                    });
+                }
+            }
+        }
         if kind == ObjectKind::Enumeration && attributes.is_empty() {
             // Enum values are named descriptors in the object's collections;
             // reuse `attributes` to carry their names and synonyms in file

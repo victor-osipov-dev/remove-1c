@@ -784,7 +784,7 @@ pub fn meta_type_to_1c(project: &Project, ty: &meta::TypeDef) -> String {
         meta::TypeDef::Number { length, precision } => {
             format!("Число({},{})", length, precision)
         }
-        meta::TypeDef::Date => "Дата".to_string(),
+        meta::TypeDef::Date | meta::TypeDef::DateOnly => "Дата".to_string(),
         meta::TypeDef::Boolean => "Булево".to_string(),
         meta::TypeDef::Ref { object } => ref_type_name(project, object),
         meta::TypeDef::Any => "Любой".to_string(),

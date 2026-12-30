@@ -3046,6 +3046,7 @@ pub(super) fn object_mapping(object: &str, kind: ObjectKind, table: &str) -> Obj
         period_field: None,
         recorder_field: None,
         active_field: None,
+        action_period: false,
         fields: BTreeMap::new(),
         tabular: Vec::new(),
         change_table: None,
@@ -5867,6 +5868,44 @@ fn typed_reference_attributes_distinguish_null_and_empty_reference() {
                 Value::Ref(Ref::new("Виды", "")),
             ],
         ]
+    );
+}
+
+#[test]
+fn value_ref_resolves_chart_item_and_direct_object_empty_ref() {
+    let mut cfg = demo_configuration();
+    cfg.objects.push(meta_object(
+        "Начисления",
+        ObjectKind::ChartOfCalculationTypes,
+        &[],
+    ));
+    let mut db = Db::new(cfg);
+    db.chart_of_calculation_types
+        .entry("Начисления".to_string())
+        .or_default()
+        .push(crate::core::db::ObjectItem {
+            code: "ОКЛ  ".to_string(),
+            description: "Оплата по окладу".to_string(),
+            marked: false,
+            attrs: Default::default(),
+            tabular: Default::default(),
+        });
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ ЗНАЧЕНИЕ(ПланВидовРасчета.Начисления.ОКЛ) КАК В, \
+         ЗНАЧЕНИЕ(Начисления.ОКЛ) КАК В2, \
+         ЗНАЧЕНИЕ(Номенклатура.ПустаяСсылка) КАК Н",
+        &params(&[]),
+    )
+    .unwrap();
+    let expected = Value::Ref(Ref::new("Начисления", "ОКЛ  "));
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            expected.clone(),
+            expected,
+            Value::Ref(Ref::new("Номенклатура", "")),
+        ]]
     );
 }
 

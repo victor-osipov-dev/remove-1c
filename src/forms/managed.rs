@@ -1034,7 +1034,7 @@ fn fx_type_to_v8(ty: &TypeDef) -> V8Value {
             V8Value::Atom(length.to_string()),
             V8Value::Atom(precision.to_string()),
         ]),
-        TypeDef::Date => V8Value::List(vec![V8Value::Atom("Date".into())]),
+        TypeDef::Date | TypeDef::DateOnly => V8Value::List(vec![V8Value::Atom("Date".into())]),
         TypeDef::Boolean => V8Value::List(vec![V8Value::Atom("Boolean".into())]),
         TypeDef::Ref { object } => V8Value::List(vec![
             V8Value::Atom("Ref".into()),

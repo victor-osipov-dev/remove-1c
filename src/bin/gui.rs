@@ -1231,7 +1231,7 @@ fn type_name(t: &TypeDef) -> String {
     match t {
         TypeDef::String { length } => format!("Строка({})", length),
         TypeDef::Number { length, precision } => format!("Число({},{})", length, precision),
-        TypeDef::Date => "Дата".into(),
+        TypeDef::Date | TypeDef::DateOnly => "Дата".into(),
         TypeDef::Boolean => "Булево".into(),
         TypeDef::Ref { object } => format!("Ссылка: {}", object),
         TypeDef::Any => "Любой".into(),

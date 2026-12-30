@@ -520,7 +520,7 @@ fn type_to_v8(ty: &crate::meta::TypeDef) -> V8Value {
             out.push(v8_atom(length));
             out.push(v8_atom(precision));
         }
-        TypeDef::Date => out.push(v8_atom("Date")),
+        TypeDef::Date | TypeDef::DateOnly => out.push(v8_atom("Date")),
         TypeDef::Boolean => out.push(v8_atom("Boolean")),
         TypeDef::Ref { object } => {
             out.push(v8_atom("Ref"));

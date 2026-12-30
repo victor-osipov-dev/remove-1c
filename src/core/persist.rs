@@ -235,7 +235,7 @@ fn read_typed_value(
             _ => Ok(Value::String(expect_text(&raw, column)?)),
         },
         TypeDef::Number { .. } => Ok(Value::Number(expect_number(&raw, column)?)),
-        TypeDef::Date => Ok(Value::Date(expect_date(&raw, column)?)),
+        TypeDef::Date | TypeDef::DateOnly => Ok(Value::Date(expect_date(&raw, column)?)),
         TypeDef::Boolean => Ok(Value::Bool(expect_bool(&raw, column)?)),
         TypeDef::Ref { object } => {
             let bytes = match raw {
@@ -2052,7 +2052,7 @@ fn derive_physical_mapping_lenient(
             TypeDef::Any => true,
             TypeDef::String { .. } => has(&["S"]),
             TypeDef::Number { .. } => has(&["N"]),
-            TypeDef::Date => has(&["T"]),
+            TypeDef::Date | TypeDef::DateOnly => has(&["T"]),
             TypeDef::Boolean => has(&["L"]),
             TypeDef::Ref { .. } => has(&["R", "E"]),
         }
@@ -2494,7 +2494,7 @@ fn value_to_cd1(value: &Value, ty: &TypeDef, refs: &RefIds) -> Result<Cd1Value, 
     Ok(match ty {
         TypeDef::String { .. } => Cd1Value::Text(value.to_1c_string()),
         TypeDef::Number { .. } => Cd1Value::Number(value.as_number().unwrap_or(0.0)),
-        TypeDef::Date => match value {
+        TypeDef::Date | TypeDef::DateOnly => match value {
             Value::Date(s) if !s.is_empty() => {
                 Cd1Value::DateTime(parse_date_text(s)?.ok_or_else(|| {
                     DbError::Storage(format!("empty date after non-empty check: {:?}", s))
@@ -3502,7 +3502,7 @@ fn attribute_field(id: u32, ty: &TypeDef) -> (String, FieldSpec) {
     let (ftype, length, precision) = match ty {
         TypeDef::String { length } => (FieldType::TextVar, (*length).max(1), 0),
         TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
-        TypeDef::Date => (FieldType::DateTime, 0, 0),
+        TypeDef::Date | TypeDef::DateOnly => (FieldType::DateTime, 0, 0),
         TypeDef::Boolean => (FieldType::Bool, 0, 0),
         TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
         TypeDef::Any => (FieldType::TextVar, 100, 0),
@@ -4308,7 +4308,7 @@ fn register_field_type(ty: &TypeDef, is_ref: bool) -> (FieldType, u32, u32) {
     match ty {
         TypeDef::String { length } => (FieldType::TextVar, *length, 0),
         TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
-        TypeDef::Date => (FieldType::DateTime, 0, 0),
+        TypeDef::Date | TypeDef::DateOnly => (FieldType::DateTime, 0, 0),
         TypeDef::Boolean => (FieldType::Bool, 0, 0),
         TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
         // A heterogeneous value has no single 1CD column; store its 1C text
@@ -7955,6 +7955,7 @@ mod tests {
             period_field: None,
             recorder_field: None,
             active_field: None,
+            action_period: false,
             fields: BTreeMap::new(),
             tabular: Vec::new(),
             change_table: None,
@@ -7973,6 +7974,7 @@ mod tests {
             period_field: None,
             recorder_field: None,
             active_field: None,
+            action_period: false,
             fields: BTreeMap::new(),
             tabular: Vec::new(),
             change_table: None,
@@ -8318,6 +8320,7 @@ mod tests {
             period_field: None,
             recorder_field: None,
             active_field: None,
+            action_period: false,
             fields: fields
                 .iter()
                 .map(|(a, f)| ((*a).to_string(), (*f).to_string()))
@@ -8452,6 +8455,7 @@ mod tests {
             period_field: Some("Period".into()),
             recorder_field: Some("Recorder".into()),
             active_field: None,
+            action_period: false,
             fields: BTreeMap::from([
                 ("Org".into(), "Fld8".into()),
                 ("Val".into(), "Fld9".into()),

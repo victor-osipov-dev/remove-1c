@@ -3840,7 +3840,7 @@ fn type_from_meta(ty: &meta::TypeDef) -> TypeDef {
             precision: *length,
             scale: *precision,
         },
-        meta::TypeDef::Date => TypeDef::Date,
+        meta::TypeDef::Date | meta::TypeDef::DateOnly => TypeDef::Date,
         meta::TypeDef::Boolean => TypeDef::Bool,
         meta::TypeDef::Ref { object } => TypeDef::Ref { to: object.clone() },
         meta::TypeDef::Any => TypeDef::Any,

@@ -426,6 +426,61 @@ fn attribute_is_resource(
     }
 }
 
+/// Empty references in typed metadata attributes are stored as null/empty
+/// reference slots in `.dt`; represent them as `Ref(object, "")` (1C
+/// `ПустаяСсылка()`) instead of `Undefined`, so BSL/queries comparing them with
+/// `ЗНАЧЕНИЕ(Справочник.X.ПустаяСсылка)` or `<> НЕОПРЕДЕЛЕНО` behave like 1C.
+fn coerce_empty_ref(
+    value: Value,
+    attrs: Option<&[crate::meta::Attribute]>,
+    attr_name: &str,
+) -> Value {
+    if !matches!(value, Value::Undefined) {
+        return value;
+    }
+    let Some(attr) = attrs.and_then(|list| {
+        list.iter()
+            .find(|a| a.name.eq_ignore_ascii_case(attr_name))
+    }) else {
+        return value;
+    };
+    if let crate::meta::TypeDef::Ref { object } = &attr.ty {
+        let object = object.trim();
+        if !object.is_empty() {
+            let plain = object.rsplit('.').next().unwrap_or(object);
+            if !plain.is_empty() {
+                return Value::Ref(Ref::new(plain, ""));
+            }
+        }
+    }
+    value
+}
+
+/// Resource classification for registers whose stored layout follows explicit
+/// metadata roles strictly when any Dimension/Resource role is present, and
+/// falls back to numeric attributes as resources for modeled schemas that
+/// only use the generic Attribute role.
+fn attribute_is_resource_strict(
+    meta: Option<&crate::meta::MetadataObject>,
+    attribute: &str,
+) -> bool {
+    let Some(m) = meta else { return false };
+    let explicit = m.attributes.iter().any(|a| {
+        matches!(
+            a.role,
+            AttributeRole::Dimension | AttributeRole::Resource
+        )
+    });
+    let Some(attribute_meta) = m.attributes.iter().find(|a| a.name == attribute) else {
+        return false;
+    };
+    if explicit {
+        attribute_meta.role == AttributeRole::Resource
+    } else {
+        matches!(attribute_meta.ty, crate::meta::TypeDef::Number { .. })
+    }
+}
+
 /// Decodes one field of a row according to the schema field type.
 ///
 /// `None` (a null field) becomes [`Value::Null`]; reference types stay
@@ -520,6 +575,22 @@ impl DtTabularTable {
             .copied()
             .sum::<usize>()
             .max(self.fields.len())
+    }
+}
+
+/// Standard (platform-defined) tabular sections of a ChartOfCalculationTypes:
+/// section name -> (`DBSchema` sub-table name, reference field name).
+fn standard_chart_calc_ts(section: &str) -> Option<(&'static str, &'static str)> {
+    match section.to_lowercase().as_str() {
+        "ведущиевидырасчета" | "leadingcalculationtypes" => {
+            Some(("LeadingCK", "LeadingCKLeadingCK"))
+        }
+        "вытесняющиевидырасчета" | "displacingcalculationtypes"
+        | "displacedcalculationtypes" => Some(("DisplacedCK", "DisplacedCKDisplCK")),
+        "базовыевидырасчета" | "basecalculationtypes" => {
+            Some(("BaseCK", "BaseCKBaseCK"))
+        }
+        _ => None,
     }
 }
 
@@ -721,6 +792,38 @@ pub fn derive_dt_tables(
                 .map(|g| g.tabular_sections.as_slice())
                 .unwrap_or(&[]);
             for (index, ts) in object.tabular_sections.iter().enumerate() {
+                if object.kind == ObjectKind::ChartOfCalculationTypes {
+                    if let Some((sub_name, value_field)) =
+                        standard_chart_calc_ts(&ts.name)
+                    {
+                        if let Some(sub) = table
+                            .sub_tables
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(sub_name))
+                        {
+                            let Some(line_no_field) = sub.fields.first().map(|f| f.name.clone())
+                            else {
+                                continue;
+                            };
+                            let ts_attributes = sub
+                                .fields
+                                .iter()
+                                .find(|f| f.name.eq_ignore_ascii_case(value_field))
+                                .map(|f| vec![("ВидРасчета".to_string(), f.clone())])
+                                .unwrap_or_default();
+                            tabular.push(DtTabularTable {
+                                section: ts.name.clone(),
+                                table: sub.name.clone(),
+                                fields: sub.fields.iter().map(|f| f.name.clone()).collect(),
+                                field_widths: sub.fields.iter().map(dt_field_row_width).collect(),
+                                line_no_field,
+                                parent_field: None,
+                                attributes: ts_attributes,
+                            });
+                        }
+                        continue;
+                    }
+                }
                 let Some(ts_info) = ts_guids
                     .iter()
                     .find(|g| g.name == ts.name)
@@ -1083,6 +1186,35 @@ pub fn derive_object_table_mappings(
             .map(|g| g.tabular_sections.as_slice())
             .unwrap_or(&[]);
         for (index, ts) in object.tabular_sections.iter().enumerate() {
+            if object.kind == ObjectKind::ChartOfCalculationTypes {
+                if let Some((sub_name, value_field)) =
+                    standard_chart_calc_ts(&ts.name)
+                {
+                    if let Some(sub) = table
+                        .sub_tables
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(sub_name))
+                    {
+                        let line_no_field = sub.fields.first().map(|f| f.name.clone());
+                        let mut ts_fields: BTreeMap<String, String> = BTreeMap::new();
+                        if let Some(f) = sub
+                            .fields
+                            .iter()
+                            .find(|f| f.name.eq_ignore_ascii_case(value_field))
+                        {
+                            ts_fields.insert("ВидРасчета".to_string(), f.name.clone());
+                        }
+                        tabular.push(TabularTableMapping {
+                            section: ts.name.clone(),
+                            table: format!("{}_{}", table.name, sub.name),
+                            line_no_field,
+                            parent_field: None,
+                            fields: ts_fields,
+                        });
+                    }
+                    continue;
+                }
+            }
             let Some(ts_info) = ts_guids
                 .iter()
                 .find(|g| g.name.eq_ignore_ascii_case(&ts.name))
@@ -1184,6 +1316,11 @@ pub fn derive_object_table_mappings(
                 })
                 .map(|e| format!("{}{}", chng_prefix, e.id))
         });
+        let action_period = object.kind == ObjectKind::CalculationRegister
+            && table
+                .fields
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case("ActionPeriod"));
         out.push(ObjectTableMapping {
             object: object.name.clone(),
             kind: object.kind.clone(),
@@ -1198,6 +1335,7 @@ pub fn derive_object_table_mappings(
             period_field,
             recorder_field,
             active_field,
+            action_period,
             fields,
             tabular,
             change_table,
@@ -1736,6 +1874,8 @@ pub fn build_dt_db(
         let plan_started = std::time::Instant::now();
         match plan.kind {
             ObjectKind::Catalog => {
+                let catalog_meta = config.object_of_kind(&plan.object, ObjectKind::Catalog);
+                let catalog_attrs = catalog_meta.map(|m| m.attributes.as_slice());
                 // Append directly: `create_catalog_item` plus `catalog_item_mut`
                 // would scan the growing item list twice per row (O(n^2) on real
                 // catalogs with >10k rows). The key computed in pass 1 already
@@ -1796,7 +1936,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        attrs.insert_str(attr_name, value);
+                        attrs.insert_str(attr_name, coerce_empty_ref(value, catalog_attrs, attr_name));
                     }
                     let item = CatalogItem {
                         code,
@@ -1809,6 +1949,8 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::Document => {
+                let document_meta = config.object_of_kind(&plan.object, ObjectKind::Document);
+                let document_attrs = document_meta.map(|m| m.attributes.as_slice());
                 for row in rows {
                     let number_pos = plan
                         .number_field
@@ -1860,7 +2002,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        attrs.insert_str(attr_name, value);
+                        attrs.insert_str(attr_name, coerce_empty_ref(value, document_attrs, attr_name));
                     }
                     let document = DocumentObject {
                         number,
@@ -1881,7 +2023,7 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::InformationRegister => {
-                let meta = config.object(&plan.object);
+                let meta = config.object_of_kind(&plan.object, ObjectKind::InformationRegister);
                 for row in rows {
                     let mut record = InformationRecord {
                         period: None,
@@ -1889,12 +2031,28 @@ pub fn build_dt_db(
                         dims: RowMap::new(),
                         resources: RowMap::new(),
                     };
+                    if let Some((position, width)) = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES) {
+                        let cells: Vec<Option<DtValue>> = row
+                            .iter()
+                            .skip(position)
+                            .take(width)
+                            .cloned()
+                            .collect();
+                        if let Value::Ref(reference) = decode_ref_cells(&cells, None, &ctx) {
+                            record.recorder = Some(reference);
+                        }
+                    }
                     let period_pos = plan
                         .period_field
                         .as_ref()
                         .and_then(|f| plan.field_position(f, row.len()));
                     if let Some(p) = period_pos {
-                        record.period = at(row, p).map(|v| ticks_to_date(dt_number(v) as i64));
+                        if let Some(v) = at(row, p) {
+                            let ticks = dt_number(v) as i64;
+                            if ticks != 0 {
+                                record.period = Some(ticks_to_date(ticks));
+                            }
+                        }
                     }
                     for (attr_name, field) in &plan.attributes {
                         if plan
@@ -1913,11 +2071,8 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        let numeric = meta
-                            .and_then(|m| m.attributes.iter().find(|a| &a.name == attr_name))
-                            .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
-                            .unwrap_or(false);
-                        if numeric {
+                        let value = coerce_empty_ref(value, meta.map(|m| m.attributes.as_slice()), attr_name);
+                        if attribute_is_resource_strict(meta, attr_name) {
                             record.resources.insert_str(attr_name, value);
                         } else {
                             record.dims.insert_str(attr_name, value);
@@ -1933,7 +2088,7 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::AccumulationRegister => {
-                let meta = config.object(&plan.object);
+                let meta = config.object_of_kind(&plan.object, ObjectKind::AccumulationRegister);
                 for row in rows {
                     let registrar = standard_field_named(plan, row.len(), RECORDER_FIELD_NAMES)
                         .map(|(position, width)| {
@@ -1961,11 +2116,8 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        let numeric = meta
-                            .and_then(|m| m.attributes.iter().find(|a| &a.name == attr_name))
-                            .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
-                            .unwrap_or(false);
-                        if numeric {
+                        let value = coerce_empty_ref(value, meta.map(|m| m.attributes.as_slice()), attr_name);
+                        if attribute_is_resource(meta, attr_name) {
                             resources.insert_str(attr_name, value_number(&value));
                         } else {
                             dims.insert_str(attr_name, value);
@@ -1997,7 +2149,7 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::AccountingRegister => {
-                let meta = config.object(&plan.object);
+                let meta = config.object_of_kind(&plan.object, ObjectKind::AccountingRegister);
                 let chart_fallback = config
                     .objects
                     .iter()
@@ -2211,6 +2363,7 @@ pub fn build_dt_db(
                             }
                         }
                         let value = value.or_else(single).unwrap_or(Value::Null);
+                        let value = coerce_empty_ref(value, meta.map(|m| m.attributes.as_slice()), attr_name);
                         if is_resource {
                             resources.insert_str(attr_name, value);
                         } else {
@@ -2320,6 +2473,8 @@ pub fn build_dt_db(
             ObjectKind::DocumentJournal
             | ObjectKind::BusinessProcess
             | ObjectKind::Task => {
+                let row_meta = config.object_of_kind(&plan.object, plan.kind.clone());
+                let row_attrs = row_meta.map(|m| m.attributes.as_slice());
                 for row in rows {
                     let mut record = RowMap::new();
                     let id = plan.field_position(&plan.id_field, row.len())
@@ -2337,7 +2492,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        record.insert_str(attr_name, value);
+                        record.insert_str(attr_name, coerce_empty_ref(value, row_attrs, attr_name));
                     }
                     db.object_rows
                         .entry(plan.object.clone())
@@ -2350,6 +2505,8 @@ pub fn build_dt_db(
             | ObjectKind::ChartOfCalculationTypes
             | ObjectKind::ExchangePlan
             | ObjectKind::FilterCriterion => {
+                let item_meta = config.object_of_kind(&plan.object, plan.kind.clone());
+                let item_attrs = item_meta.map(|m| m.attributes.as_slice());
                 for row in rows {
                     let id = plan
                         .field_position(&plan.id_field, row.len())
@@ -2405,7 +2562,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        attrs.insert_str(attr_name, value);
+                        attrs.insert_str(attr_name, coerce_empty_ref(value, item_attrs, attr_name));
                     }
                     let item = ObjectItem {
                         code,
@@ -2423,7 +2580,7 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::CalculationRegister => {
-                let meta = config.object(&plan.object);
+                let meta = config.object_of_kind(&plan.object, ObjectKind::CalculationRegister);
                 let calc_fallback = config
                     .objects
                     .iter()
@@ -2551,7 +2708,22 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
-                        if attribute_is_resource(meta, attr_name) {
+                        // `СторноТекущегоПериода` is an optional correction
+                        // dimension: 1C exposes its unset value as
+                        // `Неопределено` in queries (BSL checks `= Неопределено`,
+                        // `<> Неопределено` and `НЕ СторноТекущегоПериода`),
+                        // unlike regular dimensions that default to an empty
+                        // reference.
+                        let value = if attr_name.eq_ignore_ascii_case("СторноТекущегоПериода") {
+                            match value {
+                                Value::Undefined => Value::Undefined,
+                                Value::Ref(r) if r.key.is_empty() => Value::Undefined,
+                                other => other,
+                            }
+                        } else {
+                            coerce_empty_ref(value, meta.map(|m| m.attributes.as_slice()), attr_name)
+                        };
+                        if attribute_is_resource_strict(meta, attr_name) {
                             resources.insert_str(attr_name, value);
                         } else {
                             dims.insert_str(attr_name, value);
@@ -2578,7 +2750,7 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::Sequence => {
-                let meta = config.object(&plan.object);
+                let meta = config.object_of_kind(&plan.object, ObjectKind::Sequence);
                 for row in rows {
                     let period = plan
                         .period_field
@@ -2622,6 +2794,7 @@ pub fn build_dt_db(
                             field,
                             &ctx,
                         );
+                        let value = coerce_empty_ref(value, meta.map(|m| m.attributes.as_slice()), attr_name);
                         if attribute_is_resource(meta, attr_name) {
                             resources.insert_str(attr_name, value);
                         } else {
@@ -2662,6 +2835,14 @@ pub fn build_dt_db(
     for ((plan_index, ts_index), rows) in ts_collected {
         let plan = &tables[*plan_index];
         let ts = &plan.tabular[*ts_index];
+        let ts_attrs = config
+            .object_of_kind(&plan.object, plan.kind.clone())
+            .and_then(|m| {
+                m.tabular_sections
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&ts.section))
+            })
+            .map(|t| t.attributes.as_slice());
         let Some(id_map) = ref_maps.get(&plan.table) else {
             continue;
         };
@@ -2725,7 +2906,7 @@ pub fn build_dt_db(
                     field,
                     &ctx,
                 );
-                tabular_row.insert_str(attr_name, value);
+                tabular_row.insert_str(attr_name, coerce_empty_ref(value, ts_attrs, attr_name));
             }
             match plan.kind {
                 ObjectKind::Document => {

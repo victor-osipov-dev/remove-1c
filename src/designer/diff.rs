@@ -212,7 +212,7 @@ fn type_name(ty: &meta::TypeDef) -> String {
     match ty {
         meta::TypeDef::String { length } => format!("строка({length})"),
         meta::TypeDef::Number { length, precision } => format!("число({length},{precision})"),
-        meta::TypeDef::Date => "дата".to_string(),
+        meta::TypeDef::Date | meta::TypeDef::DateOnly => "дата".to_string(),
         meta::TypeDef::Boolean => "булево".to_string(),
         meta::TypeDef::Ref { object } => format!("ссылка({object})"),
         meta::TypeDef::Any => "произвольный".to_string(),
