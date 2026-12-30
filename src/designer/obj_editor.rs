@@ -3502,6 +3502,7 @@ mod tests {
                     synonym: "Правила определения счетов учета".into(),
                 }],
                 templates: vec![meta::MetaTemplate {
+                    guid: String::new(),
                     name: "ПФ_MXL_Номенклатура".into(),
                     synonym: "Номенклатура".into(),
                 }],

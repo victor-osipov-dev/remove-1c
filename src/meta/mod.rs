@@ -538,6 +538,7 @@ pub struct MetaCommand {
 /// file (e.g. «ПФ_MXL_ПлатежноеТребование»).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaTemplate {
+    pub guid: String,
     pub name: String,
     pub synonym: String,
 }
@@ -1320,6 +1321,15 @@ impl Configuration {
                     eq_trimmed_ignore_case(&t.name, want)
                         || eq_trimmed_ignore_case(&t.synonym, want)
                 }) {
+                    if !meta.guid.is_empty() {
+                        if let Some(found) = self
+                            .templates
+                            .iter()
+                            .find(|t| eq_trimmed_ignore_case(&t.guid, &meta.guid))
+                        {
+                            return Some(found);
+                        }
+                    }
                     if let Some(found) = self.template(&meta.name) {
                         return Some(found);
                     }

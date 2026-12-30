@@ -927,6 +927,30 @@ fn mapped_object_hierarchical(db: &Db, obj: &MetadataObject) -> bool {
     )
 }
 
+const TASK_QUERY_FIELDS: &[&str] = &[
+    "Дата",
+    "Автор",
+    "Завершена",
+    "Выполнена",
+    "БизнесПроцесс",
+    "Исполнитель",
+    "РольИсполнителя",
+    "ДатаИсполнения",
+    "РезультатВыполнения",
+    "СрокИсполнения",
+    "Важность",
+    "ТочкаМаршрута",
+];
+
+const BUSINESS_PROCESS_QUERY_FIELDS: &[&str] = &[
+    "Дата",
+    "Автор",
+    "Завершен",
+    "Стартован",
+    "ВедущаяЗадача",
+    "ВедущийУзел",
+];
+
 fn mapped_object_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
     let mut names = Vec::new();
     push_unique(&mut names, "Ссылка");
@@ -937,31 +961,12 @@ fn mapped_object_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
     push_unique(&mut names, "Предопределенный");
     push_unique(&mut names, "ИмяПредопределенныхДанных");
     if obj.kind == ObjectKind::Task {
-        for n in [
-            "Дата",
-            "Автор",
-            "Завершена",
-            "Выполнена",
-            "БизнесПроцесс",
-            "Исполнитель",
-            "РольИсполнителя",
-            "ДатаИсполнения",
-            "РезультатВыполнения",
-            "СрокИсполнения",
-            "Важность",
-        ] {
+        for n in TASK_QUERY_FIELDS {
             push_unique(&mut names, n);
         }
     }
     if obj.kind == ObjectKind::BusinessProcess {
-        for n in [
-            "Дата",
-            "Автор",
-            "Завершен",
-            "Стартован",
-            "ВедущаяЗадача",
-            "ВедущийУзел",
-        ] {
+        for n in BUSINESS_PROCESS_QUERY_FIELDS {
             push_unique(&mut names, n);
         }
     }
@@ -1010,6 +1015,21 @@ fn mapped_object_fields(
         for (name, value) in &item.attrs {
             if !name.starts_with('\u{1}') {
                 push_field(&mut out, name, value.clone());
+            }
+        }
+        let standard = if obj.kind == ObjectKind::Task {
+            TASK_QUERY_FIELDS
+        } else {
+            BUSINESS_PROCESS_QUERY_FIELDS
+        };
+        for name in standard {
+            if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                let default = match *name {
+                    "Дата" => Value::Date(String::new()),
+                    "Завершена" | "Выполнена" | "Завершен" | "Стартован" => Value::Bool(false),
+                    _ => Value::Undefined,
+                };
+                out.push(((*name).to_string(), default));
             }
         }
     }

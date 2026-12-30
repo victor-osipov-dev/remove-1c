@@ -650,6 +650,7 @@ fn form_element_property_assignment_through_form_marker_does_not_shadow_collecti
         visible: true,
         enabled: true,
         read_only: false,
+        parent: String::new(),
     });
     let source = r#"
         ЭтаФорма.Элементы.Поле1.Видимость = Ложь;

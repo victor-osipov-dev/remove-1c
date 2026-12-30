@@ -847,6 +847,7 @@ fn config_with_mxl_template() -> crate::meta::Configuration {
         .entry("Номенклатура".to_string())
         .or_default();
     extras.templates.push(crate::meta::MetaTemplate {
+        guid: String::new(),
         name: "ПФ_MXL_Тест".into(),
         synonym: "Тестовая печать".into(),
     });

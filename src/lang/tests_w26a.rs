@@ -32,6 +32,7 @@ fn form_context_exposes_globals_collections_attributes_and_parameters() {
         visible: true,
         enabled: true,
         read_only: false,
+        parent: String::new(),
     });
     context.add_command(FormCommandContext {
         name: "Команда1".into(),

@@ -1757,6 +1757,7 @@ impl ObjectForm {
         fn push_element(
             element: &FormElement,
             path: &str,
+            parent: &str,
             out: &mut Vec<crate::lang::FormElementContext>,
         ) {
             let full = if path.is_empty() {
@@ -1782,13 +1783,14 @@ impl ObjectForm {
                 visible: element.visible,
                 enabled: true,
                 read_only: false,
+                parent: parent.to_string(),
             });
             for child in &element.children {
-                push_element(child, &full, out);
+                push_element(child, &full, &element.name, out);
             }
         }
         for element in &self.model.elements {
-            push_element(element, "", &mut ctx.elements);
+            push_element(element, "", "", &mut ctx.elements);
         }
         for group in &self.model.groups {
             let variant = match group.kind {
@@ -1807,9 +1809,10 @@ impl ObjectForm {
                 visible: group.visible,
                 enabled: true,
                 read_only: false,
+                parent: String::new(),
             });
             for child in &group.children {
-                push_element(child, &group.name, &mut ctx.elements);
+                push_element(child, &group.name, &group.name, &mut ctx.elements);
             }
             for page in &group.pages {
                 ctx.elements.push(crate::lang::FormElementContext {
@@ -1821,9 +1824,15 @@ impl ObjectForm {
                     visible: true,
                     enabled: true,
                     read_only: false,
+                    parent: group.name.clone(),
                 });
                 for child in &page.children {
-                    push_element(child, &format!("{}.{}", group.name, page.name), &mut ctx.elements);
+                    push_element(
+                        child,
+                        &format!("{}.{}", group.name, page.name),
+                        &page.name,
+                        &mut ctx.elements,
+                    );
                 }
             }
         }
@@ -2494,11 +2503,19 @@ fn emit_assignment(out: &mut String, target: &str, value: &Value, temp: &mut usi
                 ));
             } else {
                 out.push_str(&format!("{} = Новый Структура;\n", target));
-                for (key, val) in s {
+                // Regular fields first: setting the marker kind early would
+                // turn the target into a modeled platform marker (for example
+                // ФиксированнаяСтруктура), for which later index assignments
+                // are rejected.
+                let mut fields: Vec<(&String, &Value)> =
+                    s.iter().filter(|(k, _)| !k.starts_with('\u{1}')).collect();
+                let mut controls: Vec<(&String, &Value)> =
+                    s.iter().filter(|(k, _)| k.starts_with('\u{1}')).collect();
+                fields.sort_by(|a, b| a.0.cmp(b.0));
+                controls.sort_by(|a, b| a.0.cmp(b.0));
+                for (key, val) in fields.into_iter().chain(controls.into_iter()) {
                     let t = next_temp(temp);
                     emit_assignment(out, &t, val, temp);
-                    // Index assignment also works after a marker key turns
-                    // the structure into a modeled platform marker object.
                     out.push_str(&format!("{}[{}] = {};\n", target, literal_string(key), t));
                 }
             }

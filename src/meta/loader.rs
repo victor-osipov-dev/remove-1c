@@ -2912,10 +2912,12 @@ fn collect_object_extras(
         let commands = extract_object_commands(obj.value, &obj.kind);
         let templates: Vec<MetaTemplate> = extract_object_template_guids(obj.value)
             .into_iter()
-            .filter_map(|g| template_names.get(&g))
-            .map(|(name, synonym)| MetaTemplate {
-                name: name.clone(),
-                synonym: synonym.clone(),
+            .filter_map(|g| {
+                template_names.get(&g).map(|(name, synonym)| MetaTemplate {
+                    guid: g.clone(),
+                    name: name.clone(),
+                    synonym: synonym.clone(),
+                })
             })
             .collect();
         let (owners, based_on, input_fields, hierarchical, registers) = match obj.kind {
@@ -3902,6 +3904,20 @@ fn is_exchange_plan_header(value: &V8Value) -> bool {
 /// Resolve an object kind from the CONFIG header code using the header shape
 /// to disambiguate class codes shared by two kinds (6, 14, 21, 22, 26, 30, 33,
 /// 35).
+/// Periodicity flag of an information register metadata record: header slot 18
+/// stores the register periodicity (0 = nonperiodic, 1.. = period kind).
+fn info_register_periodic_from_header(value: &V8Value) -> Option<bool> {
+    let header = value
+        .as_list()?
+        .get(1)?
+        .as_list()?;
+    if header.len() < 36 {
+        return None;
+    }
+    let code = header.get(18)?.as_f64()?;
+    Some(code != 0.0)
+}
+
 fn header_shape(value: &V8Value) -> (usize, usize) {
     let top_len = value.as_list().map(|t| t.len()).unwrap_or(0);
     let hlen = value
@@ -5256,15 +5272,17 @@ fn build_configuration_with_resources(
             .and_then(&lookup_suffix)
             .unwrap_or_default();
         let periodic = if kind == ObjectKind::InformationRegister {
-            mapping
-                .and_then(|m| schema_tables.get(m.table_name.as_str()).copied())
-                .map(|table| {
-                    table
-                        .fields
-                        .iter()
-                        .any(|f| f.name.eq_ignore_ascii_case("Period"))
-                })
-                .unwrap_or(false)
+            info_register_periodic_from_header(&draft.value).unwrap_or_else(|| {
+                mapping
+                    .and_then(|m| schema_tables.get(m.table_name.as_str()).copied())
+                    .map(|table| {
+                        table
+                            .fields
+                            .iter()
+                            .any(|f| f.name.eq_ignore_ascii_case("Period"))
+                    })
+                    .unwrap_or(false)
+            })
         } else {
             false
         };
@@ -11195,6 +11213,7 @@ mod tests {
         assert_eq!(
             e.templates,
             vec![MetaTemplate {
+                guid: "bbbbbbbb-0000-0000-0000-000000000002".into(),
                 name: "ПФ_MXL_ПлатежноеТребование".into(),
                 synonym: "Платежное требование".into(),
             }]

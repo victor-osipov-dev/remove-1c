@@ -3188,6 +3188,7 @@ fn object_editor_tabs_show_config_extras_for_commands_templates_and_options() {
                 synonym: "Правила определения счетов учета".into(),
             }],
             templates: vec![MetaTemplate {
+                guid: String::new(),
                 name: "ПФ_MXL_Номенклатура".into(),
                 synonym: "Номенклатура".into(),
             }],

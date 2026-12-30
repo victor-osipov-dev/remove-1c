@@ -262,6 +262,8 @@ pub struct FormElementContext {
     pub visible: bool,
     pub enabled: bool,
     pub read_only: bool,
+    /// Direct parent element name for `ПодчиненныеЭлементы`.
+    pub parent: String,
 }
 
 impl FormElementContext {
@@ -586,6 +588,14 @@ fn is_known_root_name(key: &str) -> bool {
             | "buttontypeofcommandbar"
             | "отображениекнопкикоманднойпанели"
             | "buttonrepresentationofcommandbar"
+            | "положениекнопкивкоманднойпанели"
+            | "buttonpositionincommandbar"
+            | "расширенияконфигурации"
+            | "configurationextensions"
+            | "уровеньжурналарегистрации"
+            | "eventloglevel"
+            | "режимтранзакциизаписижурналарегистрации"
+            | "eventlogtransactionmode"
             | "режимзапускаклиентскогоприложения"
             | "clientapplicationrunmode"
             | "режимиспользованиямодальности"
@@ -1336,6 +1346,7 @@ struct RecordSetState {
     written: bool,
     filter: BTreeMap<String, Value>,
     extra: BTreeMap<String, Value>,
+    exchange: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1490,6 +1501,7 @@ struct CatalogObjectState {
     marked: bool,
     attrs: RowMap<Value>,
     extra: BTreeMap<String, Value>,
+    exchange: BTreeMap<String, Value>,
     written: bool,
 }
 
@@ -1502,6 +1514,7 @@ struct DocumentObjectState {
     marked: bool,
     attrs: RowMap<Value>,
     extra: BTreeMap<String, Value>,
+    exchange: BTreeMap<String, Value>,
     /// section canonical name -> rows (each row is column canonical name -> value)
     sections: RowMap<Vec<crate::core::TabularRow>>,
     written: bool,
@@ -3579,6 +3592,9 @@ impl Interp {
                 "толькопросмотр".to_string(),
                 Value::Bool(element.read_only),
             );
+            if !element.parent.is_empty() {
+                props.insert("родитель".to_string(), Value::String(element.parent.clone()));
+            }
             self.form_elements.insert(
                 key,
                 FormItemState {
@@ -3832,6 +3848,7 @@ impl Interp {
                 visible: prop_bool("видимость", true),
                 enabled: prop_bool("доступность", true),
                 read_only: prop_bool("толькопросмотр", false),
+                parent: prop_str("родитель"),
             });
         }
         for state in self.form_commands.values() {
@@ -5724,6 +5741,19 @@ impl Interp {
             "реквизитыформы" | "formattributes" => &self.form_attributes,
             _ => &self.form_elements,
         };
+        if matches!(k.as_str(), "элементыформы" | "formitems") && !parent.is_empty() {
+            return map
+                .values()
+                .filter(|st| {
+                    st.props
+                        .iter()
+                        .find(|(key, _)| names_eq(key, "родитель"))
+                        .map(|(_, v)| names_eq(&v.to_1c_string(), parent))
+                        .unwrap_or(false)
+                })
+                .map(|st| self.form_item_state_marker(st))
+                .collect();
+        }
         map.values()
             .map(|st| self.form_item_state_marker(st))
             .collect()
@@ -6517,11 +6547,23 @@ impl Interp {
                     return Some(v);
                 }
             }
-            return self
+            if let Some(v) = self
                 .common_module_vars
                 .get(&ctx.key)
                 .and_then(|vars| vars.get(&key))
-                .cloned();
+                .cloned()
+            {
+                return Some(v);
+            }
+            if ctx.key.starts_with("\u{1}object:") {
+                if let Some(v) = self.form_object_props.get(&key) {
+                    return Some(v.clone());
+                }
+                if let Some(v) = self.object_default_property(&key) {
+                    return Some(v);
+                }
+            }
+            return None;
         }
         for frame in self.frames.iter().rev() {
             if let Some((handle, field)) = frame.row_aliases.get(&key).cloned() {
@@ -6550,6 +6592,14 @@ impl Interp {
                     *slot = value;
                     return;
                 }
+            }
+            if module_key.starts_with("\u{1}object:") {
+                self.form_object_props
+                    .insert(key.clone(), value.clone());
+                if let Some(vars) = self.common_module_vars.get_mut(&module_key) {
+                    vars.insert(key, value);
+                }
+                return;
             }
             if let Some(ctx) = self.common_stack.last_mut() {
                 if let Some(frame) = ctx.frames.last_mut() {
@@ -7583,6 +7633,9 @@ impl Interp {
                     "фабрикаxdto" | "фабрикахдто" | "xdtofactory" => {
                         Ok(marker_object("ФабрикаXDTO"))
                     }
+                    "расширенияконфигурации" | "configurationextensions" => {
+                        Ok(marker_object("РасширенияКонфигурации"))
+                    }
                     "сериализаторxdto" | "сериализаторхдто" | "xdtoserializer" => {
                         Ok(marker_object("СериализаторXDTO"))
                     }
@@ -7766,6 +7819,11 @@ impl Interp {
                         "Перечисление",
                         "ОтображениеКнопкиКоманднойПанели",
                     )),
+                    "положениекнопкивкоманднойпанели"
+                    | "buttonpositionincommandbar" => Ok(named_marker(
+                        "Перечисление",
+                        "ПоложениеКнопкиВКоманднойПанели",
+                    )),
                     "цветастиля" | "stylecolors" => {
                         Ok(named_marker("ЦветаСтиля", "ЦветаСтиля"))
                     }
@@ -7831,6 +7889,11 @@ impl Interp {
                     "уровеньжурналарегистрации" | "eventloglevel" => Ok(named_marker(
                         "Перечисление",
                         "УровеньЖурналаРегистрации",
+                    )),
+                    "режимтранзакциизаписижурналарегистрации"
+                    | "eventlogtransactionmode" => Ok(named_marker(
+                        "Перечисление",
+                        "РежимТранзакцииЗаписиЖурналаРегистрации",
                     )),
                     "типплатформы" | "platformtype" => {
                         Ok(named_marker("Перечисление", "ТипПлатформы"))
@@ -7968,11 +8031,14 @@ impl Interp {
                 let t = self.eval(target)?;
                 match t {
                     Value::Structure(s) => {
+                        let marked = s.contains_key(MARKER_KEY);
                         if let Some(v) = s
                             .get(name)
                             .or_else(|| s.iter().find(|(k, _)| names_eq(k, name)).map(|(_, v)| v))
                         {
-                            return Ok(v.clone());
+                            if !(marked && matches!(v, Value::Undefined)) {
+                                return Ok(v.clone());
+                            }
                         }
                         if let Some(kind) = s.get(MARKER_KEY).and_then(|v| v.as_str()) {
                             let k = norm(kind);
@@ -8484,14 +8550,42 @@ impl Interp {
                                 return Ok(v);
                             }
                             let items = self.marker_collection_items(&s);
-                            Ok(items
-                                .into_iter()
-                                .find(|item| {
-                                    matches!(item, Value::Structure(m) if m
-                                        .iter()
-                                        .any(|(key, val)| names_eq(key, "Имя") && names_eq(&val.to_1c_string(), &k)))
-                                })
-                                .unwrap_or(Value::Undefined))
+                            if let Some(found) = items.into_iter().find(|item| {
+                                matches!(item, Value::Structure(m) if m
+                                    .iter()
+                                    .any(|(key, val)| names_eq(key, "Имя") && names_eq(&val.to_1c_string(), &k)))
+                            }) {
+                                return Ok(found);
+                            }
+                            if kind == "метаданныеподсистемы" {
+                                let own = s
+                                    .get(NAME_KEY)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Подсистемы");
+                                let full = if own.eq_ignore_ascii_case("Подсистемы") {
+                                    format!("Подсистема.{}", k)
+                                } else if let Some(parent) =
+                                    own.strip_suffix(".Подсистемы").or_else(|| own.strip_suffix(".подсистемы"))
+                                {
+                                    format!("Подсистема.{}.{}", parent, k)
+                                } else {
+                                    format!("{}.{}", own, k)
+                                };
+                                let mut m = BTreeMap::new();
+                                m.insert(
+                                    MARKER_KEY.to_string(),
+                                    Value::String("ОбъектМетаданных".into()),
+                                );
+                                m.insert("Имя".to_string(), Value::String(k.clone()));
+                                m.insert("Синоним".to_string(), Value::String(k.clone()));
+                                m.insert("ПолноеИмя".to_string(), Value::String(full));
+                                m.insert(
+                                    "ИмяКоллекции".to_string(),
+                                    Value::String("Подсистемы".into()),
+                                );
+                                return Ok(Value::Structure(m));
+                            }
+                            Ok(Value::Undefined)
                         } else {
                             if s.contains_key(MARKER_KEY) {
                                 return self.marker_property_of(&s, &k);
@@ -9277,7 +9371,7 @@ impl Interp {
                 reg_item.insert("Значение".to_string(), Value::Undefined);
                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                let state = RecordSetState { register: object_name.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
+                let state = RecordSetState { register: object_name.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new(), exchange: BTreeMap::new() };
                 let id = self.record_sets.len(); self.record_sets.push(state);
                 Ok(self.record_set_marker(id))
             }
@@ -9389,6 +9483,15 @@ impl Interp {
                 | "findbydescription"
                 | "найтипореквизиту"
                 | "findbyattribute"
+                | "создатьэлемент"
+                | "createitem"
+                | "createelement"
+                | "создатьгруппу"
+                | "createfolder"
+                | "создатьнаборзаписей"
+                | "createrecordset"
+                | "создатьменеджерзаписи"
+                | "createrecordmanager"
                 | "метаданные"
                 | "metadata"
                 | "получитьмакет"
@@ -9400,6 +9503,32 @@ impl Interp {
         let manager = match kind_str {
             "Catalog" => Value::CatalogManager(module_norm.to_string()),
             "Document" => Value::DocumentManager(module_norm.to_string()),
+            "InformationRegister"
+            | "AccumulationRegister"
+            | "AccountingRegister"
+            | "CalculationRegister" => {
+                let canonical = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| {
+                        db.config
+                            .objects
+                            .iter()
+                            .find(|o| names_eq(&o.name, module_norm))
+                            .map(|o| o.name.clone())
+                    })
+                    .unwrap_or_else(|| module_norm.to_string());
+                let marker_kind = match kind_str {
+                    "InformationRegister" => "МенеджерРегистраСведений",
+                    "AccumulationRegister" => "МенеджерРегистраНакопления",
+                    "AccountingRegister" => "МенеджерРегистраБухгалтерии",
+                    _ => "МенеджерРегистраРасчета",
+                };
+                let mut m = BTreeMap::new();
+                m.insert(MARKER_KEY.to_string(), Value::String(marker_kind.into()));
+                m.insert(NAME_KEY.to_string(), Value::String(canonical));
+                Value::Structure(m)
+            }
             _ => return Ok(None),
         };
         Ok(Some(self.call_method(&manager, method_key, args)?))
@@ -9414,6 +9543,9 @@ impl Interp {
             .find(|m| names_eq(&m.name, name))
         {
             return Some(m.name.clone());
+        }
+        if names_eq(name, "ОбработкаОшибок") {
+            return Some("ОбработкаОшибок".to_string());
         }
         // Image-only (compiled) common modules are also addressable by name
         // (`Модуль.Метод(...)`); their exports are dispatched through
@@ -9512,6 +9644,30 @@ impl Interp {
     ) -> Result<Value, LangError> {
         let module_norm = norm(module_name);
         let method_norm = norm(method);
+        if module_norm == "обработкаошибок" {
+            let text_from = |a: Option<&Value>, last: &Option<String>| -> String {
+                match a {
+                    Some(Value::Structure(s)) => s
+                        .get("Описание")
+                        .or_else(|| s.get("КраткоеПредставление"))
+                        .map(|v| v.to_1c_string())
+                        .unwrap_or_default(),
+                    Some(Value::Undefined) | Some(Value::Null) | None => {
+                        last.clone().unwrap_or_default()
+                    }
+                    Some(other) => other.to_1c_string(),
+                }
+            };
+            return match method_norm.as_str() {
+                "подробноепредставлениеошибки" | "detailederrorrepresentation"
+                | "detailerrordescription" | "краткоепредставлениеошибки"
+                | "brieferrorrepresentation" | "brieferrordescription"
+                | "описаниеошибки" | "errordescription" => {
+                    Ok(Value::String(text_from(args.first(), &self.last_error)))
+                }
+                _ => Ok(Value::String(String::new())),
+            };
+        }
         if matches!(
             module_norm.as_str(),
             "стандартныеподсистемыклиент" | "standardsubsystemsclient"
@@ -9961,6 +10117,9 @@ impl Interp {
         let key = norm(name);
         if let Some(f) = self.local_function_def(&key) {
             return self.invoke_function(name, &f, args, outs);
+        }
+        if let Some(v) = self.call_current_manager_builtin(&key, args)? {
+            return Ok(v);
         }
         // Exported routines of the report/data-processor object module are
         // callable from the form module (and from `ЭтотОбъект.<Method>()`).
@@ -13481,6 +13640,9 @@ impl Interp {
                         | "dynamiclistfilteritems" => {
                             "ЭлементыОтбораКомпоновкиДанных".into()
                         }
+                        "данныеформыколлекция" | "formdatacollection" => {
+                            "ДанныеФормыКоллекция".into()
+                        }
                         "элементформы" | "formitem" => s
                             .iter()
                             .find(|(k, _)| names_eq(k, "ТипЭлемента"))
@@ -14698,13 +14860,44 @@ impl Interp {
                 }
                 _ => Ok(Value::Undefined),
             },
+            "данныеформы" | "formdata" => {
+                if let Some(inner) = s
+                    .iter()
+                    .find(|(k, _)| names_eq(k, "Объект") || names_eq(k, "Object"))
+                    .map(|(_, v)| v.clone())
+                {
+                    let value = match inner {
+                        Value::Structure(is) => self.marker_property_of(&is, name)?,
+                        Value::Ref(r) => self.ref_property(&r, name)?,
+                        _ => Value::Undefined,
+                    };
+                    if let Value::Array(items) = value {
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            MARKER_KEY.to_string(),
+                            Value::String("ДанныеФормыКоллекция".into()),
+                        );
+                        m.insert(ITEMS_KEY.to_string(), Value::Array(items));
+                        return Ok(Value::Structure(m));
+                    }
+                    Ok(value)
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
             "элементформы" | "formitem" => match norm(name).as_str() {
                 "колонки" | "columns" => {
                     Ok(named_marker("КолонкиЭлементаФормы", own_name))
                 }
                 "кнопки" | "buttons" => Ok(named_marker("КнопкиФормы", own_name)),
                 "подчиненныеэлементы" | "childitems" | "элементы" | "items" => {
-                    Ok(self.form_collection_marker("ЭлементыФормы"))
+                    let mut coll = BTreeMap::new();
+                    coll.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("ЭлементыФормы".into()),
+                    );
+                    coll.insert(NAME_KEY.to_string(), Value::String(own_name.to_string()));
+                    Ok(Value::Structure(coll))
                 }
                 "списоквыбора" | "choicelist" => Ok(self.new_value_list_marker()),
                 "контекстное меню" | "contextmenu" => Ok(Value::Undefined),
@@ -14894,6 +15087,20 @@ impl Interp {
                         }
                     }
                     Ok(Value::Undefined)
+                } else if matches!(norm(name).as_str(), "обменданными" | "datachange") {
+                    Ok(self.exchange_marker("constant", 0))
+                } else if matches!(
+                    norm(name).as_str(),
+                    "дополнительныесвойства" | "additionalproperties"
+                ) {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("ДополнительныеСвойстваОбъекта".into()),
+                    );
+                    m.insert(NAME_KEY.to_string(), Value::String("constant".into()));
+                    m.insert(ID_KEY.to_string(), Value::Number(0.0));
+                    Ok(Value::Structure(m))
                 } else {
                     Err(LangError::Runtime(format!(
                         "у константы {} нет свойства {}",
@@ -15165,6 +15372,9 @@ impl Interp {
                             "дополнительныесвойства" | "additionalproperties" => {
                                 return Ok(self.record_set_extra_marker(id));
                             }
+                            "обменданными" | "datachange" => {
+                                return Ok(self.exchange_marker("recordset", id));
+                            }
                             "метаданные" | "metadata" => {
                                 let reg = st.register.clone();
                                 let kind = st.kind.clone();
@@ -15182,6 +15392,52 @@ impl Interp {
                     "отбор" | "filter" => Ok(s.get("Отбор").cloned().unwrap_or_else(|| Value::Structure(BTreeMap::new()))),
                     _ => Ok(s.get(name).cloned().unwrap_or(Value::Undefined)),
                 }
+            }
+            "обменданнымиобъекта" | "datachangeobject" => {
+                let owner = own_name.to_string();
+                let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize).unwrap_or(usize::MAX);
+                let key = norm(name);
+                if key == "получатели" || key == "recipients" {
+                    let mut m = BTreeMap::new();
+                    m.insert(MARKER_KEY.to_string(), Value::String("ПолучателиОбменаДанными".into()));
+                    m.insert(NAME_KEY.to_string(), Value::String(owner));
+                    m.insert(ID_KEY.to_string(), Value::Number(id as f64));
+                    return Ok(Value::Structure(m));
+                }
+                if let Some(v) = self
+                    .exchange_map(&owner, id)
+                    .and_then(|m| m.iter().find(|(k, _)| names_eq(k, name)).map(|(_, v)| v.clone()))
+                {
+                    return Ok(v);
+                }
+                Ok(match key.as_str() {
+                    "загрузка" | "load" => Value::Bool(false),
+                    "отказ" | "cancel" => Value::Bool(false),
+                    "режимзаписи" | "writemode" => Value::String("Запись".into()),
+                    _ => Value::Undefined,
+                })
+            }
+            "получателиобменаданными" | "datachangerecipients" => {
+                let owner = own_name.to_string();
+                let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize).unwrap_or(usize::MAX);
+                if let Some(v) = self
+                    .exchange_map(&owner, id)
+                    .and_then(|m| m.iter().find(|(k, _)| names_eq(k, name)).map(|(_, v)| v.clone()))
+                {
+                    return Ok(v);
+                }
+                match norm(name).as_str() {
+                    "автозаполнение" | "autofill" => Ok(Value::Bool(true)),
+                    _ => Ok(Value::Undefined),
+                }
+            }
+            "дополнительныесвойстваобъекта" | "objectadditionalproperties" => {
+                let owner = own_name.to_string();
+                let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize).unwrap_or(usize::MAX);
+                Ok(self
+                    .object_extra_map(&owner, id)
+                    .and_then(|m| m.iter().find(|(k, _)| names_eq(k, name)).map(|(_, v)| v.clone()))
+                    .unwrap_or(Value::Undefined))
             }
             "строказаписи" | "recordrow" => {
                 let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
@@ -15549,6 +15805,32 @@ impl Interp {
                         .unwrap_or(false)
                 };
                 let mut types: Vec<String> = match key.as_str() {
+                    "бизнеспроцесс" | "businessprocess" => self
+                        .db
+                        .as_ref()
+                        .map(|db| {
+                            db.config
+                                .objects
+                                .iter()
+                                .filter(|o| o.kind == ObjectKind::BusinessProcess)
+                                .map(|o| format!("БизнесПроцессСсылка.{}", o.name))
+                                .collect()
+                        })
+                        .filter(|v: &Vec<String>| !v.is_empty())
+                        .unwrap_or_else(|| vec!["СправочникСсылка.БизнесПроцесс".to_string()]),
+                    "задача" | "task" => self
+                        .db
+                        .as_ref()
+                        .map(|db| {
+                            db.config
+                                .objects
+                                .iter()
+                                .filter(|o| o.kind == ObjectKind::Task)
+                                .map(|o| format!("ЗадачаСсылка.{}", o.name))
+                                .collect()
+                        })
+                        .filter(|v: &Vec<String>| !v.is_empty())
+                        .unwrap_or_else(|| vec!["СправочникСсылка.Задача".to_string()]),
                     "организация" | "organization" => {
                         vec!["СправочникСсылка.Организации".to_string()]
                     }
@@ -15834,7 +16116,7 @@ impl Interp {
             "клиентскоеприложение" | "clientapplication" => match norm(name).as_str() {
                 "текущийвариантинтерфейса" | "currentinterfacevariant" => Ok(Value::Ref(Ref::new(
                     "Перечисление.ВариантИнтерфейсаКлиентскогоПриложения",
-                    "Такси",
+                    "Версия8_5",
                 ))),
                 "этовебклиент" | "iswebclient" => Ok(Value::Bool(false)),
                 "этомобильныйклиент" | "ismobileclient" => Ok(Value::Bool(false)),
@@ -16091,6 +16373,7 @@ impl Interp {
                     Ok(self.conditional_appearance_marker())
                 }
                 "заголовок" | "title" => Ok(Value::String(self.form_title.clone())),
+                "объект" | "object" => Ok(self.form_object_marker()),
                 "имяформы" | "formname" => Ok(Value::String(self.full_form_name())),
                 "имя" | "name" => Ok(Value::String(self.form_name.clone())),
                 "уникальныйидентификатор" | "uuid" => Ok(form_uuid_value()),
@@ -16199,15 +16482,61 @@ impl Interp {
                 }
                 self.metadata_object_marker(own_name, name)
             }
+            "метаданныеподсистемы" => {
+                if let Some(Value::Array(items)) = s.get(ITEMS_KEY) {
+                    if let Some(found) = items.iter().find(|item| {
+                        matches!(item, Value::Structure(fields) if fields
+                            .iter()
+                            .any(|(k, v)| names_eq(k, "Имя")
+                                && names_eq(&v.to_1c_string(), name)))
+                    }) {
+                        return Ok(found.clone());
+                    }
+                }
+                let full = if own_name.eq_ignore_ascii_case("Подсистемы") {
+                    format!("Подсистема.{}", name)
+                } else if let Some(parent) = own_name
+                    .strip_suffix(".Подсистемы")
+                    .or_else(|| own_name.strip_suffix(".подсистемы"))
+                {
+                    format!("Подсистема.{}.{}", parent, name)
+                } else {
+                    format!("{}.{}", own_name, name)
+                };
+                let mut m = BTreeMap::new();
+                m.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("ОбъектМетаданных".to_string()),
+                );
+                m.insert("Имя".to_string(), Value::String(name.to_string()));
+                m.insert("Синоним".to_string(), Value::String(name.to_string()));
+                m.insert("ПолноеИмя".to_string(), Value::String(full));
+                m.insert(
+                    "ИмяКоллекции".to_string(),
+                    Value::String("Подсистемы".to_string()),
+                );
+                Ok(Value::Structure(m))
+            }
             "объектметаданных" => match norm(name).as_str() {
                 "движения" | "movements" => {
                     Ok(s.get("Движения").cloned().unwrap_or(Value::Undefined))
                 }
+                "состав" | "content" => Ok(s
+                    .iter()
+                    .find(|(k, _)| names_eq(k, name))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| {
+                        Self::collection_marker(
+                            "МетаданныеКоллекция",
+                            "Состав",
+                            Vec::new(),
+                        )
+                    })),
                 _ if matches!(
                     norm(name).as_str(),
                     "имя" | "name" | "синоним" | "synonym" | "полноеимя" | "fullname"
                         | "имяколлекции" | "подсистемы" | "тип" | "type" | "обязательный"
-                        | "required" | "комментарий" | "comment" | "состав" | "content"
+                        | "required" | "комментарий" | "comment"
                         | "реквизиты" | "attributes" | "табличныечасти" | "tablessections"
                         | "измерения" | "dimensions" | "ресурсы" | "resources"
                         | "стандартныереквизиты" | "standardattributes"
@@ -16576,10 +16905,16 @@ impl Interp {
                     .iter()
                     .find(|(k, _)| !k.starts_with('\u{1}') && norm(k) == key)
                     .map(|(_, v)| v.clone())
+                    .filter(|v| !matches!(v, Value::Undefined))
                 {
                     return Ok(value);
                 }
-                if let Some(value) = self.form_object_props.get(&key).cloned() {
+                if let Some(value) = self
+                    .form_object_props
+                    .get(&key)
+                    .cloned()
+                    .filter(|v| !matches!(v, Value::Undefined))
+                {
                     return Ok(value);
                 }
                 if !self.form_object_module_key.is_empty() {
@@ -16588,9 +16923,16 @@ impl Interp {
                         .get(&self.form_object_module_key)
                         .and_then(|vars| vars.get(&key))
                         .cloned()
+                        .filter(|v| !matches!(v, Value::Undefined))
                     {
                         return Ok(value);
                     }
+                }
+                if let Some(value) = self.form_attribute_current_value(&key) {
+                    return Ok(value);
+                }
+                if let Some(value) = self.form_props.get(&key).cloned() {
+                    return Ok(value);
                 }
                 match key.as_str() {
                     "метаданные" | "metadata" => Ok(self.form_object_metadata_marker()),
@@ -21922,11 +22264,45 @@ impl Interp {
                         .unwrap_or(Value::Undefined),
                 });
             }
+            if let Some(meta) = db
+                .config
+                .objects
+                .iter()
+                .find(|o| names_eq(&o.name, &r.object))
+            {
+                if meta
+                    .tabular_sections
+                    .iter()
+                    .any(|t| names_eq(&t.name, name))
+                {
+                    return Ok(Value::Array(Vec::new()));
+                }
+                if let Some(attr) = meta
+                    .attributes
+                    .iter()
+                    .find(|a| names_eq(&a.name, name))
+                {
+                    return Ok(match &attr.ty {
+                        crate::meta::TypeDef::Ref { object } => {
+                            Value::Ref(Ref::new(object, ""))
+                        }
+                        other => other.default_value(),
+                    });
+                }
+            }
             if let Some(rest) = r.object.strip_prefix("Справочник.") {
                 let _ = rest;
             }
         }
-        Ok(Value::Undefined)
+        match prop.as_str() {
+            "ссылка" | "ref" => Ok(Value::Ref(r.clone())),
+            "пустая" | "isempty" => Ok(Value::Bool(r.key.is_empty())),
+            "этоновый" | "isnew" => Ok(Value::Bool(false)),
+            "пометкаудаления" | "marked" => Ok(Value::Bool(false)),
+            "наименование" | "description" => Ok(Value::String(r.key.clone())),
+            "код" | "code" | "номер" | "number" => Ok(Value::String(r.key.clone())),
+            _ => Ok(Value::Undefined),
+        }
     }
 
     fn ref_get_object(&mut self, r: &Ref) -> Result<Value, LangError> {
@@ -22260,16 +22636,22 @@ impl Interp {
         }
         .to_string();
         let mut fields = BTreeMap::new();
+        let mut info_periodic = false;
         if let Some(db) = &self.db {
             if let Some(obj) = db.config.object_of_kind(register, kind.clone()) {
+                info_periodic = obj.periodic;
                 for a in &obj.attributes {
                     fields
                         .entry(a.name.clone())
                         .or_insert_with(|| a.ty.default_value());
                 }
+            } else {
+                info_periodic = true;
             }
+        } else {
+            info_periodic = true;
         }
-        if kind == ObjectKind::InformationRegister {
+        if kind == ObjectKind::InformationRegister && info_periodic {
             fields.entry("Период".to_string()).or_insert(Value::Undefined);
         }
         if kind == ObjectKind::AccumulationRegister {
@@ -22420,9 +22802,10 @@ impl Interp {
                 if !meta_known {
                     return true;
                 }
-                !matches!(
+                matches!(
                     attrs.iter().find(|(n, _)| names_eq(n, k)),
-                    Some((_, crate::meta::AttributeRole::Resource))
+                    Some((_, crate::meta::AttributeRole::Dimension))
+                        | None
                 )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -22687,6 +23070,51 @@ impl Interp {
         s.insert(NAME_KEY.to_string() + "_kind", Value::String(st.kind_text.clone()));
         s.insert(ID_KEY.to_string(), Value::Number(id as f64));
         Value::Structure(s)
+    }
+
+    fn exchange_marker(&self, owner: &str, id: usize) -> Value {
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ОбменДаннымиОбъекта".into()),
+        );
+        s.insert(NAME_KEY.to_string(), Value::String(owner.to_string()));
+        s.insert(ID_KEY.to_string(), Value::Number(id as f64));
+        Value::Structure(s)
+    }
+
+    fn exchange_map(&self, owner: &str, id: usize) -> Option<&BTreeMap<String, Value>> {
+        match owner {
+            "catalog" => self.catalog_objects.get(id).map(|o| &o.exchange),
+            "document" => self.document_objects.get(id).map(|o| &o.exchange),
+            "recordset" => self.record_sets.get(id).map(|o| &o.exchange),
+            _ => None,
+        }
+    }
+
+    fn exchange_map_mut(&mut self, owner: &str, id: usize) -> Option<&mut BTreeMap<String, Value>> {
+        match owner {
+            "catalog" => self.catalog_objects.get_mut(id).map(|o| &mut o.exchange),
+            "document" => self.document_objects.get_mut(id).map(|o| &mut o.exchange),
+            "recordset" => self.record_sets.get_mut(id).map(|o| &mut o.exchange),
+            _ => None,
+        }
+    }
+
+    fn object_extra_map(&self, owner: &str, id: usize) -> Option<&BTreeMap<String, Value>> {
+        match owner {
+            "catalog" => self.catalog_objects.get(id).map(|o| &o.extra),
+            "document" => self.document_objects.get(id).map(|o| &o.extra),
+            _ => None,
+        }
+    }
+
+    fn object_extra_map_mut(&mut self, owner: &str, id: usize) -> Option<&mut BTreeMap<String, Value>> {
+        match owner {
+            "catalog" => self.catalog_objects.get_mut(id).map(|o| &mut o.extra),
+            "document" => self.document_objects.get_mut(id).map(|o| &mut o.extra),
+            _ => None,
+        }
     }
 
     fn record_set_extra_marker(&self, id: usize) -> Value {
@@ -23004,6 +23432,7 @@ impl Interp {
             written: false,
             filter,
             extra: BTreeMap::new(),
+            exchange: BTreeMap::new(),
         };
         let id = self.record_sets.len();
         self.record_sets.push(state);
@@ -23841,6 +24270,7 @@ impl Interp {
             marked: false,
             attrs,
             extra: BTreeMap::new(),
+            exchange: BTreeMap::new(),
             written: false,
         });
         Ok(Value::CatalogObject(id))
@@ -23874,6 +24304,7 @@ impl Interp {
             marked: false,
             attrs,
             extra: BTreeMap::new(),
+            exchange: BTreeMap::new(),
             sections,
             written: false,
         });
@@ -23908,6 +24339,7 @@ impl Interp {
             marked: doc.marked,
             attrs,
             extra: BTreeMap::new(),
+            exchange: BTreeMap::new(),
             sections,
             written: doc.written,
         });
@@ -23950,6 +24382,7 @@ impl Interp {
             marked: item.marked,
             attrs,
             extra: BTreeMap::new(),
+            exchange: BTreeMap::new(),
             written: !item.code.is_empty(),
         });
         id
@@ -24014,20 +24447,17 @@ impl Interp {
             return Ok(self.meta_marker_from_meta(&meta));
         }
         if prop == "обменданными" || prop == "datachange" {
-            let mut s = BTreeMap::new();
-            s.insert("Загрузка".to_string(), Value::Bool(false));
-            s.insert("Отказ".to_string(), Value::Bool(false));
-            s.insert("РежимЗаписи".to_string(), Value::String("Запись".into()));
-            return Ok(Value::Structure(s));
+            return Ok(self.exchange_marker("catalog", id));
         }
         if prop == "дополнительныесвойства" || prop == "additionalproperties" {
-            let extra = self
-                .catalog_objects
-                .get(id)
-                .ok_or_else(|| LangError::Runtime("элемент справочника не найден".into()))?
-                .extra
-                .clone();
-            return Ok(Value::Structure(extra));
+            let mut m = BTreeMap::new();
+            m.insert(
+                MARKER_KEY.to_string(),
+                Value::String("ДополнительныеСвойстваОбъекта".into()),
+            );
+            m.insert(NAME_KEY.to_string(), Value::String("catalog".into()));
+            m.insert(ID_KEY.to_string(), Value::Number(id as f64));
+            return Ok(Value::Structure(m));
         }
         let obj = self
             .catalog_objects
@@ -24132,20 +24562,17 @@ impl Interp {
             return Ok(Value::Structure(dv));
         }
         if prop == "обменданными" || prop == "datachange" {
-            let mut s = BTreeMap::new();
-            s.insert("Загрузка".to_string(), Value::Bool(false));
-            s.insert("Отказ".to_string(), Value::Bool(false));
-            s.insert("РежимЗаписи".to_string(), Value::String("Запись".into()));
-            return Ok(Value::Structure(s));
+            return Ok(self.exchange_marker("document", id));
         }
         if prop == "дополнительныесвойства" || prop == "additionalproperties" {
-            let extra = self
-                .document_objects
-                .get(id)
-                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?
-                .extra
-                .clone();
-            return Ok(Value::Structure(extra));
+            let mut m = BTreeMap::new();
+            m.insert(
+                MARKER_KEY.to_string(),
+                Value::String("ДополнительныеСвойстваОбъекта".into()),
+            );
+            m.insert(NAME_KEY.to_string(), Value::String("document".into()));
+            m.insert(ID_KEY.to_string(), Value::Number(id as f64));
+            return Ok(Value::Structure(m));
         }
         let (section_opt, value_opt, doc_name) = {
             let doc = self
@@ -24850,6 +25277,14 @@ impl Interp {
                         }
                         Ok(())
                     }
+                    "элементыформы" | "formitems" | "командыформы" | "formcommands"
+                    | "реквизитыформы" | "formattributes"
+                    | "колонкиэлементаформы" | "кнопкиформы" => {
+                        // Copy-out of a by-reference element argument writes the
+                        // same element marker back through the form collection;
+                        // element mutations are already stored in the collection.
+                        Ok(())
+                    }
                     "элементформы" | "formitem" | "командаформы" | "formcommand"
                     | "реквизитформы" | "formattribute" => {
                         let canonical = match kind.as_str() {
@@ -25101,6 +25536,69 @@ impl Interp {
                             _ => Err(LangError::Runtime(format!("у набора записей нет свойства {}", name))),
                         }
                     }
+                    "обменданнымиобъекта" | "datachangeobject" => {
+                        let owner = s
+                            .get(NAME_KEY)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let id = s
+                            .get(ID_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                            .unwrap_or(usize::MAX);
+                        if let Some(map) = self.exchange_map_mut(&owner, id) {
+                            let key = map
+                                .keys()
+                                .find(|k| names_eq(k, name))
+                                .cloned()
+                                .unwrap_or_else(|| name.to_string());
+                            map.insert(key, value);
+                        }
+                        Ok(())
+                    }
+                    "получателиобменаданными" | "datachangerecipients" => {
+                        let owner = s
+                            .get(NAME_KEY)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let id = s
+                            .get(ID_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                            .unwrap_or(usize::MAX);
+                        if let Some(map) = self.exchange_map_mut(&owner, id) {
+                            let key = map
+                                .keys()
+                                .find(|k| names_eq(k, name))
+                                .cloned()
+                                .unwrap_or_else(|| name.to_string());
+                            map.insert(key, value);
+                        }
+                        Ok(())
+                    }
+                    "дополнительныесвойстваобъекта" | "objectadditionalproperties" => {
+                        let owner = s
+                            .get(NAME_KEY)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let id = s
+                            .get(ID_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                            .unwrap_or(usize::MAX);
+                        if let Some(map) = self.object_extra_map_mut(&owner, id) {
+                            let key = map
+                                .keys()
+                                .find(|k| names_eq(k, name))
+                                .cloned()
+                                .unwrap_or_else(|| name.to_string());
+                            map.insert(key, value);
+                        }
+                        Ok(())
+                    }
                     "строказаписи" | "recordrow" => {
                         let id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
                         let Some(id) = id else {
@@ -25163,6 +25661,29 @@ impl Interp {
                         }
                         if is_value_prop {
                             self.record_set_sync_registrar(id, &field, &value);
+                        }
+                        Ok(())
+                    }
+                    "константа" | "константаменеджерзначения" => {
+                        if matches!(norm(name).as_str(), "значение" | "value") {
+                            let const_name = s
+                                .get(NAME_KEY)
+                                .and_then(|v| v.as_str())
+                                .or_else(|| s.get("Имя").and_then(|v| v.as_str()))
+                                .unwrap_or("")
+                                .to_string();
+                            if !const_name.is_empty() {
+                                let value = self.coerce_constant_value(&const_name, value);
+                                if let Some(db) = self.db.as_mut() {
+                                    let key = db
+                                        .constants
+                                        .keys()
+                                        .find(|k| names_eq(k, &const_name))
+                                        .cloned()
+                                        .unwrap_or(const_name);
+                                    db.constants.insert(key, value);
+                                }
+                            }
                         }
                         Ok(())
                     }
@@ -30524,6 +31045,11 @@ impl Interp {
                     Ok(pos)
                 }
                 "вграница" | "upperbound" | "граница" => Ok(Value::Number(a.len() as f64 - 1.0)),
+                "выгрузить" | "unload" => {
+                    let id = self.value_tables.len();
+                    self.value_tables.push(ValueTableState::default());
+                    Ok(Value::ValueTable(id))
+                }
                 "скопировать" | "copy" => Ok(target.clone()),
                 _ => Err(LangError::Runtime(format!("метод массива {} не поддерживается", name))),
             },
@@ -30531,6 +31057,30 @@ impl Interp {
                 if let Some(kind) = s.get(MARKER_KEY).and_then(|v| v.as_str()) {
                     let own = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
                     return match norm(kind).as_str() {
+                        "расширенияконфигурации" | "configurationextensions" => match m.as_str() {
+                            "получить" | "get" => Ok(Value::Array(Vec::new())),
+                            "создать" | "create" => {
+                                let mut ext = BTreeMap::new();
+                                ext.insert(
+                                    MARKER_KEY.to_string(),
+                                    Value::String("РасширениеКонфигурации".into()),
+                                );
+                                ext.insert("Имя".to_string(), Value::String(String::new()));
+                                ext.insert(
+                                    "УникальныйИдентификатор".to_string(),
+                                    Value::String(String::new()),
+                                );
+                                ext.insert("ХешСумма".to_string(), Value::String(String::new()));
+                                ext.insert("Назначение".to_string(), Value::Undefined);
+                                ext.insert("Активно".to_string(), Value::Bool(false));
+                                Ok(Value::Structure(ext))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод РасширенияКонфигурации.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "константы" | "constants" => match m.as_str() {
                             "создатьнабор" | "createnodeset" => {
                                 Ok(self.new_constant_set(&arg(0).to_1c_string()))
@@ -30917,10 +31467,28 @@ impl Interp {
                             ),
                         },
                         "константа" | "константаменеджерзначения" => match m.as_str() {
+                            "создатьменеджерзначения" | "createmanagervalue" => {
+                                Ok(target.clone())
+                            }
+                            "записать" | "write" | "прочитать" | "read" => {
+                                Ok(Value::Undefined)
+                            }
                             "получить" | "get" => {
                                 let value = self.marker_property_of(s, "Значение")?;
                                 let value = self.coerce_constant_value(&own, value);
                                 if matches!(value, Value::Undefined) {
+                                    if names_eq(&own, "СведенияОбОбновленииИБ") {
+                                        let mut st = BTreeMap::new();
+                                        st.insert(
+                                            MARKER_KEY.to_string(),
+                                            Value::String("ХранилищеЗначения".into()),
+                                        );
+                                        st.insert(
+                                            "Значение".to_string(),
+                                            Value::Structure(BTreeMap::new()),
+                                        );
+                                        return Ok(Value::Structure(st));
+                                    }
                                     if let Some(db) = &self.db {
                                         if let Some(meta) = db.config.objects.iter().find(|o| {
                                             o.kind == ObjectKind::Constant
@@ -30960,7 +31528,7 @@ impl Interp {
                                 reg_item.insert("Значение".to_string(), Value::Undefined);
                                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::InformationRegister, kind_text: "information".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::InformationRegister, kind_text: "information".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new(), exchange: BTreeMap::new() };
                                 let id = self.record_sets.len(); self.record_sets.push(state);
                                 Ok(self.record_set_marker(id))
                             }
@@ -30984,7 +31552,7 @@ impl Interp {
                                 reg_item.insert("Значение".to_string(), Value::Undefined);
                                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccumulationRegister, kind_text: "accumulation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccumulationRegister, kind_text: "accumulation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new(), exchange: BTreeMap::new() };
                                 let id = self.record_sets.len(); self.record_sets.push(state);
                                 Ok(self.record_set_marker(id))
                             }
@@ -31007,7 +31575,7 @@ impl Interp {
                                 reg_item.insert("Значение".to_string(), Value::Undefined);
                                 reg_item.insert("Использование".to_string(), Value::Bool(false));
                                 filter.insert("Регистратор".to_string(), Value::Structure(reg_item));
-                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccountingRegister, kind_text: "accounting".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
+                                let state = RecordSetState { register: own.clone(), kind: ObjectKind::AccountingRegister, kind_text: "accounting".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new(), exchange: BTreeMap::new() };
                                 let id = self.record_sets.len(); self.record_sets.push(state);
                                 Ok(self.record_set_marker(id))
                             }
@@ -31353,7 +31921,7 @@ impl Interp {
                                     reg_item.insert("Значение".to_string(), Value::Undefined);
                                     reg_item.insert("Использование".to_string(), Value::Bool(false));
                                     filter.insert("ОбъектПерерасчета".to_string(), Value::Structure(reg_item));
-                                    let state = RecordSetState { register: reg.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new() };
+                                    let state = RecordSetState { register: reg.to_string(), kind: ObjectKind::CalculationRegister, kind_text: "calculation".into(), rows: Vec::new(), write_enabled: false, replace: true, registrar: Value::Undefined, written: false, filter, extra: BTreeMap::new(), exchange: BTreeMap::new() };
                                     let id = self.record_sets.len(); self.record_sets.push(state);
                                     Ok(self.record_set_marker(id))
                                 }
@@ -31440,6 +32008,86 @@ impl Interp {
                                 "метод КолонкаТаблицыЗначений.{} не поддерживается",
                                 name
                             ))),
+                        },
+                        "дополнительныесвойстваобъекта" | "objectadditionalproperties" => {
+                            let owner = s
+                                .get(NAME_KEY)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let id = s
+                                .get(ID_KEY)
+                                .and_then(|v| v.as_number())
+                                .map(|n| n as usize)
+                                .unwrap_or(usize::MAX);
+                            match m.as_str() {
+                                "вставить" | "insert" => {
+                                    let key = arg(0).to_1c_string();
+                                    let value = arg(1);
+                                    if let Some(map) = self.object_extra_map_mut(&owner, id) {
+                                        let existing = map
+                                            .keys()
+                                            .find(|k| names_eq(k, &key))
+                                            .cloned()
+                                            .unwrap_or(key);
+                                        map.insert(existing, value);
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                "получить" | "get" => {
+                                    let key = arg(0).to_1c_string();
+                                    Ok(self
+                                        .object_extra_map(&owner, id)
+                                        .and_then(|map| {
+                                            map.iter()
+                                                .find(|(k, _)| names_eq(k, &key))
+                                                .map(|(_, v)| v.clone())
+                                        })
+                                        .unwrap_or(Value::Undefined))
+                                }
+                                "свойство" | "property" => {
+                                    let key = arg(0).to_1c_string();
+                                    Ok(Value::Bool(
+                                        self.object_extra_map(&owner, id)
+                                            .map(|map| map.keys().any(|k| names_eq(k, &key)))
+                                            .unwrap_or(false),
+                                    ))
+                                }
+                                "удалить" | "delete" => {
+                                    let key = arg(0).to_1c_string();
+                                    if let Some(map) = self.object_extra_map_mut(&owner, id) {
+                                        let existing = map
+                                            .keys()
+                                            .find(|k| names_eq(k, &key))
+                                            .cloned();
+                                        if let Some(k) = existing {
+                                            map.remove(&k);
+                                        }
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                "очистить" | "clear" => {
+                                    if let Some(map) = self.object_extra_map_mut(&owner, id) {
+                                        map.clear();
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                "количество" | "count" => Ok(Value::Number(
+                                    self.object_extra_map(&owner, id)
+                                        .map(|map| map.len() as f64)
+                                        .unwrap_or(0.0),
+                                )),
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ДополнительныеСвойства.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
+                        "обменданнымиобъекта" | "datachangeobject"
+                        | "получателиобменаданными" | "datachangerecipients" => match m.as_str() {
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Ok(Value::Undefined),
                         },
                         "наборзаписей" => {
                             let set_id = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize);
@@ -31572,6 +32220,7 @@ impl Interp {
                                     .unwrap_or(false);
                                 Ok(Value::Bool(exists))
                             }
+                            "заполнить" | "fill" => Ok(Value::Undefined),
                             "скопировать" | "copy" => Ok(target.clone()),
                             _ => Err(LangError::Runtime(format!(
                                 "метод менеджера записи {} не поддерживается: {}",
@@ -32001,7 +32650,18 @@ impl Interp {
                             ))),
                         },
                         "динамическийсписок" | "dynamiclist" => match m.as_str() {
-                            "обновить" | "refresh" | "скопировать" | "copy" => {
+                            "обновить" | "refresh" | "скопировать" | "copy"
+                            | "установитьограниченияиспользованиявгруппировке"
+                            | "setuseconstraintsingrouping"
+                            | "установитьограниченияиспользованиявгруппировках"
+                            | "setuseconstraintsingroupings"
+                            | "установитьограниченияиспользованиявпорядке"
+                            | "setuseconstraintsinorder"
+                            | "установитьограниченияиспользованиявотборе"
+                            | "setuseconstraintsinfilter" => Ok(Value::Undefined),
+                            _ if m.starts_with("установитьограниченияиспользования")
+                                || m.starts_with("setuseconstraints") =>
+                            {
                                 Ok(Value::Undefined)
                             }
                             _ => Err(LangError::Runtime(format!(
@@ -32195,6 +32855,57 @@ impl Interp {
                                 .unwrap_or(Value::Undefined)),
                             _ => Ok(Value::Undefined),
                         },
+                        "данныеформы" | "formdata" => {
+                            if let Some(inner) = s
+                                .iter()
+                                .find(|(k, _)| names_eq(k, "Объект") || names_eq(k, "Object"))
+                                .map(|(_, v)| v.clone())
+                            {
+                                self.call_method(&inner, name, args)
+                            } else {
+                                Err(LangError::Runtime(format!(
+                                    "метод ДанныеФормы.{} не поддерживается",
+                                    name
+                                )))
+                            }
+                        }
+                        "данныеформыколлекция" | "formdatacollection" => match m.as_str() {
+                            "количество" | "count" => {
+                                let n = match s.get(ITEMS_KEY) {
+                                    Some(Value::Array(items)) => items.len(),
+                                    _ => 0,
+                                };
+                                Ok(Value::Number(n as f64))
+                            }
+                            "пустая" | "isempty" => {
+                                let empty = match s.get(ITEMS_KEY) {
+                                    Some(Value::Array(items)) => items.is_empty(),
+                                    _ => true,
+                                };
+                                Ok(Value::Bool(empty))
+                            }
+                            "выгрузить" | "unload" => {
+                                let id = self.value_tables.len();
+                                self.value_tables.push(ValueTableState::default());
+                                Ok(Value::ValueTable(id))
+                            }
+                            "загрузить" | "load" | "очистить" | "clear" => {
+                                Ok(Value::Undefined)
+                            }
+                            "добавить" | "add" => {
+                                let mut row = BTreeMap::new();
+                                row.insert(
+                                    MARKER_KEY.to_string(),
+                                    Value::String("СтрокаДанныхФормы".into()),
+                                );
+                                Ok(Value::Structure(row))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод ДанныеФормыКоллекция.{} не поддерживается",
+                                name
+                            ))),
+                        }
                         "элементформы" | "formitem" => match m.as_str() {
                             "установитьдействие" | "setaction" => {
                                 let ev = arg(0).to_1c_string();
@@ -33362,6 +34073,21 @@ impl Interp {
                                 name
                             ))),
                         },
+                        "клиентскоеприложение" | "clientapplication" => match m.as_str() {
+                            "текущийвариантинтерфейса" | "currentinterfacevariant" => {
+                                Ok(Value::Ref(Ref::new(
+                                    "Перечисление.ВариантИнтерфейсаКлиентскогоПриложения",
+                                    "Версия8_5",
+                                )))
+                            }
+                            "этовебклиент" | "iswebclient" | "этомобильныйклиент"
+                            | "ismobileclient" => Ok(Value::Bool(false)),
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод КлиентскоеПриложение.{} не поддерживается",
+                                name
+                            ))),
+                        },
                         "схемакомпоновкиданных" | "datacompositionschema"
                         | "настройкикомпоновкиданных" | "datacompositionsettings"
                         | "наборыданныхсхемыкомпоновкиданных" | "datacompositionschemadatasets"
@@ -33443,6 +34169,11 @@ impl Interp {
                                         Ok(form_uuid_value())
                                     }
                                     "закрыть" | "close" => Ok(Value::Undefined),
+                                    "установитьссылкунового" | "setnewref"
+                                    | "setnewreference" => Ok(Value::Undefined),
+                                    "проверитьзаполнение" | "checkfilling" => {
+                                        Ok(Value::Bool(true))
+                                    }
                                     "скопировать" | "copy" => Ok(target.clone()),
                                     _ => {
                                         if let Some((program, f)) =
@@ -34028,6 +34759,16 @@ impl Interp {
                 "записать" | "write" => self.write_catalog_object(*id),
                 "прочитать" | "read" => self.read_catalog_object(*id),
                 "удалить" | "delete" => self.delete_catalog_object(*id),
+                "установитьссылкунового" | "setnewref" | "setnewreference" => {
+                    if let (Value::Ref(r), Some(obj)) =
+                        (arg(0), self.catalog_objects.get_mut(*id))
+                    {
+                        if !r.key.is_empty() {
+                            obj.code = r.key;
+                        }
+                    }
+                    Ok(Value::Undefined)
+                }
                 "заполнить" | "fill" => {
                     if self.funcs.contains_key("заполнить") {
                         self.call_function("Заполнить", &[])
@@ -34074,6 +34815,9 @@ impl Interp {
                 "провести" | "post" => self.write_document_object(*id, true),
                 "прочитать" | "read" => self.read_document_object(*id),
                 "удалить" | "delete" => self.delete_document_object(*id),
+                "установитьссылкунового" | "setnewref" | "setnewreference" => {
+                    Ok(Value::Undefined)
+                }
                 "заполнить" | "fill" => {
                     if self.funcs.contains_key("заполнить") {
                         self.call_function("Заполнить", &[])
@@ -35381,28 +36125,28 @@ fn assign_nested_structure_field(
             return Ok(false);
         }
         if matches!(kind.as_str(), "форма" | "form" | "объектформы" | "formobject")
-            && !path.is_empty()
-            && matches!(
-                norm(&path[0]).as_str(),
-                "элементы"
-                    | "elements"
-                    | "элементыформы"
-                    | "formitems"
-                    | "команды"
-                    | "commands"
-                    | "командыформы"
-                    | "formcommands"
-                    | "реквизиты"
-                    | "attributes"
-                    | "реквизитыформы"
-                    | "formattributes"
-                    | "параметры"
-                    | "parameters"
-                    | "условноеоформление"
-                    | "conditionalappearance"
-                    | "объект"
-                    | "object"
-            )
+            && (path.is_empty()
+                || matches!(
+                    norm(&path[0]).as_str(),
+                    "элементы"
+                        | "elements"
+                        | "элементыформы"
+                        | "formitems"
+                        | "команды"
+                        | "commands"
+                        | "командыформы"
+                        | "formcommands"
+                        | "реквизиты"
+                        | "attributes"
+                        | "реквизитыформы"
+                        | "formattributes"
+                        | "параметры"
+                        | "parameters"
+                        | "условноеоформление"
+                        | "conditionalappearance"
+                        | "объект"
+                        | "object"
+                ))
         {
             return Ok(false);
         }
