@@ -157,7 +157,7 @@ pub enum Expr {
     /// columns as the left-hand tuple).
     InSubquery { expr: Box<Expr>, query: Box<Query> },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr> },
-    Like { expr: Box<Expr>, pattern: Box<Expr> },
+    Like { expr: Box<Expr>, pattern: Box<Expr>, escape: Option<Box<Expr>> },
     IsNull { expr: Box<Expr>, negated: bool },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
@@ -970,9 +970,15 @@ impl Parser {
                     }
                     if self.eat_word(&["подобно", "like"]) {
                         let pattern = self.parse_additive()?;
+                        let escape = if self.eat_word(&["спецсимвол", "escape"]) {
+                            Some(Box::new(self.parse_additive()?))
+                        } else {
+                            None
+                        };
                         let pred = Expr::Like {
                             expr: Box::new(left),
                             pattern: Box::new(pattern),
+                            escape,
                         };
                         left = maybe_negate(pred, negated);
                         continue;

@@ -27,6 +27,7 @@ fn form_context_exposes_globals_collections_attributes_and_parameters() {
         name: "Поле1".into(),
         title: "Поле 1".into(),
         kind: "ПолеВвода".into(),
+        variant: String::new(),
         data_path: "Отбор".into(),
         visible: true,
         enabled: true,

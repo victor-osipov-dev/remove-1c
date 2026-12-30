@@ -606,6 +606,52 @@ fn metadata_subsystems_defined_types_and_collections() {
 }
 
 #[test]
+fn manager_types_resolve_metadata_by_type() {
+    let mut config = demo_configuration();
+    config.objects.push(crate::meta::MetadataObject {
+        name: "ФактическиеОтпуска".into(),
+        synonym: "Фактические отпуска".into(),
+        kind: crate::meta::ObjectKind::AccumulationRegister,
+        attributes: Vec::new(),
+        tabular_sections: Vec::new(),
+        forms: Vec::new(),
+        module: String::new(),
+        posting: false,
+        number_length: 0,
+        number_auto: false,
+        periodic: false,
+    });
+    let db = Db::new(config);
+    let res = run_module_with_db(
+        &db,
+        r#"
+        ТипСправочника = ТипЗнч(Справочники.Номенклатура);
+        Сообщить(ТипСправочника);
+        Сообщить(Метаданные.НайтиПоТипу(ТипСправочника).ПолноеИмя());
+
+        ТипРегистра = ТипЗнч(РегистрыНакопления.ФактическиеОтпуска);
+        Сообщить(ТипРегистра);
+        Сообщить(Метаданные.НайтиПоТипу(ТипРегистра).ПолноеИмя());
+        Сообщить(ТипЗнч(ПараметрыСеанса.ТекущийПользователь));
+        Сообщить(Строка(ЗначениеЗаполнено(ПараметрыСеанса.ТекущийПользователь)));
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(
+        res,
+        vec![
+            "СправочникМенеджер.Номенклатура",
+            "Справочник.Номенклатура",
+            "РегистрНакопленияМенеджер.ФактическиеОтпуска",
+            "РегистрНакопления.ФактическиеОтпуска",
+            "СправочникСсылка.Пользователи",
+            "Да",
+        ]
+    );
+}
+
+#[test]
 fn forms_layouts_and_common_module_runner_stubs() {
     let res = run_db(
         r#"

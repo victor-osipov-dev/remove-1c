@@ -38,7 +38,7 @@ fn form_and_form_object_markers_expose_full_form_name() {
             "Документ|Заказы|Водитель",
             "Документ.Заказы.Форма.Водитель",
             "Водитель|Заказы",
-            "ДокументМенеджер",
+            "ДокументМенеджер.Заказы",
         ]
     );
 }
@@ -645,6 +645,7 @@ fn form_element_property_assignment_through_form_marker_does_not_shadow_collecti
         name: "Поле1".into(),
         title: "Поле".into(),
         kind: "ПолеВвода".into(),
+        variant: String::new(),
         data_path: String::new(),
         visible: true,
         enabled: true,

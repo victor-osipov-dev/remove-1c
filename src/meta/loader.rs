@@ -5853,11 +5853,76 @@ fn decode_templates(
             continue;
         }
         let data = std::mem::take(&mut entry.data);
+        let raw = data.clone();
         if let Some(mxl) = crate::meta::mxl::parse_mxl_lazy_owned(data) {
             defs[index].template = Some(mxl);
+        } else if let Some(text) = decode_plain_template_text(&raw) {
+            // Text templates (e.g. `СписокВоенкоматов`,
+            // `ПредопределенныеЗначения`) are not MXL; expose their text
+            // through the same layout marker API (`ПолучитьТекст`).
+            let mut template = crate::meta::mxl::MxlTemplate::default();
+            template.rows.push(crate::meta::mxl::MxlRow {
+                index: 0,
+                cells: vec![crate::meta::mxl::MxlCell {
+                    col: 0,
+                    text: crate::meta::mxl::MxlString::from(text),
+                    kind: crate::meta::mxl::MxlCellKind::Text,
+                    format: 0,
+                    parameter: None,
+                    number: None,
+                }],
+            });
+            defs[index].template = Some(template);
         }
     }
     defs
+}
+
+/// Decodes a text template resource: raw UTF-8/UTF-16 text or a DEFLATE
+/// stream whose payload is readable text.
+fn decode_plain_template_text(raw: &[u8]) -> Option<String> {
+    fn bytes_to_text(bytes: &[u8]) -> Option<String> {
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return String::from_utf16(&units).ok();
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            return String::from_utf16(&units).ok();
+        }
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        if bytes.contains(&0) {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Reject arbitrary binary data decoded as UTF-8 control characters.
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() && c != '\r' && c != '\n' && c != '\t')
+        {
+            return None;
+        }
+        Some(text.to_string())
+    }
+    if let Some(text) = bytes_to_text(raw) {
+        return Some(text);
+    }
+    if let Ok((inflated, _)) = inflate_raw_prefix(raw, 32 * 1024 * 1024) {
+        if let Some(text) = bytes_to_text(&inflated) {
+            return Some(text);
+        }
+    }
+    None
 }
 
 /// Normalizes one XML document extracted from a DCS template resource: strips
@@ -10951,10 +11016,25 @@ mod tests {
         assert_eq!(mxl.decoded().rows.len(), 1);
         assert_eq!(mxl.area("Шапка").unwrap().row_start, 0);
         assert_eq!(mxl.parameters("Шапка"), vec!["Дата"]);
-        // A non-MOXCEL payload keeps the metadata but leaves template empty.
+        // A non-MOXCEL plain-text payload is decoded as a text template.
         let mut entries = vec![crate::storage::dt::DtEntry {
             name: format!("{}.0", guid),
             data: crate::storage::deflate::encode(b"plain text resource"),
+        }];
+        let templates = decode_templates(&files, &mut entries);
+        assert_eq!(templates.len(), 1);
+        let text_template = templates[0].template.as_ref().expect("text template");
+        assert_eq!(
+            crate::meta::mxl::render_grid_text(
+                &text_template.render_all(&crate::meta::mxl::MxlParams::new()),
+                &crate::meta::mxl::MxlParams::new()
+            ),
+            "plain text resource"
+        );
+        // Arbitrary non-text binary payload still leaves template empty.
+        let mut entries = vec![crate::storage::dt::DtEntry {
+            name: format!("{}.0", guid),
+            data: crate::storage::deflate::encode(&[0u8, 1, 2, 0xFF, 0xFE, 3]),
         }];
         let templates = decode_templates(&files, &mut entries);
         assert_eq!(templates.len(), 1);

@@ -185,6 +185,7 @@ fn catalog_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
     push_unique(&mut names, "ПометкаУдаления");
     push_unique(&mut names, "Представление");
     push_unique(&mut names, "Предопределенный");
+    push_unique(&mut names, "ИмяПредопределенныхДанных");
     if catalog_hierarchical(db, obj) {
         push_unique(&mut names, "Родитель");
         push_unique(&mut names, "ЭтоГруппа");
@@ -568,6 +569,13 @@ fn catalog_fields(
     };
     push_field(&mut out, "Представление", Value::String(presentation));
     push_field(&mut out, "Предопределенный", Value::Bool(false));
+    let predefined_name = item
+        .attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ИмяПредопределенныхДанных"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| Value::String(String::new()));
+    push_field(&mut out, "ИмяПредопределенныхДанных", predefined_name);
     push_field(&mut out, "ПометкаУдаления", Value::Bool(item.marked));
     if hierarchical {
         let parent = item
@@ -927,6 +935,36 @@ fn mapped_object_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
     push_unique(&mut names, "ПометкаУдаления");
     push_unique(&mut names, "Представление");
     push_unique(&mut names, "Предопределенный");
+    push_unique(&mut names, "ИмяПредопределенныхДанных");
+    if obj.kind == ObjectKind::Task {
+        for n in [
+            "Дата",
+            "Автор",
+            "Завершена",
+            "Выполнена",
+            "БизнесПроцесс",
+            "Исполнитель",
+            "РольИсполнителя",
+            "ДатаИсполнения",
+            "РезультатВыполнения",
+            "СрокИсполнения",
+            "Важность",
+        ] {
+            push_unique(&mut names, n);
+        }
+    }
+    if obj.kind == ObjectKind::BusinessProcess {
+        for n in [
+            "Дата",
+            "Автор",
+            "Завершен",
+            "Стартован",
+            "ВедущаяЗадача",
+            "ВедущийУзел",
+        ] {
+            push_unique(&mut names, n);
+        }
+    }
     if obj.kind == ObjectKind::ChartOfCharacteristicTypes {
         push_unique(&mut names, "ТипЗначения");
     }
@@ -961,6 +999,20 @@ fn mapped_object_fields(
     };
     push_field(&mut out, "Представление", Value::String(presentation));
     push_field(&mut out, "Предопределенный", Value::Bool(false));
+    let predefined_name = item
+        .attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ИмяПредопределенныхДанных"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| Value::String(String::new()));
+    push_field(&mut out, "ИмяПредопределенныхДанных", predefined_name);
+    if obj.kind == ObjectKind::Task || obj.kind == ObjectKind::BusinessProcess {
+        for (name, value) in &item.attrs {
+            if !name.starts_with('\u{1}') {
+                push_field(&mut out, name, value.clone());
+            }
+        }
+    }
     if obj.kind == ObjectKind::ChartOfCharacteristicTypes {
         let type_value = item
             .attrs
@@ -4991,6 +5043,9 @@ fn build_direct_source(
             {
                 Some(build_mapped_object_source(db, obj, alias))
             }
+            ObjectKind::BusinessProcess | ObjectKind::Task => {
+                Some(build_mapped_object_source(db, obj, alias))
+            }
             _ => None,
         }
     };
@@ -5789,9 +5844,13 @@ fn validate_expr_full(
             validate_expr_full(low, schema, aliases)?;
             validate_expr_full(high, schema, aliases)
         }
-        Expr::Like { expr, pattern } => {
+        Expr::Like { expr, pattern, escape } => {
             validate_expr_full(expr, schema, aliases)?;
-            validate_expr_full(pattern, schema, aliases)
+            validate_expr_full(pattern, schema, aliases)?;
+            if let Some(escape) = escape {
+                validate_expr_full(escape, schema, aliases)?;
+            }
+            Ok(())
         }
         Expr::Aggregate { arg, .. } => {
             if let Some(a) = arg {
@@ -5838,7 +5897,11 @@ fn has_aggregate(expr: &Expr) -> bool {
         Expr::Between { expr, low, high } => {
             has_aggregate(expr) || has_aggregate(low) || has_aggregate(high)
         }
-        Expr::Like { expr, pattern } => has_aggregate(expr) || has_aggregate(pattern),
+        Expr::Like { expr, pattern, escape } => {
+            has_aggregate(expr)
+                || has_aggregate(pattern)
+                || escape.as_deref().map(has_aggregate).unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -6519,10 +6582,14 @@ fn eval_expr(
             let hi = eval_expr(high, row, env)?;
             Ok(between_truth(&v, &lo, &hi).to_value())
         }
-        Expr::Like { expr, pattern } => {
+        Expr::Like { expr, pattern, escape } => {
             let v = eval_expr(expr, row, env)?;
             let p = eval_expr(pattern, row, env)?;
-            Ok(like_truth(&v, &p).to_value())
+            let e = match escape {
+                Some(escape) => Some(eval_expr(escape, row, env)?),
+                None => None,
+            };
+            Ok(like_truth(&v, &p, e.as_ref()).to_value())
         }
         Expr::IsNull { expr, negated } => {
             let v = eval_expr(expr, row, env)?;
@@ -7683,10 +7750,14 @@ fn eval_group_expr(
             let hi = eval_group_expr(high, source, rows, env, aliases)?;
             Ok(between_truth(&v, &lo, &hi).to_value())
         }
-        Expr::Like { expr, pattern } => {
+        Expr::Like { expr, pattern, escape } => {
             let v = eval_group_expr(expr, source, rows, env, aliases)?;
             let p = eval_group_expr(pattern, source, rows, env, aliases)?;
-            Ok(like_truth(&v, &p).to_value())
+            let e = match escape {
+                Some(escape) => Some(eval_group_expr(escape, source, rows, env, aliases)?),
+                None => None,
+            };
+            Ok(like_truth(&v, &p, e.as_ref()).to_value())
         }
         _ => {
             let empty = RowData::default();
@@ -7898,39 +7969,64 @@ fn between_truth(v: &Value, low: &Value, high: &Value) -> Truth {
     truth_compare(BinOp::Ge, v, low).and(truth_compare(BinOp::Le, v, high))
 }
 
-fn like_match(text: &str, pattern: &str) -> bool {
+fn like_match(text: &str, pattern: &str, escape: Option<char>) -> bool {
     // 1C LIKE/ПОДОБНО is case-insensitive (including Cyrillic).
     let text_lower = text.to_lowercase();
     let pattern_lower = pattern.to_lowercase();
+    let escape_lower = escape.map(|c| c.to_lowercase().next().unwrap_or(c));
     let t: Vec<char> = text_lower.chars().collect();
-    let p: Vec<char> = pattern_lower.chars().collect();
+    enum LikeToken {
+        Percent,
+        AnyChar,
+        Literal(char),
+    }
+    let raw: Vec<char> = pattern_lower.chars().collect();
+    let mut p = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let ch = raw[i];
+        if Some(ch) == escape_lower && i + 1 < raw.len() {
+            p.push(LikeToken::Literal(raw[i + 1]));
+            i += 2;
+            continue;
+        }
+        match ch {
+            '%' => p.push(LikeToken::Percent),
+            '_' => p.push(LikeToken::AnyChar),
+            other => p.push(LikeToken::Literal(other)),
+        }
+        i += 1;
+    }
     let mut dp = vec![vec![false; p.len() + 1]; t.len() + 1];
     dp[0][0] = true;
     for j in 1..=p.len() {
-        if p[j - 1] == '%' {
+        if matches!(p[j - 1], LikeToken::Percent) {
             dp[0][j] = dp[0][j - 1];
         }
     }
     for i in 1..=t.len() {
         for j in 1..=p.len() {
-            if p[j - 1] == '%' {
-                dp[i][j] = dp[i][j - 1] || dp[i - 1][j];
-            } else if p[j - 1] == '_' || p[j - 1] == t[i - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
-            }
+            dp[i][j] = match p[j - 1] {
+                LikeToken::Percent => dp[i][j - 1] || dp[i - 1][j],
+                LikeToken::AnyChar => dp[i - 1][j - 1],
+                LikeToken::Literal(c) => c == t[i - 1] && dp[i - 1][j - 1],
+            };
         }
     }
     dp[t.len()][p.len()]
 }
 
-fn like_truth(value: &Value, pattern: &Value) -> Truth {
-    if is_null_value(value) || is_null_value(pattern) {
+fn like_truth(value: &Value, pattern: &Value, escape: Option<&Value>) -> Truth {
+    if is_null_value(value) || is_null_value(pattern) || escape.map(is_null_value).unwrap_or(false) {
         return Truth::Unknown;
     }
     if matches!(value, Value::Undefined) || matches!(pattern, Value::Undefined) {
         return Truth::False;
     }
-    if like_match(&value.to_1c_string(), &pattern.to_1c_string()) {
+    let escape_char = escape
+        .map(|v| v.to_1c_string())
+        .and_then(|s| s.chars().next());
+    if like_match(&value.to_1c_string(), &pattern.to_1c_string(), escape_char) {
         Truth::True
     } else {
         Truth::False
@@ -8495,9 +8591,13 @@ fn substitute_expr_outer(
             substitute_expr_outer(low, row, env, inner_aliases, extra, counter)?;
             substitute_expr_outer(high, row, env, inner_aliases, extra, counter)
         }
-        Expr::Like { expr, pattern } => {
+        Expr::Like { expr, pattern, escape } => {
             substitute_expr_outer(expr, row, env, inner_aliases, extra, counter)?;
-            substitute_expr_outer(pattern, row, env, inner_aliases, extra, counter)
+            substitute_expr_outer(pattern, row, env, inner_aliases, extra, counter)?;
+            if let Some(escape) = escape {
+                substitute_expr_outer(escape, row, env, inner_aliases, extra, counter)?;
+            }
+            Ok(())
         }
         Expr::Binary { op, left, right } => {
             substitute_expr_outer(left, row, env, inner_aliases, extra, counter)?;
@@ -8598,9 +8698,12 @@ fn collect_expr_subqueries(
             collect_expr_subqueries(low, db, params, temps, out)?;
             collect_expr_subqueries(high, db, params, temps, out)?;
         }
-        Expr::Like { expr, pattern } => {
+        Expr::Like { expr, pattern, escape } => {
             collect_expr_subqueries(expr, db, params, temps, out)?;
             collect_expr_subqueries(pattern, db, params, temps, out)?;
+            if let Some(escape) = escape {
+                collect_expr_subqueries(escape, db, params, temps, out)?;
+            }
         }
         _ => {}
     }
@@ -8971,9 +9074,12 @@ fn collect_dimension_refs(expr: &Expr, dims: &[String], out: &mut Vec<String>) {
             collect_dimension_refs(low, dims, out);
             collect_dimension_refs(high, dims, out);
         }
-        Expr::Like { expr, pattern } => {
+        Expr::Like { expr, pattern, escape } => {
             collect_dimension_refs(expr, dims, out);
             collect_dimension_refs(pattern, dims, out);
+            if let Some(escape) = escape {
+                collect_dimension_refs(escape, dims, out);
+            }
         }
         _ => {}
     }

@@ -222,6 +222,7 @@ fn resolve_metadata_object<'a>(
 fn standard_form_parameters(
     kind: crate::meta::FormKind,
     object_kind: &ObjectKind,
+    object_name: &str,
 ) -> Vec<(&'static str, Value)> {
     use crate::meta::FormKind;
     match kind {
@@ -229,29 +230,40 @@ fn standard_form_parameters(
             ("Отбор", Value::Structure(BTreeMap::new())),
             ("ТекущаяСтрока", Value::Undefined),
             ("ПараметрыПросмотра", Value::Undefined),
+            ("РежимВыбора", Value::Bool(false)),
+            ("ДополнительныеПараметры", Value::Structure(BTreeMap::new())),
         ],
         FormKind::Item => {
             // Object forms (catalogs, documents, ...) carry the standard
             // `Ключ`/`Основание`/`Копировать` parameters. Report and data
             // processor forms are not object forms and must not get them.
-            if matches!(
-                object_kind,
-                ObjectKind::Catalog
-                    | ObjectKind::Document
-                    | ObjectKind::BusinessProcess
-                    | ObjectKind::Task
-                    | ObjectKind::ChartOfAccounts
-                    | ObjectKind::ChartOfCharacteristicTypes
-                    | ObjectKind::ChartOfCalculationTypes
-                    | ObjectKind::ExchangePlan
-            ) {
-                vec![
-                    ("Ключ", Value::Undefined),
-                    ("Основание", Value::Undefined),
-                    ("Копировать", Value::Undefined),
-                ]
-            } else {
-                Vec::new()
+            let prefix = match object_kind {
+                ObjectKind::Catalog => Some("Справочник"),
+                ObjectKind::Document => Some("Документ"),
+                ObjectKind::BusinessProcess => Some("БизнесПроцесс"),
+                ObjectKind::Task => Some("Задача"),
+                ObjectKind::ChartOfAccounts => Some("ПланСчетов"),
+                ObjectKind::ChartOfCharacteristicTypes => Some("ПланВидовХарактеристик"),
+                ObjectKind::ChartOfCalculationTypes => Some("ПланВидовРасчета"),
+                ObjectKind::ExchangePlan => Some("ПланОбмена"),
+                _ => None,
+            };
+            match prefix {
+                Some(prefix) => {
+                    let empty_ref = || {
+                        Value::Ref(crate::core::Ref::new(
+                            &format!("{}.{}", prefix, object_name),
+                            "",
+                        ))
+                    };
+                    vec![
+                        ("Ключ", empty_ref()),
+                        ("Основание", empty_ref()),
+                        ("Копировать", Value::Bool(false)),
+                        ("ДополнительныеПараметры", Value::Structure(BTreeMap::new())),
+                    ]
+                }
+                None => Vec::new(),
             }
         }
     }
@@ -789,7 +801,7 @@ fn build_model_for(
         Option<String>,
         bool,
         BTreeMap<String, AttrHint>,
-        Vec<String>,
+        Vec<(String, Value)>,
         BTreeMap<String, String>,
         BTreeMap<String, String>,
     ),
@@ -824,7 +836,11 @@ fn build_model_for(
                     attribute_titles.insert(attr.name.to_lowercase(), title.to_string());
                 }
                 for param in &layout.parameters {
-                    parameters.push(param.name.clone());
+                    let ty = param.form_type_with_resolver(|g| {
+                        config.resolve_form_type_guid(g).map(str::to_string)
+                    });
+                    let default = default_value_for_form_type(&ty, &param.name);
+                    parameters.push((param.name.clone(), default));
                     let title = param
                         .title
                         .as_deref()
@@ -920,16 +936,16 @@ impl ObjectForm {
             object_module_source: obj.module.clone(),
             form_kind,
         };
-        for name in declared_parameters {
+        for (name, value) in declared_parameters {
             if !name.trim().is_empty() {
-                form.parameters.insert(name, Value::Undefined);
+                form.parameters.insert(name, value);
             }
         }
         for (name, value) in parameters {
             form.set_parameter(&name, value);
         }
         if let Some(kind) = form.form_kind {
-            for (name, value) in standard_form_parameters(kind, &form.object_kind) {
+            for (name, value) in standard_form_parameters(kind, &form.object_kind, &form.object) {
                 if !form.parameters.keys().any(|k| names_eq(k, name)) {
                     form.parameters.insert(name.to_string(), value);
                 }
@@ -1748,19 +1764,20 @@ impl ObjectForm {
             } else {
                 format!("{}.{}", path, element.name)
             };
-            let kind = match element.kind {
-                ElementKind::Field => "ПолеВвода",
-                ElementKind::Table => "Таблица",
-                ElementKind::Button => "Кнопка",
-                ElementKind::Label => "Надпись",
-                ElementKind::Group => "Группа",
-                ElementKind::Page => "Страница",
-                ElementKind::CheckBox => "Флажок",
+            let (kind, variant) = match element.kind {
+                ElementKind::Field => ("ПолеФормы", "ПолеВвода"),
+                ElementKind::Table => ("ТаблицаФормы", ""),
+                ElementKind::Button => ("КнопкаФормы", ""),
+                ElementKind::Label => ("ДекорацияФормы", ""),
+                ElementKind::Group => ("ГруппаФормы", "ОбычнаяГруппа"),
+                ElementKind::Page => ("ГруппаФормы", "Страница"),
+                ElementKind::CheckBox => ("ПолеФормы", "ПолеФлажка"),
             };
             out.push(crate::lang::FormElementContext {
                 name: element.name.clone(),
                 title: element.title.clone(),
                 kind: kind.to_string(),
+                variant: variant.to_string(),
                 data_path: element.data_path.clone(),
                 visible: element.visible,
                 enabled: true,
@@ -1774,10 +1791,18 @@ impl ObjectForm {
             push_element(element, "", &mut ctx.elements);
         }
         for group in &self.model.groups {
+            let variant = match group.kind {
+                crate::forms::managed::GroupKind::Usual => "ОбычнаяГруппа",
+                crate::forms::managed::GroupKind::Columns => "Колонка",
+                crate::forms::managed::GroupKind::Pages => "Страницы",
+                crate::forms::managed::GroupKind::ButtonGroup => "ГруппаКнопок",
+                crate::forms::managed::GroupKind::Table => "Таблица",
+            };
             ctx.elements.push(crate::lang::FormElementContext {
                 name: group.name.clone(),
                 title: group.title.clone(),
-                kind: format!("Группа:{:?}", group.kind),
+                kind: "ГруппаФормы".to_string(),
+                variant: variant.to_string(),
                 data_path: String::new(),
                 visible: group.visible,
                 enabled: true,
@@ -1790,7 +1815,8 @@ impl ObjectForm {
                 ctx.elements.push(crate::lang::FormElementContext {
                     name: page.name.clone(),
                     title: page.title.clone(),
-                    kind: "Страница".to_string(),
+                    kind: "ГруппаФормы".to_string(),
+                    variant: "Страница".to_string(),
                     data_path: String::new(),
                     visible: true,
                     enabled: true,
@@ -2488,16 +2514,20 @@ fn emit_assignment(out: &mut String, target: &str, value: &Value, temp: &mut usi
             }
         }
         Value::Ref(r) => {
-            // References are not reconstructible generically; keep the key
-            // visible as a string so the module does not fail on injection.
+            // Reconstruct the typed reference through the internal value
+            // serializer (`r<len>:<object><len>:<key>`), preserving both the
+            // metadata object and an empty key for `.Пустая()` checks.
+            let encoded = format!(
+                "r{}:{}{}:{}",
+                r.object.chars().count(),
+                r.object,
+                r.key.chars().count(),
+                r.key
+            );
             out.push_str(&format!(
-                "{} = {};\n",
+                "{} = ЗначениеИзСтрокиВнутр({});\n",
                 target,
-                if r.key.is_empty() {
-                    "Неопределено".to_string()
-                } else {
-                    literal_string(&r.key)
-                }
+                literal_string(&encoded)
             ));
         }
         _ => {
@@ -4842,11 +4872,16 @@ mod tests {
         );
         assert_eq!(form.get("НеизвестнаяСсылка"), Some(&Value::Undefined));
         assert_eq!(form.get("Объединение"), Some(&Value::Undefined));
-        // Declared parameters without a supplied value stay Неопределено (1C
-        // leaves unpassed form parameters undefined), while their layout type
-        // metadata is decoded above.
-        assert_eq!(form.parameter("Организация"), Some(&Value::Undefined));
-        assert_eq!(form.parameter("СтрокаПараметр"), Some(&Value::Undefined));
+        // Declared parameters without a supplied value receive their type's
+        // default value (empty reference, empty string, ...), as in 1C.
+        assert_eq!(
+            form.parameter("Организация"),
+            Some(&Value::Ref(crate::core::Ref::new("КаталогТест", "")))
+        );
+        assert_eq!(
+            form.parameter("СтрокаПараметр"),
+            Some(&Value::String(String::new()))
+        );
     }
 
     #[test]
@@ -4942,8 +4977,14 @@ mod tests {
             Some(&Value::Ref(crate::core::Ref::new("ВидыТуров", "")))
         );
         assert_eq!(form.get("Неизвестная"), Some(&Value::Undefined));
-        assert_eq!(form.parameter("Организация"), Some(&Value::Undefined));
-        assert_eq!(form.parameter("Режим"), Some(&Value::Undefined));
+        assert_eq!(
+            form.parameter("Организация"),
+            Some(&Value::Ref(crate::core::Ref::new("Номенклатура", "")))
+        );
+        assert_eq!(
+            form.parameter("Режим"),
+            Some(&Value::Ref(crate::core::Ref::new("ВидыТуров", "")))
+        );
     }
 
     #[test]
@@ -5042,7 +5083,10 @@ mod tests {
         assert_eq!(cols, vec!["Код".to_string(), "Сумма".to_string()]);
         assert_eq!(form.attribute_title("таблица"), Some("Таблица данных"));
         assert_eq!(form.parameter_title("отбор"), Some("Отбор данных"));
-        assert_eq!(form.parameter("Отбор"), Some(&Value::Undefined));
+        assert_eq!(
+            form.parameter("Отбор"),
+            Some(&Value::Structure(BTreeMap::new()))
+        );
         assert_eq!(form.full_form_name(), "Обработка.ОбработкаТаблицы.Форма.Форма");
         assert_eq!(form.get("Модифицированность"), Some(&Value::Bool(true)));
         assert_eq!(form.get("ТолькоПросмотр"), Some(&Value::Bool(true)));

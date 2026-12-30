@@ -587,6 +587,7 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
         layout.attributes = parse_attributes(attrs);
         layout.conditional_appearance = parse_conditional_appearance(attrs);
     }
+
     // Real layouts wrap attribute/parameter/command tables differently across
     // platform generations (and some legacy forms keep records nested); scan
     // the whole layout for the record shapes and merge what the fixed slots
@@ -3048,7 +3049,7 @@ fn parse_element_record(
     if !matches!(
         tag,
         3 | 4 | 5 | 8 | 10 | 11 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 28 | 29 | 30 | 31 | 32 | 33
-            | 34 | 35 | 37 | 47 | 48 | 49 | 50 | 51 | 53 | 54 | 55
+            | 34 | 35 | 37 | 47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 | 73
     ) {
         return None;
     }
@@ -3069,7 +3070,13 @@ fn parse_element_record(
     let mut path_idx: Option<usize> = None;
     let (name, kind) = match tag {
         17 | 18 | 19 | 20 | 21 | 22 => {
-            let name = name(6)?;
+            let (name, shift) = if let Some(n) = name(6) {
+                (n, 0usize)
+            } else if let Some(n) = name(7) {
+                (n, 1usize)
+            } else {
+                return None;
+            };
             let subtype = items.get(5).and_then(|v| v.as_f64()).map(|n| n as i64);
             let kind = match subtype {
                 Some(3) => FormLayoutElementKind::Pages,
@@ -3093,11 +3100,15 @@ fn parse_element_record(
                 }
                 _ => FormLayoutElementKind::Group,
             };
-            title_idx = Some(7);
+            title_idx = Some(7 + shift);
             (name, kind)
         }
         3 | 4 | 5 => {
-            let name = name(6)?;
+            let (name, shift) = if let Some(n) = name(6) {
+                (n, 0usize)
+            } else {
+                (name(7)?, 1usize)
+            };
             let kind = if ends_with_ignore_ascii_case(&name, "РесширеннаяПодсказка")
                 || ends_with_ignore_ascii_case(&name, "РасширеннаяПодсказка")
                 || ends_with_ignore_ascii_case(&name, "ExtendedTooltip")
@@ -3114,11 +3125,15 @@ fn parse_element_record(
             } else {
                 FormLayoutElementKind::Unknown
             };
-            title_idx = Some(7);
+            title_idx = Some(7 + shift);
             (name, kind)
         }
         8 | 10 | 11 | 12 => {
-            let name = name(6)?;
+            let (name, shift) = if let Some(n) = name(6) {
+                (n, 0usize)
+            } else {
+                (name(7)?, 1usize)
+            };
             let is_tooltip = ends_with_ignore_ascii_case(&name, "РасширеннаяПодсказка")
                 || ends_with_ignore_ascii_case(&name, "ExtendedTooltip");
             let kind = if is_tooltip {
@@ -3128,33 +3143,56 @@ fn parse_element_record(
             } else {
                 FormLayoutElementKind::Label
             };
-            title_idx = Some(7);
+            title_idx = Some(7 + shift);
             (name, kind)
         }
-        32 | 33 | 34 | 35 | 37 => {
-            let name = name(6)?;
-            title_idx = Some(9);
-            path_idx = Some(11);
+        32 | 33 | 34 | 35 | 37 | 48 => {
+            // Field records have several observed layouts: some have the
+            // subtype/name starting at index 5, others at index 6, and newer
+            // configurations add one property slot (index 6 is `Num` or index
+            // 5 is a list) so the name/title/path indices shift by one. Tag 48
+            // is another field tag in current 8.3.27 layouts. Detect the slot
+            // by the actual text position instead of assuming a fixed index.
+            let (name, name_idx) = if let Some(n) = name(5) {
+                (n, 5usize)
+            } else if let Some(n) = name(6) {
+                (n, 6usize)
+            } else {
+                (name(7)?, 7usize)
+            };
+            title_idx = match name_idx {
+                5 => Some(6),
+                6 => Some(9),
+                _ => Some(10),
+            };
+            path_idx = match name_idx {
+                5 => None,
+                6 => Some(11),
+                _ => Some(12),
+            };
             (name, FormLayoutElementKind::Field)
         }
-        47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 => {
-            if let Some(table_name) = name(5) {
-                path_idx = Some(11);
-                (table_name, FormLayoutElementKind::Table)
+        47 | 49 | 50 | 51 | 53 | 54 | 55 | 73 => {
+            let (table_name, name_idx) = if let Some(n) = name(5) {
+                (n, 5usize)
+            } else if let Some(n) = name(6) {
+                (n, 6usize)
             } else {
-                let table_name = name(6)?;
-                path_idx = Some(12);
-                (table_name, FormLayoutElementKind::Table)
-            }
+                (name(7)?, 7usize)
+            };
+            path_idx = Some(name_idx + 6);
+            (table_name, FormLayoutElementKind::Table)
         }
         28 | 29 | 30 | 31 => {
-            let (name, title_pos, cmd_pos) = if let Some(n) = name(5) {
-                (n, Some(6), Some(8))
+            let (name, name_idx) = if let Some(n) = name(5) {
+                (n, 5usize)
+            } else if let Some(n) = name(6) {
+                (n, 6usize)
             } else {
-                (name(6)?, Some(7), Some(9))
+                (name(7)?, 7usize)
             };
-            title_idx = title_pos;
-            command_idx = cmd_pos;
+            title_idx = Some(name_idx + 1);
+            command_idx = Some(name_idx + 3);
             (name, FormLayoutElementKind::Button)
         }
         _ => return None,
@@ -3174,7 +3212,7 @@ fn parse_element_record(
             }
             element.data_path = data_path;
         }
-        47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 => {
+        47 | 48 | 49 | 50 | 51 | 53 | 54 | 55 | 73 => {
             let raw_path = path_idx.and_then(|idx| items.get(idx));
             element.data_path = resolve_data_path(raw_path, &element.name, ctx);
             // Tables have no dedicated title slot in the observed layout
@@ -3273,7 +3311,7 @@ fn walk(
 /// Cache namespace for decoded form layouts (used by [`parse_form_layout_text_cached`]).
 pub const FORM_LAYOUT_CACHE_NAMESPACE: &str = "form_layout";
 const FORM_LAYOUT_BINARY_MAGIC: &[u8; 8] = b"R1CFRM01";
-const FORM_LAYOUT_BINARY_VERSION: u16 = 1;
+const FORM_LAYOUT_BINARY_VERSION: u16 = 6;
 const MAX_BINARY_VEC: usize = 4_000_000;
 const MAX_FILTER_DEPTH: usize = 64;
 
