@@ -37,6 +37,27 @@ fn string_split_with_empty_flag_compare_and_methods() {
 }
 
 #[test]
+fn string_split_delimiters_are_character_set_and_val_params_do_not_write_back() {
+    let res = run_module(
+        r#"
+        Сообщить(СтрСоединить(СтрРазделить("a1b2c", "123", Ложь), "|"));
+        Сообщить(СтрСоединить(СтрРазделить("a-b;c", "-;"), "|"));
+        Буквы = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        Сообщить(Строка(СтрРазделить("ЗАПОЛНЕНИЕОБЪЕКТОВ", Буквы + "1234567890_", Ложь).Количество() = 0));
+        Функция Изменить(Знач П)
+            П = 5;
+            Возврат 0;
+        КонецФункции
+        З = 1;
+        Изменить(З);
+        Сообщить(Строка(З));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["a|b|c", "a|b|c", "Да", "1"]);
+}
+
+#[test]
 fn string_case_register_function() {
     let res = run_module(
         r#"

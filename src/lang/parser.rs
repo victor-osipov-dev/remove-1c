@@ -177,10 +177,11 @@ impl Parser {
         let name = self.expect_ident()?;
         self.expect(&Tok::LParen)?;
         let mut params = Vec::new();
+        let mut by_val = Vec::new();
         let mut defaults = Vec::new();
         if !self.eat(&Tok::RParen) {
             loop {
-                self.eat_kw(Kw::Val);
+                by_val.push(self.eat_kw(Kw::Val));
                 params.push(self.expect_ident()?);
                 // Optional default value expression.
                 let default = if self.eat(&Tok::Assign) {
@@ -209,6 +210,7 @@ impl Parser {
         Ok(FunctionDef {
             name,
             params,
+            by_val,
             defaults,
             body,
             is_function,

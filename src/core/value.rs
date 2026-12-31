@@ -173,6 +173,21 @@ impl Value {
                             return v.to_1c_string();
                         }
                     }
+                    if k == "тип" {
+                        if let Some(v) = st.get("Имя") {
+                            return v.to_1c_string();
+                        }
+                    }
+                    if k == "двоичныеданные" || k == "binarydata" {
+                        if let Some(Value::String(s)) = st.get("Данные") {
+                            return s.clone();
+                        }
+                    }
+                    if k == "уникальныйидентификатор" || k == "uuid" {
+                        if let Some(Value::String(s)) = st.get("Строка") {
+                            return s.clone();
+                        }
+                    }
                 }
                 String::new()
             }

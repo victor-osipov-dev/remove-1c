@@ -184,6 +184,9 @@ impl RoutineDirective {
 pub struct FunctionDef {
     pub name: String,
     pub params: Vec<String>,
+    /// Whether each parameter was declared with `Знач` (passed by value, not
+    /// written back to the caller after the call).
+    pub by_val: Vec<bool>,
     /// Default parameter expressions aligned with `params` (`Неопределено` if
     /// no default was declared).
     pub defaults: Vec<Option<Expr>>,
