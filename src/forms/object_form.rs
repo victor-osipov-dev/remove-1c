@@ -260,6 +260,7 @@ fn standard_form_parameters(
                         ("Ключ", empty_ref()),
                         ("Основание", empty_ref()),
                         ("Копировать", Value::Bool(false)),
+                        ("ЗначениеКопирования", empty_ref()),
                         ("ДополнительныеПараметры", Value::Structure(BTreeMap::new())),
                     ]
                 }

@@ -699,17 +699,17 @@ fn style_color_marker(name: &str) -> Value {
     Value::Structure(s)
 }
 
-fn style_element_marker(name: &str) -> Value {
+fn style_element_value(name: &str) -> Value {
     let lower = name.to_lowercase();
-    let value = if lower.contains("шрифт") || lower.contains("font") {
+    if lower.contains("шрифт") || lower.contains("font") {
         marker_object("Шрифт")
-    } else if lower.contains("цвет") || lower.contains("color") {
-        Value::String("#000000".into())
-    } else if lower.contains("рамк") || lower.contains("границ") || lower.contains("border") {
-        marker_object("Рамка")
     } else {
-        Value::String(name.to_string())
-    };
+        style_color_marker(name)
+    }
+}
+
+fn style_element_marker(name: &str) -> Value {
+    let value = style_element_value(name);
     let mut s = BTreeMap::new();
     s.insert(MARKER_KEY.to_string(), Value::String("ЭлементСтиля".into()));
     s.insert(NAME_KEY.to_string(), Value::String(name.to_string()));
@@ -3846,7 +3846,63 @@ impl Interp {
             self.form_object_module_key.clone()
         };
         self.common_module_vars.entry(key.clone()).or_default();
-        self.invoke_common_routine(&self.form_object_name.clone(), key, program, &f, args, outs)
+        // Object module routines see `ЭтотОбъект` as the owner data object
+        // (`СправочникОбъект.<name>`, ...), not as the managed form marker.
+        // When invoked from a form command without a loaded data object,
+        // materialize an empty typed object for the duration of the call.
+        let synthetic_this = match self.form_object_kind.clone() {
+            Some(ObjectKind::Catalog) => {
+                let meta = self.db.as_ref().and_then(|db| {
+                    db.config
+                        .objects
+                        .iter()
+                        .find(|o| {
+                            o.kind == ObjectKind::Catalog
+                                && names_eq(&o.name, &self.form_object_name)
+                        })
+                        .cloned()
+                });
+                meta.map(|meta| {
+                    let id = self.register_catalog_state(
+                        &meta,
+                        &crate::core::CatalogItem {
+                            code: String::new(),
+                            description: String::new(),
+                            attrs: Default::default(),
+                            marked: false,
+                            tabular: Default::default(),
+                        },
+                    );
+                    Value::CatalogObject(id)
+                })
+            }
+            Some(ObjectKind::Document) => {
+                let meta = self.db.as_ref().and_then(|db| {
+                    db.config
+                        .objects
+                        .iter()
+                        .find(|o| {
+                            o.kind == ObjectKind::Document
+                                && names_eq(&o.name, &self.form_object_name)
+                        })
+                        .cloned()
+                });
+                meta.map(|meta| {
+                    let id = self.register_document_state(&meta, &Default::default());
+                    Value::DocumentObject(id)
+                })
+            }
+            _ => None,
+        };
+        let saved_object = synthetic_this
+            .as_ref()
+            .map(|value| std::mem::replace(&mut self.form_object, value.clone()));
+        let result =
+            self.invoke_common_routine(&self.form_object_name.clone(), key, program, &f, args, outs);
+        if let Some(saved) = saved_object {
+            self.form_object = saved;
+        }
+        result
     }
 
     /// Captures the current managed form state as a [`FormContext`].
@@ -4817,6 +4873,7 @@ impl Interp {
             "подключенныерасширения" | "connectedextensions" => {
                 Value::Structure(BTreeMap::new())
             }
+            "основнойязык" | "defaultlanguage" => Value::String("ru".into()),
             "обновлениесправочниковидентификаторов" => {
                 let mut s = BTreeMap::new();
                 s.insert("ИдентификаторыОбъектовМетаданных".into(), Value::Bool(false));
@@ -8110,6 +8167,12 @@ impl Interp {
                     "цветастиля" | "stylecolors" => {
                         Ok(named_marker("ЦветаСтиля", "ЦветаСтиля"))
                     }
+                    "шрифтыстиля" | "stylefonts" => {
+                        Ok(named_marker("ШрифтыСтиля", "ШрифтыСтиля"))
+                    }
+                    "цветапалитры" | "colorpalette" => {
+                        Ok(named_marker("ЦветаПалитры", "ЦветаПалитры"))
+                    }
                     "webцвета" | "webcolors" => {
                         Ok(named_marker("WebЦвета", "WebЦвета"))
                     }
@@ -8553,6 +8616,17 @@ impl Interp {
                         self.vt_column_marker_at(id, idx)
                     }
                     Value::ValueTableRow(id) => self.vt_row_get(id, name),
+                    Value::String(s)
+                        if matches!(
+                            norm(name).as_str(),
+                            "имя" | "name" | "псевдоним" | "alias"
+                        ) =>
+                    {
+                        // QueryResult.Колонки is modeled as an array of column
+                        // name strings; expose the КолонкаРезультатаЗапроса.Имя
+                        // property without changing the string representation.
+                        Ok(Value::String(s))
+                    }
                     other => Err(LangError::Runtime(format!(
                         "обращение к полю {} у значения типа {} (в {})",
                         name, other, expr_desc(target)
@@ -16502,6 +16576,7 @@ impl Interp {
             },
             "элементыстиля" | "styleelements" => Ok(style_element_marker(name)),
             "цветастиля" | "stylecolors" => Ok(style_color_marker(name)),
+            "цветапалитры" | "colorpalette" => Ok(style_color_marker(name)),
             "шрифтыстиля" | "stylefonts" => Ok(marker_object("Шрифт")),
             "метаданные" | "metadata" => {
                 match norm(name).as_str() {
@@ -16568,7 +16643,94 @@ impl Interp {
                         ));
                     }
                     "элементыстиля" | "styleelements" => {
-                        return Ok(named_marker("ЭлементыСтиля", "ЭлементыСтиля"))
+                        let names = [
+                            "АльтернативныйЦветФонаПоля",
+                            "ВажнаяНадписьШрифт",
+                            "ВторойБрендовый",
+                            "ВыделениеТекстаВСпискеВыбораШрифт",
+                            "Голубой",
+                            "Желтый",
+                            "ЗаголовокВторогоУровня",
+                            "ЗаголовокПервогоУровня",
+                            "ЗаголовокПятогоУровня",
+                            "ЗаголовокТретьегоУровня",
+                            "ЗаголовокУдаленногоРеквизитаШрифт",
+                            "ЗаголовокЧетвертогоУровня",
+                            "Зеленый",
+                            "ИзмененныйРеквизитШрифт",
+                            "Красный",
+                            "КрупныйШрифтТекста",
+                            "МелкийШрифтТекста",
+                            "ОбычнаяГруппаШрифтБЗК",
+                            "ОбычныйШрифтТекста",
+                            "ОсновнойЭлементСписка",
+                            "ОченьКрупныйШрифтТекста",
+                            "Оранжевый",
+                            "ПервыйБрендовый",
+                            "ПодзаголовокВторогоУровня",
+                            "ПодзаголовокПервогоУровня",
+                            "ПоясняющийТекст",
+                            "Розовый",
+                            "Серый",
+                            "Синий",
+                            "Сиреневый",
+                            "ТекстВторогоУровня",
+                            "ТекстПервогоУровня",
+                            "ТекстТретьегоУровня",
+                            "Фиолетовый",
+                            "ЦветАктивности",
+                            "ЦветАкцента",
+                            "ЦветВажного",
+                            "ЦветДополнительнойНавигации",
+                            "ЦветЛинииОтчета",
+                            "ЦветНавигации",
+                            "ЦветОсобогоТекста",
+                            "ЦветОтрицательногоЧисла",
+                            "ЦветРамки",
+                            "ЦветРамкиКнопки",
+                            "ЦветТекстаВыделенияПоля",
+                            "ЦветТекстаКнопки",
+                            "ЦветТекстаПодвалаТаблицы",
+                            "ЦветТекстаПодсказки",
+                            "ЦветТекстаПоля",
+                            "ЦветТекстаФормы",
+                            "ЦветТекстаШапкиТаблицы",
+                            "ЦветФонаВыделенияПоля",
+                            "ЦветФонаГруппировкиОтчета1",
+                            "ЦветФонаГруппировкиОтчета2",
+                            "ЦветФонаКнопки",
+                            "ЦветФонаПодвалаТаблицы",
+                            "ЦветФонаПодсказки",
+                            "ЦветФонаПоля",
+                            "ЦветФонаФормы",
+                            "ЦветФонаШапкиОтчета",
+                            "ЦветФонаШапкиТаблицы",
+                            "ШрифтСоставнойНадписиМоноширинный",
+                            "ШрифтТекста",
+                        ];
+                        let items: Vec<Value> = names
+                            .iter()
+                            .map(|name| {
+                                let mut m = BTreeMap::new();
+                                m.insert(
+                                    MARKER_KEY.to_string(),
+                                    Value::String("ЭлементСтиля".into()),
+                                );
+                                m.insert(NAME_KEY.to_string(), Value::String((*name).into()));
+                                m.insert("Имя".to_string(), Value::String((*name).into()));
+                                m.insert("Синоним".to_string(), Value::String((*name).into()));
+                                m.insert("Представление".to_string(), Value::String((*name).into()));
+                                m.insert(
+                                    "Значение".to_string(),
+                                    style_element_value(name),
+                                );
+                                Value::Structure(m)
+                            })
+                            .collect();
+                        return Ok(Self::metadata_collection_marker("ЭлементыСтиля", items));
+                    }
+                    "цветапалитры" | "colorpalette" => {
+                        return Ok(named_marker("ЦветаПалитры", "ЦветаПалитры"))
                     }
                     "определяемыетипы" | "definedtypes" => {
                         return Ok(self.defined_types_collection())
@@ -18076,10 +18238,14 @@ impl Interp {
             ("catalogref.", ObjectKind::Catalog),
             ("справочникменеджер.", ObjectKind::Catalog),
             ("catalogmanager.", ObjectKind::Catalog),
+            ("справочникобъект.", ObjectKind::Catalog),
+            ("catalogobject.", ObjectKind::Catalog),
             ("документссылка.", ObjectKind::Document),
             ("documentref.", ObjectKind::Document),
             ("документменеджер.", ObjectKind::Document),
             ("documentmanager.", ObjectKind::Document),
+            ("документобъект.", ObjectKind::Document),
+            ("documentobject.", ObjectKind::Document),
             ("журналдокументовссылка.", ObjectKind::DocumentJournal),
             ("documentjournalref.", ObjectKind::DocumentJournal),
             ("журналдокументовменеджер.", ObjectKind::DocumentJournal),
@@ -36972,6 +37138,47 @@ impl Interp {
             Value::Ref(r) => match m.as_str() {
                 "получитьобъект" | "getobject" => self.ref_get_object(r),
                 "пустой" | "пустая" | "isempty" => Ok(Value::Bool(r.key.is_empty())),
+                "уровень" | "level" => {
+                    if r.key.is_empty() {
+                        return Ok(Value::Number(0.0));
+                    }
+                    let mut level = 0usize;
+                    let mut current = r.clone();
+                    let mut guard = 0usize;
+                    while guard < 1024 && !current.key.is_empty() {
+                        let Some(db) = &self.db else { break };
+                        let Some(items) = db
+                            .catalogs
+                            .iter()
+                            .find(|(name, _)| names_eq(name, &current.object))
+                            .map(|(_, items)| items)
+                        else {
+                            break;
+                        };
+                        let Some(item) = items.iter().find(|i| i.code.eq_ignore_ascii_case(&current.key))
+                        else {
+                            break;
+                        };
+                        let parent = item
+                            .attrs
+                            .iter()
+                            .find(|(k, _)| names_eq(k, "Родитель") || names_eq(k, "Parent"))
+                            .map(|(_, v)| v.clone());
+                        match parent {
+                            Some(Value::Ref(parent_ref)) if !parent_ref.key.is_empty() => {
+                                level += 1;
+                                current = parent_ref;
+                            }
+                            Some(Value::String(parent_key)) if !parent_key.is_empty() => {
+                                level += 1;
+                                current = crate::core::Ref::new(&current.object, &parent_key);
+                            }
+                            _ => break,
+                        }
+                        guard += 1;
+                    }
+                    Ok(Value::Number(level as f64))
+                }
                 "этоновый" | "isnew" => Ok(Value::Bool(false)),
                 "уникальныйидентификатор" | "uuid" => {
                     let uuid = normalize_uuid_text(&r.key).unwrap_or_else(|| {
