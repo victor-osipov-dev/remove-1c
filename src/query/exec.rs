@@ -650,13 +650,22 @@ fn catalog_fields(
         item.description.clone()
     };
     push_field(&mut out, "Представление", Value::String(presentation));
-    push_field(&mut out, "Предопределенный", Value::Bool(false));
     let predefined_name = item
         .attrs
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("ИмяПредопределенныхДанных"))
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| Value::String(String::new()));
+    let is_predefined = item
+        .attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Предопределенный"))
+        .map(|(_, v)| v.truthy())
+        .unwrap_or_else(|| match &predefined_name {
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        });
+    push_field(&mut out, "Предопределенный", Value::Bool(is_predefined));
     push_field(&mut out, "ИмяПредопределенныхДанных", predefined_name);
     push_field(&mut out, "ПометкаУдаления", Value::Bool(item.marked));
     if hierarchical {
@@ -1067,6 +1076,10 @@ fn mapped_object_names(db: &Db, obj: &MetadataObject) -> Vec<String> {
     if obj.kind == ObjectKind::ChartOfCharacteristicTypes {
         push_unique(&mut names, "ТипЗначения");
     }
+    if obj.kind == ObjectKind::ChartOfCalculationTypes {
+        // Platform standard Boolean attribute of calculation-type charts.
+        push_unique(&mut names, "ПериодДействияБазовый");
+    }
     if mapped_object_hierarchical(db, obj) {
         push_unique(&mut names, "Родитель");
         push_unique(&mut names, "ЭтоГруппа");
@@ -1135,6 +1148,15 @@ fn mapped_object_fields(
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| Value::String(String::new()));
         push_field(&mut out, "ТипЗначения", type_value);
+    }
+    if obj.kind == ObjectKind::ChartOfCalculationTypes {
+        let base_period = item
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ПериодДействияБазовый"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Bool(false));
+        push_field(&mut out, "ПериодДействияБазовый", base_period);
     }
     push_field(&mut out, "ПометкаУдаления", Value::Bool(item.marked));
     if hierarchical {

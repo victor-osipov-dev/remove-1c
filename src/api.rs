@@ -566,6 +566,7 @@ impl Session {
         let file = Cd1File::open(path).map_err(|e| e.to_string())?;
         let config = crate::meta::loader::load_configuration(&file)?;
         let mut db = Db::new(config);
+        db.seed_predefined_catalog_items();
         attach_rls_templates_from_cd1(&file, &mut db);
         let mut session = Session::with_db(db);
         session.source_base = Some(
@@ -593,6 +594,7 @@ impl Session {
             .map_err(|e| format!("{}: {}", path.display(), e))?;
         let plans = crate::meta::loader::load_dt_plans(&mut file)?;
         let mut db = Db::new(plans.config);
+        db.seed_predefined_catalog_items();
         if let Ok(entries) = dt_config_entries(path) {
             attach_rls_templates_from_entries(&mut db, &entries);
         }
@@ -604,6 +606,7 @@ impl Session {
     pub fn open_cf(path: &Path) -> Result<Session, String> {
         let config = crate::meta::loader::load_configuration_from_cf(path)?;
         let mut db = Db::new(config);
+        db.seed_predefined_catalog_items();
         if let Ok(entries) = crate::meta::loader::load_cf_entries(path) {
             let entries: Vec<crate::storage::dt::DtEntry> = entries
                 .into_iter()

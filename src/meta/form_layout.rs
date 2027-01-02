@@ -2751,6 +2751,18 @@ fn parse_command_record(list: &[V8Value]) -> Option<FormLayoutCommand> {
     ) {
         return None;
     }
+    // Event-handler dictionaries in real form layouts (`{8, <event guid>,
+    // "<handler>", <event guid>, ...}`) share the leading tag/name shape but
+    // are not commands. Command ids are list/number wrappers, never a bare
+    // GUID token.
+    if list
+        .get(1)
+        .and_then(token)
+        .map(is_guid_like)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let name = list.get(2).and_then(as_text).filter(|s| !s.is_empty())?;
     let id = parse_id(list.get(1));
     let title = list
@@ -3312,7 +3324,7 @@ fn walk(
 /// Cache namespace for decoded form layouts (used by [`parse_form_layout_text_cached`]).
 pub const FORM_LAYOUT_CACHE_NAMESPACE: &str = "form_layout";
 const FORM_LAYOUT_BINARY_MAGIC: &[u8; 8] = b"R1CFRM01";
-const FORM_LAYOUT_BINARY_VERSION: u16 = 7;
+const FORM_LAYOUT_BINARY_VERSION: u16 = 8;
 const MAX_BINARY_VEC: usize = 4_000_000;
 const MAX_FILTER_DEPTH: usize = 64;
 
@@ -3982,6 +3994,21 @@ mod tests {
         assert!(outer.3 > 24.0, "group must grow around its children");
         assert_eq!((inner.0, inner.1, inner.2, inner.3), (16.0, 16.0, 368.0, 24.0));
         assert!(inner.1 >= outer.1 && inner.1 + inner.3 <= outer.1 + outer.3);
+    }
+
+    #[test]
+    fn event_handler_dictionary_is_not_parsed_as_form_commands() {
+        let text = r#"{3,{49,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,
+            {8,047d4d09-961c-4bdc-8519-eef10674c35b,"ПослеЗаписи",
+             213d1900-dcad-4616-9f20-3f077156a40f,"ПослеЗаписиНаСервере",
+             390d5e4b-e732-4c88-8748-9e211a416984,"ПриЧтенииНаСервере",1,0,
+             047d4d09-961c-4bdc-8519-eef10674c35b,0,1}}}"#;
+        let layout = parse_form_layout_text(text).expect("layout");
+        assert!(
+            layout.commands.is_empty(),
+            "event dictionary must not create commands: {:?}",
+            layout.commands
+        );
     }
 
     #[test]

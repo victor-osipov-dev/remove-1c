@@ -15,6 +15,7 @@
 use super::ast::*;
 use super::debug::{Debugger, DebugTrace, TraceEntry};
 use crate::core::locks::{LockError, LockKey, LockManager, LockMode};
+use crate::core::db::ObjectItem;
 use crate::core::{CatalogItem, Db, DocumentObject, Movement, Ref, RowMap, Value};
 use crate::meta::mxl::{self, MxlParams};
 use crate::meta::{CommonModule, MetadataObject, ObjectKind, TypeDef};
@@ -1344,6 +1345,17 @@ struct DcsProcessorState {
     result: Option<CompositionResult>,
     /// Settings the cached result was composed with (for appearance).
     result_settings: Option<Settings>,
+    /// Result of initializing from a `МакетКомпоновкиДанных` layout
+    /// (used by `ПроцессорВыводаРезультатаКомпоновкиДанныхВКоллекциюЗначений`).
+    macro_result: Option<ValueTableState>,
+}
+
+/// State of a modeled `МакетКомпоновкиДанных` child collection.
+#[derive(Debug, Clone, Default)]
+struct MacroCollectionState {
+    owner: usize,
+    field: String,
+    items: Vec<usize>,
 }
 
 /// State of a selection returned by `ПроцессорКомпоновкиДанных.Выбрать()`.
@@ -2802,6 +2814,11 @@ pub struct Interp {
     record_managers: Vec<RecordManagerState>,
     /// Modeled `СхемаЗапроса` texts (query schema BSL objects).
     query_schemas: Vec<String>,
+    /// Modeled `МакетКомпоновкиДанных` layout items and child collections.
+    macro_items: Vec<BTreeMap<String, Value>>,
+    macro_collections: Vec<MacroCollectionState>,
+    /// Target value-table ids of `ПроцессорВыводаРезультатаКомпоновкиДанныхВКоллекциюЗначений`.
+    macro_outputs: Vec<Option<usize>>,
     /// Counter for identity tags shared by copies of mutable BSL structures.
     next_shared_id: u64,
 }
@@ -3539,6 +3556,9 @@ impl Interp {
             record_rows: Vec::new(),
             record_managers: Vec::new(),
             query_schemas: Vec::new(),
+            macro_items: Vec::new(),
+            macro_collections: Vec::new(),
+            macro_outputs: Vec::new(),
             next_shared_id: 1,
         }
     }
@@ -7203,7 +7223,22 @@ impl Interp {
                                 | "элементывыборанастроеккд"
                                 | "элементыпараметровданныхкд"
                         );
-                        if matches!(
+                        if collection_kind == "коллекциямакета" {
+                            let cid = s
+                                .get(ID_KEY)
+                                .and_then(|v| v.as_number())
+                                .map(|n| n as usize)
+                                .unwrap_or(usize::MAX);
+                            self.macro_collections
+                                .get(cid)
+                                .map(|col| {
+                                    col.items
+                                        .iter()
+                                        .map(|id| Self::macro_object_marker(*id))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else if matches!(
                             collection_kind.as_str(),
                             "элементыформы"
                                 | "formitems"
@@ -7681,6 +7716,17 @@ impl Interp {
             }
             LValue::Field { target, name } => {
                 if let Some((root, path)) = expr_field_chain(target) {
+                    if path.is_empty() {
+                        if let Some(v) = self.get_var(&root) {
+                            if marker_kind(&v)
+                                .map(|k| names_eq(k, "МакетКомпоновкиДанных"))
+                                .unwrap_or(false)
+                            {
+                                self.assign_property(&v, name, value.clone())?;
+                                return Ok(());
+                            }
+                        }
+                    }
                     let mut assigned = false;
                     if let Some(slot) = self.var_mut(&root) {
                         if matches!(slot, Value::Structure(_)) {
@@ -9002,6 +9048,29 @@ impl Interp {
                             .and_then(|v| v.as_str())
                             .map(|x| norm(x))
                             .unwrap_or_default();
+                        if kind == "коллекциямакета" {
+                            let cid = s
+                                .get(ID_KEY)
+                                .and_then(|v| v.as_number())
+                                .map(|x| x as usize)
+                                .ok_or_else(|| {
+                                    LangError::Runtime(
+                                        "коллекция макета компоновки не найдена".into(),
+                                    )
+                                })?;
+                            let col = self.macro_collections.get(cid).ok_or_else(|| {
+                                LangError::Runtime(
+                                    "коллекция макета компоновки не найдена".into(),
+                                )
+                            })?;
+                            let idx = n as isize;
+                            if idx < 0 || idx as usize >= col.items.len() {
+                                return Err(LangError::Runtime(
+                                    "индекс вне границ коллекции макета компоновки".into(),
+                                ));
+                            }
+                            return Ok(Self::macro_object_marker(col.items[idx as usize]));
+                        }
                         if kind == "наборзаписей" || kind == "recordset" {
                             let set_id = s
                                 .get(ID_KEY)
@@ -9223,6 +9292,12 @@ impl Interp {
                             })?;
                         self.vt_column_marker_at(id, idx)
                     }
+                    (Value::CatalogObject(id), Value::String(k)) => {
+                        self.get_catalog_property(id, &k)
+                    }
+                    (Value::DocumentObject(id), Value::String(k)) => {
+                        self.get_document_property(id, &k)
+                    }
                     (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_get(id, &k),
                     (Value::ValueTableRow(id), Value::Number(n)) => {
                         let (table_id, row_idx) = self.vt_row_parts(id)?;
@@ -9283,6 +9358,18 @@ impl Interp {
     /// Implements `Новый <Тип>(...)` construction. Shared with compiled-module
     /// host calls (`New` opcode in `CompiledVm`) so both engines construct
     /// platform objects identically.
+    /// Creates a user `Структура` value carrying a shared identity tag so
+    /// copies kept in variables, collections and nested fields observe each
+    /// other's in-place mutations (1C structures are reference values).
+    fn new_shared_structure(&mut self, mut s: BTreeMap<String, Value>) -> Value {
+        self.next_shared_id += 1;
+        s.insert(
+            SHARED_ID_KEY.to_string(),
+            Value::Number(self.next_shared_id as f64),
+        );
+        Value::Structure(s)
+    }
+
     pub(crate) fn construct_value(
         &mut self,
         type_name: &str,
@@ -9349,7 +9436,7 @@ impl Interp {
                         }
                     }
                 }
-                Ok(Value::Structure(s))
+                Ok(self.new_shared_structure(s))
             }
             "соответствие" | "map" => Ok(Value::Map(Vec::new())),
             "запрос" | "query" => {
@@ -9462,6 +9549,18 @@ impl Interp {
                             .or_else(|| b.object.strip_prefix("ПеречислениеСсылка."))
                             .unwrap_or(&b.object);
                         ao == bo && a.key == b.key
+                    }
+                    (Value::Structure(a), Value::Structure(b)) => {
+                        let mut ai = a.iter().filter(|(k, _)| k.as_str() != SHARED_ID_KEY);
+                        let mut bi = b.iter().filter(|(k, _)| k.as_str() != SHARED_ID_KEY);
+                        loop {
+                            match (ai.next(), bi.next()) {
+                                (None, None) => break true,
+                                (Some((ka, va)), Some((kb, vb)))
+                                    if ka == kb && va == vb => {}
+                                _ => break false,
+                            }
+                        }
                     }
                     (Value::Structure(s), Value::String(t))
                     | (Value::String(t), Value::Structure(s))
@@ -9813,6 +9912,22 @@ impl Interp {
                 Ok(self.make_layout_marker(Some(object_name), &layout))
             }
             "пустаяссылка" | "emptyref" => Ok(self.empty_manager_ref(object_name)),
+            "получитьссылку" | "getref" => {
+                let key = args
+                    .first()
+                    .and_then(uuid_text)
+                    .filter(|key| !key.is_empty())
+                    .unwrap_or_else(|| {
+                        self.temp_counter += 1;
+                        new_uuid_like(self.temp_counter)
+                    });
+                Ok(Value::Ref(Ref::new(object_name, &key)))
+            }
+            "создатьвидрасчета" | "createcalculationtype"
+                if kind == ObjectKind::ChartOfCalculationTypes =>
+            {
+                self.create_object_state(object_name, ObjectKind::ChartOfCalculationTypes)
+            }
             "создатьнаборзаписей" | "createrecordset" if kind == ObjectKind::CalculationRegister => {
                 let mut filter = BTreeMap::new();
                 let mut reg_item = BTreeMap::new();
@@ -10093,6 +10208,101 @@ impl Interp {
     }
 
     /// Calls an exported routine of a common module: `Модуль.Функция(...)`.
+    /// Resolves `ПредопределенныйЭлемент("Справочник.X.Y")` for an empty
+    /// configuration-only database. Standard subsystem fill handlers create
+    /// pseudo-predefined items (not present in the metadata predefined table);
+    /// materialize the requested item on demand when its metadata object exists.
+    fn predefined_catalog_element(
+        &mut self,
+        collection: &str,
+        object_name: &str,
+        predefined_name: &str,
+    ) -> Option<Value> {
+        let collection_norm = norm(collection);
+        let kind = match collection_norm.as_str() {
+            "справочник" | "catalog" => ObjectKind::Catalog,
+            "планвидовхарактеристик" | "chartofcharacteristictypes" => {
+                ObjectKind::ChartOfCharacteristicTypes
+            }
+            "планвидоврасчета" | "chartsofcalculationtypes" => {
+                ObjectKind::ChartOfCalculationTypes
+            }
+            "плансчетов" | "chartsofaccounts" => ObjectKind::ChartOfAccounts,
+            "планобмена" | "exchangeplans" => ObjectKind::ExchangePlan,
+            _ => return None,
+        };
+        let meta = {
+            let db = self.db.as_ref()?;
+            db.config
+                .objects
+                .iter()
+                .find(|o| o.kind == kind && names_eq(&o.name, object_name))
+                .cloned()?
+        };
+        let db = self.db.as_mut()?;
+        let code = predefined_name.to_string();
+        if kind == ObjectKind::Catalog {
+            let items = db.catalogs.entry(meta.name.clone()).or_default();
+            if let Some(item) = items.iter().find(|item| {
+                names_eq(&item.code, predefined_name)
+                    || names_eq(&item.description, predefined_name)
+                    || item.attrs.iter().any(|(k, v)| {
+                        names_eq(k, "ИмяПредопределенныхДанных")
+                            && matches!(v, Value::String(s) if names_eq(s, predefined_name))
+                    })
+            }) {
+                return Some(Value::Ref(Ref::new(&meta.name, &item.code)));
+            }
+            let mut attrs = RowMap::new();
+            for attr in &meta.attributes {
+                attrs.insert(attr.name.clone(), attr.ty.default_value());
+            }
+            attrs.insert(
+                "ИмяПредопределенныхДанных".to_string(),
+                Value::String(predefined_name.to_string()),
+            );
+            attrs.insert("Предопределенный".to_string(), Value::Bool(true));
+            items.push(CatalogItem {
+                code: code.clone(),
+                description: predefined_name.to_string(),
+                marked: false,
+                attrs,
+                tabular: RowMap::new(),
+            });
+            Some(Value::Ref(Ref::new(&meta.name, &code)))
+        } else {
+            let store = db.mapped_items_map_mut(&kind)?;
+            let items = store.entry(meta.name.clone()).or_default();
+            if let Some(item) = items.iter().find(|item| {
+                names_eq(&item.code, predefined_name)
+                    || names_eq(&item.description, predefined_name)
+                    || item.attrs.iter().any(|(k, v)| {
+                        names_eq(k, "ИмяПредопределенныхДанных")
+                            && matches!(v, Value::String(s) if names_eq(s, predefined_name))
+                    })
+            }) {
+                return Some(Value::Ref(Ref::new(&meta.name, &item.code)));
+            }
+            let mut attrs = RowMap::new();
+            for attr in &meta.attributes {
+                attrs.insert(attr.name.clone(), attr.ty.default_value());
+            }
+            attrs.insert(
+                "ИмяПредопределенныхДанных".to_string(),
+                Value::String(predefined_name.to_string()),
+            );
+            attrs.insert("Предопределенный".to_string(), Value::Bool(true));
+            items.push(crate::core::db::ObjectItem {
+                code: code.clone(),
+                description: predefined_name.to_string(),
+                marked: false,
+                attrs,
+                tabular: RowMap::new(),
+            });
+            Some(Value::Ref(Ref::new(&meta.name, &code)))
+        }
+    }
+
     fn call_common_module_exported(
         &mut self,
         module_name: &str,
@@ -10102,6 +10312,18 @@ impl Interp {
     ) -> Result<Value, LangError> {
         let module_norm = norm(module_name);
         let method_norm = norm(method);
+        if method_norm == "предопределенныйэлемент" || method_norm == "predefineditem" {
+            if let Some(Value::String(full_name)) = args.first() {
+                let parts: Vec<&str> = full_name.trim().split('.').collect();
+                if parts.len() >= 3 {
+                    if let Some(result) =
+                        self.predefined_catalog_element(parts[0], parts[1], parts[2])
+                    {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
         if module_norm == "обработкаошибок" {
             let text_from = |a: Option<&Value>, last: &Option<String>| -> String {
                 match a {
@@ -10376,9 +10598,16 @@ impl Interp {
         // even when the only assignment is inside a branch that is not taken.
         // Do not shadow module/global variables or form attributes that are
         // already bound in the enclosing scope.
+        let context_free = matches!(
+            f.directive,
+            Some(RoutineDirective::ServerNoContext)
+                | Some(RoutineDirective::ClientAtServerNoContext)
+        );
         for name in &f.assigned_vars {
             let key = norm(name);
-            let already_bound = if let Some(module_key) = module_key {
+            let already_bound = if context_free {
+                false
+            } else if let Some(module_key) = module_key {
                 self.common_module_vars
                     .get(module_key)
                     .map(|vars| vars.contains_key(&key))
@@ -12893,7 +13122,11 @@ impl Interp {
     /// all rows.
     fn vt_find_rows(&mut self, table_id: usize, filter: &Value) -> Result<Value, LangError> {
         let conditions: Vec<(String, Value)> = match filter {
-            Value::Structure(s) => s.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Value::Structure(s) => s
+                .iter()
+                .filter(|(k, _)| !k.starts_with('\u{1}'))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             Value::Map(m) => {
                 let mut out = Vec::with_capacity(m.len());
                 for (k, v) in m {
@@ -13811,6 +14044,18 @@ impl Interp {
                             }
                         }
                         "код" | "code" | "ссылка" | "ref" => {}
+                        "периоддействиябазовый" | "periodofactionbase"
+                            if self
+                                .catalog_objects
+                                .get(*id)
+                                .map(|o| o.meta.kind == ObjectKind::ChartOfCalculationTypes)
+                                .unwrap_or(false) =>
+                        {
+                            if let Some(obj) = self.catalog_objects.get_mut(*id) {
+                                obj.attrs
+                                    .insert("ПериодДействияБазовый".to_string(), value.clone());
+                            }
+                        }
                         _ => {
                             if let Some(key) = attr_name {
                                 if let Some(obj) = self.catalog_objects.get_mut(*id) {
@@ -14338,7 +14583,11 @@ impl Interp {
             Value::CatalogManager(name) => format!("СправочникМенеджер.{}", name),
             Value::DocumentManager(name) => format!("ДокументМенеджер.{}", name),
             Value::CatalogObject(id) => match self.catalog_objects.get(*id) {
-                Some(o) => format!("СправочникОбъект.{}", o.meta.name),
+                Some(o) => format!(
+                    "{}Объект.{}",
+                    Self::metadata_singular_name(&o.meta.kind),
+                    o.meta.name
+                ),
                 None => "СправочникОбъект".into(),
             },
             Value::DocumentObject(id) => match self.document_objects.get(*id) {
@@ -15651,6 +15900,22 @@ impl Interp {
             .unwrap_or("");
         let own_name = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("");
         match norm(kind).as_str() {
+            "макеткомпоновкиданных" | "datacompositiontemplate" => {
+                let id = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize)
+                    .filter(|id| *id < self.macro_items.len())
+                    .ok_or_else(|| {
+                        LangError::Runtime("объект макета компоновки не найден".into())
+                    })?;
+                Ok(self
+                    .macro_items[id]
+                    .iter()
+                    .find(|(k, _)| names_eq(k, name))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Undefined))
+            }
             "вариантнастроеккомпоновкиданных" | "settingsvariant" => match norm(name).as_str() {
                 "настройки" | "settings" => {
                     let schema_id = s
@@ -18751,6 +19016,22 @@ impl Interp {
                 s.insert("Значение".to_string(), Value::Undefined);
                 Ok(Value::Structure(s))
             }
+            "макеткомпоновкиданных"
+            | "datacompositiontemplate"
+            | "макетколлекциизначенийобластикомпоновкиданных"
+            | "макетзаголовкаколлекциизначенийобластикомпоновкиданных" => {
+                let id = self.new_macro_item();
+                Ok(Self::macro_object_marker(id))
+            }
+            "процессорвыводарезультатакомпоновкиданныхвколлекциюзначений"
+            | "datacompositionresultoutputprocessor" => {
+                let id = self.macro_outputs.len();
+                self.macro_outputs.push(None);
+                Ok(streaming_marker(
+                    "ПроцессорВыводаРезультатаКомпоновкиДанныхВКоллекциюЗначений",
+                    id,
+                ))
+            }
             "схемакомпоновкиданных" | "datacompositionschema" => {
                 self.new_dcs_schema_object(&vals)
             }
@@ -19234,7 +19515,7 @@ impl Interp {
                         }
                     }
                 }
-                Ok(Value::Structure(s))
+                Ok(self.new_shared_structure(s))
             }
             "фиксированноесоответствие" | "fixedmap" => match vals.first() {
                 None | Some(Value::Undefined) | Some(Value::Null) => Ok(Value::Map(Vec::new())),
@@ -19624,6 +19905,304 @@ impl Interp {
 
     fn dcs_settings_marker(id: usize) -> Value {
         streaming_marker("НастройкиКомпоновкиДанных", id)
+    }
+
+    fn macro_object_marker(id: usize) -> Value {
+        streaming_marker("МакетКомпоновкиДанных", id)
+    }
+
+    fn macro_collection_marker(id: usize) -> Value {
+        streaming_marker("КоллекцияМакета", id)
+    }
+
+    fn new_macro_item(&mut self) -> usize {
+        let id = self.macro_items.len();
+        self.macro_items.push(BTreeMap::new());
+        for field in [
+            "ИсточникиДанных",
+            "НаборыДанных",
+            "Макеты",
+            "Тело",
+            "Поля",
+            "Параметры",
+            "Ячейки",
+            "Группировка",
+        ] {
+            let cid = self.macro_collections.len();
+            self.macro_collections.push(MacroCollectionState {
+                owner: id,
+                field: field.to_string(),
+                items: Vec::new(),
+            });
+            let marker = Self::macro_collection_marker(cid);
+            self.macro_items[id].insert(field.to_string(), marker);
+        }
+        id
+    }
+
+    fn macro_item_prop(&self, id: usize, name: &str) -> Option<Value> {
+        self.macro_items.get(id).and_then(|map| {
+            map.iter()
+                .find(|(k, _)| names_eq(k, name))
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    fn macro_item_string(&self, id: usize, name: &str) -> Option<String> {
+        self.macro_item_prop(id, name)
+            .filter(|v| !matches!(v, Value::Undefined | Value::Null))
+            .map(|v| v.to_1c_string())
+    }
+
+    fn macro_collection_items(&self, owner: usize, field: &str) -> Vec<usize> {
+        self.macro_collections
+            .iter()
+            .find(|c| c.owner == owner && names_eq(&c.field, field))
+            .map(|c| c.items.clone())
+            .unwrap_or_default()
+    }
+
+    fn macro_expr_column(expr: &str) -> String {
+        let trimmed = expr.trim();
+        let inner = if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
+            if close > open {
+                trimmed[open + 1..close].trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        inner
+            .rsplit('.')
+            .next()
+            .unwrap_or(inner)
+            .trim()
+            .to_string()
+    }
+
+    fn macro_lookup_field(
+        row: &BTreeMap<String, Value>,
+        columns: &[String],
+        name: &str,
+    ) -> Value {
+        if let Some(col) = columns.iter().find(|c| names_eq(c, name)) {
+            return row.get(col).cloned().unwrap_or(Value::Undefined);
+        }
+        row.iter()
+            .find(|(k, _)| names_eq(k, name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Undefined)
+    }
+
+    fn compute_macro_result(
+        &self,
+        layout_id: usize,
+        tables: Option<&Value>,
+    ) -> Option<ValueTableState> {
+        let source_id = match tables {
+            Some(Value::ValueTable(id)) => Some(*id),
+            Some(Value::Structure(fields)) => fields.iter().find_map(|(k, v)| {
+                if k.starts_with('\u{1}') {
+                    return None;
+                }
+                match v {
+                    Value::ValueTable(id) => Some(*id),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        }?;
+        let src = self.value_tables.get(source_id)?.clone();
+
+        let mut selected: Vec<(String, String)> = Vec::new();
+        for macro_id in self.macro_collection_items(layout_id, "Макеты") {
+            let params: Vec<(String, String)> = self
+                .macro_collection_items(macro_id, "Параметры")
+                .into_iter()
+                .filter_map(|pid| {
+                    let name = self.macro_item_string(pid, "Имя")?;
+                    let expr = self
+                        .macro_item_string(pid, "Выражение")
+                        .unwrap_or_else(|| name.clone());
+                    Some((name, expr))
+                })
+                .collect();
+            if params.is_empty() {
+                continue;
+            }
+            let mut cell_aliases: Vec<String> = Vec::new();
+            if let Some(nested) = self.macro_item_prop(macro_id, "Макет") {
+                if let Some(nested_id) = streaming_id(&nested) {
+                    for cid in self.macro_collection_items(nested_id, "Ячейки") {
+                        if let Some(alias) = self
+                            .macro_item_string(cid, "Колонка")
+                            .or_else(|| self.macro_item_string(cid, "Имя"))
+                        {
+                            if !alias.trim().is_empty() {
+                                cell_aliases.push(alias);
+                            }
+                        }
+                    }
+                }
+            }
+            let order: Vec<String> = if cell_aliases.is_empty() {
+                params.iter().map(|(n, _)| n.clone()).collect()
+            } else {
+                cell_aliases
+            };
+            for alias in order {
+                if let Some((_, expr)) = params.iter().find(|(n, _)| names_eq(n, &alias)) {
+                    selected.push((alias, expr.clone()));
+                }
+            }
+        }
+        if selected.is_empty() {
+            for field_id in self
+                .macro_collection_items(
+                    self.macro_collection_items(layout_id, "НаборыДанных")
+                        .first()
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                    "Поля",
+                )
+            {
+                if let Some(path) = self.macro_item_string(field_id, "ПутьКДанным") {
+                    let alias = self
+                        .macro_item_string(field_id, "Имя")
+                        .unwrap_or_else(|| path.clone());
+                    selected.push((alias, path));
+                }
+            }
+        }
+
+        let mut group_columns: Vec<String> = Vec::new();
+        for body_id in self.macro_collection_items(layout_id, "Тело") {
+            for gid in self.macro_collection_items(body_id, "Группировка") {
+                if let Some(expr) = self
+                    .macro_item_string(gid, "Выражение")
+                    .or_else(|| self.macro_item_string(gid, "ИмяПоля"))
+                {
+                    let col = Self::macro_expr_column(&expr);
+                    if !col.is_empty() && !group_columns.iter().any(|c| names_eq(c, &col)) {
+                        group_columns.push(col);
+                    }
+                }
+            }
+        }
+
+        let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+        for (row_idx, row) in src.rows.iter().enumerate() {
+            let key: Vec<Value> = group_columns
+                .iter()
+                .map(|c| Self::macro_lookup_field(row, &src.columns, c))
+                .collect();
+            if let Some((_, rows)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+                rows.push(row_idx);
+            } else {
+                groups.push((key, vec![row_idx]));
+            }
+        }
+        if groups.is_empty() && src.rows.is_empty() {
+            // Zero-row source still yields an empty table with the output schema.
+        }
+
+        let columns: Vec<String> = selected.iter().map(|(alias, _)| alias.clone()).collect();
+        let column_types = vec![Self::described_type_marker(&[]); columns.len()];
+        let mut rows: Vec<BTreeMap<String, Value>> = Vec::with_capacity(groups.len());
+        for (_, row_indices) in &groups {
+            let mut out_row: BTreeMap<String, Value> = BTreeMap::new();
+            for (alias, expr) in &selected {
+                let trimmed = expr.trim();
+                let agg = if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')'))
+                {
+                    if close > open {
+                        let func = trimmed[..open].trim().to_lowercase();
+                        if matches!(
+                            func.as_str(),
+                            "максимум" | "макс" | "max" | "минимум" | "мин" | "min" | "сумма"
+                                | "sum" | "количество" | "count" | "среднее" | "средн" | "avg"
+                        ) {
+                            Some((
+                                func,
+                                trimmed[open + 1..close].trim().to_string(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let value = if let Some((func, inner)) = agg {
+                    let col = Self::macro_expr_column(&inner);
+                    let vals: Vec<Value> = row_indices
+                        .iter()
+                        .filter_map(|ri| {
+                            src.rows
+                                .get(*ri)
+                                .map(|row| Self::macro_lookup_field(row, &src.columns, &col))
+                        })
+                        .collect();
+                    match func.as_str() {
+                        "количество" | "count" => Value::Number(vals.len() as f64),
+                        "сумма" | "sum" => {
+                            let sum: f64 = vals
+                                .iter()
+                                .filter_map(|v| v.as_number())
+                                .sum();
+                            Value::Number(sum)
+                        }
+                        "среднее" | "средн" | "avg" => {
+                            let nums: Vec<f64> =
+                                vals.iter().filter_map(|v| v.as_number()).collect();
+                            Value::Number(if nums.is_empty() {
+                                0.0
+                            } else {
+                                nums.iter().sum::<f64>() / nums.len() as f64
+                            })
+                        }
+                        "минимум" | "мин" | "min" => vals
+                            .into_iter()
+                            .reduce(|a, b| {
+                                if compare_vt_values(&a, &b) == std::cmp::Ordering::Greater {
+                                    b
+                                } else {
+                                    a
+                                }
+                            })
+                            .unwrap_or(Value::Undefined),
+                        _ => vals
+                            .into_iter()
+                            .reduce(|a, b| {
+                                if compare_vt_values(&a, &b) == std::cmp::Ordering::Less {
+                                    b
+                                } else {
+                                    a
+                                }
+                            })
+                            .unwrap_or(Value::Undefined),
+                    }
+                } else {
+                    let col = Self::macro_expr_column(trimmed);
+                    row_indices
+                        .first()
+                        .and_then(|ri| src.rows.get(*ri))
+                        .map(|row| Self::macro_lookup_field(row, &src.columns, &col))
+                        .unwrap_or(Value::Undefined)
+                };
+                out_row.insert(alias.clone(), value);
+            }
+            rows.push(out_row);
+        }
+        Some(ValueTableState {
+            columns,
+            column_types,
+            rows,
+            indexes: Vec::new(),
+        })
     }
 
     fn dcs_processor_marker(id: usize) -> Value {
@@ -22103,6 +22682,26 @@ impl Interp {
             })?;
         match m {
             "инициализировать" | "initialize" => {
+                let macro_layout = args.iter().find_map(|value| {
+                    marker_kind(value)
+                        .filter(|kind| names_eq(kind, "МакетКомпоновкиДанных"))
+                        .and_then(|_| streaming_id(value))
+                });
+                if let Some(layout_id) = macro_layout {
+                    let tables = args.iter().find(|value| {
+                        matches!(value, Value::Structure(fields) if !fields.contains_key(MARKER_KEY))
+                            || matches!(value, Value::ValueTable(_))
+                    });
+                    let macro_result = self.compute_macro_result(layout_id, tables);
+                    let processor = &mut self.dcs_processors[id];
+                    processor.schema = None;
+                    processor.parameters.clear();
+                    processor.settings = None;
+                    processor.result = None;
+                    processor.result_settings = None;
+                    processor.macro_result = macro_result;
+                    return Ok(Value::Undefined);
+                }
                 let schema_pos = args.iter().position(|value| {
                     marker_kind(value)
                         .map(|kind| names_eq(kind, "СхемаКомпоновкиДанных"))
@@ -24008,6 +24607,46 @@ impl Interp {
             let id = self.register_document_state(&meta, &doc);
             return Ok(Value::DocumentObject(id));
         }
+        let mapped_meta = self.db.as_ref().and_then(|db| {
+            db.config
+                .objects
+                .iter()
+                .find(|o| {
+                    matches!(
+                        o.kind,
+                        ObjectKind::ChartOfCalculationTypes
+                            | ObjectKind::ChartOfAccounts
+                            | ObjectKind::ChartOfCharacteristicTypes
+                            | ObjectKind::ExchangePlan
+                            | ObjectKind::FilterCriterion
+                    ) && names_eq(&o.name, &r.object)
+                })
+                .cloned()
+        });
+        if let Some(meta) = mapped_meta {
+            let mapped = {
+                let db = self
+                    .db
+                    .as_ref()
+                    .ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?;
+                db.object_items(&r.object)
+                    .iter()
+                    .find(|item| item.code.eq_ignore_ascii_case(&r.key))
+                    .cloned()
+            };
+            if let Some(item) = mapped {
+                let catalog_item = CatalogItem {
+                    code: item.code,
+                    description: item.description,
+                    marked: item.marked,
+                    attrs: item.attrs,
+                    tabular: item.tabular,
+                };
+                let id = self.register_catalog_state(&meta, &catalog_item);
+                return Ok(Value::CatalogObject(id));
+            }
+            return Ok(Value::Undefined);
+        }
         let modeled_meta = self.db.as_ref().and_then(|db| {
             db.config
                 .objects
@@ -25832,14 +26471,45 @@ impl Interp {
     }
 
     fn read_catalog_object(&mut self, id: usize) -> Result<Value, LangError> {
-        let (catalog, code) = {
+        let (kind, catalog, code) = {
             let obj = self
                 .catalog_objects
                 .get(id)
                 .ok_or_else(|| LangError::Runtime("элемент справочника не найден".into()))?;
-            (obj.meta.name.clone(), obj.code.clone())
+            (obj.meta.kind.clone(), obj.meta.name.clone(), obj.code.clone())
         };
         if code.is_empty() {
+            return Ok(Value::Undefined);
+        }
+        if matches!(
+            kind,
+            ObjectKind::ChartOfCalculationTypes
+                | ObjectKind::ChartOfAccounts
+                | ObjectKind::ChartOfCharacteristicTypes
+                | ObjectKind::ExchangePlan
+                | ObjectKind::FilterCriterion
+        ) {
+            let item = {
+                let db = self
+                    .db
+                    .as_ref()
+                    .ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?;
+                db.object_items(&catalog)
+                    .iter()
+                    .find(|i| i.code.eq_ignore_ascii_case(&code))
+                    .cloned()
+            };
+            if let Some(item) = item {
+                if let Some(obj) = self.catalog_objects.get_mut(id) {
+                    obj.code = item.code;
+                    obj.description = item.description;
+                    obj.marked = item.marked;
+                    obj.attrs = item.attrs;
+                    obj.sections = item.tabular;
+                    obj.written = true;
+                    obj.modified = false;
+                }
+            }
             return Ok(Value::Undefined);
         }
         let item = {
@@ -25855,6 +26525,7 @@ impl Interp {
                 obj.description = item.description;
                 obj.marked = item.marked;
                 obj.attrs = item.attrs;
+                obj.sections = item.tabular;
                 obj.written = true;
                 obj.modified = false;
             }
@@ -25896,17 +26567,32 @@ impl Interp {
     }
 
     fn delete_catalog_object(&mut self, id: usize) -> Result<Value, LangError> {
-        let (catalog, code) = {
+        let (kind, catalog, code) = {
             let obj = self
                 .catalog_objects
                 .get(id)
                 .ok_or_else(|| LangError::Runtime("элемент справочника не найден".into()))?;
-            (obj.meta.name.clone(), obj.code.clone())
+            (obj.meta.kind.clone(), obj.meta.name.clone(), obj.code.clone())
         };
         if !code.is_empty() {
             let db = self.require_db_mut()?;
-            db.delete_catalog_item(&catalog, &code)
-                .map_err(|e| LangError::Runtime(e.to_string()))?;
+            if matches!(
+                kind,
+                ObjectKind::ChartOfCalculationTypes
+                    | ObjectKind::ChartOfAccounts
+                    | ObjectKind::ChartOfCharacteristicTypes
+                    | ObjectKind::ExchangePlan
+                    | ObjectKind::FilterCriterion
+            ) {
+                if let Some(store) = db.mapped_items_map_mut(&kind) {
+                    if let Some(items) = store.get_mut(&catalog) {
+                        items.retain(|item| !item.code.eq_ignore_ascii_case(&code));
+                    }
+                }
+            } else {
+                db.delete_catalog_item(&catalog, &code)
+                    .map_err(|e| LangError::Runtime(e.to_string()))?;
+            }
         }
         if let Some(obj) = self.catalog_objects.get_mut(id) {
             obj.written = false;
@@ -25939,7 +26625,11 @@ impl Interp {
     }
 
     fn create_catalog_object(&mut self, catalog: &str) -> Result<Value, LangError> {
-        let meta = self.find_meta(catalog, ObjectKind::Catalog)?;
+        self.create_object_state(catalog, ObjectKind::Catalog)
+    }
+
+    fn create_object_state(&mut self, name: &str, kind: ObjectKind) -> Result<Value, LangError> {
+        let meta = self.find_meta(name, kind)?;
         let mut attrs = RowMap::new();
         for a in &meta.attributes {
             if names_eq(&a.name, "Наименование") {
@@ -26190,11 +26880,8 @@ impl Interp {
             "наименование" | "description" => Ok(Value::String(obj.description.clone())),
             "код" | "code" => Ok(Value::String(obj.code.clone())),
             "ссылка" | "ref" => {
-                if obj.written && !obj.code.is_empty() {
-                    Ok(Value::Ref(Ref::new(&obj.meta.name, &obj.code)))
-                } else {
-                    Ok(Value::Undefined)
-                }
+                let key = if obj.written { obj.code.as_str() } else { "" };
+                Ok(Value::Ref(Ref::new(&obj.meta.name, key)))
             }
             "пометкаудаления" | "marked" => Ok(Value::Bool(obj.marked)),
             "родитель" | "parent" | "владелец" | "owner" => Ok(lookup_attr(&obj.attrs, name)
@@ -26211,6 +26898,13 @@ impl Interp {
                     .map(|v| v.to_1c_string())
                     .unwrap_or_default(),
             )),
+            "периоддействиябазовый" | "periodofactionbase"
+                if obj.meta.kind == ObjectKind::ChartOfCalculationTypes =>
+            {
+                Ok(lookup_attr(&obj.attrs, "ПериодДействияБазовый")
+                    .cloned()
+                    .unwrap_or(Value::Bool(false)))
+            }
             _ => lookup_attr(&obj.attrs, name).cloned().ok_or_else(|| {
                 LangError::Runtime(format!(
                     "у элемента справочника {} нет свойства {}",
@@ -26262,6 +26956,13 @@ impl Interp {
                     "ИмяПредопределенныхДанных".to_string(),
                     Value::String(value.to_1c_string()),
                 );
+                Ok(())
+            }
+            "периоддействиябазовый" | "periodofactionbase"
+                if obj.meta.kind == ObjectKind::ChartOfCalculationTypes =>
+            {
+                obj.attrs
+                    .insert("ПериодДействияБазовый".to_string(), value);
                 Ok(())
             }
             _ => {
@@ -26796,12 +27497,13 @@ impl Interp {
     }
 
     fn write_catalog_object(&mut self, id: usize) -> Result<Value, LangError> {
-        let (catalog_name, code, description, marked, attrs, sections) = {
+        let (kind, catalog_name, code, description, marked, attrs, sections) = {
             let obj = self
                 .catalog_objects
                 .get(id)
                 .ok_or_else(|| LangError::Runtime("элемент справочника не найден".into()))?;
             (
+                obj.meta.kind.clone(),
                 obj.meta.name.clone(),
                 obj.code.clone(),
                 obj.description.clone(),
@@ -26810,7 +27512,44 @@ impl Interp {
                 obj.sections.clone(),
             )
         };
-        let ref_value = {
+        let is_mapped_object = matches!(
+            kind,
+            ObjectKind::ChartOfCalculationTypes
+                | ObjectKind::ChartOfAccounts
+                | ObjectKind::ChartOfCharacteristicTypes
+                | ObjectKind::ExchangePlan
+                | ObjectKind::FilterCriterion
+        );
+        let ref_value = if is_mapped_object {
+            let key = if code.is_empty() {
+                self.temp_counter += 1;
+                new_uuid_like(self.temp_counter)
+            } else {
+                code
+            };
+            let db = self.require_db_mut()?;
+            if let Some(store) = db.mapped_items_map_mut(&kind) {
+                let items = store.entry(catalog_name.clone()).or_default();
+                if let Some(item) = items
+                    .iter_mut()
+                    .find(|item| item.code.eq_ignore_ascii_case(&key))
+                {
+                    item.description = description;
+                    item.attrs = attrs;
+                    item.marked = marked;
+                    item.tabular = sections;
+                } else {
+                    items.push(ObjectItem {
+                        code: key.clone(),
+                        description,
+                        marked,
+                        attrs,
+                        tabular: sections,
+                    });
+                }
+            }
+            Ref::new(&catalog_name, &key)
+        } else {
             let db = self.require_db_mut()?;
             if code.is_empty() {
                 let r = db
@@ -27328,6 +28067,18 @@ impl Interp {
                             _ => Err(LangError::Runtime(format!("у набора записей нет свойства {}", name))),
                         }
                     }
+                    "макеткомпоновкиданных" | "datacompositiontemplate" => {
+                        let id = s
+                            .get(ID_KEY)
+                            .and_then(|v| v.as_number())
+                            .map(|n| n as usize)
+                            .filter(|id| *id < self.macro_items.len())
+                            .ok_or_else(|| {
+                                LangError::Runtime("объект макета компоновки не найден".into())
+                            })?;
+                        self.macro_items[id].insert(name.to_string(), value);
+                        Ok(())
+                    }
                     "обменданнымиобъекта" | "datachangeobject" => {
                         let owner = s
                             .get(NAME_KEY)
@@ -27629,6 +28380,24 @@ impl Interp {
                 ))
             }
             (Value::TabularRow(id), Value::String(k)) => self.set_row_property(*id, &k, value),
+            (Value::CatalogObject(id), Value::String(k)) => {
+                let result = self.set_catalog_property(*id, &k, value);
+                if result.is_ok() {
+                    if let Some(obj) = self.catalog_objects.get_mut(*id) {
+                        obj.modified = true;
+                    }
+                }
+                result
+            }
+            (Value::DocumentObject(id), Value::String(k)) => {
+                let result = self.set_document_property(*id, &k, value);
+                if result.is_ok() {
+                    if let Some(doc) = self.document_objects.get_mut(*id) {
+                        doc.modified = true;
+                    }
+                }
+                result
+            }
             (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_set(*id, &k, value),
             (Value::ValueTableRow(id), Value::Number(n)) => {
                 let (table_id, row_idx) = self.vt_row_parts(*id)?;
@@ -29325,6 +30094,7 @@ impl Interp {
         let raw: Vec<(String, Value)> = match filter {
             Value::Structure(s) => s
                 .iter()
+                .filter(|(k, _)| !k.starts_with('\u{1}'))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             Value::Map(m) => {
@@ -33026,6 +33796,148 @@ impl Interp {
                 if let Some(kind) = s.get(MARKER_KEY).and_then(|v| v.as_str()) {
                     let own = s.get(NAME_KEY).and_then(|v| v.as_str()).unwrap_or("").to_string();
                     return match norm(kind).as_str() {
+                        "макеткомпоновкиданных" | "datacompositiontemplate" => match m.as_str() {
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод МакетКомпоновкиДанных.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "коллекциямакета" | "macrocollection" => match m.as_str() {
+                            "добавить" | "add" => {
+                                let cid = s
+                                    .get(ID_KEY)
+                                    .and_then(|v| v.as_number())
+                                    .map(|n| n as usize)
+                                    .filter(|id| *id < self.macro_collections.len())
+                                    .ok_or_else(|| {
+                                        LangError::Runtime(
+                                            "коллекция макета компоновки не найдена".into(),
+                                        )
+                                    })?;
+                                let item_id = self.new_macro_item();
+                                self.macro_collections[cid].items.push(item_id);
+                                Ok(Self::macro_object_marker(item_id))
+                            }
+                            "количество" | "count" => {
+                                let cid = s
+                                    .get(ID_KEY)
+                                    .and_then(|v| v.as_number())
+                                    .map(|n| n as usize);
+                                Ok(Value::Number(
+                                    cid.and_then(|id| self.macro_collections.get(id))
+                                        .map(|c| c.items.len() as f64)
+                                        .unwrap_or(0.0),
+                                ))
+                            }
+                            "очистить" | "clear" => {
+                                if let Some(cid) = s
+                                    .get(ID_KEY)
+                                    .and_then(|v| v.as_number())
+                                    .map(|n| n as usize)
+                                {
+                                    if let Some(col) = self.macro_collections.get_mut(cid) {
+                                        col.items.clear();
+                                    }
+                                }
+                                Ok(Value::Undefined)
+                            }
+                            "получить" | "get" => {
+                                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                                let cid = s
+                                    .get(ID_KEY)
+                                    .and_then(|v| v.as_number())
+                                    .map(|n| n as usize)
+                                    .unwrap_or(usize::MAX);
+                                let item = self
+                                    .macro_collections
+                                    .get(cid)
+                                    .and_then(|col| col.items.get(idx.max(0) as usize).copied());
+                                Ok(item
+                                    .map(Self::macro_object_marker)
+                                    .unwrap_or(Value::Undefined))
+                            }
+                            "скопировать" | "copy" => Ok(target.clone()),
+                            _ => Err(LangError::Runtime(format!(
+                                "метод КоллекцияМакетаКомпоновки.{} не поддерживается",
+                                name
+                            ))),
+                        },
+                        "процессорвыводарезультатакомпоновкиданныхвколлекциюзначений" => {
+                            match m.as_str() {
+                                "установитьобъект" | "setobject" => {
+                                    let id = s
+                                        .get(ID_KEY)
+                                        .and_then(|v| v.as_number())
+                                        .map(|n| n as usize)
+                                        .filter(|id| *id < self.macro_outputs.len())
+                                        .ok_or_else(|| {
+                                            LangError::Runtime(
+                                                "процессор вывода результата не найден".into(),
+                                            )
+                                        })?;
+                                    if let Some(Value::ValueTable(vt)) = args.first() {
+                                        self.macro_outputs[id] = Some(*vt);
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                "вывести" | "output" => {
+                                    let out_id = s
+                                        .get(ID_KEY)
+                                        .and_then(|v| v.as_number())
+                                        .map(|n| n as usize)
+                                        .filter(|id| *id < self.macro_outputs.len())
+                                        .ok_or_else(|| {
+                                            LangError::Runtime(
+                                                "процессор вывода результата не найден".into(),
+                                            )
+                                        })?;
+                                    let target_id = self.macro_outputs[out_id];
+                                    let proc_id = args.first().and_then(streaming_id);
+                                    if let (Some(target_id), Some(proc_id)) =
+                                        (target_id, proc_id)
+                                    {
+                                        if let Some(res) = self
+                                            .dcs_processors
+                                            .get(proc_id)
+                                            .and_then(|p| p.macro_result.clone())
+                                        {
+                                            if let Some(table) =
+                                                self.value_tables.get_mut(target_id)
+                                            {
+                                                if table.columns.is_empty() {
+                                                    table.columns = res.columns.clone();
+                                                    table.column_types = res.column_types.clone();
+                                                }
+                                                let target_cols = table.columns.clone();
+                                                let mut rows =
+                                                    Vec::with_capacity(res.rows.len());
+                                                for r in &res.rows {
+                                                    let mut row = BTreeMap::new();
+                                                    for c in &target_cols {
+                                                        let val = res
+                                                            .columns
+                                                            .iter()
+                                                            .find(|rc| names_eq(rc, c))
+                                                            .and_then(|rc| r.get(rc).cloned())
+                                                            .unwrap_or(Value::Undefined);
+                                                        row.insert(c.clone(), val);
+                                                    }
+                                                    rows.push(row);
+                                                }
+                                                table.rows = rows;
+                                            }
+                                        }
+                                    }
+                                    Ok(Value::Undefined)
+                                }
+                                "скопировать" | "copy" => Ok(target.clone()),
+                                _ => Err(LangError::Runtime(format!(
+                                    "метод ПроцессорВыводаРезультатаКомпоновкиДанныхВКоллекциюЗначений.{} не поддерживается",
+                                    name
+                                ))),
+                            }
+                        }
                         "расширенияконфигурации" | "configurationextensions" => match m.as_str() {
                             "получить" | "get" => Ok(Value::Array(Vec::new())),
                             "создать" | "create" => {
@@ -36498,7 +37410,15 @@ impl Interp {
                             .map(|(_, v)| v.clone())
                             .unwrap_or(Value::Undefined))
                     }
-                    "скопировать" | "copy" => Ok(target.clone()),
+                    "скопировать" | "copy" => {
+                        if s.contains_key(MARKER_KEY) {
+                            Ok(target.clone())
+                        } else {
+                            let mut copy = s.clone();
+                            copy.remove(SHARED_ID_KEY);
+                            Ok(self.new_shared_structure(copy))
+                        }
+                    }
                     _ => Err(LangError::Runtime(format!("метод структуры {} не поддерживается", name))),
                 }
             }
@@ -37036,6 +37956,9 @@ impl Interp {
                 "записать" | "write" => self.write_catalog_object(*id),
                 "прочитать" | "read" => self.read_catalog_object(*id),
                 "удалить" | "delete" => self.delete_catalog_object(*id),
+                "заблокировать" | "lock" | "разблокировать" | "unlock" => {
+                    Ok(Value::Undefined)
+                }
                 "установитьссылкунового" | "setnewref" | "setnewreference" => {
                     if let (Value::Ref(r), Some(obj)) =
                         (arg(0), self.catalog_objects.get_mut(*id))
@@ -37045,6 +37968,25 @@ impl Interp {
                         }
                     }
                     Ok(Value::Undefined)
+                }
+                "получитьссылкунового" | "getnewref" | "getnewreference" => {
+                    let (meta_name, key) = {
+                        let obj = self.catalog_objects.get_mut(*id).ok_or_else(|| {
+                            LangError::Runtime("элемент справочника не найден".into())
+                        })?;
+                        (obj.meta.name.clone(), obj.code.clone())
+                    };
+                    let key = if key.is_empty() {
+                        self.temp_counter += 1;
+                        let fresh = new_uuid_like(self.temp_counter);
+                        if let Some(obj) = self.catalog_objects.get_mut(*id) {
+                            obj.code = fresh.clone();
+                        }
+                        fresh
+                    } else {
+                        key
+                    };
+                    Ok(Value::Ref(Ref::new(&meta_name, &key)))
                 }
                 "заполнить" | "fill" => {
                     if self.funcs.contains_key("заполнить") {
@@ -43333,7 +44275,7 @@ mod tests {
             res.output,
             vec![
                 "",
-                "Да",
+                "Нет",
                 "000000003",
                 "Да",
                 "Да",

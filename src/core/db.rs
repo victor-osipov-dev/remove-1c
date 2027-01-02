@@ -1678,6 +1678,68 @@ impl Db {
         Ok(reference)
     }
 
+    /// Materializes predefined catalog items declared by configuration
+    /// metadata. A fresh infobase created from a configuration already
+    /// contains its predefined items, so configuration-only sessions must
+    /// expose them to queries, `НайтиПоКоду` and object access.
+    pub fn seed_predefined_catalog_items(&mut self) {
+        let mut additions: Vec<(String, Vec<CatalogItem>)> = Vec::new();
+        for obj in &self.config.objects {
+            if obj.kind != ObjectKind::Catalog {
+                continue;
+            }
+            let Some(extras) = self.config.object_extras_for(&obj.name) else {
+                continue;
+            };
+            if extras.predefined_catalog_items.is_empty() {
+                continue;
+            }
+            let existing = self
+                .catalogs
+                .get(&obj.name)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let mut items: Vec<CatalogItem> = Vec::new();
+            for (name, raw_code) in &extras.predefined_catalog_items {
+                let trimmed = raw_code.trim();
+                let code = if trimmed.is_empty() {
+                    name.as_str()
+                } else {
+                    trimmed
+                };
+                let already_present = existing.iter().chain(items.iter()).any(|item| {
+                    item.code.eq_ignore_ascii_case(code)
+                        || item.attrs.iter().any(|(key, value)| {
+                            key.eq_ignore_ascii_case("ИмяПредопределенныхДанных")
+                                && matches!(value, Value::String(s) if s.eq_ignore_ascii_case(name))
+                        })
+                });
+                if already_present {
+                    continue;
+                }
+                let mut attrs = RowMap::new();
+                attrs.insert(
+                    "ИмяПредопределенныхДанных".to_string(),
+                    Value::String(name.clone()),
+                );
+                attrs.insert("Предопределенный".to_string(), Value::Bool(true));
+                items.push(CatalogItem {
+                    code: code.to_string(),
+                    description: name.clone(),
+                    attrs,
+                    marked: false,
+                    tabular: RowMap::new(),
+                });
+            }
+            if !items.is_empty() {
+                additions.push((obj.name.clone(), items));
+            }
+        }
+        for (name, items) in additions {
+            self.catalogs.entry(name).or_default().extend(items);
+        }
+    }
+
     pub fn catalog_items(&self, catalog: &str) -> &[CatalogItem] {
         self.catalogs.get(catalog).map(|v| v.as_slice()).unwrap_or(&[])
     }
@@ -2970,6 +3032,52 @@ mod tests {
             resource_map: vec![("Количество".into(), "Количество".into())],
         });
         db
+    }
+
+    #[test]
+    fn seeds_predefined_catalog_items_without_duplicating() {
+        let mut config = demo_configuration();
+        let mut extras = crate::meta::ObjectExtras::default();
+        extras
+            .predefined_catalog_items
+            .insert("Код2000".to_string(), "2000".to_string());
+        config
+            .object_extras
+            .insert("Номенклатура".to_string(), extras);
+        let mut db = Db::new(config);
+        db.seed_predefined_catalog_items();
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+        let item = &db.catalog_items("Номенклатура")[0];
+        assert_eq!(item.code, "2000");
+        assert_eq!(item.description, "Код2000");
+        assert_eq!(
+            item.attrs.get("Предопределенный").map(|v| v.truthy()),
+            Some(true)
+        );
+        // Repeated seeding (and an existing item with the same code) must not
+        // duplicate the predefined row.
+        db.seed_predefined_catalog_items();
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+        let mut config = demo_configuration();
+        let mut extras = crate::meta::ObjectExtras::default();
+        extras
+            .predefined_catalog_items
+            .insert("Код2000".to_string(), "2000".to_string());
+        config
+            .object_extras
+            .insert("Номенклатура".to_string(), extras);
+        let mut loaded = Db::new(config);
+        loaded
+            .catalogs
+            .get_mut("Номенклатура")
+            .unwrap()
+            .push(CatalogItem {
+                code: "2000".to_string(),
+                description: "Загруженный".to_string(),
+                ..CatalogItem::default()
+            });
+        loaded.seed_predefined_catalog_items();
+        assert_eq!(loaded.catalog_items("Номенклатура").len(), 1);
     }
 
     #[test]

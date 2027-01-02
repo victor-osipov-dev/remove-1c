@@ -114,7 +114,7 @@ impl Value {
             }
             Value::Ref(r) => !r.key.is_empty(),
             Value::Array(a) => !a.is_empty(),
-            Value::Structure(s) => !s.is_empty(),
+            Value::Structure(s) => s.keys().any(|k| k.as_str() != "\u{1}1c_shared_id"),
             Value::Map(m) => !m.is_empty(),
             Value::Query(_)
             | Value::QueryResult(_)
@@ -218,7 +218,7 @@ impl Value {
             Value::Date(s) => !s.is_empty(),
             Value::Ref(_) => true,
             Value::Array(a) => !a.is_empty(),
-            Value::Structure(s) => !s.is_empty(),
+            Value::Structure(s) => s.keys().any(|k| k.as_str() != "\u{1}1c_shared_id"),
             Value::Map(m) => !m.is_empty(),
             Value::Query(_)
             | Value::QueryResult(_)
