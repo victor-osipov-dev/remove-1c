@@ -526,6 +526,7 @@ fn type_to_v8(ty: &crate::meta::TypeDef) -> V8Value {
             out.push(v8_atom("Ref"));
             out.push(v8_str(object));
         }
+        TypeDef::Uuid => out.push(v8_atom("Uuid")),
         TypeDef::Any => out.push(v8_atom("Any")),
     }
     V8Value::List(out)

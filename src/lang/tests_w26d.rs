@@ -117,6 +117,48 @@ fn conditional_appearance_collection_supports_fields_filters_and_appearance() {
 }
 
 #[test]
+fn conditional_appearance_filter_group_supports_nested_elements() {
+    let res = run_module(
+        r#"
+        Элемент = УсловноеОформление.Элементы.Добавить();
+        Группа = Элемент.Отбор.Элементы.Добавить(Тип("ГруппаЭлементовОтбораКомпоновкиДанных"));
+        Группа.Использование = Истина;
+        Группа.ТипГруппы = ТипГруппыЭлементовОтбораКомпоновкиДанных.ГруппаИли;
+        Отбор = Группа.Элементы.Добавить(Тип("ЭлементОтбораКомпоновкиДанных"));
+        Отбор.Использование = Истина;
+        Отбор.ВидСравнения = ВидСравненияКомпоновкиДанных.Равно;
+        Сообщить(Строка(Элемент.Отбор.Элементы.Количество()));
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["1"]);
+}
+
+#[test]
+fn replacing_nested_structure_field_detaches_old_alias() {
+    let res = run_module(
+        r#"
+        Парам = Новый Структура;
+        Парам.Вставить("Поле", Новый Структура("Имя", "Список"));
+        Владелец = Парам.Поле;
+        Парам.Поле = "Элемент_Список";
+        Сообщить(Владелец.Имя);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["Список"]);
+}
+
+#[test]
+fn completed_application_startup_is_modeled_in_application_settings() {
+    let res = run_module(
+        r#"Сообщить(Строка(ПараметрыПриложения.Получить("СтандартныеПодсистемы.ЗапускПрограммыЗавершен")));"#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["Да"]);
+}
+
+#[test]
 fn fill_property_values_on_this_object_updates_form_attributes() {
     let mut interp = Interp::new();
     let mut context = FormContext::new("Форма1");

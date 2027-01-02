@@ -103,6 +103,9 @@ struct AttrHint {
     value_tree: bool,
     uuid: bool,
     columns: Vec<String>,
+    /// Information register whose record-manager type is referenced by the
+    /// layout hint (`РегистрСведенийМенеджерЗаписи.<name>`).
+    record_manager_register: Option<String>,
 }
 
 /// Runtime of one open managed form (report / data processor / arbitrary
@@ -712,6 +715,14 @@ fn hints_from_form(
                 || (!columns.is_empty()
                     && !hint_text.contains("dynamiclist")
                     && !hint_text.contains("динамическийсписок")));
+        let record_manager_register = match &ty {
+            FormType::Ref { object } => config
+                .objects
+                .iter()
+                .find(|o| o.kind == ObjectKind::InformationRegister && names_eq(&o.name, object))
+                .map(|o| o.name.clone()),
+            _ => None,
+        };
         hints.insert(
             attr.name.to_lowercase(),
             AttrHint {
@@ -723,6 +734,7 @@ fn hints_from_form(
                 value_tree,
                 uuid,
                 columns,
+                record_manager_register,
             },
         );
     }
@@ -1228,6 +1240,18 @@ impl ObjectForm {
                         name,
                         Value::ValueTable(TABLE_ATTRIBUTE_PLACEHOLDER_ID),
                     );
+                } else if let Some(register) = &hint.record_manager_register {
+                    let mut s = BTreeMap::new();
+                    s.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("МенеджерЗаписи".to_string()),
+                    );
+                    s.insert(NAME_KEY.to_string(), Value::String(register.clone()));
+                    s.insert(
+                        format!("{}_kind", NAME_KEY),
+                        Value::String("information".to_string()),
+                    );
+                    self.attributes.insert(name, Value::Structure(s));
                 } else {
                     self.attributes
                         .insert(name.clone(), default_value_for_form_type(&hint.ty, &name));
@@ -2549,6 +2573,32 @@ fn emit_assignment(out: &mut String, target: &str, value: &Value, temp: &mut usi
                     "{} = Новый УникальныйИдентификатор(\"00000000-0000-0000-0000-000000000000\");\n",
                     target
                 ));
+            } else if marker
+                .map(|k| names_eq(k, "МенеджерЗаписи") || names_eq(k, "RecordManager"))
+                .unwrap_or(false)
+            {
+                let register = s
+                    .get(NAME_KEY)
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                let kind_text = s
+                    .get(&format!("{}_kind", NAME_KEY))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("information");
+                let collection = match kind_text {
+                    "accumulation" => "РегистрыНакопления",
+                    "accounting" => "РегистрыБухгалтерии",
+                    "calculation" => "РегистрыРасчета",
+                    _ => "РегистрыСведений",
+                };
+                if !register.is_empty() && is_valid_ident(&register) {
+                    out.push_str(&format!(
+                        "{} = {}.{}.СоздатьМенеджерЗаписи();\n",
+                        target, collection, register
+                    ));
+                } else {
+                    out.push_str(&format!("{} = Неопределено;\n", target));
+                }
             } else {
                 out.push_str(&format!("{} = Новый Структура;\n", target));
                 // Regular fields first: setting the marker kind early would

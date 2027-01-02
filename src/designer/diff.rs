@@ -214,6 +214,7 @@ fn type_name(ty: &meta::TypeDef) -> String {
         meta::TypeDef::Number { length, precision } => format!("число({length},{precision})"),
         meta::TypeDef::Date | meta::TypeDef::DateOnly => "дата".to_string(),
         meta::TypeDef::Boolean => "булево".to_string(),
+        meta::TypeDef::Uuid => "уникальныйидентификатор".to_string(),
         meta::TypeDef::Ref { object } => format!("ссылка({object})"),
         meta::TypeDef::Any => "произвольный".to_string(),
     }

@@ -3843,7 +3843,7 @@ fn type_from_meta(ty: &meta::TypeDef) -> TypeDef {
         meta::TypeDef::Date | meta::TypeDef::DateOnly => TypeDef::Date,
         meta::TypeDef::Boolean => TypeDef::Bool,
         meta::TypeDef::Ref { object } => TypeDef::Ref { to: object.clone() },
-        meta::TypeDef::Any => TypeDef::Any,
+        meta::TypeDef::Uuid | meta::TypeDef::Any => TypeDef::Any,
     }
 }
 

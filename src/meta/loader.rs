@@ -3548,6 +3548,14 @@ fn parse_type_spec(value: &V8Value, type_map: &HashMap<String, String>) -> TypeD
                 .get(1)
                 .and_then(value_token)
                 .map(str::to_ascii_lowercase);
+            if let Some(g) = guid.as_deref() {
+                if matches!(
+                    crate::meta::standard_form_type_guid(g),
+                    Some(crate::meta::FormType::Uuid)
+                ) {
+                    return TypeDef::Uuid;
+                }
+            }
             match guid.and_then(|g| type_map.get(&g)) {
                 Some(object) => TypeDef::Ref {
                     object: object.clone(),

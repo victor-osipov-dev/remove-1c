@@ -1036,6 +1036,7 @@ fn fx_type_to_v8(ty: &TypeDef) -> V8Value {
         ]),
         TypeDef::Date | TypeDef::DateOnly => V8Value::List(vec![V8Value::Atom("Date".into())]),
         TypeDef::Boolean => V8Value::List(vec![V8Value::Atom("Boolean".into())]),
+        TypeDef::Uuid => V8Value::List(vec![V8Value::Atom("Uuid".into())]),
         TypeDef::Ref { object } => V8Value::List(vec![
             V8Value::Atom("Ref".into()),
             V8Value::String(object.clone()),
@@ -1057,6 +1058,7 @@ fn fx_type_from_v8(value: &V8Value) -> Result<TypeDef, FormExtensionError> {
         "Number" => TypeDef::Number { length: num(1)?, precision: num(2)? },
         "Date" => TypeDef::Date,
         "Boolean" => TypeDef::Boolean,
+        "Uuid" | "UUID" => TypeDef::Uuid,
         "Ref" => TypeDef::Ref { object: fx_text(fx_item(list, 1)?)? },
         "Any" => TypeDef::Any,
         other => {

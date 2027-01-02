@@ -58,6 +58,7 @@ pub enum TypeDef {
     DateOnly,
     Boolean,
     Ref { object: String },
+    Uuid,
     Any,
 }
 
@@ -116,6 +117,23 @@ impl TypeDef {
                     coerced
                 }
             }
+            TypeDef::Uuid => match value {
+                Value::String(text) => {
+                    let uuid = if text.trim().is_empty() {
+                        "00000000-0000-0000-0000-000000000000".to_string()
+                    } else {
+                        text
+                    };
+                    let mut s = std::collections::BTreeMap::new();
+                    s.insert(
+                        "\u{1}1c_kind".to_string(),
+                        Value::String("УникальныйИдентификатор".into()),
+                    );
+                    s.insert("Строка".to_string(), Value::String(uuid));
+                    Value::Structure(s)
+                }
+                other => other,
+            },
             TypeDef::Ref { .. } | TypeDef::Any => value,
         }
     }
@@ -126,6 +144,18 @@ impl TypeDef {
             TypeDef::Number { .. } => Value::Number(0.0),
             TypeDef::Date | TypeDef::DateOnly => Value::Date(String::new()),
             TypeDef::Boolean => Value::Bool(false),
+            TypeDef::Uuid => {
+                let mut s = std::collections::BTreeMap::new();
+                s.insert(
+                    "\u{1}1c_kind".to_string(),
+                    Value::String("УникальныйИдентификатор".into()),
+                );
+                s.insert(
+                    "Строка".to_string(),
+                    Value::String("00000000-0000-0000-0000-000000000000".into()),
+                );
+                Value::Structure(s)
+            }
             TypeDef::Ref { .. } => Value::Undefined,
             TypeDef::Any => Value::Undefined,
         }
@@ -372,6 +402,7 @@ impl FormType {
             }),
             FormType::Date => Some(TypeDef::Date),
             FormType::Boolean => Some(TypeDef::Boolean),
+            FormType::Uuid => Some(TypeDef::Uuid),
             FormType::Ref { object } => Some(TypeDef::Ref {
                 object: object.clone(),
             }),

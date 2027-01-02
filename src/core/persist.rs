@@ -237,6 +237,31 @@ fn read_typed_value(
         TypeDef::Number { .. } => Ok(Value::Number(expect_number(&raw, column)?)),
         TypeDef::Date | TypeDef::DateOnly => Ok(Value::Date(expect_date(&raw, column)?)),
         TypeDef::Boolean => Ok(Value::Bool(expect_bool(&raw, column)?)),
+        TypeDef::Uuid => {
+            let text = match &raw {
+                Cd1Value::Text(s) => s.clone(),
+                Cd1Value::Blob(b) if b.text => read_blob_text(file, table, column, b)?,
+                Cd1Value::Binary(b) if b.len() == 16 => {
+                    let hex = hex_bytes(b);
+                    format!(
+                        "{}-{}-{}-{}-{}",
+                        &hex[0..8],
+                        &hex[8..12],
+                        &hex[12..16],
+                        &hex[16..20],
+                        &hex[20..32]
+                    )
+                }
+                _ => "00000000-0000-0000-0000-000000000000".to_string(),
+            };
+            let mut s = std::collections::BTreeMap::new();
+            s.insert(
+                "\u{1}1c_kind".to_string(),
+                Value::String("УникальныйИдентификатор".into()),
+            );
+            s.insert("Строка".to_string(), Value::String(text));
+            Ok(Value::Structure(s))
+        }
         TypeDef::Ref { object } => {
             let bytes = match raw {
                 Cd1Value::Binary(b) => b,
@@ -2054,6 +2079,7 @@ fn derive_physical_mapping_lenient(
             TypeDef::Number { .. } => has(&["N"]),
             TypeDef::Date | TypeDef::DateOnly => has(&["T"]),
             TypeDef::Boolean => has(&["L"]),
+            TypeDef::Uuid => has(&["R", "E", "S"]),
             TypeDef::Ref { .. } => has(&["R", "E"]),
         }
     };
@@ -2503,6 +2529,31 @@ fn value_to_cd1(value: &Value, ty: &TypeDef, refs: &RefIds) -> Result<Cd1Value, 
             _ => Cd1Value::Null,
         },
         TypeDef::Boolean => Cd1Value::Bool(matches!(value, Value::Bool(true))),
+        TypeDef::Uuid => {
+            let text = match value {
+                Value::Structure(s) => s
+                    .get("Строка")
+                    .or_else(|| s.get("UUID"))
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default(),
+                Value::String(s) => s.clone(),
+                _ => String::new(),
+            };
+            let hex: String = text
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let mut bytes = vec![0u8; 16];
+            if hex.len() == 32 {
+                for i in 0..16 {
+                    if let Ok(b) = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                        bytes[i] = b;
+                    }
+                }
+            }
+            Cd1Value::Binary(bytes)
+        }
         TypeDef::Ref { object } => match value {
             // NULL is only representable in nullable physical columns; for a
             // fixed column `Cd1Writer` encodes it as a zero GUID (empty ref).
@@ -3504,6 +3555,7 @@ fn attribute_field(id: u32, ty: &TypeDef) -> (String, FieldSpec) {
         TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
         TypeDef::Date | TypeDef::DateOnly => (FieldType::DateTime, 0, 0),
         TypeDef::Boolean => (FieldType::Bool, 0, 0),
+        TypeDef::Uuid => (FieldType::Binary, 16, 0),
         TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
         TypeDef::Any => (FieldType::TextVar, 100, 0),
     };
@@ -4310,6 +4362,7 @@ fn register_field_type(ty: &TypeDef, is_ref: bool) -> (FieldType, u32, u32) {
         TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
         TypeDef::Date | TypeDef::DateOnly => (FieldType::DateTime, 0, 0),
         TypeDef::Boolean => (FieldType::Bool, 0, 0),
+        TypeDef::Uuid => (FieldType::Binary, 16, 0),
         TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
         // A heterogeneous value has no single 1CD column; store its 1C text
         // form in a variable text field (modeled fallback).

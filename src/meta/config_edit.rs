@@ -852,7 +852,7 @@ fn meta_attr_to_model(attr: &crate::meta::Attribute) -> AttrDef {
         crate::meta::TypeDef::Date | crate::meta::TypeDef::DateOnly => ModelTypeDef::Date,
         crate::meta::TypeDef::Boolean => ModelTypeDef::Bool,
         crate::meta::TypeDef::Ref { object } => ModelTypeDef::Ref { to: object.clone() },
-        crate::meta::TypeDef::Any => ModelTypeDef::Any,
+        crate::meta::TypeDef::Uuid | crate::meta::TypeDef::Any => ModelTypeDef::Any,
     };
     AttrDef {
         name: attr.name.clone(),

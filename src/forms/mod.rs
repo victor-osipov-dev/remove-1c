@@ -594,6 +594,7 @@ fn type_def_from_form_type(ty: crate::meta::FormType) -> Option<TypeDef> {
         }),
         crate::meta::FormType::Date => Some(TypeDef::Date),
         crate::meta::FormType::Boolean => Some(TypeDef::Boolean),
+        crate::meta::FormType::Uuid => Some(TypeDef::Uuid),
         crate::meta::FormType::Ref { object } => Some(TypeDef::Ref { object }),
         crate::meta::FormType::DynamicList | crate::meta::FormType::UnknownRef { .. } => None,
         // Composite/platform-object types have no schema `TypeDef`; keep an
