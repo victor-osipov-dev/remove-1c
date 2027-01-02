@@ -3,7 +3,8 @@
 //! `ЗаписьDOM`/`ЧтениеHTML`/`ЗаписьHTML`, extended `ТаблицаЗначений`,
 //! `СписокЗначений`, `ДеревоЗначений` and report composition descriptors.
 
-use super::{run_module, LangError};
+use super::{run_module, run_module_with_db_mut, LangError};
+use crate::core::Db;
 
 fn err_text(source: &str) -> String {
     match run_module(source) {
@@ -605,6 +606,28 @@ fn value_table_extra_methods_sort_convolve_unload_and_delete_by_row() {
             "Да",
         ]
     );
+}
+
+#[test]
+fn value_table_unload_keeps_schema_for_empty_query_parameter() {
+    let mut db = Db::new(crate::meta::demo::demo_configuration());
+    let res = run_module_with_db_mut(
+        &mut db,
+        r#"
+        Т = Новый ТаблицаЗначений;
+        Т.Колонки.Добавить("ВидВычета");
+        Т.Колонки.Добавить("Номер");
+        Выг = Т.Выгрузить();
+        Сообщить(Строка(ТипЗнч(Выг) = Тип("ТаблицаЗначений")) + "|" + Строка(Выг.Количество()) + "|" + Выг.Колонки[1].Имя);
+        Запрос = Новый Запрос;
+        Запрос.Текст = "ВЫБРАТЬ Т.ВидВычета КАК ВидВычета, Т.Номер КАК Номер ИЗ &Т КАК Т";
+        Запрос.УстановитьПараметр("Т", Выг);
+        Рез = Запрос.Выполнить();
+        Сообщить(Строка(Рез.Пустой()) + "|" + Рез.Колонки[0] + "," + Рез.Колонки[1]);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["Да|0|Номер", "Да|ВидВычета,Номер"]);
 }
 
 #[test]

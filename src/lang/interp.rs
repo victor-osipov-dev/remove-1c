@@ -13186,21 +13186,42 @@ impl Interp {
         Ok(Value::Array(out))
     }
 
-    fn vt_unload(&self, table_id: usize, columns: &Value) -> Result<Value, LangError> {
+    fn vt_unload(&mut self, table_id: usize, columns: &Value) -> Result<Value, LangError> {
         let table = self.vt_table(table_id)?;
         let cols = match columns {
             Value::Undefined | Value::Null => table.columns.clone(),
             other => Self::column_list(table, other),
         };
-        let mut rows = Vec::with_capacity(table.rows.len());
-        for row in &table.rows {
-            let mut s = BTreeMap::new();
-            for c in &cols {
-                s.insert(c.clone(), row.get(c).cloned().unwrap_or(Value::Undefined));
-            }
-            rows.push(Value::Structure(s));
-        }
-        Ok(Value::Array(rows))
+        let column_types: Vec<Value> = cols
+            .iter()
+            .map(|c| {
+                table
+                    .columns
+                    .iter()
+                    .position(|x| x == c)
+                    .and_then(|i| table.column_types.get(i).cloned())
+                    .unwrap_or_else(|| Self::described_type_marker(&[]))
+            })
+            .collect();
+        let rows: Vec<BTreeMap<String, Value>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                let mut out = BTreeMap::new();
+                for c in &cols {
+                    out.insert(c.clone(), row.get(c).cloned().unwrap_or(Value::Undefined));
+                }
+                out
+            })
+            .collect();
+        let new_id = self.value_tables.len();
+        self.value_tables.push(ValueTableState {
+            columns: cols,
+            column_types,
+            rows,
+            indexes: Vec::new(),
+        });
+        Ok(Value::ValueTable(new_id))
     }
 
     /// `ТаблицаЗначений.ВыгрузитьКолонки(<Колонки>)`: a new value table with
@@ -28463,7 +28484,12 @@ impl Interp {
 
     fn tree_row_get_by_marker(&self, marker: &Value, name: &str) -> Result<Value, LangError> {
         let (tree_id, row_id) = self.tree_row_ids_by_marker(marker)?;
-        if matches!(norm(name).as_str(), "идентификатор" | "identifier" | "id") {
+        let has_column = self
+            .tree_state(tree_id)?
+            .columns
+            .iter()
+            .any(|c| names_eq(c, name));
+        if !has_column && matches!(norm(name).as_str(), "идентификатор" | "identifier" | "id") {
             return Ok(Value::Number(row_id as f64));
         }
         let column = self.tree_column(tree_id, name)?;
@@ -36962,6 +36988,20 @@ impl Interp {
                 ))),
             },
             Value::ValueTableRow(handle) => match m.as_str() {
+                "свойство" | "property" => {
+                    let (table_id, _) = self.vt_row_parts(*handle)?;
+                    let key = arg(0).to_1c_string();
+                    Ok(Value::Bool(
+                        self.vt_table(table_id)?
+                            .columns
+                            .iter()
+                            .any(|c| names_eq(c, &key)),
+                    ))
+                }
+                "получить" | "get" => {
+                    let key = arg(0).to_1c_string();
+                    self.vt_row_get(*handle, &key)
+                }
                 "владелец" | "owner" => {
                     let (table_id, _) = self.vt_row_parts(*handle)?;
                     Ok(Value::ValueTable(table_id))
