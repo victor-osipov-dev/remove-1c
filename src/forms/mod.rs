@@ -1393,12 +1393,7 @@ impl FormModel {
                                 regular.push(child);
                             }
                         }
-                        let use_pages = !page_elements.is_empty()
-                            && matches!(
-                                node.layout_kind,
-                                crate::meta::form_layout::FormLayoutElementKind::Pages
-                                    | crate::meta::form_layout::FormLayoutElementKind::Page
-                            );
+                        let use_pages = !page_elements.is_empty();
                         let visible_regular: Vec<&FormElement> =
                             regular.iter().filter(|c| c.visible).collect();
                         let kind = if use_pages {
@@ -1416,7 +1411,7 @@ impl FormModel {
                         };
                         let (children, pages) = if use_pages {
                             (
-                                Vec::new(),
+                                regular,
                                 page_elements
                                     .into_iter()
                                     .map(|page| FormPage {
@@ -2688,5 +2683,71 @@ mod tests {
             .elements
             .iter()
             .any(|e| e.name == "Организация" && e.title == "Организация формы"));
+    }
+
+    #[test]
+    fn nested_pages_container_inside_group_keeps_page_elements() {
+        use crate::meta::form_layout::{FormLayout, FormLayoutElement, FormLayoutElementKind};
+        let form = crate::meta::FormMeta {
+            name: "Форма".into(),
+            kind: crate::meta::FormKind::Item,
+            module: String::new(),
+            layout: Some(FormLayout {
+                elements: vec![
+                    FormLayoutElement {
+                        tag: 22,
+                        name: "Документ".into(),
+                        kind: FormLayoutElementKind::Group,
+                        ..Default::default()
+                    },
+                    FormLayoutElement {
+                        tag: 22,
+                        name: "Страницы".into(),
+                        kind: FormLayoutElementKind::Pages,
+                        parent: Some(0),
+                        ..Default::default()
+                    },
+                    FormLayoutElement {
+                        tag: 22,
+                        name: "Главное".into(),
+                        kind: FormLayoutElementKind::Page,
+                        parent: Some(1),
+                        ..Default::default()
+                    },
+                    FormLayoutElement {
+                        tag: 37,
+                        name: "Поле1".into(),
+                        kind: FormLayoutElementKind::Field,
+                        parent: Some(2),
+                        data_path: Some("Поле1".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").unwrap();
+        model.apply_layout_with_resolver(&form, |_| None);
+        fn has_element(elements: &[FormElement], name: &str) -> bool {
+            elements.iter().any(|e| {
+                e.name == name
+                    || e.children
+                        .iter()
+                        .any(|c| c.name == name || has_element(&c.children, name))
+            })
+        }
+        let found = model.elements.iter().any(|e| {
+            e.name == "Поле1"
+                || e.children.iter().any(|c| c.name == "Поле1" || has_element(&c.children, "Поле1"))
+        }) || model.groups.iter().any(|g| {
+            g.children.iter().any(|c| {
+                c.name == "Поле1" || c.children.iter().any(|x| x.name == "Поле1" || has_element(&x.children, "Поле1"))
+            }) || g.pages.iter().any(|p| {
+                p.children.iter().any(|c| {
+                    c.name == "Поле1" || c.children.iter().any(|x| x.name == "Поле1" || has_element(&x.children, "Поле1"))
+                })
+            })
+        });
+        assert!(found, "nested page field should survive layout model build");
     }
 }

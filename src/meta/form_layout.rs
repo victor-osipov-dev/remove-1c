@@ -611,6 +611,7 @@ pub fn parse_form_layout(value: &V8Value) -> FormLayout {
         collect_parameters(value, &mut found);
         layout.parameters = found;
     }
+
     if let Some(cmds) = top.get(5) {
         layout.commands = parse_commands(cmds);
     }
@@ -2040,7 +2041,7 @@ fn describe_type_pattern(value: &V8Value) -> Option<String> {
             }
         }
         if hints.is_empty() {
-            None
+            Some("Any".to_string())
         } else {
             Some(hints.join("|"))
         }
@@ -3311,7 +3312,7 @@ fn walk(
 /// Cache namespace for decoded form layouts (used by [`parse_form_layout_text_cached`]).
 pub const FORM_LAYOUT_CACHE_NAMESPACE: &str = "form_layout";
 const FORM_LAYOUT_BINARY_MAGIC: &[u8; 8] = b"R1CFRM01";
-const FORM_LAYOUT_BINARY_VERSION: u16 = 6;
+const FORM_LAYOUT_BINARY_VERSION: u16 = 7;
 const MAX_BINARY_VEC: usize = 4_000_000;
 const MAX_FILTER_DEPTH: usize = 64;
 

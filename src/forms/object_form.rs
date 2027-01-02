@@ -957,7 +957,21 @@ impl ObjectForm {
             }
         }
         form.init_state(&hints);
-        form.init_object_binding(&obj);
+        let binding_obj = form
+            .model
+            .attributes
+            .iter()
+            .find(|a| a.main && is_object_binding_name(&a.name))
+            .and_then(|a| match &a.ty {
+                Some(crate::meta::TypeDef::Ref { object }) => db
+                    .config
+                    .objects
+                    .iter()
+                    .find(|o| names_eq(&o.name, object)),
+                _ => None,
+            })
+            .unwrap_or(&obj);
+        form.init_object_binding(&obj, binding_obj);
         form.run_initial_events(db);
         Ok(form)
     }
@@ -1000,7 +1014,7 @@ impl ObjectForm {
             form_kind: None,
         };
         form.init_state(&BTreeMap::new());
-        form.init_object_binding(&obj);
+        form.init_object_binding(&obj, &obj);
         form.run_initial_events(db);
         Ok(form)
     }
@@ -1008,8 +1022,8 @@ impl ObjectForm {
     /// Binds the modeled owner object marker to standard object form
     /// attributes (`Объект`, `ОбработкаОбъект`, `ОтчетОбъект`, ...) and seeds
     /// object properties from the metadata attributes of the object.
-    fn init_object_binding(&mut self, obj: &MetadataObject) {
-        let marker = object_marker_value(&obj.name);
+    fn init_object_binding(&mut self, obj: &MetadataObject, binding_obj: &MetadataObject) {
+        let marker = object_marker_value(&binding_obj.name);
         let binding_names: Vec<String> = self
             .model
             .attributes
@@ -1023,7 +1037,7 @@ impl ObjectForm {
                 self.attributes.insert(name, marker.clone());
             }
         }
-        for attr in &obj.attributes {
+        for attr in &binding_obj.attributes {
             let value = attr.ty.default_value();
             self.object_properties
                 .entry(attr.name.clone())
@@ -1034,7 +1048,7 @@ impl ObjectForm {
         // `ЭтоГруппа` before any record is bound; without them the marker
         // property lookup fails with `поле не найдено`.
         if matches!(
-            obj.kind,
+            binding_obj.kind,
             ObjectKind::Catalog
                 | ObjectKind::Document
                 | ObjectKind::BusinessProcess
@@ -1047,13 +1061,46 @@ impl ObjectForm {
             for (name, value) in [
                 (
                     "Ссылка",
-                    Value::Ref(crate::core::Ref::new(&obj.name, "")),
+                    Value::Ref(crate::core::Ref::new(&binding_obj.name, "")),
                 ),
                 ("ПометкаУдаления", Value::Bool(false)),
                 ("Предопределенный", Value::Bool(false)),
                 ("ЭтоГруппа", Value::Bool(false)),
                 ("Владелец", Value::Undefined),
                 ("Родитель", Value::Undefined),
+                ("Номер", Value::String(String::new())),
+                ("Дата", Value::Date(String::new())),
+                ("Наименование", Value::String(String::new())),
+                ("Автор", Value::Undefined),
+            ] {
+                self.object_properties
+                    .entry(name.to_string())
+                    .or_insert(value);
+            }
+        }
+        if binding_obj.kind == ObjectKind::Task {
+            let business_process = if obj.kind == ObjectKind::BusinessProcess {
+                Value::Ref(crate::core::Ref::new(&obj.name, ""))
+            } else {
+                Value::Undefined
+            };
+            for (name, value) in [
+                ("БизнесПроцесс", business_process),
+                ("Выполнена", Value::Bool(false)),
+                ("Завершена", Value::Bool(false)),
+                ("ТочкаМаршрута", Value::Undefined),
+            ] {
+                self.object_properties
+                    .entry(name.to_string())
+                    .or_insert(value);
+            }
+        }
+        if binding_obj.kind == ObjectKind::BusinessProcess {
+            for (name, value) in [
+                ("Стартован", Value::Bool(false)),
+                ("Завершен", Value::Bool(false)),
+                ("ВедущаяЗадача", Value::Undefined),
+                ("ВедущийУзел", Value::Undefined),
             ] {
                 self.object_properties
                     .entry(name.to_string())
@@ -1065,7 +1112,7 @@ impl ObjectForm {
         // table instead of failing on Неопределено. The interpreter registry
         // owns real `ТаблицаЗначений` handles per run, so the host-side object
         // marker carries an empty Массив (iteration and Количество work).
-        for section in &obj.tabular_sections {
+        for section in &binding_obj.tabular_sections {
             self.object_properties
                 .entry(section.name.clone())
                 .or_insert_with(|| Value::Array(Vec::new()));

@@ -207,6 +207,8 @@ impl Parser {
         self.expect_kw(end_kw)?;
         self.eat(&Tok::Semicolon);
         let _ = exported;
+        let mut assigned_vars = Vec::new();
+        Self::collect_assigned_vars_local(&body, &mut assigned_vars);
         Ok(FunctionDef {
             name,
             params,
@@ -217,7 +219,46 @@ impl Parser {
             exported,
             is_async,
             directive,
+            assigned_vars,
         })
+    }
+
+    fn collect_assigned_vars_local(stmts: &[Stmt], out: &mut Vec<String>) {
+        use crate::lang::ast::{LValue, Stmt};
+        for stmt in stmts {
+            match stmt {
+                Stmt::Located(_, inner) => {
+                    Self::collect_assigned_vars_local(std::slice::from_ref(inner.as_ref()), out)
+                }
+                Stmt::VarDecl(names) => out.extend(names.iter().cloned()),
+                Stmt::Assign { target, .. } => {
+                    if let LValue::Var(name) = target {
+                        out.push(name.clone());
+                    }
+                }
+                Stmt::If {
+                    branches,
+                    else_branch,
+                } => {
+                    for (_, body) in branches {
+                        Self::collect_assigned_vars_local(body, out);
+                    }
+                    Self::collect_assigned_vars_local(else_branch, out);
+                }
+                Stmt::While { body, .. } => {
+                    Self::collect_assigned_vars_local(body, out)
+                }
+                Stmt::ForEach { var, body, .. } | Stmt::ForRange { var, body, .. } => {
+                    out.push(var.clone());
+                    Self::collect_assigned_vars_local(body, out);
+                }
+                Stmt::Try { body, handler } => {
+                    Self::collect_assigned_vars_local(body, out);
+                    Self::collect_assigned_vars_local(handler, out);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Parse statements until one of the terminator tokens is at the current position.

@@ -197,6 +197,9 @@ pub struct FunctionDef {
     pub is_async: bool,
     /// Compilation directive declared before the routine, if any.
     pub directive: Option<RoutineDirective>,
+    /// Local variables assigned in the routine (precomputed once at parse
+    /// time, used to initialize the call frame).
+    pub assigned_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]

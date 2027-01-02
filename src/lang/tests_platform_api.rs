@@ -3,11 +3,15 @@
 //! messages, data locks, file operations, session parameters, metadata
 //! collections, setting storages and modeled forms/layouts.
 
-use super::{parse_module, run_module, run_module_with_db, LangError};
+use super::{
+    parse_module, run_module, run_module_with_db, run_module_with_db_with_form, FormContext,
+    LangError,
+};
 use crate::core::{Db, Value};
 use crate::lang::interp::Interp;
 use crate::meta::demo::demo_configuration;
 use crate::meta::Subsystem;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn run_db(source: &str) -> Vec<String> {
@@ -695,7 +699,7 @@ fn forms_layouts_and_common_module_runner_stubs() {
         res,
         vec![
             "Справочник.Номенклатура.ФормаЭлемента",
-            "Форма",
+            "ФормаКлиентскогоПриложения",
             "значение",
             "Справочник.Номенклатура.ФормаСписка|Отчет.МойОтчет.Форма",
             "ОбщийМакет1",
@@ -1300,3 +1304,77 @@ fn form_attribute_value_conversion_and_simple_containers() {
         vec!["42:99:Да", "7", "6", "abcdef", "bcd"]
     );
 }
+
+#[test]
+fn form_global_parameters_nested_mutation_and_value_table_numeric_columns() {
+    let db = Db::new(demo_configuration());
+    let mut filter = BTreeMap::new();
+    filter.insert("Ключ".to_string(), Value::String("значение".into()));
+    let mut form = FormContext::new("ФормаТест");
+    form.set_parameter("Отбор", Value::Structure(filter));
+    let outcome = run_module_with_db_with_form(
+        &db,
+        r#"
+        Сообщить(Строка(Параметры.Отбор.Количество()));
+        Параметры.Отбор.Очистить();
+        Сообщить(Строка(Параметры.Отбор.Количество()));
+        ТЗ = Новый ТаблицаЗначений;
+        ТЗ.Колонки.Добавить("Код");
+        ТЗ.Колонки.Добавить("Наименование");
+        ТЗ.Добавить().Код = "001";
+        ТЗ.Добавить().Код = "002";
+        Значения = ТЗ.ВыгрузитьКолонку(0);
+        Сообщить(Строка(Значения.Количество()) + "|" + Значения[1]);
+        "#,
+        &form,
+    )
+    .unwrap();
+    assert_eq!(outcome.result.output, vec!["1", "0", "2|002"]);
+    let filter = outcome.context.parameters.get("Отбор").cloned().unwrap();
+    match filter {
+        Value::Structure(s) => assert!(s.is_empty()),
+        other => panic!("expected cleared structure, got {:?}", other),
+    }
+}
+
+#[test]
+fn metadata_object_identifiers_synthetic_roundtrip() {
+    let mut config = demo_configuration();
+    config.common_modules.push(crate::meta::CommonModule {
+        name: "ОбщегоНазначения".into(),
+        global: true,
+        ..Default::default()
+    });
+    let db = Db::new(config);
+    let out = run_module_with_db(
+        &db,
+        r#"
+        Список = Новый Массив;
+        Список.Добавить("Справочник.Номенклатура");
+        Идентификаторы = ОбщегоНазначения.ИдентификаторыОбъектовМетаданных(Список);
+        Ссылка = Идентификаторы.Получить("Справочник.Номенклатура");
+        Сообщить(Ссылка.ПолноеИмя);
+        МетаданныеОбъекта = ОбщегоНазначения.ОбъектМетаданныхПоИдентификатору(Ссылка);
+        Сообщить(МетаданныеОбъекта.ПолноеИмя);
+        "#,
+    )
+    .unwrap()
+    .output;
+    assert_eq!(out, vec!["Справочник.Номенклатура", "Справочник.Номенклатура"]);
+}
+
+#[test]
+fn metadata_object_exposes_standard_attributes() {
+    let out = run_db(
+        r#"
+        С = Метаданные.Справочники.Номенклатура.СтандартныеРеквизиты;
+        Р = С.Найти("Наименование");
+        Сообщить(Р.Имя);
+        Сообщить(Строка(С.Содержит("Ссылка")));
+        Сообщить(ТипЗнч(Р.Тип));
+        "#,
+    );
+    assert_eq!(out, vec!["Наименование", "Да", "ОписаниеТипов"]);
+}
+
+

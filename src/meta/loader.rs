@@ -4891,6 +4891,7 @@ fn object_module_suffixes(kind: &ObjectKind) -> (Option<u32>, Option<u32>, Optio
         ObjectKind::ChartOfCharacteristicTypes => (Some(15), Some(16), None),
         ObjectKind::ChartOfCalculationTypes => (Some(0), Some(3), None),
         ObjectKind::ChartOfAccounts => (None, Some(14), None),
+        ObjectKind::BusinessProcess | ObjectKind::Task => (Some(6), Some(8), None),
         ObjectKind::ExchangePlan => (Some(2), Some(3), None),
         ObjectKind::Constant | ObjectKind::Enumeration => (Some(0), Some(0), None),
         _ => (Some(0), None, None),

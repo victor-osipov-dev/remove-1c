@@ -463,6 +463,8 @@ fn is_known_root_name(key: &str) -> bool {
             | "clientconnectionspeed"
             | "пользователиинформационнойбазы"
             | "infobaseusers"
+            | "системавзаимодействия"
+            | "collaborationsystem"
             | "режимдиалогавыборафайла"
             | "filedialogmode"
             | "режимоткрытияокна"
@@ -475,6 +477,10 @@ fn is_known_root_name(key: &str) -> bool {
             | "buttongrouprepresentation"
             | "видгруппыформы"
             | "groupformkind"
+            | "виддекорацииформы"
+            | "decorationformkind"
+            | "начальноеотображениедерева"
+            | "initialtreeview"
             | "использованиетекущейстроки"
             | "usecurrentrow"
             | "использованиевыделенныхстрок"
@@ -568,6 +574,12 @@ fn is_known_root_name(key: &str) -> bool {
             | "conditionalappearance"
             | "видсравнениякомпоновкиданных"
             | "datacompositioncomparisontype"
+            | "вариантстандартнойдатыначала"
+            | "standarddatebeginvariant"
+            | "положениекоманднойпанелиформы"
+            | "formcommandbarposition"
+            | "положениекоманднойпанелиэлементаформы"
+            | "formitemcommandbarposition"
             | "типгруппировкикомпоновкиданных"
             | "datacompositiongroupingtype"
             | "владелецформы"
@@ -1157,6 +1169,9 @@ fn canonical_type_name(raw: &str) -> String {
         "параметрвыбора" | "choiceparameter" => "ПараметрВыбора".into(),
         "табличныйдокумент" | "spreadsheetdocument" => "ТабличныйДокумент".into(),
         "схемакомпоновкиданных" | "datacompositionschema" => "СхемаКомпоновкиДанных".into(),
+        "вариантнастроеккомпоновкиданных" | "settingsvariant" => {
+            "ВариантНастроекКомпоновкиДанных".into()
+        }
         "настройкикомпоновкиданных" | "datacompositionsettings" => {
             "НастройкиКомпоновкиДанных".into()
         }
@@ -1519,9 +1534,11 @@ struct CatalogObjectState {
     description: String,
     marked: bool,
     attrs: RowMap<Value>,
+    sections: RowMap<Vec<crate::core::TabularRow>>,
     extra: BTreeMap<String, Value>,
     exchange: BTreeMap<String, Value>,
     written: bool,
+    modified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1537,17 +1554,24 @@ struct DocumentObjectState {
     /// section canonical name -> rows (each row is column canonical name -> value)
     sections: RowMap<Vec<crate::core::TabularRow>>,
     written: bool,
+    modified: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TabOwner {
+    Document(usize),
+    Catalog(usize),
 }
 
 #[derive(Debug, Clone)]
 struct TabularSectionState {
-    doc_id: usize,
+    owner: TabOwner,
     section: String,
 }
 
 #[derive(Debug, Clone)]
 struct TabularRowState {
-    doc_id: usize,
+    owner: TabOwner,
     section: String,
     row: usize,
 }
@@ -2605,12 +2629,19 @@ pub struct Interp {
     /// Text of the error caught by the innermost exception handler; exposed
     /// through `ОписаниеОшибки`/`ИнформацияОбОшибке` while the handler runs.
     last_error: Option<String>,
+    /// Synthetic metadata-object identifier UUIDs -> full metadata names.
+    metadata_identifier_names: HashMap<String, String>,
     /// Modeled temporary storage used by `ПоместитьВоВременноеХранилище` /
     /// `ПолучитьИзВременногоХранилища`.
     temp_storage: HashMap<String, Value>,
     temp_counter: u64,
+    /// Modeled `УстановитьПривилегированныйРежим` flag read by
+    /// `ПривилегированныйРежим()`.
+    privileged_mode: bool,
     /// Parsed common modules keyed by lowercase module name.
     common_module_cache: HashMap<String, Rc<CommonModuleProgram>>,
+    /// Cache of common-module name lookups (`norm(name) -> canonical name`).
+    common_module_name_cache: HashMap<String, Option<String>>,
     /// Cached return values of common-module functions with
     /// `ВозвратЗначенийФункций = В течение сеанса` (`return_values_reuse == 2`),
     /// keyed by module, routine and argument values (`ПовтИсп` modules).
@@ -2675,6 +2706,8 @@ pub struct Interp {
     form_pages: BTreeMap<usize, Value>,
     /// Modeled runtime `УсловноеОформление` form collection items.
     conditional_appearance_items: Vec<ConditionalAppearanceItemState>,
+    /// `УсловноеОформление.ИдентификаторПользовательскойНастройки`.
+    conditional_appearance_user_settings_id: String,
     /// Modeled `ДинамическийСписок` form attribute parameters and filter items
     /// keyed by lowercase attribute name.
     dynamic_list_params: BTreeMap<String, BTreeMap<String, Value>>,
@@ -2791,6 +2824,7 @@ fn begin_working_db(db: &mut Db, interp: &mut Interp, writable: bool) {
     let mut working = db.clone();
     working.config = real_config;
     interp.db = Some(working);
+    interp.common_module_name_cache.clear();
     interp.db_writable = writable;
 }
 
@@ -3416,10 +3450,13 @@ impl Interp {
             debugger: None,
             debug_hook: None,
             last_error: None,
+            metadata_identifier_names: HashMap::new(),
             temp_storage: HashMap::new(),
             temp_counter: 0,
+            privileged_mode: false,
             common_module_cache: HashMap::new(),
-        common_return_cache: HashMap::new(),
+            common_module_name_cache: HashMap::new(),
+            common_return_cache: HashMap::new(),
             common_module_vars: HashMap::new(),
             common_stack: Vec::new(),
             session_params: BTreeMap::new(),
@@ -3447,6 +3484,7 @@ impl Interp {
             form_object_props: BTreeMap::new(),
             form_pages: BTreeMap::new(),
             conditional_appearance_items: Vec::new(),
+            conditional_appearance_user_settings_id: String::new(),
             dynamic_list_params: BTreeMap::new(),
             dynamic_list_filters: BTreeMap::new(),
             dynamic_list_props: BTreeMap::new(),
@@ -3568,7 +3606,8 @@ impl Interp {
         self.form_parameters.clear();
         self.form_parameter_cases.clear();
         for (name, value) in &context.parameters {
-            self.set_form_parameter(name, value.clone());
+            let value = self.materialize_form_collection_default(value.clone());
+            self.set_form_parameter(name, value);
         }
 
         // Elements.
@@ -3666,6 +3705,7 @@ impl Interp {
                     continue;
                 }
                 let key = norm(name);
+                let value = self.materialize_form_collection_default(value.clone());
                 self.form_attribute_cases
                     .insert(key.clone(), name.clone());
                 self.form_attributes
@@ -3682,7 +3722,7 @@ impl Interp {
                         .props
                         .insert("значение".to_string(), value.clone());
                 }
-                self.frames[0].insert(key, value.clone());
+                self.frames[0].insert(key, value);
             }
             self.form_attributes_declared = true;
         }
@@ -4434,7 +4474,56 @@ impl Interp {
                 }
             }
         }
+        for ts in &meta.tabular_sections {
+            let cols: Vec<String> = ts.attributes.iter().map(|a| a.name.clone()).collect();
+            s.insert(
+                ts.name.clone(),
+                Self::data_form_collection_marker(&cols, Vec::new()),
+            );
+        }
         Value::Structure(s)
+    }
+
+    fn data_form_collection_marker(columns: &[String], items: Vec<Value>) -> Value {
+        let mut m = BTreeMap::new();
+        m.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ДанныеФормыКоллекция".into()),
+        );
+        m.insert(ITEMS_KEY.to_string(), Value::Array(items));
+        m.insert(
+            "Колонки".to_string(),
+            Value::Array(columns.iter().map(|c| Value::String(c.clone())).collect()),
+        );
+        Value::Structure(m)
+    }
+
+    fn current_object_tabular_columns(&self, key: &str) -> Option<Vec<String>> {
+        let db = self.db.as_ref()?;
+        let kind = self.form_object_kind.as_ref()?;
+        let meta = db
+            .config
+            .objects
+            .iter()
+            .find(|o| &o.kind == kind && names_eq(&o.name, &self.form_object_name))?;
+        let ts = meta
+            .tabular_sections
+            .iter()
+            .find(|t| names_eq(&t.name, key))?;
+        Some(ts.attributes.iter().map(|a| a.name.clone()).collect())
+    }
+
+    fn wrap_form_data_collection(&self, key: &str, value: Value) -> Value {
+        if matches!(value, Value::Array(_)) {
+            if let Some(cols) = self.current_object_tabular_columns(key) {
+                let items = match value {
+                    Value::Array(items) => items,
+                    _ => Vec::new(),
+                };
+                return Self::data_form_collection_marker(&cols, items);
+            }
+        }
+        value
     }
 
     fn standard_object_property(
@@ -4503,6 +4592,10 @@ impl Interp {
             .objects
             .iter()
             .find(|o| &o.kind == kind && names_eq(&o.name, &self.form_object_name))?;
+        if let Some(ts) = meta.tabular_sections.iter().find(|t| names_eq(&t.name, &k)) {
+            let cols: Vec<String> = ts.attributes.iter().map(|a| a.name.clone()).collect();
+            return Some(Self::data_form_collection_marker(&cols, Vec::new()));
+        }
         if let Some(attr) = meta.attributes.iter().find(|a| names_eq(&a.name, &k)) {
             let value = match &attr.ty {
                 crate::meta::TypeDef::Ref { object } => {
@@ -4654,8 +4747,9 @@ impl Interp {
                 "описаниетипов" => "ОписаниеТипов",
                 "хранилищезначения" => "ХранилищеЗначения",
                 "картинка" | "picture" | "image" => "Картинка",
-                "форма" | "form" => "Форма",
-                "объектформы" | "formobject" => "ОбъектФормы",
+                "форма" | "form" | "объектформы" | "formobject" => {
+                    "ФормаКлиентскогоПриложения"
+                }
                 _ => "Структура",
             },
             Value::Ref(r) => {
@@ -4933,6 +5027,10 @@ impl Interp {
             Value::String("УсловноеОформление".into()),
         );
         s.insert("Элементы".to_string(), self.conditional_elements_marker());
+        s.insert(
+            "ИдентификаторПользовательскойНастройки".to_string(),
+            Value::String(self.conditional_appearance_user_settings_id.clone()),
+        );
         Value::Structure(s)
     }
 
@@ -5584,6 +5682,13 @@ impl Interp {
         };
         if !self.form_items_map(kind).contains_key(&key) {
             if declared || name.trim().is_empty() {
+                if std::env::var_os("REMOVE1C_FORM_TRACE").is_some() {
+                    let known: Vec<&String> = self.form_items_map(kind).keys().take(80).collect();
+                    eprintln!(
+                        "[form-item] missing kind={} name={} declared={} known={:?}",
+                        kind, name, declared, known
+                    );
+                }
                 let what = match norm(kind).as_str() {
                     "командаформы" => "команда формы",
                     "реквизитформы" => "реквизит формы",
@@ -5650,6 +5755,11 @@ impl Interp {
             }
         }
         for (key, value) in &state.props {
+            if names_eq(key, "родитель") {
+                // `Родитель` is computed dynamically as an element/form marker,
+                // not the internal parent-name string.
+                continue;
+            }
             let stale: Vec<String> = s
                 .keys()
                 .filter(|existing| names_eq(existing, key))
@@ -5659,6 +5769,9 @@ impl Interp {
                 s.remove(&k);
             }
             s.insert(key.clone(), value.clone());
+        }
+        if !s.keys().any(|k| names_eq(k, "выделенныестроки")) {
+            s.insert("ВыделенныеСтроки".to_string(), Value::Array(Vec::new()));
         }
         Value::Structure(s)
     }
@@ -5737,6 +5850,18 @@ impl Interp {
         };
         if !self.form_items_map_mut(kind).contains_key(&key) {
             if declared || item_name.trim().is_empty() {
+                if std::env::var_os("REMOVE1C_FORM_TRACE").is_some() {
+                    let known: Vec<String> = self
+                        .form_items_map_mut(kind)
+                        .keys()
+                        .take(80)
+                        .cloned()
+                        .collect();
+                    eprintln!(
+                        "[form-action] missing kind={} name={} known={:?}",
+                        kind, item_name, known
+                    );
+                }
                 return Err(LangError::Runtime(format!(
                     "элемент формы не найден: {}",
                     item_name
@@ -6274,6 +6399,7 @@ impl Interp {
     /// raise a runtime error in this mode.
     pub fn run_with_db(&mut self, db: &Db, module: &Module) -> Result<(), LangError> {
         self.db = Some(db.clone());
+        self.common_module_name_cache.clear();
         self.db_writable = false;
         let result = self.run(module);
         self.db = None;
@@ -6665,10 +6791,10 @@ impl Interp {
             }
             if ctx.key.starts_with("\u{1}object:") {
                 if let Some(v) = self.form_object_props.get(&key) {
-                    return Some(v.clone());
+                    return Some(self.wrap_form_data_collection(&key, v.clone()));
                 }
                 if let Some(v) = self.object_default_property(&key) {
-                    return Some(v);
+                    return Some(self.wrap_form_data_collection(&key, v));
                 }
             }
             return None;
@@ -7000,6 +7126,9 @@ impl Interp {
                                 | "метаданныеподсистемы"
                                 | "метаданныеопределяемыетипы"
                                 | "метаданныеобщиемодули"
+                                | "данныеформыколлекция"
+                                | "formdatacollection"
+                                | "вариантынастроеккомпоновкиданных"
                         );
                         if matches!(
                             collection_kind.as_str(),
@@ -7067,18 +7196,16 @@ impl Interp {
                     }
                     // 1C: iterating a tabular section yields row handles.
                     Value::TabularSection(id) => {
-                        let (doc_id, section) = self.section_parts(id)?;
+                        let (owner, section) = self.section_parts(id)?;
                         let n = self
-                            .document_objects
-                            .get(doc_id)
-                            .and_then(|d| d.sections.get(&section))
+                            .tabular_owner_rows(owner, &section)
                             .map(|r| r.len())
                             .unwrap_or(0);
                         let mut items = Vec::with_capacity(n);
                         for row in 0..n {
                             let handle = self.tab_rows.len();
                             self.tab_rows.push(TabularRowState {
-                                doc_id,
+                                owner,
                                 section: section.clone(),
                                 row,
                             });
@@ -7874,6 +8001,10 @@ impl Interp {
                         "ПользователиИнформационнойБазы",
                         "ПользователиИнформационнойБазы",
                     )),
+                    "системавзаимодействия" | "collaborationsystem" => Ok(named_marker(
+                        "СистемаВзаимодействия",
+                        "СистемаВзаимодействия",
+                    )),
                     "клиентскоеприложение" | "clientapplication" => Ok(named_marker(
                         "КлиентскоеПриложение",
                         "КлиентскоеПриложение",
@@ -7896,6 +8027,20 @@ impl Interp {
                     | "datacompositioncomparisontype" => {
                         Ok(named_marker("Перечисление", "ВидСравненияКомпоновкиДанных"))
                     }
+                    "вариантстандартнойдатыначала" | "standarddatebeginvariant" => Ok(
+                        named_marker("Перечисление", "ВариантСтандартнойДатыНачала"),
+                    ),
+                    "положениекоманднойпанелиформы" | "formcommandbarposition" => {
+                        Ok(named_marker(
+                            "Перечисление",
+                            "ПоложениеКоманднойПанелиФормы",
+                        ))
+                    }
+                    "положениекоманднойпанелиэлементаформы"
+                    | "formitemcommandbarposition" => Ok(named_marker(
+                        "Перечисление",
+                        "ПоложениеКоманднойПанелиЭлементаФормы",
+                    )),
                     "типгруппировкикомпоновкиданных"
                     | "datacompositiongroupingtype" => {
                         Ok(named_marker("Перечисление", "ТипГруппировкиКомпоновкиДанных"))
@@ -7966,9 +8111,17 @@ impl Interp {
                     "отображениегруппыкнопок" | "buttongrouprepresentation" => {
                         Ok(named_marker("Перечисление", "ОтображениеГруппыКнопок"))
                     }
+                    "виддекорацииформы" | "decorationformkind" => Ok(named_marker(
+                        "Перечисление",
+                        "ВидДекорацииФормы",
+                    )),
                     "видгруппыформы" | "groupformkind" => {
                         Ok(named_marker("Перечисление", "ВидГруппыФормы"))
                     }
+                    "начальноеотображениедерева" | "initialtreeview" => Ok(named_marker(
+                        "Перечисление",
+                        "НачальноеОтображениеДерева",
+                    )),
                     "использованиетекущейстроки" | "usecurrentrow" => {
                         Ok(named_marker("Перечисление", "ИспользованиеТекущейСтроки"))
                     }
@@ -8900,6 +9053,7 @@ impl Interp {
                                 | "datacompositionschemadatasets"
                                 | "параметрысхемыкомпоновкиданных"
                                 | "datacompositionschemaparameters"
+                                | "вариантынастроеккомпоновкиданных"
                         ) {
                             let items = self.marker_collection_items(&s);
                             let idx = n as isize;
@@ -8965,6 +9119,26 @@ impl Interp {
                         self.vt_column_marker_at(id, idx)
                     }
                     (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_get(id, &k),
+                    (Value::ValueTableRow(id), Value::Number(n)) => {
+                        let (table_id, row_idx) = self.vt_row_parts(id)?;
+                        let col = self
+                            .value_tables
+                            .get(table_id)
+                            .and_then(|t| t.columns.get(n.max(0.0) as usize).cloned())
+                            .ok_or_else(|| {
+                                LangError::Runtime(
+                                    "индекс колонки вне границ таблицы значений".into(),
+                                )
+                            })?;
+                        let value = self
+                            .value_tables
+                            .get(table_id)
+                            .and_then(|t| t.rows.get(row_idx))
+                            .and_then(|r| r.get(&col))
+                            .cloned()
+                            .unwrap_or(Value::Undefined);
+                        Ok(value)
+                    }
                     (t, i) => Err(LangError::Runtime(format!(
                         "индексация {} значением {} не поддерживается",
                         t, i
@@ -9703,26 +9877,36 @@ impl Interp {
         Ok(Some(self.call_method(&manager, method_key, args)?))
     }
 
-    fn common_module_name(&self, name: &str) -> Option<String> {
-        let db = self.db.as_ref()?;
-        if let Some(m) = db
-            .config
-            .common_modules
-            .iter()
-            .find(|m| names_eq(&m.name, name))
-        {
-            return Some(m.name.clone());
+    fn common_module_name(&mut self, name: &str) -> Option<String> {
+        let key = name.to_lowercase();
+        if let Some(cached) = self.common_module_name_cache.get(&key) {
+            return cached.clone();
         }
-        if names_eq(name, "ОбработкаОшибок") {
-            return Some("ОбработкаОшибок".to_string());
-        }
-        // Image-only (compiled) common modules are also addressable by name
-        // (`Модуль.Метод(...)`); their exports are dispatched through
-        // `call_common_module_exported` -> `try_call_compiled_common_module`.
-        db.config
-            .compiled_common_modules()
-            .find(|(n, _)| names_eq(n, name))
-            .map(|(n, _)| n.to_string())
+        let resolved = {
+            let db = self.db.as_ref()?;
+            if let Some(m) = db
+                .config
+                .common_modules
+                .iter()
+                .find(|m| names_eq(&m.name, name))
+            {
+                Some(m.name.clone())
+            } else if names_eq(name, "ОбработкаОшибок") {
+                Some("ОбработкаОшибок".to_string())
+            } else {
+                // Image-only (compiled) common modules are also addressable by
+                // name (`Модуль.Метод(...)`); their exports are dispatched
+                // through `call_common_module_exported` ->
+                // `try_call_compiled_common_module`.
+                db.config
+                    .compiled_common_modules()
+                    .find(|(n, _)| names_eq(n, name))
+                    .map(|(n, _)| n.to_string())
+            }
+        };
+        self.common_module_name_cache
+            .insert(key, resolved.clone());
+        resolved
     }
 
     /// Resolves an unqualified enum value name inside the module of that
@@ -9837,6 +10021,57 @@ impl Interp {
                 _ => Ok(Value::String(String::new())),
             };
         }
+        {
+            match method_norm.as_str() {
+                "идентификаторыобъектовметаданных"
+                | "metadataobjectsidentifiers" => {
+                    let first = args.first().cloned().unwrap_or(Value::Undefined);
+                    let names: Vec<String> = match &first {
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(value_metadata_full_name)
+                            .collect(),
+                        other => value_metadata_full_name(other).into_iter().collect(),
+                    };
+                    let pairs: Vec<(Value, Value)> = names
+                        .into_iter()
+                        .map(|full| {
+                            let r = synthetic_metadata_identifier_ref(&full);
+                            self.metadata_identifier_names
+                                .insert(r.key.clone(), full.clone());
+                            (Value::String(full), Value::Ref(r))
+                        })
+                        .collect();
+                    return Ok(Value::Map(pairs));
+                }
+                "идентификаторобъектаметаданных" | "metadataobjectidentifier" => {
+                    let full = args
+                        .first()
+                        .and_then(value_metadata_full_name)
+                        .unwrap_or_default();
+                    let r = synthetic_metadata_identifier_ref(&full);
+                    self.metadata_identifier_names
+                        .insert(r.key.clone(), full);
+                    return Ok(Value::Ref(r));
+                }
+                "объектметаданныхпоидентификатору" | "metadataobjectbyidentifier" => {
+                    let full = match args.first() {
+                        Some(Value::Ref(r)) => self
+                            .metadata_identifier_names
+                            .get(&r.key)
+                            .cloned()
+                            .unwrap_or_default(),
+                        Some(other) => value_metadata_full_name(other).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    if full.is_empty() {
+                        return Ok(Value::Undefined);
+                    }
+                    return self.metadata_find_full(&full);
+                }
+                _ => {}
+            }
+        }
         if matches!(
             module_norm.as_str(),
             "стандартныеподсистемыклиент" | "standardsubsystemsclient"
@@ -9925,6 +10160,19 @@ impl Interp {
             ] {
                 params.insert(key.to_string(), Value::Structure(BTreeMap::new()));
             }
+            let mut style_elements = BTreeMap::new();
+            style_elements.insert(
+                MARKER_KEY.to_string(),
+                Value::String("ЭлементыСтиля".to_string()),
+            );
+            style_elements.insert(
+                NAME_KEY.to_string(),
+                Value::String("ЭлементыСтиля".to_string()),
+            );
+            params.insert(
+                "ЭлементыСтиля".to_string(),
+                Value::Structure(style_elements),
+            );
             params.insert("ГлавныйУзел".to_string(), Value::Undefined);
             return Ok(Value::Structure(params));
         }
@@ -10010,10 +10258,8 @@ impl Interp {
         // even when the only assignment is inside a branch that is not taken.
         // Do not shadow module/global variables or form attributes that are
         // already bound in the enclosing scope.
-        let mut assigned = Vec::new();
-        collect_assigned_vars(&f.body, &mut assigned);
-        for name in assigned {
-            let key = norm(&name);
+        for name in &f.assigned_vars {
+            let key = norm(name);
             let already_bound = if let Some(module_key) = module_key {
                 self.common_module_vars
                     .get(module_key)
@@ -11199,9 +11445,12 @@ impl Interp {
             // Modeled UI / transaction / diagnostic entry points: accepted as
             // no-ops (the headless interpreter has no interactive shell or
             // transaction manager) so object modules using them keep running.
-            "установитьпривилегированныйрежим"
-            | "setprivilegedmode"
-            | "закрыть"
+            "установитьпривилегированныйрежим" | "setprivilegedmode" => {
+                let enabled = args.first().map(|v| v.truthy()).unwrap_or(false);
+                self.privileged_mode = enabled;
+                Ok(Value::Undefined)
+            }
+            "закрыть"
             | "close"
             | "показатьзначение"
             | "showvalue"
@@ -11753,9 +12002,12 @@ impl Interp {
             "текущийрежимзапуска" | "currentlaunchmode" => {
                 Ok(Value::String("УправляемоеПриложение".into()))
             }
-            "привилегированныйрежим" | "privilegedmode"
-            | "безопасныйрежим" | "safemode"
-            | "транзакцияактивна" | "transactionactive" => Ok(Value::Bool(false)),
+            "привилегированныйрежим" | "privilegedmode" => {
+                Ok(Value::Bool(self.privileged_mode))
+            }
+            "безопасныйрежим" | "safemode" | "транзакцияактивна" | "transactionactive" => {
+                Ok(Value::Bool(false))
+            }
             "установитьбезопасныйрежим" | "setsafemode"
             | "установитьбезопасныйрежимразделенияданных" | "setsafeseparationmode"
             | "установитьбезопасныйрежимразделенияданныхсервер" => Ok(Value::Undefined),
@@ -13238,29 +13490,25 @@ impl Interp {
                 let rh = self.tab_rows.get(*row_id).ok_or_else(|| {
                     LangError::Runtime("строка табличной части не найдена".into())
                 })?;
-                let doc = self
-                    .document_objects
-                    .get(rh.doc_id)
-                    .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-                let row = doc
-                    .sections
-                    .get(&rh.section)
+                let row = self
+                    .tabular_owner_rows(rh.owner, &rh.section)
                     .and_then(|rows| rows.get(rh.row))
                     .ok_or_else(|| {
                         LangError::Runtime("строка табличной части не найдена".into())
                     })?;
                 let mut out = Vec::new();
-                if let Some(ts) = doc
-                    .meta
-                    .tabular_sections
-                    .iter()
-                    .find(|t| t.name == rh.section)
-                {
-                    for a in &ts.attributes {
-                        out.push((
-                            a.name.clone(),
-                            row.get(&a.name).cloned().unwrap_or(Value::Undefined),
-                        ));
+                if let Some(meta) = self.tabular_owner_meta(rh.owner) {
+                    if let Some(ts) = meta
+                        .tabular_sections
+                        .iter()
+                        .find(|t| t.name == rh.section)
+                    {
+                        for a in &ts.attributes {
+                            out.push((
+                                a.name.clone(),
+                                row.get(&a.name).cloned().unwrap_or(Value::Undefined),
+                            ));
+                        }
                     }
                 }
                 Ok(out)
@@ -13516,19 +13764,17 @@ impl Interp {
                         let rh = self.tab_rows.get(*row_id).ok_or_else(|| {
                             LangError::Runtime("строка табличной части не найдена".into())
                         })?;
-                        let doc = self.document_objects.get(rh.doc_id).ok_or_else(|| {
-                            LangError::Runtime("документ не найден".into())
-                        })?;
-                        doc.meta
-                            .tabular_sections
-                            .iter()
-                            .find(|t| t.name == rh.section)
-                            .and_then(|ts| {
-                                ts.attributes
-                                    .iter()
-                                    .find(|a| names_eq(&a.name, name))
-                                    .map(|a| a.name.clone())
-                            })
+                        self.tabular_owner_meta(rh.owner).and_then(|meta| {
+                            meta.tabular_sections
+                                .iter()
+                                .find(|t| t.name == rh.section)
+                                .and_then(|ts| {
+                                    ts.attributes
+                                        .iter()
+                                        .find(|a| names_eq(&a.name, name))
+                                        .map(|a| a.name.clone())
+                                })
+                        })
                     };
                     if let Some(col) = canonical {
                         self.set_row_property(*row_id, &col, value.clone())?;
@@ -13903,7 +14149,9 @@ impl Interp {
                         "командаформы" | "formcommand" => "КомандаФормы".into(),
                         "реквизитформы" | "formattribute" => "РеквизитФормы".into(),
                         "панельформы" | "formpanel" => "Панель".into(),
-                        "форма" | "form" => "Форма".into(),
+                        "форма" | "form" | "объектформы" | "formobject" => {
+                            "ФормаКлиентскогоПриложения".into()
+                        }
                         "условноеоформлениекд" => {
                             "УсловноеОформлениеКомпоновкиДанных".into()
                         }
@@ -14240,18 +14488,16 @@ impl Interp {
     }
 
     fn common_modules_collection(&self) -> Value {
-        let items: Vec<Value> = self
-            .db
-            .as_ref()
-            .map(|db| {
-                db.config
-                    .common_modules
-                    .iter()
-                    .map(|m| self.common_module_meta_marker(m))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self::collection_marker("МетаданныеОбщиеМодули", "ОбщиеМодули", items)
+        // Lightweight collection marker: `Найти`/`Содержит` query the
+        // configuration directly and iteration builds markers on demand.
+        let mut s = BTreeMap::new();
+        s.insert(
+            MARKER_KEY.to_string(),
+            Value::String("МетаданныеОбщиеМодули".into()),
+        );
+        s.insert(NAME_KEY.to_string(), Value::String("ОбщиеМодули".into()));
+        s.insert("Имя".to_string(), Value::String("ОбщиеМодули".into()));
+        Value::Structure(s)
     }
 
     fn defined_type_marker(&self, name: &str) -> Value {
@@ -14495,6 +14741,19 @@ impl Interp {
             return (0..count)
                 .map(|index| self.dynamic_list_filter_item_marker(own, index))
                 .collect();
+        }
+        if marker_kind_text == "метаданныеобщиемодули" {
+            return self
+                .db
+                .as_ref()
+                .map(|db| {
+                    db.config
+                        .common_modules
+                        .iter()
+                        .map(|m| self.common_module_meta_marker(m))
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         if marker_kind_text == "списокзначений" {
             if let Some(id) = s.get(ID_KEY).and_then(|v| v.as_number()).map(|n| n as usize) {
@@ -15290,6 +15549,12 @@ impl Interp {
                         Value::Ref(r) => self.ref_property(&r, name)?,
                         _ => Value::Undefined,
                     };
+                    if marker_kind(&value)
+                        .map(|k| names_eq(k, "ДанныеФормыКоллекция"))
+                        .unwrap_or(false)
+                    {
+                        return Ok(value);
+                    }
                     if let Value::Array(items) = value {
                         let mut m = BTreeMap::new();
                         m.insert(
@@ -15318,10 +15583,64 @@ impl Interp {
                     coll.insert(NAME_KEY.to_string(), Value::String(own_name.to_string()));
                     Ok(Value::Structure(coll))
                 }
+                "команднаяпанель" | "commandbar" => {
+                    let key = format!("{}команднаяпанель", norm(own_name));
+                    let found = self
+                        .form_elements
+                        .get(&key)
+                        .map(|st| st.name.clone())
+                        .or_else(|| {
+                            self.form_elements
+                                .values()
+                                .find(|st| {
+                                    st.props
+                                        .iter()
+                                        .find(|(k, _)| names_eq(k, "родитель"))
+                                        .map(|(_, v)| names_eq(&v.to_1c_string(), own_name))
+                                        .unwrap_or(false)
+                                        && norm(&st.name).ends_with("команднаяпанель")
+                                })
+                                .map(|st| st.name.clone())
+                        });
+                    if let Some(name) = found {
+                        self.form_item_marker("ЭлементФормы", &name)
+                    } else {
+                        Ok(Value::Undefined)
+                    }
+                }
                 "списоквыбора" | "choicelist" => Ok(self.new_value_list_marker()),
                 "контекстное меню" | "contextmenu" => Ok(Value::Undefined),
                 _ => {
                     let key = norm(name);
+                    if matches!(key.as_str(), "родитель" | "parent") {
+                        let parent_name = self
+                            .form_elements
+                            .get(&norm(own_name))
+                            .and_then(|state| {
+                                state
+                                    .props
+                                    .iter()
+                                    .find(|(k, _)| names_eq(k, "родитель"))
+                                    .map(|(_, v)| v.to_1c_string())
+                            })
+                            .unwrap_or_default();
+                        let trimmed = parent_name.trim();
+                        if !trimmed.is_empty() {
+                            let candidate = self
+                                .form_elements
+                                .contains_key(&norm(trimmed))
+                                .then(|| trimmed.to_string())
+                                .or_else(|| {
+                                    trimmed.rsplit('.').next().map(str::to_string).filter(
+                                        |short| self.form_elements.contains_key(&norm(short)),
+                                    )
+                                });
+                            if let Some(parent) = candidate {
+                                return self.form_item_marker("ЭлементФормы", &parent);
+                            }
+                        }
+                        return Ok(self.form_marker());
+                    }
                     if let Some(value) = self
                         .form_elements
                         .get(&norm(own_name))
@@ -15334,6 +15653,7 @@ impl Interp {
                         "имя" | "name" => Ok(Value::String(own_name.to_string())),
                         "заголовок" | "title" => Ok(Value::String(String::new())),
                         "путькданным" | "datapath" => Ok(Value::String(String::new())),
+                        "выделенныестроки" | "selectedrows" => Ok(Value::Array(Vec::new())),
                         "видимость" | "visible" | "доступность" | "enabled" => {
                             Ok(Value::Bool(true))
                         }
@@ -16461,6 +16781,10 @@ impl Interp {
             },
             "условноеоформление" | "conditionalappearance" => match norm(name).as_str() {
                 "элементы" | "elements" | "items" => Ok(self.conditional_elements_marker()),
+                "идентификаторпользовательскойнастройки"
+                | "usersettingsidentifier" => Ok(Value::String(
+                    self.conditional_appearance_user_settings_id.clone(),
+                )),
                 _ => Err(LangError::Runtime(format!(
                     "у УсловноеОформление нет свойства {}",
                     name
@@ -16695,7 +17019,8 @@ impl Interp {
                     ))),
                 }
             }
-            "форма" | "form" => match norm(name).as_str() {
+            "форма" | "form" | "формаклиентскогоприложения"
+            | "formclientapplication" => match norm(name).as_str() {
                 "элементы" | "elements" | "элементыформы" | "formitems" => {
                     Ok(self.form_collection_marker("ЭлементыФормы"))
                 }
@@ -16875,6 +17200,11 @@ impl Interp {
                 "движения" | "movements" => {
                     Ok(s.get("Движения").cloned().unwrap_or(Value::Undefined))
                 }
+                "вводитсянаосновании" | "inputbasedon" => Ok(Self::collection_marker(
+                    "МетаданныеКоллекция",
+                    "ВводитсяНаОсновании",
+                    Vec::new(),
+                )),
                 "состав" | "content" => Ok(s
                     .iter()
                     .find(|(k, _)| names_eq(k, name))
@@ -16897,6 +17227,7 @@ impl Interp {
                         | "формы" | "forms" | "команды" | "commands" | "макеты" | "templates"
                         | "значенияперечисления" | "enumvalues"
                         | "периодичностьрегистрасведений" | "inforegisterperiodicity"
+                        | "основнаясхемакомпоновкиданных" | "maindatacompositionschema"
                         | "хранение" | "storage"
                 ) => Ok(s
                     .iter()
@@ -17261,7 +17592,7 @@ impl Interp {
                     .map(|(_, v)| v.clone())
                     .filter(|v| !matches!(v, Value::Undefined))
                 {
-                    return Ok(value);
+                    return Ok(self.wrap_form_data_collection(&key, value));
                 }
                 if let Some(value) = self
                     .form_object_props
@@ -17269,7 +17600,7 @@ impl Interp {
                     .cloned()
                     .filter(|v| !matches!(v, Value::Undefined))
                 {
-                    return Ok(value);
+                    return Ok(self.wrap_form_data_collection(&key, value));
                 }
                 if !self.form_object_module_key.is_empty() {
                     if let Some(value) = self
@@ -17283,10 +17614,10 @@ impl Interp {
                     }
                 }
                 if let Some(value) = self.form_attribute_current_value(&key) {
-                    return Ok(value);
+                    return Ok(self.wrap_form_data_collection(&key, value));
                 }
                 if let Some(value) = self.form_props.get(&key).cloned() {
-                    return Ok(value);
+                    return Ok(self.wrap_form_data_collection(&key, value));
                 }
                 match key.as_str() {
                     "метаданные" | "metadata" => Ok(self.form_object_metadata_marker()),
@@ -18036,6 +18367,17 @@ impl Interp {
                     "ПараметрыОповещения".to_string(),
                     vals.get(3).cloned().unwrap_or(Value::Undefined),
                 );
+                Ok(Value::Structure(s))
+            }
+            "стандартнаядатаначала" | "standarddatebegin" => {
+                let mut s = BTreeMap::new();
+                s.insert(
+                    MARKER_KEY.to_string(),
+                    Value::String("СтандартнаяДатаНачала".into()),
+                );
+                let variant = vals.first().cloned().unwrap_or(Value::Undefined);
+                s.insert("Вариант".to_string(), variant.clone());
+                s.insert("ВариантСтандартнойДатыНачала".to_string(), variant);
                 Ok(Value::Structure(s))
             }
             "полекомпоновкиданных" | "datacompositionfield" => {
@@ -19980,6 +20322,31 @@ impl Interp {
                     .collect();
                 Ok(dcs_collection_marker(
                     "ПараметрыСхемыКомпоновкиДанных",
+                    id,
+                    items,
+                ))
+            }
+            "вариантынастроек" | "settingsvariants" => {
+                let names = self.dcs_schemas[id].schema.variant_names.clone();
+                let items: Vec<Value> = names
+                    .into_iter()
+                    .map(|variant_name| {
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            MARKER_KEY.to_string(),
+                            Value::String("ВариантНастроекКомпоновкиДанных".into()),
+                        );
+                        m.insert("Имя".to_string(), Value::String(variant_name.clone()));
+                        m.insert(
+                            "Представление".to_string(),
+                            Value::String(variant_name.clone()),
+                        );
+                        m.insert("Синоним".to_string(), Value::String(variant_name));
+                        Value::Structure(m)
+                    })
+                    .collect();
+                Ok(dcs_collection_marker(
+                    "ВариантыНастроекКомпоновкиДанных",
                     id,
                     items,
                 ))
@@ -22399,6 +22766,36 @@ impl Interp {
                 }
             }
         }
+        if meta.kind == ObjectKind::Report {
+            if let Some(db) = &self.db {
+                let templates = db.config.data_composition_templates(&meta.name);
+                let main = templates
+                    .iter()
+                    .find(|t| names_eq(&t.name, "ОсновнаяСхемаКомпоновкиДанных"))
+                    .or_else(|| templates.first());
+                if let Some(t) = main {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("ОбъектМетаданных".into()),
+                    );
+                    m.insert("Имя".to_string(), Value::String(t.name.clone()));
+                    m.insert("Синоним".to_string(), Value::String(t.synonym.clone()));
+                    m.insert(
+                        "ПолноеИмя".to_string(),
+                        Value::String(format!("{}.Макет.{}", owner_full, t.name)),
+                    );
+                    m.insert(
+                        "ИмяКоллекции".to_string(),
+                        Value::String("Макеты".into()),
+                    );
+                    s.insert(
+                        "ОсновнаяСхемаКомпоновкиДанных".to_string(),
+                        Value::Structure(m),
+                    );
+                }
+            }
+        }
         let is_register = matches!(
             meta.kind,
             ObjectKind::InformationRegister
@@ -22536,17 +22933,128 @@ impl Interp {
                     }
                 }
             }
+            ObjectKind::Catalog => {
+                for name in [
+                    "Ссылка",
+                    "ПометкаУдаления",
+                    "Предопределенный",
+                    "ИмяПредопределенныхДанных",
+                    "Наименование",
+                    "Код",
+                    "Родитель",
+                    "Владелец",
+                    "ЭтоГруппа",
+                ] {
+                    push_std(name);
+                }
+            }
+            ObjectKind::Document => {
+                for name in [
+                    "Ссылка",
+                    "ПометкаУдаления",
+                    "Наименование",
+                    "Номер",
+                    "Дата",
+                    "Проведен",
+                ] {
+                    push_std(name);
+                }
+            }
+            ObjectKind::BusinessProcess => {
+                for name in [
+                    "Ссылка",
+                    "ПометкаУдаления",
+                    "Наименование",
+                    "Номер",
+                    "Дата",
+                    "Завершен",
+                    "Выполнен",
+                    "Автор",
+                ] {
+                    push_std(name);
+                }
+            }
+            ObjectKind::Task => {
+                for name in [
+                    "Ссылка",
+                    "ПометкаУдаления",
+                    "Наименование",
+                    "Номер",
+                    "Дата",
+                    "Выполнена",
+                    "Автор",
+                    "Исполнитель",
+                ] {
+                    push_std(name);
+                }
+            }
+            ObjectKind::ExchangePlan
+            | ObjectKind::ChartOfAccounts
+            | ObjectKind::ChartOfCharacteristicTypes
+            | ObjectKind::ChartOfCalculationTypes => {
+                for name in [
+                    "Ссылка",
+                    "ПометкаУдаления",
+                    "Наименование",
+                    "Код",
+                    "Родитель",
+                    "ЭтоГруппа",
+                ] {
+                    push_std(name);
+                }
+            }
+            ObjectKind::DocumentJournal => {
+                for name in ["Ссылка", "Номер", "Дата"] {
+                    push_std(name);
+                }
+            }
             _ => {}
         }
+        let ref_type = match meta.kind {
+            ObjectKind::Catalog => format!("СправочникСсылка.{}", meta.name),
+            ObjectKind::Document => format!("ДокументСсылка.{}", meta.name),
+            ObjectKind::BusinessProcess => format!("БизнесПроцессСсылка.{}", meta.name),
+            ObjectKind::Task => format!("ЗадачаСсылка.{}", meta.name),
+            ObjectKind::ExchangePlan => format!("ПланОбменаСсылка.{}", meta.name),
+            ObjectKind::ChartOfAccounts => format!("ПланСчетовСсылка.{}", meta.name),
+            ObjectKind::ChartOfCharacteristicTypes => {
+                format!("ПланВидовХарактеристикСсылка.{}", meta.name)
+            }
+            ObjectKind::ChartOfCalculationTypes => {
+                format!("ПланВидовРасчетаСсылка.{}", meta.name)
+            }
+            ObjectKind::DocumentJournal => format!("ЖурналДокументовСсылка.{}", meta.name),
+            _ => format!("Ссылка.{}", meta.name),
+        };
         let standard: Vec<Value> = standard_names
             .iter()
             .map(|name| {
-                Self::metadata_named_member_marker(
+                let mut item = Self::metadata_named_member_marker(
                     &owner_full,
                     "СтандартныеРеквизиты",
                     name,
                     name,
-                )
+                );
+                if let Value::Structure(fields) = &mut item {
+                    let lower = norm(name);
+                    let type_name = match lower.as_str() {
+                        "ссылка" => ref_type.clone(),
+                        "родитель" | "владелец" => ref_type.clone(),
+                        "пометкаудаления" | "предопределенный" | "этогруппа"
+                        | "проведен" | "завершен" | "выполнен" | "выполнена"
+                        | "автор" | "активность" => "Булево".to_string(),
+                        "имяпредопределенныхданных" => "Строка".to_string(),
+                        "дата" | "период" | "срокисполнения" => "Дата".to_string(),
+                        "номерстроки" => "Число".to_string(),
+                        _ => "Строка".to_string(),
+                    };
+                    fields.insert(
+                        "Тип".to_string(),
+                        Self::described_type_marker(&[type_name]),
+                    );
+                    fields.insert("Обязательный".to_string(), Value::Bool(false));
+                }
+                item
             })
             .collect();
         s.insert(
@@ -22688,6 +23196,25 @@ impl Interp {
             }
             return Ok(Value::Undefined);
         }
+        if names_eq(&r.object, "ИдентификаторыОбъектовМетаданных") {
+            let full = self.metadata_identifier_names.get(&r.key).cloned();
+            match prop.as_str() {
+                "полноеимя" | "fullname" => {
+                    if let Some(full) = full {
+                        return Ok(Value::String(full));
+                    }
+                }
+                "имя" | "name" | "наименование" | "description" | "представление" => {
+                    if let Some(full) = full {
+                        let short = full.rsplit('.').next().unwrap_or(&full).to_string();
+                        return Ok(Value::String(short));
+                    }
+                }
+                "ссылка" | "ref" => return Ok(Value::Ref(r.clone())),
+                "пустая" | "isempty" => return Ok(Value::Bool(r.key.is_empty())),
+                _ => {}
+            }
+        }
         if r.object.starts_with("Перечисление.") {
             return match prop.as_str() {
                 "ссылка" | "ref" => Ok(Value::Ref(r.clone())),
@@ -22747,12 +23274,14 @@ impl Interp {
                 .iter()
                 .find(|o| names_eq(&o.name, &r.object))
             {
-                if meta
+                if let Some(ts) = meta
                     .tabular_sections
                     .iter()
-                    .any(|t| names_eq(&t.name, name))
+                    .find(|t| names_eq(&t.name, name))
                 {
-                    return Ok(Value::Array(Vec::new()));
+                    let cols: Vec<String> =
+                        ts.attributes.iter().map(|a| a.name.clone()).collect();
+                    return Ok(Self::data_form_collection_marker(&cols, Vec::new()));
                 }
                 if let Some(attr) = meta
                     .attributes
@@ -22832,6 +23361,19 @@ impl Interp {
         }
         if r.key.is_empty() {
             return Ok(Value::Undefined);
+        }
+        if let Some(db) = &self.db {
+            if db.config.objects.iter().any(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::Catalog
+                        | ObjectKind::Document
+                        | ObjectKind::BusinessProcess
+                        | ObjectKind::Task
+                ) && names_eq(&o.name, &r.object)
+            }) {
+                return Ok(Value::Undefined);
+            }
         }
         Err(LangError::Runtime(format!(
             "объект {} не найден",
@@ -24652,6 +25194,7 @@ impl Interp {
                 obj.marked = item.marked;
                 obj.attrs = item.attrs;
                 obj.written = true;
+                obj.modified = false;
             }
         }
         Ok(Value::Undefined)
@@ -24684,6 +25227,7 @@ impl Interp {
                 doc.attrs = core.attrs;
                 doc.sections = core.tabular;
                 doc.written = true;
+                doc.modified = false;
             }
         }
         Ok(Value::Undefined)
@@ -24704,6 +25248,7 @@ impl Interp {
         }
         if let Some(obj) = self.catalog_objects.get_mut(id) {
             obj.written = false;
+            obj.modified = false;
             obj.code.clear();
         }
         Ok(Value::Undefined)
@@ -24725,6 +25270,7 @@ impl Interp {
         }
         if let Some(doc) = self.document_objects.get_mut(id) {
             doc.written = false;
+            doc.modified = false;
             doc.number.clear();
         }
         Ok(Value::Undefined)
@@ -24739,6 +25285,10 @@ impl Interp {
             }
             attrs.insert(a.name.clone(), a.ty.default_value());
         }
+        let mut sections = RowMap::new();
+        for ts in &meta.tabular_sections {
+            sections.insert(ts.name.clone(), Vec::new());
+        }
         let id = self.catalog_objects.len();
         self.catalog_objects.push(CatalogObjectState {
             meta,
@@ -24746,9 +25296,11 @@ impl Interp {
             description: String::new(),
             marked: false,
             attrs,
+            sections,
             extra: BTreeMap::new(),
             exchange: BTreeMap::new(),
             written: false,
+            modified: true,
         });
         Ok(Value::CatalogObject(id))
     }
@@ -24784,6 +25336,7 @@ impl Interp {
             exchange: BTreeMap::new(),
             sections,
             written: false,
+            modified: true,
         });
         Ok(Value::DocumentObject(id))
     }
@@ -24819,6 +25372,7 @@ impl Interp {
             exchange: BTreeMap::new(),
             sections,
             written: doc.written,
+            modified: false,
         });
         id
     }
@@ -24851,6 +25405,16 @@ impl Interp {
                 .entry(a.name.clone())
                 .or_insert_with(|| a.ty.default_value());
         }
+        let mut sections = item.tabular.clone();
+        for ts in &meta.tabular_sections {
+            let rows = sections.entry(ts.name.clone()).or_default();
+            for row in rows.iter_mut() {
+                for a in &ts.attributes {
+                    row.entry(a.name.clone())
+                        .or_insert_with(|| a.ty.default_value());
+                }
+            }
+        }
         let id = self.catalog_objects.len();
         self.catalog_objects.push(CatalogObjectState {
             meta: meta.clone(),
@@ -24858,9 +25422,11 @@ impl Interp {
             description: item.description.clone(),
             marked: item.marked,
             attrs,
+            sections,
             extra: BTreeMap::new(),
             exchange: BTreeMap::new(),
             written: !item.code.is_empty(),
+            modified: false,
         });
         id
     }
@@ -24876,7 +25442,7 @@ impl Interp {
             description: obj.description.clone(),
             attrs: obj.attrs.clone(),
             marked: obj.marked,
-            tabular: Default::default(),
+            tabular: obj.sections.clone(),
         })
     }
 
@@ -24936,6 +25502,24 @@ impl Interp {
             m.insert(ID_KEY.to_string(), Value::Number(id as f64));
             return Ok(Value::Structure(m));
         }
+        let cat_section = self
+            .catalog_objects
+            .get(id)
+            .and_then(|o| {
+                o.meta
+                    .tabular_sections
+                    .iter()
+                    .find(|t| names_eq(&t.name, name))
+                    .map(|t| t.name.clone())
+            });
+        if let Some(section) = cat_section {
+            let sid = self.tab_sections.len();
+            self.tab_sections.push(TabularSectionState {
+                owner: TabOwner::Catalog(id),
+                section,
+            });
+            return Ok(Value::TabularSection(sid));
+        }
         let obj = self
             .catalog_objects
             .get(id)
@@ -24951,6 +25535,20 @@ impl Interp {
                 }
             }
             "пометкаудаления" | "marked" => Ok(Value::Bool(obj.marked)),
+            "родитель" | "parent" | "владелец" | "owner" => Ok(lookup_attr(&obj.attrs, name)
+                .cloned()
+                .unwrap_or_else(|| Value::Ref(Ref::new(&obj.meta.name, "")))),
+            "этогруппа" | "isgroup" => Ok(Value::Bool(false)),
+            "предопределенный" | "predefined" => Ok(Value::Bool(
+                lookup_attr(&obj.attrs, "ИмяПредопределенныхДанных")
+                    .map(|v| !v.to_1c_string().trim().is_empty())
+                    .unwrap_or(false),
+            )),
+            "имяпредопределенныхданных" | "predefineddataname" => Ok(Value::String(
+                lookup_attr(&obj.attrs, "ИмяПредопределенныхДанных")
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default(),
+            )),
             _ => lookup_attr(&obj.attrs, name).cloned().ok_or_else(|| {
                 LangError::Runtime(format!(
                     "у элемента справочника {} нет свойства {}",
@@ -24986,6 +25584,22 @@ impl Interp {
                     Value::Bool(b) => b,
                     other => other.truthy(),
                 };
+                Ok(())
+            }
+            "родитель" | "parent" => {
+                obj.attrs.insert("Родитель".to_string(), value);
+                Ok(())
+            }
+            "владелец" | "owner" => {
+                obj.attrs.insert("Владелец".to_string(), value);
+                Ok(())
+            }
+            "этогруппа" | "isgroup" | "предопределенный" | "predefined" => Ok(()),
+            "имяпредопределенныхданных" | "predefineddataname" => {
+                obj.attrs.insert(
+                    "ИмяПредопределенныхДанных".to_string(),
+                    Value::String(value.to_1c_string()),
+                );
                 Ok(())
             }
             _ => {
@@ -25086,7 +25700,7 @@ impl Interp {
         if let Some(section) = section_opt {
             let sid = self.tab_sections.len();
             self.tab_sections.push(TabularSectionState {
-                doc_id: id,
+                owner: TabOwner::Document(id),
                 section,
             });
             return Ok(Value::TabularSection(sid));
@@ -25173,36 +25787,70 @@ impl Interp {
         }
     }
 
-    fn section_parts(&self, sec_id: usize) -> Result<(usize, String), LangError> {
+    fn section_parts(&self, sec_id: usize) -> Result<(TabOwner, String), LangError> {
         let s = self
             .tab_sections
             .get(sec_id)
             .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
-        Ok((s.doc_id, s.section.clone()))
+        Ok((s.owner, s.section.clone()))
+    }
+
+    fn tabular_owner_meta(&self, owner: TabOwner) -> Option<&MetadataObject> {
+        match owner {
+            TabOwner::Document(id) => self.document_objects.get(id).map(|o| &o.meta),
+            TabOwner::Catalog(id) => self.catalog_objects.get(id).map(|o| &o.meta),
+        }
+    }
+
+    fn tabular_owner_rows(
+        &self,
+        owner: TabOwner,
+        section: &str,
+    ) -> Option<&Vec<crate::core::TabularRow>> {
+        match owner {
+            TabOwner::Document(id) => self
+                .document_objects
+                .get(id)
+                .and_then(|o| o.sections.get(section)),
+            TabOwner::Catalog(id) => self
+                .catalog_objects
+                .get(id)
+                .and_then(|o| o.sections.get(section)),
+        }
+    }
+
+    fn tabular_owner_rows_mut(
+        &mut self,
+        owner: TabOwner,
+        section: &str,
+    ) -> Option<&mut Vec<crate::core::TabularRow>> {
+        match owner {
+            TabOwner::Document(id) => self
+                .document_objects
+                .get_mut(id)
+                .and_then(|o| o.sections.get_mut(section)),
+            TabOwner::Catalog(id) => self
+                .catalog_objects
+                .get_mut(id)
+                .and_then(|o| o.sections.get_mut(section)),
+        }
     }
 
     fn tabular_section_count(&self, sec_id: usize) -> Result<Value, LangError> {
-        let (doc_id, section) = self.section_parts(sec_id)?;
-        let doc = self
-            .document_objects
-            .get(doc_id)
-            .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-        let rows = doc
-            .sections
-            .get(&section)
+        let (owner, section) = self.section_parts(sec_id)?;
+        let rows = self
+            .tabular_owner_rows(owner, &section)
             .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
         Ok(Value::Number(rows.len() as f64))
     }
 
     fn add_tabular_row(&mut self, sec_id: usize) -> Result<Value, LangError> {
-        let (doc_id, section) = self.section_parts(sec_id)?;
+        let (owner, section) = self.section_parts(sec_id)?;
         let defaults = {
-            let doc = self
-                .document_objects
-                .get(doc_id)
-                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-            let ts = doc
-                .meta
+            let meta = self
+                .tabular_owner_meta(owner)
+                .ok_or_else(|| LangError::Runtime("владелец табличной части не найден".into()))?;
+            let ts = meta
                 .tabular_sections
                 .iter()
                 .find(|t| t.name == section)
@@ -25214,20 +25862,15 @@ impl Interp {
             map
         };
         let row_idx = {
-            let doc = self
-                .document_objects
-                .get_mut(doc_id)
-                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-            let rows = doc
-                .sections
-                .get_mut(&section)
+            let rows = self
+                .tabular_owner_rows_mut(owner, &section)
                 .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
             rows.push(defaults);
             rows.len() - 1
         };
         let id = self.tab_rows.len();
         self.tab_rows.push(TabularRowState {
-            doc_id,
+            owner,
             section,
             row: row_idx,
         });
@@ -25235,17 +25878,11 @@ impl Interp {
     }
 
     fn section_row_handle(&mut self, sec_id: usize, index: isize) -> Result<Value, LangError> {
-        let (doc_id, section) = self.section_parts(sec_id)?;
-        let len = {
-            let doc = self
-                .document_objects
-                .get(doc_id)
-                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-            doc.sections
-                .get(&section)
-                .map(|r| r.len())
-                .unwrap_or(0)
-        };
+        let (owner, section) = self.section_parts(sec_id)?;
+        let len = self
+            .tabular_owner_rows(owner, &section)
+            .map(|r| r.len())
+            .unwrap_or(0);
         if index < 0 || index as usize >= len {
             return Err(LangError::Runtime(format!(
                 "индекс строки табличной части {} вне диапазона (размер {})",
@@ -25254,7 +25891,7 @@ impl Interp {
         }
         let id = self.tab_rows.len();
         self.tab_rows.push(TabularRowState {
-            doc_id,
+            owner,
             section,
             row: index as usize,
         });
@@ -25262,14 +25899,9 @@ impl Interp {
     }
 
     fn clear_tabular_section(&mut self, sec_id: usize) -> Result<Value, LangError> {
-        let (doc_id, section) = self.section_parts(sec_id)?;
-        let doc = self
-            .document_objects
-            .get_mut(doc_id)
-            .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-        let rows = doc
-            .sections
-            .get_mut(&section)
+        let (owner, section) = self.section_parts(sec_id)?;
+        let rows = self
+            .tabular_owner_rows_mut(owner, &section)
             .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
         rows.clear();
         Ok(Value::Undefined)
@@ -25285,14 +25917,12 @@ impl Interp {
         filter: &Value,
         columns: &Value,
     ) -> Result<Value, LangError> {
-        let (doc_id, section) = self.section_parts(sec_id)?;
+        let (owner, section) = self.section_parts(sec_id)?;
         let (attrs, source_rows) = {
-            let doc = self
-                .document_objects
-                .get(doc_id)
-                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-            let ts = doc
-                .meta
+            let meta = self
+                .tabular_owner_meta(owner)
+                .ok_or_else(|| LangError::Runtime("владелец табличной части не найден".into()))?;
+            let ts = meta
                 .tabular_sections
                 .iter()
                 .find(|t| t.name == section)
@@ -25302,7 +25932,10 @@ impl Interp {
                 .iter()
                 .map(|a| (a.name.clone(), a.ty.clone()))
                 .collect();
-            let rows = doc.sections.get(&section).cloned().unwrap_or_default();
+            let rows = self
+                .tabular_owner_rows(owner, &section)
+                .cloned()
+                .unwrap_or_default();
             (attrs, rows)
         };
         let all_names: Vec<String> = attrs.iter().map(|(n, _)| n.clone()).collect();
@@ -25428,23 +26061,19 @@ impl Interp {
             .tab_rows
             .get(row_id)
             .ok_or_else(|| LangError::Runtime("строка табличной части не найдена".into()))?;
-        let doc = self
-            .document_objects
-            .get(rh.doc_id)
-            .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-        let row = doc
-            .sections
-            .get(&rh.section)
+        let row = self
+            .tabular_owner_rows(rh.owner, &rh.section)
             .and_then(|rows| rows.get(rh.row))
             .ok_or_else(|| LangError::Runtime("строка табличной части не найдена".into()))?;
-        if let Some(ts) = doc
-            .meta
-            .tabular_sections
-            .iter()
-            .find(|t| t.name == rh.section)
-        {
-            if let Some(attr) = ts.attributes.iter().find(|a| names_eq(&a.name, name)) {
-                return Ok(row.get(&attr.name).cloned().unwrap_or(Value::Undefined));
+        if let Some(meta) = self.tabular_owner_meta(rh.owner) {
+            if let Some(ts) = meta
+                .tabular_sections
+                .iter()
+                .find(|t| t.name == rh.section)
+            {
+                if let Some(attr) = ts.attributes.iter().find(|a| names_eq(&a.name, name)) {
+                    return Ok(row.get(&attr.name).cloned().unwrap_or(Value::Undefined));
+                }
             }
         }
         lookup_attr(row, name).cloned().ok_or_else(|| {
@@ -25461,20 +26090,18 @@ impl Interp {
         name: &str,
         value: Value,
     ) -> Result<(), LangError> {
-        let (doc_id, section, row_idx) = {
+        let (owner, section, row_idx) = {
             let rh = self
                 .tab_rows
                 .get(row_id)
                 .ok_or_else(|| LangError::Runtime("строка табличной части не найдена".into()))?;
-            (rh.doc_id, rh.section.clone(), rh.row)
+            (rh.owner, rh.section.clone(), rh.row)
         };
         let (col_name, is_number) = {
-            let doc = self
-                .document_objects
-                .get(doc_id)
-                .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-            let ts = doc
-                .meta
+            let meta = self
+                .tabular_owner_meta(owner)
+                .ok_or_else(|| LangError::Runtime("владелец табличной части не найден".into()))?;
+            let ts = meta
                 .tabular_sections
                 .iter()
                 .find(|t| t.name == section)
@@ -25496,13 +26123,8 @@ impl Interp {
         } else {
             value
         };
-        let doc = self
-            .document_objects
-            .get_mut(doc_id)
-            .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
-        let rows = doc
-            .sections
-            .get_mut(&section)
+        let rows = self
+            .tabular_owner_rows_mut(owner, &section)
             .ok_or_else(|| LangError::Runtime("табличная часть не найдена".into()))?;
         let row = rows
             .get_mut(row_idx)
@@ -25512,7 +26134,7 @@ impl Interp {
     }
 
     fn write_catalog_object(&mut self, id: usize) -> Result<Value, LangError> {
-        let (catalog_name, code, description, marked, attrs) = {
+        let (catalog_name, code, description, marked, attrs, sections) = {
             let obj = self
                 .catalog_objects
                 .get(id)
@@ -25523,6 +26145,7 @@ impl Interp {
                 obj.description.clone(),
                 obj.marked,
                 obj.attrs.clone(),
+                obj.sections.clone(),
             )
         };
         let ref_value = {
@@ -25534,12 +26157,14 @@ impl Interp {
                 if let Some(item) = db.catalog_item_mut(&catalog_name, &r.key) {
                     item.attrs = attrs;
                     item.marked = marked;
+                    item.tabular = sections;
                 }
                 r
             } else if let Some(item) = db.catalog_item_mut(&catalog_name, &code) {
                 item.description = description;
                 item.attrs = attrs;
                 item.marked = marked;
+                item.tabular = sections;
                 Ref::new(&catalog_name, &code)
             } else {
                 let r = db
@@ -25548,6 +26173,7 @@ impl Interp {
                 if let Some(item) = db.catalog_item_mut(&catalog_name, &r.key) {
                     item.attrs = attrs;
                     item.marked = marked;
+                    item.tabular = sections;
                 }
                 r
             }
@@ -25555,6 +26181,7 @@ impl Interp {
         if let Some(obj) = self.catalog_objects.get_mut(id) {
             obj.code = ref_value.key.clone();
             obj.written = true;
+            obj.modified = false;
         }
         Ok(Value::Ref(ref_value))
     }
@@ -25598,6 +26225,7 @@ impl Interp {
         if let Some(doc) = self.document_objects.get_mut(id) {
             doc.number = assigned.clone();
             doc.written = true;
+            doc.modified = false;
             if post {
                 doc.posted = true;
             }
@@ -25663,8 +26291,24 @@ impl Interp {
                     )))
                 }
             }
-            Value::CatalogObject(id) => self.set_catalog_property(*id, name, value),
-            Value::DocumentObject(id) => self.set_document_property(*id, name, value),
+            Value::CatalogObject(id) => {
+                let result = self.set_catalog_property(*id, name, value);
+                if result.is_ok() {
+                    if let Some(obj) = self.catalog_objects.get_mut(*id) {
+                        obj.modified = true;
+                    }
+                }
+                result
+            }
+            Value::DocumentObject(id) => {
+                let result = self.set_document_property(*id, name, value);
+                if result.is_ok() {
+                    if let Some(doc) = self.document_objects.get_mut(*id) {
+                        doc.modified = true;
+                    }
+                }
+                result
+            }
             Value::TabularRow(id) => self.set_row_property(*id, name, value),
             Value::ValueTableRow(id) => self.vt_row_set(*id, name, value),
             Value::Structure(s) => {
@@ -25783,6 +26427,15 @@ impl Interp {
                             .entry(key.clone())
                             .or_insert_with(|| name.to_string());
                         self.form_parameters.insert(key, value);
+                        Ok(())
+                    }
+                    "условноеоформление" | "conditionalappearance" => {
+                        if matches!(
+                            norm(name).as_str(),
+                            "идентификаторпользовательскойнастройки" | "usersettingsidentifier"
+                        ) {
+                            self.conditional_appearance_user_settings_id = value.to_1c_string();
+                        }
                         Ok(())
                     }
                     "страницаформы" | "formpage" => {
@@ -26315,6 +26968,24 @@ impl Interp {
             }
             (Value::TabularRow(id), Value::String(k)) => self.set_row_property(*id, &k, value),
             (Value::ValueTableRow(id), Value::String(k)) => self.vt_row_set(*id, &k, value),
+            (Value::ValueTableRow(id), Value::Number(n)) => {
+                let (table_id, row_idx) = self.vt_row_parts(*id)?;
+                let col = self
+                    .value_tables
+                    .get(table_id)
+                    .and_then(|t| t.columns.get(n.max(0.0) as usize).cloned())
+                    .ok_or_else(|| {
+                        LangError::Runtime(
+                            "индекс колонки вне границ таблицы значений".into(),
+                        )
+                    })?;
+                if let Some(table) = self.value_tables.get_mut(table_id) {
+                    if let Some(row) = table.rows.get_mut(row_idx) {
+                        row.insert(col, value);
+                    }
+                }
+                Ok(())
+            }
             (Value::Structure(s), Value::String(_)) => {
                 let kind = s
                     .get(MARKER_KEY)
@@ -26403,6 +27074,26 @@ impl Interp {
         let Expr::Var(var) = base else {
             return Ok(None);
         };
+        // Form-global `Параметры.<name>.<method>(...)`: mutate the nested
+        // parameter value in place on the interpreter's form parameters.
+        if self.get_var(var).is_none()
+            && matches!(norm(var).as_str(), "параметры" | "parameters")
+        {
+            let key = norm(member);
+            let found = self
+                .form_parameters
+                .keys()
+                .find(|k| names_eq(k, &key))
+                .cloned();
+            if let Some(found) = found {
+                if let Some(slot) = self.form_parameters.get_mut(&found) {
+                    if try_mutate_collection_value(slot, &m, args)? {
+                        return Ok(Some(Value::Undefined));
+                    }
+                }
+            }
+            return Ok(None);
+        }
         let mem = norm(member);
         let current = match self.get_var(var) {
             Some(v) => v,
@@ -27030,6 +27721,31 @@ impl Interp {
         Value::Structure(s)
     }
 
+    /// Form parameter/attribute defaults of collection types arrive from the
+    /// host as bare type markers (without an interpreter-side handle id). Turn
+    /// them into real modeled collection handles so methods like `Количество`,
+    /// `Добавить` and iteration work.
+    fn materialize_form_collection_default(&mut self, value: Value) -> Value {
+        if let Value::Structure(s) = &value {
+            let kind = s
+                .get(MARKER_KEY)
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if names_eq(kind, "СписокЗначений") {
+                let valid = s
+                    .get(ID_KEY)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as usize)
+                    .map(|id| id < self.value_lists.len())
+                    .unwrap_or(false);
+                if !valid {
+                    return self.new_value_list_marker();
+                }
+            }
+        }
+        value
+    }
+
     /// Creates a new empty modeled `СписокЗначений` and returns its marker
     /// (used for form element `СписокВыбора` properties).
     fn new_value_list_marker(&mut self) -> Value {
@@ -27344,6 +28060,23 @@ impl Interp {
             "очистить" | "clear" => {
                 if let Some(list) = self.value_lists.get_mut(list_id) {
                     list.items.clear();
+                }
+                Ok(Value::Undefined)
+            }
+            "сдвинуть" | "move" => {
+                let idx = arg(0).as_number().unwrap_or(-1.0) as isize;
+                let shift = arg(1).as_number().unwrap_or(0.0) as isize;
+                if let Some(list) = self.value_lists.get_mut(list_id) {
+                    let len = list.items.len() as isize;
+                    if idx < 0 || idx >= len {
+                        return Err(LangError::Runtime(format!(
+                            "СписокЗначений.Сдвинуть: индекс {} вне диапазона (размер {})",
+                            idx, len
+                        )));
+                    }
+                    let item = list.items.remove(idx as usize);
+                    let target = (idx + shift).clamp(0, len - 1);
+                    list.items.insert(target as usize, item);
                 }
                 Ok(Value::Undefined)
             }
@@ -27730,6 +28463,9 @@ impl Interp {
 
     fn tree_row_get_by_marker(&self, marker: &Value, name: &str) -> Result<Value, LangError> {
         let (tree_id, row_id) = self.tree_row_ids_by_marker(marker)?;
+        if matches!(norm(name).as_str(), "идентификатор" | "identifier" | "id") {
+            return Ok(Value::Number(row_id as f64));
+        }
         let column = self.tree_column(tree_id, name)?;
         let tree = self.tree_state(tree_id)?;
         let row = tree
@@ -28063,6 +28799,22 @@ impl Interp {
                 let rows = self.tree_find_rows(tree_id, None, &filter)?;
                 Ok(Value::Array(rows))
             }
+            "найтипоидентификатору" | "findbyid" => {
+                let wanted = match args.first() {
+                    Some(Value::Number(n)) => Some(n.max(0.0) as usize),
+                    Some(Value::String(text)) => text.trim().parse::<usize>().ok(),
+                    _ => None,
+                };
+                let found = wanted.and_then(|row_id| {
+                    self.value_trees.get(tree_id).and_then(|tree| {
+                        tree.rows
+                            .get(row_id)
+                            .filter(|row| row.alive)
+                            .map(|_| self.tree_row_marker(tree_id, row_id))
+                    })
+                });
+                Ok(found.unwrap_or(Value::Undefined))
+            }
             "скопировать" | "copy" => {
                 let state = self.tree_state(tree_id)?.clone();
                 let new_id = self.value_trees.len();
@@ -28085,12 +28837,26 @@ impl Interp {
                 Ok(Value::Undefined)
             }
             "выгрузитьколонку" | "unloadcolumn" => {
-                let col_name = args
-                    .first()
-                    .cloned()
-                    .unwrap_or(Value::Undefined)
-                    .to_1c_string();
-                let col = self.tree_column(tree_id, &col_name)?;
+                let col = match args.first() {
+                    Some(Value::Number(n)) => self
+                        .tree_state(tree_id)?
+                        .columns
+                        .get(n.max(0.0) as usize)
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в дереве значений",
+                                n
+                            ))
+                        })?,
+                    other => {
+                        let col_name = other
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                            .to_1c_string();
+                        self.tree_column(tree_id, &col_name)?
+                    }
+                };
                 let tree = self.tree_state(tree_id)?;
                 let mut out = Vec::new();
                 let mut stack: Vec<usize> = tree.top.iter().rev().cloned().collect();
@@ -28124,12 +28890,26 @@ impl Interp {
                         ))
                     }
                 };
-                let col_name = args
-                    .get(1)
-                    .cloned()
-                    .unwrap_or(Value::Undefined)
-                    .to_1c_string();
-                let col = self.tree_column(tree_id, &col_name)?;
+                let col = match args.get(1) {
+                    Some(Value::Number(n)) => self
+                        .tree_state(tree_id)?
+                        .columns
+                        .get(n.max(0.0) as usize)
+                        .cloned()
+                        .ok_or_else(|| {
+                            LangError::Runtime(format!(
+                                "колонка {} не найдена в дереве значений",
+                                n
+                            ))
+                        })?,
+                    other => {
+                        let col_name = other
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                            .to_1c_string();
+                        self.tree_column(tree_id, &col_name)?
+                    }
+                };
                 let mut order = Vec::new();
                 {
                     let tree = self.tree_state(tree_id)?;
@@ -28608,9 +29388,8 @@ impl Interp {
     /// (`&ТаблицаНДФЛ` bound to `ДокументОбъект.НДФЛ`).
     fn tabular_section_query_descriptor(&self, section_id: usize) -> Option<Value> {
         let st = self.tab_sections.get(section_id)?;
-        let doc = self.document_objects.get(st.doc_id)?;
-        let ts = doc
-            .meta
+        let meta = self.tabular_owner_meta(st.owner)?;
+        let ts = meta
             .tabular_sections
             .iter()
             .find(|t| names_eq(&t.name, &st.section))?;
@@ -28619,11 +29398,9 @@ impl Interp {
             .iter()
             .map(|a| Value::String(a.name.clone()))
             .collect();
-        let source_rows = doc
-            .sections
-            .iter()
-            .find(|(k, _)| names_eq(k, &st.section))
-            .map(|(_, rows)| rows.clone())
+        let source_rows = self
+            .tabular_owner_rows(st.owner, &st.section)
+            .cloned()
             .unwrap_or_default();
         let rows: Vec<Value> = source_rows
             .iter()
@@ -28752,9 +29529,40 @@ impl Interp {
         if let Some(path) = std::env::var_os("REMOVE1C_QUERY_DUMP") {
             let _ = std::fs::write(&path, &text);
         }
+        let trace_query = std::env::var_os("REMOVE1C_QUERY_TRACE").is_some();
+        let query_started = std::time::Instant::now();
+        let query_head: String = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        if trace_query {
+            let stack = self
+                .call_trace
+                .iter()
+                .rev()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" <- ");
+            eprintln!(
+                "[q] start len={} first={} trace={}",
+                text.chars().count(),
+                query_head,
+                stack
+            );
+        }
         let (all_results, final_temps) = {
             let statements = crate::query::parser::parse_package(&text)
-                .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?;
+                .map_err(|e| {
+                    if trace_query {
+                        eprintln!("[q] parse error: {}", e);
+                    }
+                    LangError::Runtime(format!("ошибка выполнения запроса: {}", e))
+                })?;
             for st in &statements {
                 match st {
                     crate::query::parser::Statement::Destroy(name) => {
@@ -28776,7 +29584,12 @@ impl Interp {
                 &exec_params,
                 &initial_temps,
             )
-            .map_err(|e| LangError::Runtime(format!("ошибка выполнения запроса: {}", e)))?
+            .map_err(|e| {
+                if trace_query {
+                    eprintln!("[q] exec error: {}", e);
+                }
+                LangError::Runtime(format!("ошибка выполнения запроса: {}", e))
+            })?
         };
         let result = if package {
             all_results
@@ -28788,6 +29601,16 @@ impl Interp {
                 },
             )]
         };
+        if trace_query {
+            let elapsed_ms = query_started.elapsed().as_millis();
+            let rows = result.first().map(|r| r.rows.len()).unwrap_or(0);
+            if elapsed_ms >= 50 || rows > 5000 {
+                eprintln!(
+                    "[q] done {}ms rows={} first={}",
+                    elapsed_ms, rows, query_head
+                );
+            }
+        }
         if let Some(mid) = manager {
             if let Some(state) = self.temp_table_managers.get_mut(mid) {
                 state.tables = final_temps
@@ -31527,6 +32350,8 @@ impl Interp {
                     self.value_tables.push(ValueTableState::default());
                     Ok(Value::ValueTable(id))
                 }
+                "очистить" | "clear" | "добавить" | "add" | "вставить" | "insert"
+                | "удалить" | "delete" | "установить" | "set" => Ok(Value::Undefined),
                 "скопировать" | "copy" => Ok(target.clone()),
                 _ => Err(LangError::Runtime(format!("метод массива {} не поддерживается", name))),
             },
@@ -31963,6 +32788,14 @@ impl Interp {
                                         st.insert(
                                             "Значение".to_string(),
                                             Value::Structure(BTreeMap::new()),
+                                        );
+                                        return Ok(Value::Structure(st));
+                                    }
+                                    if names_eq(&own, "СведенияОБлокируемыхОбъектах") {
+                                        let mut st = BTreeMap::new();
+                                        st.insert(
+                                            MARKER_KEY.to_string(),
+                                            Value::String("ХранилищеЗначения".into()),
                                         );
                                         return Ok(Value::Structure(st));
                                     }
@@ -32815,7 +33648,168 @@ impl Interp {
                         "метаданныеколлекция"
                         | "метаданныеподсистемы"
                         | "метаданныеопределяемыетипы"
-                        | "метаданныеобщиемодули" => {
+                        | "метаданныеобщиемодули"
+                        | "вариантынастроеккомпоновкиданных" => {
+                            if names_eq(
+                                s.get(MARKER_KEY).and_then(|v| v.as_str()).unwrap_or(""),
+                                "МетаданныеОбщиеМодули",
+                            ) {
+                                let wanted = |v: &Value| -> String {
+                                    match v {
+                                        Value::Structure(fields) => fields
+                                            .iter()
+                                            .find(|(k, _)| names_eq(k, "Имя"))
+                                            .map(|(_, v)| v.to_1c_string())
+                                            .unwrap_or_else(|| v.to_1c_string()),
+                                        other => other.to_1c_string(),
+                                    }
+                                };
+                                match m.as_str() {
+                                    "количество" | "count" => {
+                                        return Ok(Value::Number(
+                                            self.db
+                                                .as_ref()
+                                                .map(|db| db.config.common_modules.len() as f64)
+                                                .unwrap_or(0.0),
+                                        ));
+                                    }
+                                    "найти" | "find" | "получить" | "get" => {
+                                        let name = wanted(&arg(0));
+                                        let found = self.db.as_ref().and_then(|db| {
+                                            db.config.common_module(&name).cloned()
+                                        });
+                                        return Ok(match found {
+                                            Some(module) => self.common_module_meta_marker(&module),
+                                            None => Value::Undefined,
+                                        });
+                                    }
+                                    "содержит" | "contains" => {
+                                        let name = wanted(&arg(0));
+                                        return Ok(Value::Bool(
+                                            self.db
+                                                .as_ref()
+                                                .and_then(|db| db.config.common_module(&name))
+                                                .is_some(),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let marker_kind_text = s
+                                .get(MARKER_KEY)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if names_eq(&marker_kind_text, "МетаданныеКоллекция") {
+                                let own = s
+                                    .get(NAME_KEY)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if let Some(obj_kind) = Self::metadata_kind_for_collection(own) {
+                                    let extract_name = |v: &Value| -> String {
+                                        match v {
+                                            Value::Structure(fields) => fields
+                                                .iter()
+                                                .find(|(k, _)| names_eq(k, "Имя"))
+                                                .map(|(_, v)| v.to_1c_string())
+                                                .unwrap_or_else(|| v.to_1c_string()),
+                                            other => other.to_1c_string(),
+                                        }
+                                    };
+                                    match m.as_str() {
+                                        "количество" | "count" => {
+                                            let count = self
+                                                .db
+                                                .as_ref()
+                                                .map(|db| {
+                                                    db.config
+                                                        .objects
+                                                        .iter()
+                                                        .filter(|o| o.kind == obj_kind)
+                                                        .count()
+                                                        as f64
+                                                })
+                                                .unwrap_or(0.0);
+                                            return Ok(Value::Number(count));
+                                        }
+                                        "содержит" | "contains" => {
+                                            let wanted = extract_name(&arg(0));
+                                            let found = self
+                                                .db
+                                                .as_ref()
+                                                .map(|db| {
+                                                    db.config.objects.iter().any(|o| {
+                                                        o.kind == obj_kind
+                                                            && names_eq(&o.name, &wanted)
+                                                    })
+                                                })
+                                                .unwrap_or(false);
+                                            return Ok(Value::Bool(found));
+                                        }
+                                        "найти" | "find" => {
+                                            let wanted = extract_name(&arg(0));
+                                            let found = self
+                                                .db
+                                                .as_ref()
+                                                .and_then(|db| {
+                                                    db.config
+                                                        .objects
+                                                        .iter()
+                                                        .find(|o| {
+                                                            o.kind == obj_kind
+                                                                && names_eq(&o.name, &wanted)
+                                                        })
+                                                        .cloned()
+                                                });
+                                            return Ok(match found {
+                                                Some(meta) => self.meta_marker_from_meta(&meta),
+                                                None => Value::Undefined,
+                                            });
+                                        }
+                                        "получить" | "get" => {
+                                            if let Some(n) = args.first().and_then(|v| v.as_number()) {
+                                                let idx = n as isize;
+                                                let found = self.db.as_ref().and_then(|db| {
+                                                    if idx < 0 {
+                                                        return None;
+                                                    }
+                                                    db.config
+                                                        .objects
+                                                        .iter()
+                                                        .filter(|o| o.kind == obj_kind)
+                                                        .nth(idx as usize)
+                                                        .cloned()
+                                                });
+                                                return Ok(match found {
+                                                    Some(meta) => {
+                                                        self.meta_marker_from_meta(&meta)
+                                                    }
+                                                    None => Value::Undefined,
+                                                });
+                                            }
+                                            let wanted = extract_name(&arg(0));
+                                            let found = self
+                                                .db
+                                                .as_ref()
+                                                .and_then(|db| {
+                                                    db.config
+                                                        .objects
+                                                        .iter()
+                                                        .find(|o| {
+                                                            o.kind == obj_kind
+                                                                && names_eq(&o.name, &wanted)
+                                                        })
+                                                        .cloned()
+                                                });
+                                            return Ok(match found {
+                                                Some(meta) => self.meta_marker_from_meta(&meta),
+                                                None => Value::Undefined,
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             let items = self.marker_collection_items(s);
                             match m.as_str() {
                                 "количество" | "count" => {
@@ -32835,6 +33829,26 @@ impl Interp {
                                 }
                                 "содержит" | "contains" => {
                                     let first = arg(0);
+                                    let collection_kind = s
+                                        .get(MARKER_KEY)
+                                        .and_then(|v| v.as_str())
+                                        .map(norm)
+                                        .unwrap_or_default();
+                                    if collection_kind == "метаданныеподсистемы" {
+                                        if let Value::Structure(fields) = &first {
+                                            let is_subsystem = fields.iter().any(|(k, v)| {
+                                                (names_eq(k, "ИмяКоллекции")
+                                                    && names_eq(&v.to_1c_string(), "Подсистемы"))
+                                                    || (names_eq(k, "ПолноеИмя")
+                                                        && v.to_1c_string()
+                                                            .trim()
+                                                            .starts_with("Подсистема."))
+                                            });
+                                            if is_subsystem {
+                                                return Ok(Value::Bool(true));
+                                            }
+                                        }
+                                    }
                                     let wanted = match &first {
                                         Value::Structure(fields) => fields
                                             .iter()
@@ -33417,8 +34431,41 @@ impl Interp {
                                 Ok(Value::Bool(empty))
                             }
                             "выгрузить" | "unload" => {
+                                let cols: Vec<String> = match s.get("Колонки") {
+                                    Some(Value::Array(items)) => items
+                                        .iter()
+                                        .map(|v| v.to_1c_string())
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                let items = match s.get(ITEMS_KEY) {
+                                    Some(Value::Array(items)) => items.clone(),
+                                    _ => Vec::new(),
+                                };
+                                let mut rows = Vec::new();
+                                for item in &items {
+                                    if let Value::Structure(fields) = item {
+                                        let mut row = BTreeMap::new();
+                                        for col in &cols {
+                                            let value = fields
+                                                .iter()
+                                                .find(|(k, _)| names_eq(k, col))
+                                                .map(|(_, v)| v.clone())
+                                                .unwrap_or(Value::Undefined);
+                                            row.insert(col.clone(), value);
+                                        }
+                                        rows.push(row);
+                                    }
+                                }
+                                let column_types =
+                                    vec![Self::described_type_marker(&[]); cols.len()];
                                 let id = self.value_tables.len();
-                                self.value_tables.push(ValueTableState::default());
+                                self.value_tables.push(ValueTableState {
+                                    columns: cols,
+                                    column_types,
+                                    rows,
+                                    indexes: Vec::new(),
+                                });
                                 Ok(Value::ValueTable(id))
                             }
                             "загрузить" | "load" | "очистить" | "clear" => {
@@ -33430,6 +34477,14 @@ impl Interp {
                                     MARKER_KEY.to_string(),
                                     Value::String("СтрокаДанныхФормы".into()),
                                 );
+                                if let Some(Value::Array(cols)) = s.get("Колонки") {
+                                    for col in cols {
+                                        row.insert(
+                                            col.to_1c_string(),
+                                            Value::Undefined,
+                                        );
+                                    }
+                                }
                                 Ok(Value::Structure(row))
                             }
                             "скопировать" | "copy" => Ok(target.clone()),
@@ -34376,6 +35431,25 @@ impl Interp {
                                 "метод КонструкторФорматнойСтроки.{} не поддерживается",
                                 name
                             ))),
+                        },
+                        "системавзаимодействия" | "collaborationsystem" => match m.as_str() {
+                            "информационнаябазазарегистрирована"
+                            | "infobaseregistered"
+                            | "использованиедоступно"
+                            | "isavailable" => Ok(Value::Bool(false)),
+                            "получитьобсуждения" | "getdiscussions"
+                            | "получитьобсуждение" | "getdiscussion"
+                            | "получитьпользователя" | "getuser"
+                            | "получитьпользователей" | "getusers"
+                            | "получитьсообщения" | "getmessages"
+                            | "получитьтипывнешнихсистем" | "getexternalsystemtypes"
+                            | "получитьописаниевнешнейсистемы"
+                            | "getexternalsystemdescription"
+                            | "получитьидентификаторпользователя"
+                            | "getuserid"
+                            | "идентификатортекущегопользователя"
+                            | "currentuserid" => Ok(Value::Array(Vec::new())),
+                            _ => Ok(Value::Undefined),
                         },
                         "хранилищезначения" | "valuestorage" => match m.as_str() {
                             "получить" | "get" => Ok(s
@@ -35325,6 +36399,12 @@ impl Interp {
                         .map(|o| o.written)
                         .unwrap_or(false),
                 )),
+                "модифицированность" | "modified" => Ok(Value::Bool(
+                    self.catalog_objects
+                        .get(*id)
+                        .map(|o| o.modified || !o.written)
+                        .unwrap_or(false),
+                )),
                 "получитьобъект" | "getobject" => {
                     let code = self
                         .catalog_objects
@@ -35372,6 +36452,12 @@ impl Interp {
                         .document_objects
                         .get(*id)
                         .map(|d| d.written)
+                        .unwrap_or(false),
+                )),
+                "модифицированность" | "modified" => Ok(Value::Bool(
+                    self.document_objects
+                        .get(*id)
+                        .map(|d| d.modified || !d.written)
                         .unwrap_or(false),
                 )),
                 _ => Err(LangError::Runtime(format!(
@@ -35424,6 +36510,26 @@ impl Interp {
                     name
                 ))),
             },
+            Value::TabularRow(id) => match m.as_str() {
+                "получитьидентификатор" | "getid" => {
+                    let ident = self
+                        .tab_rows
+                        .get(*id)
+                        .map(|r| {
+                            format!(
+                                "00000000-0000-4000-8000-{:012x}",
+                                (r.row as u64 + 1)
+                            )
+                        })
+                        .unwrap_or_else(|| "00000000-0000-4000-8000-000000000000".into());
+                    Ok(Value::String(ident))
+                }
+                "скопировать" | "copy" => Ok(target.clone()),
+                _ => Err(LangError::Runtime(format!(
+                    "метод строки табличной части {} не поддерживается",
+                    name
+                ))),
+            },
             Value::TabularSection(id) => match m.as_str() {
                 "добавить" | "add" => self.add_tabular_row(*id),
                 "количество" | "count" => self.tabular_section_count(*id),
@@ -35435,6 +36541,35 @@ impl Interp {
                     self.section_row_handle(*id, idx)
                 }
                 "очистить" | "clear" => self.clear_tabular_section(*id),
+                "найти" | "find" => {
+                    let wanted = arg(0);
+                    let col = arg(1).to_1c_string();
+                    let (owner, section) = self.section_parts(*id)?;
+                    let canonical = self
+                        .tabular_owner_meta(owner)
+                        .and_then(|meta| meta.tabular_sections.iter().find(|t| t.name == section))
+                        .and_then(|ts| {
+                            ts.attributes
+                                .iter()
+                                .find(|a| names_eq(&a.name, &col))
+                                .map(|a| a.name.clone())
+                        })
+                        .unwrap_or_else(|| col.clone());
+                    let pos = self
+                        .tabular_owner_rows(owner, &section)
+                        .and_then(|rows| {
+                            rows.iter().position(|row| {
+                                row.iter()
+                                    .find(|(k, _)| names_eq(k, &canonical))
+                                    .map(|(_, v)| *v == wanted || v.to_1c_string() == wanted.to_1c_string())
+                                    .unwrap_or(false)
+                            })
+                        });
+                    match pos {
+                        Some(idx) => self.section_row_handle(*id, idx as isize),
+                        None => Ok(Value::Undefined),
+                    }
+                }
                 "выгрузить" | "unload" => {
                     let (filter, columns) = if args.len() >= 2 {
                         (arg(0), arg(1))
@@ -35486,7 +36621,20 @@ impl Interp {
                     Ok(Value::Undefined)
                 }
                 "выгрузитьколонку" | "unloadcolumn" => {
-                    let col = arg(0).to_1c_string();
+                    let col = match arg(0) {
+                        Value::Number(n) => self
+                            .vt_table(*id)?
+                            .columns
+                            .get(n.max(0.0) as usize)
+                            .cloned()
+                            .ok_or_else(|| {
+                                LangError::Runtime(format!(
+                                    "колонка {} не найдена в таблице значений",
+                                    n
+                                ))
+                            })?,
+                        other => other.to_1c_string(),
+                    };
                     self.vt_unload_column(*id, &col)
                 }
                 "выгрузитьколонки" | "unloadcolumns" => {
@@ -35495,12 +36643,38 @@ impl Interp {
                 }
                 "загрузитьколонку" | "loadcolumn" => {
                     let array = arg(0);
-                    let col = arg(1).to_1c_string();
+                    let col = match arg(1) {
+                        Value::Number(n) => self
+                            .vt_table(*id)?
+                            .columns
+                            .get(n.max(0.0) as usize)
+                            .cloned()
+                            .ok_or_else(|| {
+                                LangError::Runtime(format!(
+                                    "колонка {} не найдена в таблице значений",
+                                    n
+                                ))
+                            })?,
+                        other => other.to_1c_string(),
+                    };
                     self.vt_load_column(&array, *id, &col)
                 }
                 "найти" | "find" => {
                     let value = arg(0);
-                    let col = arg(1).to_1c_string();
+                    let col = match arg(1) {
+                        Value::Number(n) => self
+                            .vt_table(*id)?
+                            .columns
+                            .get(n.max(0.0) as usize)
+                            .cloned()
+                            .ok_or_else(|| {
+                                LangError::Runtime(format!(
+                                    "колонка {} не найдена в таблице значений",
+                                    n
+                                ))
+                            })?,
+                        other => other.to_1c_string(),
+                    };
                     self.vt_find(*id, &value, &col)
                 }
                 "сортировать" | "sort" => {
@@ -36533,8 +37707,16 @@ fn spreadsheet_html(s: &BTreeMap<String, Value>) -> String {
     )
 }
 
-fn names_eq(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+pub(crate) fn names_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 fn out_arg_of_expr(expr: &Expr) -> Option<OutArg> {
@@ -39780,17 +40962,58 @@ fn parse_xml_attrs(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(attrs)
 }
 
+fn value_metadata_full_name(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Structure(fields) => fields
+            .iter()
+            .find(|(k, _)| names_eq(k, "ПолноеИмя") || names_eq(k, "FullName"))
+            .map(|(_, v)| v.to_1c_string())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let name = fields
+                    .iter()
+                    .find(|(k, _)| names_eq(k, "Имя") || names_eq(k, "Name"))
+                    .map(|(_, v)| v.to_1c_string())?;
+                let collection = fields
+                    .iter()
+                    .find(|(k, _)| names_eq(k, "ИмяКоллекции") || names_eq(k, "CollectionName"))
+                    .map(|(_, v)| v.to_1c_string())
+                    .unwrap_or_default();
+                if collection.is_empty() {
+                    Some(name)
+                } else {
+                    Some(format!("{}.{}", collection, name))
+                }
+            }),
+        _ => None,
+    }
+}
+
+fn synthetic_metadata_identifier_ref(full_name: &str) -> Ref {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in full_name.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let hex = format!("{:016x}{:016x}", hash, hash.rotate_left(29));
+    let key = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    Ref::new("ИдентификаторыОбъектовМетаданных", &key)
+}
+
 fn parse_xml_events(text: &str) -> Result<Vec<XmlEvent>, String> {
     let text = text.trim_start_matches('\u{feff}');
     let bytes = text.as_bytes();
     let mut pos = 0usize;
     let mut events: Vec<XmlEvent> = Vec::new();
-    events.push(XmlEvent {
-        kind: "НачалоДокумента",
-        name: String::new(),
-        value: String::new(),
-        attrs: Vec::new(),
-    });
     while pos < bytes.len() {
         if bytes[pos] != b'<' {
             let start = pos;

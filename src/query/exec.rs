@@ -16,6 +16,19 @@ use crate::meta::{
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+fn qtrace(line: &str) {
+    if let Some(path) = std::env::var_os("REMOVE1C_QUERY_TRACE") {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{}", line);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct SourceSchema {
     /// lowercase field name -> canonical field name
@@ -109,11 +122,25 @@ struct ProjectedRow {
     values: Vec<Value>,
 }
 
+/// Unicode-aware case-insensitive identifier equality (1C identifiers are
+/// Russian, so ASCII-only `eq_ignore_ascii_case` is not enough).
+fn names_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
 fn find_object<'a>(db: &'a Db, name: &str) -> Option<&'a MetadataObject> {
     db.config
         .objects
         .iter()
-        .find(|o| o.name.eq_ignore_ascii_case(name))
+        .find(|o| names_eq(&o.name, name))
 }
 
 fn find_object_of_kind<'a>(
@@ -124,17 +151,17 @@ fn find_object_of_kind<'a>(
     db.config
         .objects
         .iter()
-        .find(|o| &o.kind == kind && o.name.eq_ignore_ascii_case(name))
+        .find(|o| &o.kind == kind && names_eq(&o.name, name))
 }
 
 fn push_unique(names: &mut Vec<String>, name: &str) {
-    if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+    if !names.iter().any(|n| names_eq(n, name)) {
         names.push(name.to_string());
     }
 }
 
 fn push_field(out: &mut Vec<(String, Value)>, name: &str, value: Value) {
-    if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+    if !out.iter().any(|(k, _)| names_eq(k, name)) {
         out.push((name.to_string(), value));
     }
 }
@@ -463,10 +490,48 @@ fn select_info_slice<'a>(
     groups.into_iter().map(|(_, rec, _)| rec).collect()
 }
 
+/// Pushdown filter for a direct information register source:
+/// `WHERE <field> = &Param`.
+#[derive(Debug, Clone)]
+struct InfoPrefilter {
+    table: String,
+    conditions: Vec<(String, Value)>,
+}
+
+/// Value of one information-register field for prefilter evaluation without
+/// building the full field list.
+fn info_record_filter_value(
+    obj: &MetadataObject,
+    rec: &InformationRecord,
+    subordinate: bool,
+    field: &str,
+) -> Option<Value> {
+    if obj.periodic && names_eq(field, "Период") {
+        return Some(Value::Date(rec.period.clone().unwrap_or_default()));
+    }
+    if subordinate && names_eq(field, "Регистратор") {
+        return Some(
+            rec.recorder
+                .as_ref()
+                .map(|r| Value::Ref(r.clone()))
+                .unwrap_or(Value::Undefined),
+        );
+    }
+    let attr = obj.attributes.iter().find(|a| names_eq(&a.name, field))?;
+    if let Some((_, v)) = rec.dims.iter().find(|(k, _)| names_eq(k, &attr.name)) {
+        return Some(v.clone());
+    }
+    if let Some((_, v)) = rec.resources.iter().find(|(k, _)| names_eq(k, &attr.name)) {
+        return Some(v.clone());
+    }
+    Some(attr.ty.default_value())
+}
+
 fn build_info_record_source(
     db: &Db,
     obj: &MetadataObject,
     alias: Option<&str>,
+    info_filter: Option<&InfoPrefilter>,
 ) -> SourceData {
     let ns_names = info_direct_namespaces(&obj.name, alias);
     let subordinate = info_register_subordinate(db, obj);
@@ -483,7 +548,24 @@ fn build_info_record_source(
         columns: base_names,
         rows: Vec::new(),
     };
+    let active_filter = info_filter.filter(|f| names_eq(&f.table, &obj.name));
     for rec in db.information_records(&obj.name) {
+        if let Some(filter) = active_filter {
+            let mut matches = true;
+            for (field, expected) in &filter.conditions {
+                let Some(value) = info_record_filter_value(obj, rec, subordinate, field) else {
+                    matches = false;
+                    break;
+                };
+                if !values_equal(&value, expected) {
+                    matches = false;
+                    break;
+                }
+            }
+            if !matches {
+                continue;
+            }
+        }
         let fields = info_record_fields(obj, rec, subordinate);
         build_normal_row(&mut source, fields, &ns_names);
     }
@@ -883,10 +965,17 @@ fn build_normal_row(
     });
 }
 
+#[derive(Debug, Clone)]
+struct RefPrefilter {
+    table: String,
+    keys: HashSet<String>,
+}
+
 fn build_catalog_source(
     db: &Db,
     obj: &MetadataObject,
     alias: Option<&str>,
+    ref_filter: Option<&RefPrefilter>,
 ) -> SourceData {
     let ns_names = namespaces_for(&obj.name, alias);
     let base_names = catalog_names(db, obj);
@@ -905,6 +994,11 @@ fn build_catalog_source(
         rows: Vec::new(),
     };
     for item in db.catalog_items(&obj.name) {
+        if let Some(filter) = ref_filter {
+            if !filter.keys.contains(&item.code) {
+                continue;
+            }
+        }
         let fields = catalog_fields(obj, item, hierarchical, has_owners);
         build_normal_row(&mut source, fields, &ns_names);
     }
@@ -1150,6 +1244,7 @@ fn build_document_source(
     db: &Db,
     obj: &MetadataObject,
     alias: Option<&str>,
+    ref_filter: Option<&RefPrefilter>,
 ) -> SourceData {
     let ns_names = namespaces_for(&obj.name, alias);
     let base_names = document_names(obj);
@@ -1166,6 +1261,11 @@ fn build_document_source(
         rows: Vec::new(),
     };
     for doc in db.documents(&obj.name) {
+        if let Some(filter) = ref_filter {
+            if !filter.keys.contains(&doc.number) {
+                continue;
+            }
+        }
         let fields = document_fields(obj, doc);
         build_normal_row(&mut source, fields, &ns_names);
     }
@@ -1224,6 +1324,7 @@ fn build_tabular_source(
     doc: &MetadataObject,
     ts: &TabularSection,
     alias: Option<&str>,
+    ref_filter: Option<&RefPrefilter>,
 ) -> SourceData {
     let parent_names = match doc.kind {
         ObjectKind::Catalog => catalog_names(db, doc),
@@ -1261,40 +1362,62 @@ fn build_tabular_source(
     };
 
     let hierarchical = mapped_object_hierarchical(db, doc);
-    let parent_rows: Vec<Vec<(String, Value)>> = match doc.kind {
-        ObjectKind::Catalog => db
-            .catalog_items(&doc.name)
-            .iter()
-            .map(|item| binary_source_parent_fields(db, doc, item))
-            .collect(),
-        ObjectKind::Document => db
-            .documents(&doc.name)
-            .iter()
-            .map(|document| document_fields(doc, document))
-            .collect(),
-        _ => db
-            .object_items(&doc.name)
-            .iter()
-            .map(|item| mapped_object_fields(doc, item, hierarchical))
-            .collect(),
-    };
-    let item_tabular: Vec<&[crate::core::TabularRow]> = match doc.kind {
-        ObjectKind::Catalog => db
-            .catalog_items(&doc.name)
-            .iter()
-            .map(|item| item.tabular_rows(&ts.name))
-            .collect(),
-        ObjectKind::Document => db
-            .documents(&doc.name)
-            .iter()
-            .map(|document| document.tabular_rows(&ts.name))
-            .collect(),
-        _ => db
-            .object_items(&doc.name)
-            .iter()
-            .map(|item| item.tabular_rows(&ts.name))
-            .collect(),
-    };
+    let filter = ref_filter.filter(|f| names_eq(&f.table, &doc.name));
+    let code_allowed = |code: &str| filter.map_or(true, |f| f.keys.contains(code));
+    let (parent_rows, item_tabular): (Vec<Vec<(String, Value)>>, Vec<&[crate::core::TabularRow]>) =
+        match doc.kind {
+            ObjectKind::Catalog => {
+                let items: Vec<_> = db
+                    .catalog_items(&doc.name)
+                    .iter()
+                    .filter(|item| code_allowed(&item.code))
+                    .collect();
+                (
+                    items
+                        .iter()
+                        .map(|item| binary_source_parent_fields(db, doc, item))
+                        .collect(),
+                    items
+                        .iter()
+                        .map(|item| item.tabular_rows(&ts.name))
+                        .collect(),
+                )
+            }
+            ObjectKind::Document => {
+                let items: Vec<_> = db
+                    .documents(&doc.name)
+                    .iter()
+                    .filter(|document| code_allowed(&document.number))
+                    .collect();
+                (
+                    items
+                        .iter()
+                        .map(|document| document_fields(doc, document))
+                        .collect(),
+                    items
+                        .iter()
+                        .map(|document| document.tabular_rows(&ts.name))
+                        .collect(),
+                )
+            }
+            _ => {
+                let items: Vec<_> = db
+                    .object_items(&doc.name)
+                    .iter()
+                    .filter(|item| code_allowed(&item.code))
+                    .collect();
+                (
+                    items
+                        .iter()
+                        .map(|item| mapped_object_fields(doc, item, hierarchical))
+                        .collect(),
+                    items
+                        .iter()
+                        .map(|item| item.tabular_rows(&ts.name))
+                        .collect(),
+                )
+            }
+        };
     for (parent_fields, tab_rows) in parent_rows.into_iter().zip(item_tabular.into_iter()) {
         for (row_no, tab_row) in tab_rows.iter().enumerate() {
             let row_fields = tabular_fields(ts, tab_row);
@@ -5028,6 +5151,8 @@ fn build_direct_source(
     name: &str,
     alias: Option<&str>,
     actual_prefix: Option<&str>,
+    ref_filter: Option<&RefPrefilter>,
+    info_filter: Option<&InfoPrefilter>,
 ) -> Result<SourceData, QueryError> {
     let full = match actual_prefix {
         Some(p) => format!("{}.{}", p, name),
@@ -5039,8 +5164,8 @@ fn build_direct_source(
                        alias: Option<&str>|
      -> Option<SourceData> {
         match kind {
-            ObjectKind::Catalog => Some(build_catalog_source(db, obj, alias)),
-            ObjectKind::Document => Some(build_document_source(db, obj, alias)),
+            ObjectKind::Catalog => Some(build_catalog_source(db, obj, alias, ref_filter)),
+            ObjectKind::Document => Some(build_document_source(db, obj, alias, ref_filter)),
             ObjectKind::Enumeration
                 if db
                     .enumerations
@@ -5050,7 +5175,9 @@ fn build_direct_source(
                 Some(build_enumeration_source(db, obj, alias))
             }
             ObjectKind::AccumulationRegister => Some(build_register_source(db, obj, alias)),
-            ObjectKind::InformationRegister => Some(build_info_record_source(db, obj, alias)),
+            ObjectKind::InformationRegister => {
+                Some(build_info_record_source(db, obj, alias, info_filter))
+            }
             ObjectKind::AccountingRegister if !db.accounting_entries(&obj.name).is_empty() => {
                 Some(build_accounting_source(db, obj, alias))
             }
@@ -5143,8 +5270,17 @@ fn reject_source_args(src: &SourceRef, full: &str) -> Result<(), QueryError> {
 }
 
 fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
+    build_source_filtered(env, src, None, None)
+}
+
+fn build_source_filtered(
+    env: &EvalEnv,
+    src: &SourceRef,
+    ref_filter: Option<&RefPrefilter>,
+    info_filter: Option<&InfoPrefilter>,
+) -> Result<SourceData, QueryError> {
     let names = source_rls_names(env, src);
-    let mut source = build_source_inner(env, src)?;
+    let mut source = build_source_inner(env, src, ref_filter, info_filter)?;
     if !names.is_empty() {
         apply_rls_filter(env.db, &mut source, &names);
     }
@@ -5309,7 +5445,312 @@ fn apply_rls_filter(db: &Db, source: &mut SourceData, names: &[String]) {
     });
 }
 
-fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
+fn ref_keys_from_value(value: &Value) -> Option<HashSet<String>> {
+    match value {
+        Value::Ref(r) => {
+            let mut keys = HashSet::new();
+            keys.insert(r.key.clone());
+            Some(keys)
+        }
+        Value::Array(items) => {
+            let mut keys = HashSet::new();
+            for item in items {
+                match item {
+                    Value::Ref(r) => {
+                        keys.insert(r.key.clone());
+                    }
+                    _ => return None,
+                }
+            }
+            Some(keys)
+        }
+        _ => None,
+    }
+}
+
+fn is_source_ref_path(path: &[String], src: &SourceRef, object_name: &str) -> bool {
+    let Some(last) = path.last() else {
+        return false;
+    };
+    if !names_eq(last, "ссылка") && !names_eq(last, "ref") {
+        return false;
+    }
+    if path.len() == 1 {
+        return true;
+    }
+    if path.len() == 2 {
+        if let Some(alias) = src.alias.as_deref() {
+            if names_eq(alias, &path[0]) {
+                return true;
+            }
+        }
+        return names_eq(&path[0], object_name);
+    }
+    if path.len() == 3 && names_eq(&path[1], object_name) {
+        return matches!(
+            path[0].to_lowercase().as_str(),
+            "справочник" | "catalog" | "документ" | "document"
+        );
+    }
+    false
+}
+
+fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            collect_and_conjuncts(left, out);
+            collect_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn param_ref_filter(
+    expr: &Expr,
+    path: &[String],
+    src: &SourceRef,
+    object_name: &str,
+    env: &EvalEnv,
+) -> Option<HashSet<String>> {
+    if !is_source_ref_path(path, src, object_name) {
+        return None;
+    }
+    let Expr::Param(param) = expr else {
+        return None;
+    };
+    let value = lookup_param(env.params, param)?;
+    ref_keys_from_value(value)
+}
+
+/// Extracts a sound superset filter for a simple direct-catalog query
+/// `WHERE <Ссылка> = &Refs` / `WHERE <Ссылка> В (&Refs)` so large catalogs
+/// don't have to build every row for frequent reference lookups.
+fn extract_ref_prefilter(query: &Query, env: &EvalEnv) -> Option<RefPrefilter> {
+    let src = &query.source;
+    if src.subquery.is_some() || src.param.is_some() || !src.args.is_empty() {
+        return None;
+    }
+    if src.path.is_empty() {
+        return None;
+    }
+    if src.path.len() == 1
+        && (src.path[0].eq_ignore_ascii_case(SELECT_WITHOUT_FROM)
+            || env.temps.contains_key(&src.path[0].to_lowercase())
+            || is_raw_prefix(&src.path[0]))
+    {
+        return None;
+    }
+    let parsed_prefix = if src.path.len() >= 2 {
+        kind_prefix_kind(&src.path[0])
+    } else {
+        None
+    };
+    let (object_name, tail) = match &parsed_prefix {
+        Some(_) => {
+            if src.path.len() < 2 {
+                return None;
+            }
+            (src.path[1].as_str(), &src.path[2..])
+        }
+        None => (src.path[0].as_str(), &src.path[1..]),
+    };
+    if !tail.is_empty() {
+        return None;
+    }
+    let obj = match &parsed_prefix {
+        Some(kind) => find_object_of_kind(env.db, object_name, kind)?,
+        None => find_object(env.db, object_name)?,
+    };
+    if obj.kind != ObjectKind::Catalog {
+        return None;
+    }
+    let where_expr = query.where_expr.as_ref()?;
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(where_expr, &mut conjuncts);
+    for conjunct in conjuncts {
+        match conjunct {
+            Expr::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } => {
+                if let Expr::Field(path) = left.as_ref() {
+                    if query.joins.is_empty() || path.len() > 1 {
+                        if let Some(keys) =
+                            param_ref_filter(right, path, src, &obj.name, env)
+                        {
+                            return Some(RefPrefilter {
+                                table: obj.name.clone(),
+                                keys,
+                            });
+                        }
+                    }
+                }
+                if let Expr::Field(path) = right.as_ref() {
+                    if query.joins.is_empty() || path.len() > 1 {
+                        if let Some(keys) =
+                            param_ref_filter(left, path, src, &obj.name, env)
+                        {
+                            return Some(RefPrefilter {
+                                table: obj.name.clone(),
+                                keys,
+                            });
+                        }
+                    }
+                }
+            }
+            Expr::InList { expr, list } => {
+                if let Expr::Field(path) = expr.as_ref() {
+                    if !is_source_ref_path(path, src, &obj.name)
+                        || (!query.joins.is_empty() && path.len() == 1)
+                    {
+                        continue;
+                    }
+                    let mut keys = HashSet::new();
+                    let mut all_params = true;
+                    for item in list {
+                        let Expr::Param(param) = item else {
+                            all_params = false;
+                            break;
+                        };
+                        let Some(value) = lookup_param(env.params, param) else {
+                            all_params = false;
+                            break;
+                        };
+                        let Some(found) = ref_keys_from_value(value) else {
+                            all_params = false;
+                            break;
+                        };
+                        keys.extend(found);
+                    }
+                    if all_params {
+                        return Some(RefPrefilter {
+                            table: obj.name.clone(),
+                            keys,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn source_field_path_name(path: &[String], src: &SourceRef, object_name: &str) -> Option<String> {
+    match path {
+        [field] => Some(field.clone()),
+        [ns, field] => {
+            let alias_matches = src.alias.as_deref().is_some_and(|a| names_eq(a, ns));
+            if alias_matches || names_eq(ns, object_name) {
+                Some(field.clone())
+            } else {
+                None
+            }
+        }
+        [prefix, object, field] if names_eq(object, object_name) => {
+            let p = prefix.to_lowercase();
+            if p == "регистрсведений" || p == "informationregister" {
+                Some(field.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a sound pushdown filter for a direct information-register query
+/// `WHERE <dimension> = &Param` so repeated point lookups do not build rows
+/// for every record of the register.
+fn extract_info_prefilter(query: &Query, env: &EvalEnv) -> Option<InfoPrefilter> {
+    if !query.joins.is_empty() {
+        return None;
+    }
+    let src = &query.source;
+    if src.subquery.is_some() || src.param.is_some() || !src.args.is_empty() || src.path.is_empty()
+    {
+        return None;
+    }
+    let parsed_prefix = if src.path.len() >= 2 {
+        kind_prefix_kind(&src.path[0])
+    } else {
+        None
+    };
+    let (object_name, tail) = match &parsed_prefix {
+        Some(_) => (src.path[1].as_str(), &src.path[2..]),
+        None => (src.path[0].as_str(), &src.path[1..]),
+    };
+    if !tail.is_empty() {
+        return None;
+    }
+    let obj = match &parsed_prefix {
+        Some(kind) => find_object_of_kind(env.db, object_name, kind)?,
+        None => find_object(env.db, object_name)?,
+    };
+    if obj.kind != ObjectKind::InformationRegister {
+        return None;
+    }
+    let where_expr = query.where_expr.as_ref()?;
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(where_expr, &mut conjuncts);
+    let mut conditions = Vec::new();
+    for conjunct in conjuncts {
+        let Expr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+        } = conjunct
+        else {
+            continue;
+        };
+        let (path, param) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Field(path), Expr::Param(param)) => (path, param),
+            (Expr::Param(param), Expr::Field(path)) => (path, param),
+            _ => continue,
+        };
+        let Some(field) = source_field_path_name(path, src, &obj.name) else {
+            continue;
+        };
+        let canonical = if names_eq(&field, "Период") || names_eq(&field, "Регистратор") {
+            field
+        } else if let Some(attr) = obj.attributes.iter().find(|a| names_eq(&a.name, &field)) {
+            attr.name.clone()
+        } else {
+            continue;
+        };
+        let Some(value) = lookup_param(env.params, param) else {
+            continue;
+        };
+        // Only push down plain scalar equality; Null/Undefined and collection
+        // parameters keep the generic WHERE evaluation path.
+        if !matches!(
+            value,
+            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Ref(_) | Value::Date(_)
+        ) {
+            continue;
+        }
+        conditions.push((canonical, value.clone()));
+    }
+    if conditions.is_empty() {
+        None
+    } else {
+        Some(InfoPrefilter {
+            table: obj.name.clone(),
+            conditions,
+        })
+    }
+}
+fn build_source_inner(
+    env: &EvalEnv,
+    src: &SourceRef,
+    ref_filter: Option<&RefPrefilter>,
+    info_filter: Option<&InfoPrefilter>,
+) -> Result<SourceData, QueryError> {
     if src.path.len() == 1
         && src.path[0].eq_ignore_ascii_case(SELECT_WITHOUT_FROM)
         && src.args.is_empty()
@@ -5405,6 +5846,8 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
             object_name,
             src.alias.as_deref(),
             actual_prefix,
+            ref_filter,
+            info_filter,
         );
     }
     if tail.len() > 1 {
@@ -5572,6 +6015,8 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                 obj.kind,
                 ObjectKind::Document
                     | ObjectKind::Catalog
+                    | ObjectKind::BusinessProcess
+                    | ObjectKind::Task
                     | ObjectKind::ChartOfAccounts
                     | ObjectKind::ChartOfCharacteristicTypes
                     | ObjectKind::ChartOfCalculationTypes
@@ -5623,8 +6068,13 @@ fn build_source_inner(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, Quer
                         }
                     }
                     reject_source_args(src, &full)?;
-                    let mut source =
-                        build_tabular_source(db, obj, ts, src.alias.as_deref());
+                    let mut source = build_tabular_source(
+                        db,
+                        obj,
+                        ts,
+                        src.alias.as_deref(),
+                        ref_filter,
+                    );
                     for ns in kind_qualified_namespaces(kind, &obj.name, actual_prefix) {
                         add_source_namespace(&mut source, &ns);
                     }
@@ -6003,12 +6453,139 @@ fn combine_rows_right_unmatched(empty_left: &RowData, right: &RowData) -> RowDat
     RowData { bare, namespaces }
 }
 
+fn schema_has_field(schema: &SourceSchema, path: &[String]) -> bool {
+    match path {
+        [name] => schema.bare.contains_key(&name.to_lowercase()),
+        [ns, name] => schema
+            .namespaces
+            .get(&ns.to_lowercase())
+            .map_or(false, |m| m.contains_key(&name.to_lowercase())),
+        _ => false,
+    }
+}
+
+fn is_join_right_ref_path(path: &[String], src: &SourceRef, object_name: &str) -> bool {
+    let Some(last) = path.last() else {
+        return false;
+    };
+    if !names_eq(last, "ссылка") && !names_eq(last, "ref") {
+        return false;
+    }
+    match path.len() {
+        2 => src
+            .alias
+            .as_deref()
+            .map_or(false, |a| names_eq(a, &path[0]))
+            || names_eq(&path[0], object_name),
+        3 => names_eq(&path[1], object_name),
+        _ => false,
+    }
+}
+
+/// Resolves a joined catalog/document source (direct or tabular section) to
+/// the metadata table whose item rows can be prefiltered by a join key.
+fn join_right_catalog_table(env: &EvalEnv, src: &SourceRef) -> Option<String> {
+    if src.subquery.is_some()
+        || src.param.is_some()
+        || !src.args.is_empty()
+        || src.path.is_empty()
+    {
+        return None;
+    }
+    if src.path.len() == 1
+        && (env.temps.contains_key(&src.path[0].to_lowercase()) || is_raw_prefix(&src.path[0]))
+    {
+        return None;
+    }
+    let parsed_prefix = if src.path.len() >= 2 {
+        kind_prefix_kind(&src.path[0])
+    } else {
+        None
+    };
+    let (object_name, tail) = match &parsed_prefix {
+        Some(_) => (src.path[1].as_str(), &src.path[2..]),
+        None => (src.path[0].as_str(), &src.path[1..]),
+    };
+    if tail.len() > 1 {
+        return None;
+    }
+    let obj = match &parsed_prefix {
+        Some(kind) => find_object_of_kind(env.db, object_name, kind)?,
+        None => find_object(env.db, object_name)?,
+    };
+    if obj.kind != ObjectKind::Catalog && obj.kind != ObjectKind::Document {
+        return None;
+    }
+    if let Some(tail0) = tail.first() {
+        if !obj
+            .tabular_sections
+            .iter()
+            .any(|ts| names_eq(&ts.name, tail0))
+        {
+            return None;
+        }
+    }
+    Some(obj.name.clone())
+}
+
+/// For INNER/LEFT joins with `ON right.Ссылка = left.<field>`, restrict the
+/// right source to the reference keys present in the left rows. Such a
+/// restriction is a sound superset for both inner and left joins.
+fn extract_join_ref_filter(
+    left: &SourceData,
+    on: &Expr,
+    right_table: &str,
+    right_src: &SourceRef,
+) -> Option<RefPrefilter> {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(on, &mut conjuncts);
+    for conjunct in conjuncts {
+        let Expr::Binary {
+            op: BinOp::Eq,
+            left: l,
+            right: r,
+        } = conjunct
+        else {
+            continue;
+        };
+        for (lp, rp) in [(l, r), (r, l)] {
+            let (Expr::Field(lpath), Expr::Field(rpath)) = (lp.as_ref(), rp.as_ref()) else {
+                continue;
+            };
+            if !schema_has_field(&left.schema, lpath)
+                || !is_join_right_ref_path(rpath, right_src, right_table)
+            {
+                continue;
+            }
+            let mut keys = HashSet::new();
+            for row in &left.rows {
+                if let Value::Ref(r) = lookup_field(row, lpath) {
+                    keys.insert(r.key.clone());
+                }
+            }
+            return Some(RefPrefilter {
+                table: right_table.to_string(),
+                keys,
+            });
+        }
+    }
+    None
+}
+
 fn apply_join(
     env: &EvalEnv,
     left: SourceData,
     join: &JoinClause,
 ) -> Result<SourceData, QueryError> {
-    let right = build_source(env, &join.source)?;
+    let join_ref_filter = if matches!(join.kind, JoinKind::Inner | JoinKind::Left) {
+        join.on.as_ref().and_then(|on| {
+            let table = join_right_catalog_table(env, &join.source)?;
+            extract_join_ref_filter(&left, on, &table, &join.source)
+        })
+    } else {
+        None
+    };
+    let right = build_source_filtered(env, &join.source, join_ref_filter.as_ref(), None)?;
     let schema = combine_schemas(&left.schema, &right.schema);
     let mut columns = left.columns;
     for col in &right.columns {
@@ -6035,6 +6612,20 @@ fn apply_join(
     })?;
     reject_aggregate(Some(on), "ON")?;
     validate_expr(on, &schema)?;
+    let trace_join = std::env::var_os("REMOVE1C_QUERY_TRACE").is_some();
+    let join_started = std::time::Instant::now();
+    let pair_count = left.rows.len().saturating_mul(right.rows.len());
+    if trace_join && pair_count > 2_000 {
+        eprintln!(
+            "[join] kind={:?} left={} right={} pairs={} src={:?} on={:?}",
+            join.kind,
+            left.rows.len(),
+            right.rows.len(),
+            pair_count,
+            join.source.path,
+            on
+        );
+    }
     let empty_right = empty_row(&right.schema);
     let needs_empty_left = matches!(join.kind, JoinKind::Right | JoinKind::Full);
     let empty_left = if needs_empty_left {
@@ -6067,6 +6658,14 @@ fn apply_join(
                 rows.push(combine_rows_right_unmatched(empty_left, right_row));
             }
         }
+    }
+    if trace_join && (join_started.elapsed().as_millis() >= 100 || pair_count > 2_000) {
+        eprintln!(
+            "[join done] elapsed_ms={} out_rows={} src={:?}",
+            join_started.elapsed().as_millis(),
+            rows.len(),
+            join.source.path
+        );
     }
     Ok(SourceData {
         schema,
@@ -6362,7 +6961,7 @@ fn lookup_param<'a>(params: &'a BTreeMap<String, Value>, name: &str) -> Option<&
     params.get(name).or_else(|| {
         params
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .find(|(k, _)| names_eq(k, name))
             .map(|(_, v)| v)
     })
 }
@@ -9225,7 +9824,14 @@ fn execute_query_single(
         temps,
     };
 
-    let mut source = build_source(&env, &query.source)?;
+    let ref_filter = extract_ref_prefilter(query, &env);
+    let info_filter = extract_info_prefilter(query, &env);
+    let mut source = build_source_filtered(
+        &env,
+        &query.source,
+        ref_filter.as_ref(),
+        info_filter.as_ref(),
+    )?;
     for join in &query.joins {
         source = apply_join(&env, source, join)?;
     }
