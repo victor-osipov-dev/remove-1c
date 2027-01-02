@@ -44,6 +44,23 @@ fn form_and_form_object_markers_expose_full_form_name() {
 }
 
 #[test]
+fn form_pseudo_globals_are_not_overwritten_by_ref_parameters() {
+    let mut db = demo_db();
+    let context = FormContext::new("ФормаЭлемента")
+        .with_object_name("Номенклатура")
+        .with_object_kind(ObjectKind::Catalog);
+    let source = r#"
+        Процедура ИзменитьПараметр(Значение)
+            Значение = 42;
+        КонецПроцедуры
+        ИзменитьПараметр(ЭтотОбъект);
+        Сообщить(Строка(ЭтотОбъект.ИмяФормы <> "") + "|" + ТипЗнч(ЭтотОбъект));
+        "#;
+    let outcome = run_module_with_db_mut_with_form(&mut db, source, &context).expect("run");
+    assert_eq!(outcome.result.output, vec!["Да|ФормаКлиентскогоПриложения"]);
+}
+
+#[test]
 fn form_markers_expose_form_attributes_and_table_columns() {
     let mut db = demo_db();
     let mut context = FormContext::new("ФормаЭлемента")

@@ -10302,7 +10302,7 @@ impl Interp {
             OutArg::Var(name) => {
                 if let Some(slot) = self.var_mut(name) {
                     *slot = value;
-                } else {
+                } else if !is_known_root_name(&norm(name)) {
                     self.set_var(name, value);
                 }
                 Ok(())
@@ -15232,6 +15232,15 @@ impl Interp {
         s.insert("Заголовок".to_string(), Value::String(String::new()));
         s.insert("Открыта".to_string(), Value::Bool(false));
         s.insert("Параметры".to_string(), Value::Structure(BTreeMap::new()));
+        let list_key = format!("{}::Список", name);
+        let mut list = BTreeMap::new();
+        list.insert(
+            MARKER_KEY.to_string(),
+            Value::String("ДинамическийСписок".into()),
+        );
+        list.insert(NAME_KEY.to_string(), Value::String(list_key));
+        list.insert("Имя".to_string(), Value::String("Список".into()));
+        s.insert("Список".to_string(), Value::Structure(list));
         Value::Structure(s)
     }
 
@@ -17244,6 +17253,7 @@ impl Interp {
                         | "required" | "комментарий" | "comment"
                         | "реквизиты" | "attributes" | "табличныечасти" | "tablessections"
                         | "измерения" | "dimensions" | "ресурсы" | "resources"
+                        | "владельцы" | "owners"
                         | "стандартныереквизиты" | "standardattributes"
                         | "формы" | "forms" | "команды" | "commands" | "макеты" | "templates"
                         | "значенияперечисления" | "enumvalues"
@@ -22696,6 +22706,41 @@ impl Interp {
             "ИмяКоллекции".to_string(),
             Value::String(Self::metadata_singular_name(&meta.kind).to_string()),
         );
+        if meta.kind == ObjectKind::Catalog {
+            let owners: Vec<Value> = self
+                .db
+                .as_ref()
+                .and_then(|db| db.config.object_extras_for(&meta.name))
+                .map(|extra| extra.owners.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|owner| {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        MARKER_KEY.to_string(),
+                        Value::String("ОбъектМетаданных".into()),
+                    );
+                    m.insert("Имя".to_string(), Value::String(owner.name.clone()));
+                    m.insert(
+                        "Синоним".to_string(),
+                        Value::String(owner.synonym.clone()),
+                    );
+                    m.insert(
+                        "ПолноеИмя".to_string(),
+                        Value::String(format!("Справочник.{}", owner.name)),
+                    );
+                    m.insert(
+                        "ИмяКоллекции".to_string(),
+                        Value::String("Справочники".to_string()),
+                    );
+                    Value::Structure(m)
+                })
+                .collect();
+            s.insert(
+                "Владельцы".to_string(),
+                Self::metadata_collection_marker("Владельцы", owners),
+            );
+        }
         if meta.kind == ObjectKind::Constant {
             if let Some(db) = &self.db {
                 if let Some(ty) = db
